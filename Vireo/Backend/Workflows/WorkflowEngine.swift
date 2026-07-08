@@ -133,11 +133,26 @@ extension AppState {
         for action in workflow.actions {
             switch action {
             case .move(let folderName):
-                if let folder = workflowResolveFolder(named: folderName, accountMaildir: meta.accountMaildir) {
+                var folder = workflowResolveFolder(named: folderName, accountMaildir: meta.accountMaildir)
+                // Relative move, folder absent in the receiving account →
+                // AUTO-CREATE it there (top-level only; mbsync `Create Both`
+                // pushes it server-side on the next sync). The hybrid picker's
+                // contract: a relative name means "this folder, wherever the
+                // mail landed, making it if needed".
+                if folder == nil, !folderName.contains("/"),
+                   let maildir = meta.accountMaildir,
+                   let account = accounts.first(where: { $0.maildir == maildir }) {
+                    createFolder(in: account, named: folderName)
+                    folder = workflowResolveFolder(named: folderName, accountMaildir: maildir)
+                    if folder != nil { taken.append("created folder \(folderName) in \(account.address)") }
+                }
+                if let folder {
                     move(messageID: messageID, to: folder, source: source)
                     taken.append(action.summary)
                 } else {
-                    failures.append("move: no folder “\(folderName)” for this account")
+                    failures.append(folderName.contains("/")
+                        ? "move: no folder “\(folderName)” for this account (nested folders aren't auto-created)"
+                        : "move: couldn't find or create folder “\(folderName)” for this account")
                 }
             case .archive:
                 archive(messageID: messageID, source: source)

@@ -525,7 +525,8 @@ struct SidebarView: View {
             // untouched; the workflow gets its own copy of the condition.
             Button("Create Workflow from Nest…") {
                 state.createWorkflow(named: "\(saved.name) workflow",
-                                     condition: saved.text.isEmpty ? saved.query : saved.text)
+                                     condition: saved.query, chips: saved.chips,
+                                     text: saved.text, groupOps: saved.groupOps)
                 openWindow(id: "settings")
             }
             Divider()

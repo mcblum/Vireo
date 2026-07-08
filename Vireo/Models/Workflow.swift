@@ -26,8 +26,18 @@ struct Workflow: Identifiable, Codable, Hashable {
     var trigger: WorkflowTrigger = .messageReceived
     /// Friendly search syntax (`from:*@school.org is:unread`) — same language,
     /// same translator as the search bar and the MCP tools. Paste it into the
-    /// search bar to SEE what it matches.
+    /// search bar to SEE what it matches. When `chips` is non-empty this is
+    /// the COMPILED form of chips+text (the SavedSearch model): chips are the
+    /// editable definition, condition is the executable truth.
     var condition: String
+    /// Structured definition (the search bar's chip model), carried over by
+    /// "Create Workflow from Search/Nest" so the Settings editor renders the
+    /// same pills as the bar. Empty = raw-text condition (MCP/JSON authoring).
+    var chips: [SearchChip] = []
+    /// Free-text remainder of the structured definition.
+    var text: String = ""
+    /// Per-field and/or choices for multi-chip groups.
+    var groupOps: [String: String] = [:]
     /// Mail.app rules semantics: when this workflow fires on a message, later
     /// workflows in the array skip that message.
     var stopProcessing: Bool = false
@@ -37,6 +47,7 @@ struct Workflow: Identifiable, Codable, Hashable {
     init(id: UUID = UUID(), name: String, enabled: Bool = false,
          source: Source = .user, pendingReview: Bool = false,
          trigger: WorkflowTrigger = .messageReceived, condition: String,
+         chips: [SearchChip] = [], text: String = "", groupOps: [String: String] = [:],
          stopProcessing: Bool = false, actions: [WorkflowAction]) {
         self.id = id
         self.name = name
@@ -45,6 +56,9 @@ struct Workflow: Identifiable, Codable, Hashable {
         self.pendingReview = pendingReview
         self.trigger = trigger
         self.condition = condition
+        self.chips = chips
+        self.text = text
+        self.groupOps = groupOps
         self.stopProcessing = stopProcessing
         self.actions = actions
     }
@@ -54,7 +68,7 @@ struct Workflow: Identifiable, Codable, Hashable {
     // fail the whole config — it decodes as `.unknown`, and `needsNewerVireo`
     // disables the workflow with a visible note instead.
     enum CodingKeys: String, CodingKey {
-        case id, name, enabled, source, pendingReview, trigger, condition, stopProcessing, actions
+        case id, name, enabled, source, pendingReview, trigger, condition, chips, text, groupOps, stopProcessing, actions
     }
 
     init(from decoder: Decoder) throws {
@@ -66,6 +80,9 @@ struct Workflow: Identifiable, Codable, Hashable {
         pendingReview = try c.decodeIfPresent(Bool.self, forKey: .pendingReview) ?? false
         trigger = WorkflowTrigger(rawValue: try c.decodeIfPresent(String.self, forKey: .trigger) ?? "messageReceived")
         condition = try c.decode(String.self, forKey: .condition)
+        chips = try c.decodeIfPresent([SearchChip].self, forKey: .chips) ?? []
+        text = try c.decodeIfPresent(String.self, forKey: .text) ?? ""
+        groupOps = try c.decodeIfPresent([String: String].self, forKey: .groupOps) ?? [:]
         stopProcessing = try c.decodeIfPresent(Bool.self, forKey: .stopProcessing) ?? false
         actions = try c.decodeIfPresent([WorkflowAction].self, forKey: .actions) ?? []
     }
@@ -79,6 +96,9 @@ struct Workflow: Identifiable, Codable, Hashable {
         if pendingReview { try c.encode(pendingReview, forKey: .pendingReview) }
         try c.encode(trigger.rawValue, forKey: .trigger)
         try c.encode(condition, forKey: .condition)
+        if !chips.isEmpty { try c.encode(chips, forKey: .chips) }
+        if !text.isEmpty { try c.encode(text, forKey: .text) }
+        if !groupOps.isEmpty { try c.encode(groupOps, forKey: .groupOps) }
         if stopProcessing { try c.encode(stopProcessing, forKey: .stopProcessing) }
         try c.encode(actions, forKey: .actions)
     }

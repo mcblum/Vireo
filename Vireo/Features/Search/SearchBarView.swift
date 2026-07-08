@@ -138,7 +138,9 @@ struct SearchBarView: View {
     private var createWorkflowButton: some View {
         Button("Create Workflow from Search…") {
             let name = state.activeSavedSearch.map { "\($0) workflow" } ?? "Search workflow"
-            state.createWorkflow(named: name, condition: state.currentSearchQueryString)
+            state.createWorkflow(named: name, condition: state.currentSearchQueryString,
+                                 chips: state.searchChips, text: state.searchText,
+                                 groupOps: state.searchGroupOps)
             openWindow(id: "settings")
         }
         .disabled(state.currentSearchQueryString.isEmpty)

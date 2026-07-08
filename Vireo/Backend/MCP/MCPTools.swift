@@ -427,7 +427,9 @@ enum MCPTools {
                     state.workflowResolveFolder(named: folderName, accountMaildir: $0.maildir) != nil
                 }
                 if !anyAccountHasIt {
-                    warnings.append("no account has a folder named \"\(folderName)\" — the move will fail until one exists")
+                    warnings.append(folderName.contains("/")
+                        ? "no account has a folder named \"\(folderName)\", and nested folders aren't auto-created — the move will fail until one exists"
+                        : "no account has a folder named \"\(folderName)\" yet — it will be created in the receiving account the first time the workflow fires")
                 }
             }
         }

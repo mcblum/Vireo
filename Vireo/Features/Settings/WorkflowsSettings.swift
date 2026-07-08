@@ -13,7 +13,9 @@ struct WorkflowsSettings: View {
 
     @State private var selectedID: UUID?
     @State private var stagedName = ""
-    @State private var stagedCondition = ""
+    @State private var stagedChips: [SearchChip] = []
+    @State private var stagedText = ""
+    @State private var stagedGroupOps: [String: String] = [:]
     @State private var stagedStop = false
     @State private var stagedDrafts: [WorkflowActionDraft] = []
     @State private var preview: AppState.WorkflowPreview?
@@ -50,7 +52,9 @@ struct WorkflowsSettings: View {
         }
         .onChange(of: state.requestedWorkflowID) { consumeRequestedWorkflow() }
         .onChange(of: selectedID) { stageSelection() }
-        .onChange(of: stagedCondition) { schedulePreview() }
+        .onChange(of: stagedText) { schedulePreview() }
+        .onChange(of: stagedChips) { schedulePreview() }
+        .onChange(of: stagedGroupOps) { schedulePreview() }
         .onChange(of: stagedDrafts) { schedulePreview() }
         // The webhook-consent gate can open from the list (enable toggle) or
         // the detail (pending-review Enable) — it lives up here, ALONE on this
@@ -212,9 +216,64 @@ struct WorkflowsSettings: View {
             }
 
             LabeledField(label: "Name", text: $stagedName)
-            LabeledField(label: "Condition", text: $stagedCondition,
-                         help: "Friendly search syntax — the same language as the search bar. Paste it there to see exactly what matches.")
+            conditionEditor
             Toggle("Stop later workflows on match", isOn: $stagedStop)
+        }
+    }
+
+    /// Full-width condition editor: the search bar's own chip rendering when
+    /// the workflow carries a structured definition (chips wrap in the same
+    /// grouped pills, click toggles include↔exclude, ✕ removes, the or/and
+    /// connector cycles), plus a full-width text row for the free-text part.
+    /// "Edit as text" melts chips into raw query text — one-way, the search
+    /// bar's own rule (no reverse parse).
+    private var conditionEditor: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 5) {
+                Text("Condition").foregroundStyle(.secondary)
+                FieldHelpDot(text: "Friendly search syntax — the same language as the search bar. Paste it there to see exactly what matches.")
+                Spacer()
+                if !stagedChips.isEmpty {
+                    TextPillButton(title: "Edit as Text", tint: .secondary) { meltStagedChips() }
+                }
+            }
+            if !stagedChips.isEmpty {
+                WorkflowChipsStrip(chips: $stagedChips, groupOps: $stagedGroupOps)
+            }
+            TextField(stagedChips.isEmpty ? "from:*@school.org is:unread" : "More terms…",
+                      text: $stagedText)
+                .textFieldStyle(.roundedBorder)
+                .frame(maxWidth: .infinity)
+        }
+        .padding(.vertical, 2)
+    }
+
+    /// The compiled, executable form of the staged definition — what Save
+    /// stores in `condition` and what the preview evaluates.
+    private var stagedConditionCompiled: String {
+        stagedChips.isEmpty
+            ? stagedText
+            : state.compiledWorkflowCondition(chips: stagedChips, text: stagedText,
+                                              groupOps: stagedGroupOps)
+    }
+
+    private func meltStagedChips() {
+        stagedText = stagedConditionCompiled
+        stagedChips = []
+        stagedGroupOps = [:]
+    }
+
+    /// The hybrid move-picker's account branch: picking a folder inside a
+    /// specific account also SCOPES the workflow to that inbox by adding a
+    /// `to:<address>` term to the condition (as a chip when the condition is
+    /// structured, as text otherwise). Idempotent per address.
+    private func scopeCondition(toAccount address: String) {
+        if stagedChips.contains(where: { $0.field == "to" && $0.value.caseInsensitiveCompare(address) == .orderedSame && !$0.negated }) { return }
+        if stagedChips.isEmpty {
+            guard stagedText.range(of: "to:\(address)", options: .caseInsensitive) == nil else { return }
+            stagedText = (stagedText + " to:\(address)").trimmingCharacters(in: .whitespaces)
+        } else {
+            stagedChips.append(SearchChip(field: "to", value: address))
         }
     }
 
@@ -229,6 +288,8 @@ struct WorkflowsSettings: View {
                                        index: stagedDrafts.firstIndex(where: { $0.id == draft.id }) ?? 0,
                                        count: stagedDrafts.count,
                                        knownFolders: knownFolderNames,
+                                       accountFolders: accountFolders,
+                                       onScopeToAccount: { scopeCondition(toAccount: $0) },
                                        onMoveUp: { move(draft, by: -1) },
                                        onMoveDown: { move(draft, by: 1) },
                                        onRemove: { stagedDrafts.removeAll { $0.id == draft.id } })
@@ -393,7 +454,8 @@ struct WorkflowsSettings: View {
         return f
     }()
 
-    /// Distinct folder names across every account, for the move action's picker.
+    /// Distinct folder names across every account, for the move action's
+    /// "any account" branch (relative semantics, auto-created where missing).
     private var knownFolderNames: [String] {
         var seen = Set<String>()
         var out: [String] = []
@@ -407,6 +469,15 @@ struct WorkflowsSettings: View {
             }
         }
         return out.sorted()
+    }
+
+    /// Per-account folder lists for the move picker's specific branch —
+    /// picking one also scopes the condition to that inbox.
+    private var accountFolders: [(address: String, folders: [String])] {
+        state.accounts.map { account in
+            (address: account.address,
+             folders: state.folders(forAccountID: account.id).map(\.relativePath).sorted())
+        }
     }
 
     private func addWorkflow() {
@@ -430,7 +501,12 @@ struct WorkflowsSettings: View {
     private func stageSelection() {
         guard let workflow = selected else { preview = nil; return }
         stagedName = workflow.name
-        stagedCondition = workflow.condition
+        stagedChips = workflow.chips
+        stagedGroupOps = workflow.groupOps
+        // Raw workflows (MCP/JSON, or melted) carry no structured definition —
+        // the condition string IS the editable text.
+        stagedText = workflow.chips.isEmpty && workflow.text.isEmpty
+            ? workflow.condition : workflow.text
         stagedStop = workflow.stopProcessing
         stagedDrafts = workflow.actions.map(WorkflowActionDraft.init(action:))
         applyResult = nil
@@ -450,7 +526,9 @@ struct WorkflowsSettings: View {
     }
 
     private func isDirty(_ workflow: Workflow) -> Bool {
-        stagedName != workflow.name || stagedCondition != workflow.condition
+        stagedName != workflow.name
+            || stagedConditionCompiled != workflow.condition
+            || stagedChips != workflow.chips
             || stagedStop != workflow.stopProcessing
             || stagedActions != workflow.actions
             || !draftProblems.isEmpty   // invalid drafts are by definition unsaved work
@@ -460,7 +538,10 @@ struct WorkflowsSettings: View {
         guard draftProblems.isEmpty else { return }
         var w = workflow
         w.name = stagedName
-        w.condition = stagedCondition
+        w.condition = stagedConditionCompiled
+        w.chips = stagedChips
+        w.text = stagedChips.isEmpty ? "" : stagedText
+        w.groupOps = stagedGroupOps
         w.stopProcessing = stagedStop
         w.actions = stagedActions
         state.updateWorkflow(w)
@@ -472,7 +553,7 @@ struct WorkflowsSettings: View {
         previewTask?.cancel()
         guard let workflow = selected else { return }
         let staged = Workflow(id: workflow.id, name: stagedName,
-                              condition: stagedCondition, actions: stagedActions)
+                              condition: stagedConditionCompiled, actions: stagedActions)
         previewTask = Task {
             try? await Task.sleep(for: .milliseconds(600))
             guard !Task.isCancelled else { return }
@@ -648,6 +729,82 @@ struct WorkflowActionDraft: Identifiable, Equatable {
     }
 }
 
+/// The search bar's chip band, re-hosted on LOCAL bindings for the workflow
+/// condition editor — same grouping (include chips per field in one bordered
+/// group with a clickable and/or connector, excludes as standalone red pills),
+/// same `SearchChipView` pills, so a workflow's condition reads exactly like
+/// the search that spawned it. Click toggles include↔exclude, ✕ removes.
+struct WorkflowChipsStrip: View {
+    @Binding var chips: [SearchChip]
+    @Binding var groupOps: [String: String]
+
+    var body: some View {
+        FlowLayout(spacing: 6) {
+            ForEach(includeGroups, id: \.field) { group in
+                if group.chips.count == 1 {
+                    chipView(group.chips[0], showField: true)
+                } else {
+                    fieldGroup(group)
+                }
+            }
+            ForEach(excludes) { chip in
+                chipView(chip, showField: true)
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private struct ChipGroup { let field: String; let chips: [SearchChip] }
+
+    private var includeGroups: [ChipGroup] {
+        var order: [String] = []
+        var byField: [String: [SearchChip]] = [:]
+        for chip in chips where !chip.negated {
+            if byField[chip.field] == nil { order.append(chip.field) }
+            byField[chip.field, default: []].append(chip)
+        }
+        return order.map { ChipGroup(field: $0, chips: byField[$0]!) }
+    }
+
+    private var excludes: [SearchChip] {
+        chips.filter(\.negated)
+    }
+
+    private func operatorLabel(for field: String) -> String {
+        groupOps[field] ?? SearchSuggestionEngine.defaultGroupOperator(for: field)
+    }
+
+    private func fieldGroup(_ group: ChipGroup) -> some View {
+        HStack(spacing: 4) {
+            Text(group.field + ":")
+                .font(.caption.weight(.medium)).foregroundStyle(.secondary)
+            ForEach(Array(group.chips.enumerated()), id: \.element.id) { index, chip in
+                if index > 0 {
+                    TextPillButton(title: operatorLabel(for: group.field),
+                                   tint: Theme.accent, filled: true) {
+                        groupOps[group.field] = operatorLabel(for: group.field) == "or" ? "and" : "or"
+                    }
+                    .help("Click to switch between OR and AND")
+                }
+                chipView(chip, showField: false)
+            }
+        }
+        .padding(.horizontal, 6).padding(.vertical, 3)
+        .background(RoundedRectangle(cornerRadius: Theme.controlRadius).fill(Color.secondary.opacity(0.07)))
+        .overlay(RoundedRectangle(cornerRadius: Theme.controlRadius).stroke(.quaternary))
+    }
+
+    private func chipView(_ chip: SearchChip, showField: Bool) -> some View {
+        SearchChipView(chip: chip, showField: showField, armed: false,
+                       toggle: {
+                           if let i = chips.firstIndex(where: { $0.id == chip.id }) {
+                               chips[i] = chip.toggled()
+                           }
+                       },
+                       remove: { chips.removeAll { $0.id == chip.id } })
+    }
+}
+
 /// One editable action row: kind picker + that kind's parameter fields,
 /// reorder arrows and remove on hover.
 struct WorkflowActionDraftRow: View {
@@ -655,6 +812,8 @@ struct WorkflowActionDraftRow: View {
     let index: Int
     let count: Int
     let knownFolders: [String]
+    var accountFolders: [(address: String, folders: [String])] = []
+    var onScopeToAccount: (String) -> Void = { _ in }
     let onMoveUp: () -> Void
     let onMoveDown: () -> Void
     let onRemove: () -> Void
@@ -702,17 +861,33 @@ struct WorkflowActionDraftRow: View {
         case .move:
             HStack(spacing: 6) {
                 LabeledField(label: "Folder", text: $draft.folder,
-                             help: "Account-relative name, matched per account (e.g. School or Receipts/2026).")
-                if !knownFolders.isEmpty {
-                    Menu {
-                        ForEach(knownFolders, id: \.self) { name in
-                            Button(name) { draft.folder = name }
+                             help: "Matched per receiving account and created there if missing (top-level names). Pick from a specific account below to also limit this workflow to that inbox.")
+                Menu {
+                    if !knownFolders.isEmpty {
+                        Section("In whichever account receives the mail (created if missing)") {
+                            ForEach(knownFolders, id: \.self) { name in
+                                Button(name) { draft.folder = name }
+                            }
                         }
-                    } label: {
-                        Image(systemName: "folder")
                     }
-                    .fixedSize()
+                    if !accountFolders.isEmpty {
+                        Section("In one specific account — also limits the workflow to it") {
+                            ForEach(accountFolders, id: \.address) { account in
+                                Menu(account.address) {
+                                    ForEach(account.folders, id: \.self) { name in
+                                        Button(name) {
+                                            draft.folder = name
+                                            onScopeToAccount(account.address)
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                } label: {
+                    Image(systemName: "folder")
                 }
+                .fixedSize()
             }
         case .tag:
             LabeledField(label: "Add tags", text: $draft.tagAdd,

@@ -2195,16 +2195,30 @@ final class AppState: ObservableObject {
     /// context menu, the pane's New Workflow button): create it DISABLED with
     /// no actions yet, and stage the deep-link so Settings ▸ Workflows opens
     /// with it selected in the editor. The caller opens the settings window.
+    /// Pass the structured definition (chips/text/groupOps) when the source
+    /// has one — the editor then renders the same pills as the search bar.
     @discardableResult
-    func createWorkflow(named name: String, condition: String) -> Workflow {
+    func createWorkflow(named name: String, condition: String,
+                        chips: [SearchChip] = [], text: String = "",
+                        groupOps: [String: String] = [:]) -> Workflow {
         let trimmed = name.trimmingCharacters(in: .whitespaces)
         let workflow = Workflow(name: trimmed.isEmpty ? "New workflow" : trimmed,
-                                condition: condition, actions: [])
+                                condition: condition, chips: chips, text: text,
+                                groupOps: groupOps, actions: [])
         workflows.append(workflow)
         saveConfig()
         requestedWorkflowID = workflow.id
         requestedSettingsTab = .workflows
         return workflow
+    }
+
+    /// Compile a workflow's structured definition to its executable condition —
+    /// the search bar's own compiler, same newsletter-sender context.
+    func compiledWorkflowCondition(chips: [SearchChip], text: String,
+                                   groupOps: [String: String]) -> String {
+        SearchSuggestionEngine.compile(chips: chips, typedText: text,
+                                       newsletterSenders: newsletterSenders,
+                                       groupOperators: groupOps)
     }
 
     func addWorkflow(_ workflow: Workflow) {

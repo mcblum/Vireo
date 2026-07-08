@@ -77,6 +77,23 @@ final class WorkflowTests: XCTestCase {
         XCTAssertEqual(wf.summary, "When mail matching “from:*@school.org” arrives → move to School, mark read")
     }
 
+    func test_structuredDefinition_roundTrips_andStaysOptional() throws {
+        // Chips + text + groupOps ride along (the SavedSearch model) …
+        let wf = Workflow(name: "School", condition: "from:*@school.org and tag:unread",
+                          chips: [SearchChip(field: "from", value: "*@school.org")],
+                          text: "is:unread", groupOps: ["from": "or"],
+                          actions: [.archive])
+        let back = try JSONDecoder().decode(Workflow.self, from: try JSONEncoder().encode(wf))
+        XCTAssertEqual(back, wf)
+        // … and their absence decodes to empty (raw-condition workflows from
+        // MCP/JSON stay exactly as they were).
+        let raw = try JSONDecoder().decode(Workflow.self, from: Data(
+            #"{"name": "Raw", "condition": "is:unread"}"#.utf8))
+        XCTAssertTrue(raw.chips.isEmpty)
+        XCTAssertTrue(raw.text.isEmpty)
+        XCTAssertTrue(raw.groupOps.isEmpty)
+    }
+
     // MARK: - Config embedding
 
     func test_configWithoutWorkflowsKey_stillLoads() throws {
