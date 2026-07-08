@@ -16,7 +16,8 @@ final class AppUpdater: NSObject, ObservableObject, SPUStandardUserDriverDelegat
     /// the `--demo-update-pill` seam trivial.
     @Published var updateReady: String?
 
-    private var controller: SPUStandardUpdaterController!
+    private var userDriver: PillUserDriver!
+    private var sparkleUpdater: SPUUpdater!
 
     override init() {
         super.init()
@@ -37,8 +38,19 @@ final class AppUpdater: NSObject, ObservableObject, SPUStandardUserDriverDelegat
             "SUAutomaticallyUpdate": false,
             "SUScheduledCheckInterval": 1800,       // 30 min during the beta (surfaces updates promptly)
         ])
-        controller = SPUStandardUpdaterController(startingUpdater: true,
-                                                  updaterDelegate: nil, userDriverDelegate: self)
+        // SPUUpdater constructed DIRECTLY (not SPUStandardUpdaterController) so the
+        // user driver can be our subclass: the pill's install must answer Sparkle's
+        // "found update" step with .install itself instead of popping the dialog
+        // (SPUStandardUpdaterController hardwires the stock SPUStandardUserDriver).
+        userDriver = PillUserDriver(hostBundle: .main, delegate: self)
+        sparkleUpdater = SPUUpdater(hostBundle: .main, applicationBundle: .main,
+                                    userDriver: userDriver, delegate: nil)
+        do { try sparkleUpdater.start() } catch {
+            // No fallback UI: updates just won't check this launch (the menu item
+            // stays disabled via canCheckForUpdates). Log loudly — this is the
+            // failure a broken Info.plist (missing SUFeedURL/SUPublicEDKey) causes.
+            DebugLog.error("sparkle: updater failed to start: \(error)")
+        }
         // Dev seam: `--demo-update-pill` stages a fake "ready" item so the sidebar
         // update pill can be summoned on demand for a look (the real trigger is a
         // background download, which is exactly what's been impossible to witness).
@@ -56,10 +68,17 @@ final class AppUpdater: NSObject, ObservableObject, SPUStandardUserDriverDelegat
         }
     }
 
-    var updater: SPUUpdater { controller.updater }
+    var updater: SPUUpdater { sparkleUpdater }
 
-    /// Install the downloaded update and relaunch (resumes Sparkle's install flow).
-    func installNow() { updateReady = nil; updater.checkForUpdates() }
+    /// Install the ready update and relaunch. Re-runs the check with the driver
+    /// armed: when Sparkle re-finds the update it gets `.install` straight back
+    /// (no "An update is available" dialog — the pill WAS that choice), then the
+    /// standard download/extract progress UI runs and the app relaunches.
+    func installNow() {
+        updateReady = nil
+        userDriver.installOnNextFound = true
+        updater.checkForUpdates()
+    }
     func dismiss() { updateReady = nil }
 
     // MARK: - SPUStandardUserDriverDelegate (gentle reminders)
@@ -91,6 +110,41 @@ final class AppUpdater: NSObject, ObservableObject, SPUStandardUserDriverDelegat
     /// update-ready state must persist until the user acts (relaunch/dismiss).
     func standardUserDriverDidReceiveUserAttention(forUpdate update: SUAppcastItem) {
         DebugLog.info("sparkle: didReceiveUserAttention v=\(update.displayVersionString) — keeping updateReady visible")
+    }
+}
+
+/// The stock Sparkle UI with ONE deviation: when the sidebar pill triggered the
+/// check (`installOnNextFound`), a found update is answered `.install` directly —
+/// straight to the download/progress flow, no found-update dialog. The pill's tap
+/// already *is* the "Install Update" choice; showing the dialog again read as a bug.
+/// Everything else (manual checks, progress, errors) stays Sparkle-standard.
+final class PillUserDriver: SPUStandardUserDriver {
+    /// One-shot, armed by `AppUpdater.installNow()` immediately before its
+    /// `checkForUpdates()`. Consumed on the next found update; disarmed if the
+    /// check dead-ends instead (no update / error) so it can never linger and
+    /// silently auto-install on a later, unrelated manual check.
+    var installOnNextFound = false
+
+    override func showUpdateFound(with appcastItem: SUAppcastItem,
+                                  state: SPUUserUpdateState,
+                                  reply: @escaping (SPUUserUpdateChoice) -> Void) {
+        if installOnNextFound {
+            installOnNextFound = false
+            DebugLog.info("sparkle: pill install — replying .install for v=\(appcastItem.displayVersionString), skipping the dialog")
+            reply(.install)
+            return
+        }
+        super.showUpdateFound(with: appcastItem, state: state, reply: reply)
+    }
+
+    override func showUpdateNotFoundWithError(_ error: Error, acknowledgement: @escaping () -> Void) {
+        installOnNextFound = false
+        super.showUpdateNotFoundWithError(error, acknowledgement: acknowledgement)
+    }
+
+    override func showUpdaterError(_ error: Error, acknowledgement: @escaping () -> Void) {
+        installOnNextFound = false
+        super.showUpdaterError(error, acknowledgement: acknowledgement)
     }
 }
 
