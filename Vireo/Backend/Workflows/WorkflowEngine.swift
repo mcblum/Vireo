@@ -174,11 +174,30 @@ extension AppState {
                 setWorkflowTags(add: add, remove: remove, messageID: messageID)
                 taken.append(action.summary)
             case .notify(let priority, let body):
-                let rendered = WorkflowTemplate.render(body ?? "{{from}} — {{subject}}", context: meta.templateContext)
-                await NestNotifier.postWorkflow(named: workflow.name, body: rendered,
-                                                subtitle: meta.from, condition: workflow.condition,
-                                                messageID: messageID, priority: priority)
-                taken.append(action.summary)
+                let template = body ?? "{{from}} — {{subject}}"
+                if workflowSummaryPending(templates: [template], meta: meta, retroactive: retroactive) {
+                    // Content over immediacy, per-workflow: the banner fires
+                    // when the assistant's one-liner lands (or the timeout
+                    // falls back). Detached — never stalls the engine loop.
+                    let workflowName = workflow.name
+                    let condition = workflow.condition
+                    Task { @MainActor [weak self] in
+                        guard let self else { return }
+                        var context = meta.templateContext
+                        context.summary = await self.awaitWorkflowSummary(messageID: messageID)
+                        await NestNotifier.postWorkflow(named: workflowName,
+                                                        body: WorkflowTemplate.render(template, context: context),
+                                                        subtitle: meta.from, condition: condition,
+                                                        messageID: messageID, priority: priority)
+                    }
+                    taken.append(action.summary + " (awaiting summary)")
+                } else {
+                    let rendered = WorkflowTemplate.render(template, context: meta.templateContext)
+                    await NestNotifier.postWorkflow(named: workflow.name, body: rendered,
+                                                    subtitle: meta.from, condition: workflow.condition,
+                                                    messageID: messageID, priority: priority)
+                    taken.append(action.summary)
+                }
             case .setReminder(let after, let at):
                 if let fire = WorkflowReminderTime.fireDate(after: after, at: at) {
                     remindThread(messageID: messageID, at: fire, subject: meta.subject, sender: meta.from)
@@ -187,12 +206,16 @@ extension AppState {
                     failures.append("setReminder: can't parse \(after ?? at ?? "(empty)")")
                 }
             case .webhook(let urlString, let method, let body, let headers):
+                let templated = [body].compactMap { $0 } + (headers.map { Array($0.values) } ?? [])
                 let outcome = await fireWebhook(workflow: workflow, messageID: messageID,
                                                 urlString: urlString, method: method, body: body,
-                                                headers: headers, context: meta.templateContext,
-                                                budget: budget)
+                                                headers: headers, meta: meta, budget: budget,
+                                                awaitSummary: workflowSummaryPending(templates: templated,
+                                                                                     meta: meta,
+                                                                                     retroactive: retroactive))
                 switch outcome {
                 case .sent:                taken.append(action.summary)
+                case .deferred:            taken.append(action.summary + " (awaiting summary)")
                 case .failed(let why):     failures.append("\(action.summary): \(why)")
                 }
             case .unknown(let type):
@@ -211,17 +234,19 @@ extension AppState {
         return (taken, failures)
     }
 
-    private enum WebhookOutcome { case sent, failed(String) }
+    private enum WebhookOutcome { case sent, deferred, failed(String) }
 
     /// The one egress. Consent is per-host, granted at enable time and stored
     /// in config (`authorizedWebhookHosts`) — an unauthorized host fails CLOSED
     /// and logs; nothing leaves the machine. First attempt runs inline (10s
     /// timeout); retries ride a detached task so a dead hook can't stall the
-    /// engine. Every firing is logged (activity + DebugLog).
+    /// engine. With `awaitSummary`, the guards and budget still run NOW (this
+    /// receipt owns them) but transport defers until the assistant's summary
+    /// lands or times out. Every firing is logged (activity + DebugLog).
     private func fireWebhook(workflow: Workflow, messageID: String,
                              urlString: String, method: String, body: String?,
-                             headers: [String: String]?, context: WorkflowTemplate.Context,
-                             budget: WorkflowRunBudget) async -> WebhookOutcome {
+                             headers: [String: String]?, meta: WorkflowMessageMeta,
+                             budget: WorkflowRunBudget, awaitSummary: Bool = false) async -> WebhookOutcome {
         guard let url = URL(string: urlString), let host = url.host,
               url.scheme?.lowercased() == "https" else {
             return .failed("invalid or non-HTTPS URL")
@@ -238,23 +263,42 @@ extension AppState {
         }
         budget.webhooksRemaining -= 1
 
-        let renderedBody = body.map { WorkflowTemplate.render($0, context: context) }
-        let renderedHeaders = headers?.mapValues { WorkflowTemplate.render($0, context: context) }
-        DebugLog.log("workflow: webhook → \(host) (“\(workflow.name)”)")
-        do {
-            try await WorkflowWebhook.attempt(url: url, method: method,
-                                              body: renderedBody, headers: renderedHeaders)
-            return .sent
-        } catch {
-            let first = "\(error)"
-            WorkflowWebhook.retryDetached(url: url, method: method, body: renderedBody,
-                                          headers: renderedHeaders) { [weak self] note in
-                self?.workflowActivity.appendFailure(workflowID: workflow.id,
-                                                     workflowName: workflow.name,
-                                                     messageID: messageID, note: note)
+        let workflowID = workflow.id
+        let workflowName = workflow.name
+        // Renders and sends; on a first-attempt failure schedules the detached
+        // retries and returns the reason (the caller decides whether that
+        // lands in this receipt or just the log).
+        let send: @MainActor (WorkflowTemplate.Context) async -> String? = { [weak self] context in
+            let renderedBody = body.map { WorkflowTemplate.render($0, context: context) }
+            let renderedHeaders = headers?.mapValues { WorkflowTemplate.render($0, context: context) }
+            do {
+                try await WorkflowWebhook.attempt(url: url, method: method,
+                                                  body: renderedBody, headers: renderedHeaders)
+                return nil
+            } catch {
+                DebugLog.log("workflow: webhook \(host) attempt 1 failed: \(error)")
+                WorkflowWebhook.retryDetached(url: url, method: method, body: renderedBody,
+                                              headers: renderedHeaders) { note in
+                    self?.workflowActivity.appendFailure(workflowID: workflowID,
+                                                         workflowName: workflowName,
+                                                         messageID: messageID, note: note)
+                }
+                return "\(error) (retrying)"
             }
-            return .failed("\(first) (retrying)")
         }
+
+        DebugLog.log("workflow: webhook → \(host) (“\(workflowName)”)\(awaitSummary ? " — deferred for summary" : "")")
+        if awaitSummary {
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                var context = meta.templateContext
+                context.summary = await self.awaitWorkflowSummary(messageID: messageID)
+                _ = await send(context)   // late failures reach the log via retryDetached
+            }
+            return .deferred
+        }
+        if let why = await send(meta.templateContext) { return .failed(why) }
+        return .sent
     }
 
     // MARK: - Message metadata (template variables + receipts)
@@ -267,12 +311,13 @@ extension AppState {
         var date: Date?
         var messageID = ""
         var snippet = ""
+        var summary = ""
         var accountMaildir: String?
 
         var templateContext: WorkflowTemplate.Context {
             .init(subject: subject, from: from, fromAddress: fromAddress, to: to,
                   date: date.map { WorkflowEngineFormat.iso.string(from: $0) } ?? "",
-                  messageID: messageID, snippet: snippet)
+                  messageID: messageID, snippet: snippet, summary: summary)
         }
     }
 
@@ -301,7 +346,43 @@ extension AppState {
             }
             meta.to = parsed.to.map(\.address).joined(separator: ", ")
         }
+        // The assistant's one-liner, if its detached scan already produced one
+        // (usually not yet for a fresh arrival — the deferred-render path below
+        // waits for it when a template asks).
+        meta.summary = llmActivity.byMessage[messageID]?.summary ?? ""
         return meta
+    }
+
+    // MARK: - {{summary}} deferral
+
+    /// How long a summary-bearing notify/webhook waits for the assistant
+    /// before falling back (the chain's next value, or empty).
+    static let workflowSummaryTimeout: TimeInterval = 45
+
+    /// A notify/webhook should wait when its template asks for the summary,
+    /// none exists yet, the assistant can actually produce one, and this is a
+    /// LIVE arrival (retroactive applies never wait — old mail was never
+    /// scanned, and 2,000 × 45s is not a plan).
+    func workflowSummaryPending(templates: [String], meta: WorkflowMessageMeta,
+                                retroactive: Bool) -> Bool {
+        guard !retroactive, meta.summary.isEmpty,
+              llm.isConfigured, llm.summaries else { return false }
+        return templates.contains { WorkflowTemplate.references($0, anyOf: ["summary"]) }
+    }
+
+    /// Poll the assistant's activity log for this message's summary until it
+    /// lands or the timeout passes. Returns "" on timeout — fallback chains
+    /// ({{summary|snippet}}) then pick their next value.
+    func awaitWorkflowSummary(messageID: String) async -> String {
+        let deadline = Date().addingTimeInterval(Self.workflowSummaryTimeout)
+        while Date() < deadline {
+            if let summary = llmActivity.byMessage[messageID]?.summary, !summary.isEmpty {
+                return summary
+            }
+            try? await Task.sleep(for: .seconds(1.5))
+        }
+        DebugLog.log("workflow: summary wait timed out for \(messageID) — rendering fallback")
+        return ""
     }
 
     /// Account-relative folder resolution for the `move` action — match on

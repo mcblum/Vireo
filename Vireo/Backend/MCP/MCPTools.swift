@@ -119,8 +119,10 @@ enum MCPTools {
             {"type": "move"|"archive"|"trash"|"markSpam"|"markRead"|"flag"|"tag"|"notify"|"setReminder"|"webhook", …} \
             (move: folder; tag: add/remove arrays; notify: priority timeSensitive/standard/quiet + \
             templated body; setReminder: after "2h" or at "18:00"; webhook: HTTPS url/method/body/headers, \
-            templated with {{subject}} {{from}} {{fromAddress}} {{to}} {{date}} {{messageID}} {{snippet}} — \
-            {{sender}}/{{recipient}} are aliases; double braces only, single braces stay literal). \
+            templated with {{subject}} {{from}} {{fromAddress}} {{to}} {{date}} {{messageID}} {{snippet}} \
+            {{summary}} (the assistant's one-liner; notify/webhook wait up to 45s for it on live arrivals) — \
+            {{sender}}/{{recipient}} are aliases, {{summary|snippet}} chains fall back to the first \
+            non-empty value; double braces only, single braces stay literal). \
             The workflow is saved DISABLED and pending review — the user must enable it in Vireo's \
             Settings ▸ Workflows; webhook hosts are authorized there too. Use test_workflow first to check the condition.
             """,

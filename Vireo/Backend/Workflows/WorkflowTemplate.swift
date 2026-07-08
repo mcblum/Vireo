@@ -5,10 +5,12 @@ import SwiftSoup
 
 /// Template variables for workflow string fields (`notify` bodies, `webhook`
 /// bodies/headers): `{{subject}}`, `{{from}}`, `{{fromAddress}}`, `{{to}}`,
-/// `{{date}}`, `{{messageID}}`, `{{snippet}}` — plus the names people
-/// naturally type: `{{sender}}` = from, `{{recipient}}` = to. Double braces
-/// ONLY (Matt's ruling 2026-07-08: single braces looked like a win but plain
-/// JSON webhook bodies are full of single braces — leave them alone).
+/// `{{date}}`, `{{messageID}}`, `{{snippet}}`, `{{summary}}` (the assistant's
+/// one-liner) — plus the names people naturally type: `{{sender}}` = from,
+/// `{{recipient}}` = to. FALLBACK CHAINS pick the first non-empty value:
+/// `{{summary|snippet}}` renders the summary when the assistant produced one,
+/// the snippet otherwise. Double braces ONLY (Matt's ruling 2026-07-08:
+/// single braces stay literal so plain-JSON webhook bodies survive).
 /// Straight substitution — no arbitrary code, no shell, no nesting.
 enum WorkflowTemplate {
     struct Context {
@@ -19,38 +21,59 @@ enum WorkflowTemplate {
         var date = ""
         var messageID = ""
         var snippet = ""
+        var summary = ""
     }
 
-    static let variableNames = ["subject", "from", "fromAddress", "to", "date", "messageID", "snippet"]
+    static let variableNames = ["subject", "from", "fromAddress", "to", "date", "messageID", "snippet", "summary"]
+
+    private static func values(for context: Context) -> [String: String] {
+        ["subject": context.subject, "fromAddress": context.fromAddress,
+         "from": context.from, "sender": context.from,
+         "to": context.to, "recipient": context.to,
+         "date": context.date, "messageID": context.messageID,
+         "snippet": context.snippet, "summary": context.summary]
+    }
+
+    /// `{{name}}` or a chain `{{a|b|c}}` (first non-empty wins). Whitespace
+    /// inside the braces is tolerated. A token naming anything unknown stays
+    /// LITERAL — same rule as before chains existed. Output is assembled by
+    /// hand (no regex replacement templates), so `$` in mail subjects is safe.
+    private static let tokenRegex = try? NSRegularExpression(
+        pattern: "\\{\\{\\s*([A-Za-z]+(?:\\s*\\|\\s*[A-Za-z]+)*)\\s*\\}\\}")
 
     static func render(_ template: String, context: Context) -> String {
-        guard template.contains("{{") else { return template }
-        var out = template
-        let values: [(String, String)] = [
-            ("subject", context.subject), ("fromAddress", context.fromAddress),
-            ("from", context.from), ("sender", context.from),
-            ("to", context.to), ("recipient", context.to),
-            ("date", context.date),
-            ("messageID", context.messageID), ("snippet", context.snippet),
-        ]
-        for (name, value) in values {
-            // Whitespace inside the braces is tolerated: {{ subject }} ==
-            // {{subject}}. The replacement must be template-escaped or `$` in
-            // mail subjects becomes a capture-group reference.
-            out = out.replacingOccurrences(of: "\\{\\{\\s*\(name)\\s*\\}\\}",
-                                           with: NSRegularExpression.escapedTemplate(for: value),
-                                           options: .regularExpression)
+        guard template.contains("{{"), let regex = tokenRegex else { return template }
+        let map = values(for: context)
+        let ns = template as NSString
+        var out = ""
+        var cursor = 0
+        for match in regex.matches(in: template, range: NSRange(location: 0, length: ns.length)) {
+            out += ns.substring(with: NSRange(location: cursor, length: match.range.location - cursor))
+            let names = ns.substring(with: match.range(at: 1))
+                .split(separator: "|")
+                .map { $0.trimmingCharacters(in: .whitespaces) }
+            if names.allSatisfy({ map[$0] != nil }) {
+                out += names.lazy.compactMap { map[$0] }.first { !$0.isEmpty } ?? ""
+            } else {
+                out += ns.substring(with: match.range)   // unknown name → literal
+            }
+            cursor = match.range.location + match.range.length
         }
+        out += ns.substring(from: cursor)
         return out
     }
 
-    /// Whether any templated string references one of `names` (any alias) —
-    /// the engine only pays for metadata a template asks for.
+    /// Whether `template` references one of `names` (any alias, alone or
+    /// inside a fallback chain).
+    static func references(_ template: String, anyOf names: [String]) -> Bool {
+        let pattern = "\\{\\{[^{}]*\\b(\(names.joined(separator: "|")))\\b[^{}]*\\}\\}"
+        return template.range(of: pattern, options: .regularExpression) != nil
+    }
+
+    /// Whether any of the workflow's templated strings reference one of
+    /// `names` — the engine only pays for metadata a template asks for.
     static func uses(_ workflow: Workflow, anyOf names: [String]) -> Bool {
-        let pattern = "\\{\\{\\s*(\(names.joined(separator: "|")))\\s*\\}\\}"
-        return templatedStrings(of: workflow).contains {
-            $0.range(of: pattern, options: .regularExpression) != nil
-        }
+        templatedStrings(of: workflow).contains { references($0, anyOf: names) }
     }
 
     /// `{{snippet}}` costs a full message parse — only fetched when asked for.

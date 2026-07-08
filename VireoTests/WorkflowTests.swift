@@ -168,6 +168,30 @@ final class WorkflowTemplateTests: XCTestCase {
                        #"{"s": "Groceries?", "keep": "{subject}"}"#)
     }
 
+    func test_render_fallbackChains_pickFirstNonEmpty() {
+        let with = WorkflowTemplate.Context(subject: "Field trip", snippet: "Dear parents…",
+                                            summary: "School field trip Friday; forms due Wed")
+        let without = WorkflowTemplate.Context(subject: "Field trip", snippet: "Dear parents…")
+        XCTAssertEqual(WorkflowTemplate.render("{{summary|subject}}", context: with),
+                       "School field trip Friday; forms due Wed")
+        XCTAssertEqual(WorkflowTemplate.render("{{summary|subject}}", context: without),
+                       "Field trip", "empty summary falls through the chain")
+        XCTAssertEqual(WorkflowTemplate.render("{{ summary | snippet }}", context: without),
+                       "Dear parents…", "whitespace tolerated around chain parts")
+        XCTAssertEqual(WorkflowTemplate.render("{{summary}}", context: without),
+                       "", "bare summary with no value renders empty — chains are the explicit fallback")
+        XCTAssertEqual(WorkflowTemplate.render("{{summary|nope}}", context: with),
+                       "{{summary|nope}}", "an unknown name anywhere leaves the whole token literal")
+    }
+
+    func test_references_seesNamesInsideChains() {
+        XCTAssertTrue(WorkflowTemplate.references("x {{summary|snippet}} y", anyOf: ["summary"]))
+        XCTAssertTrue(WorkflowTemplate.references("x {{summary|snippet}} y", anyOf: ["snippet"]))
+        XCTAssertFalse(WorkflowTemplate.references("x {{subject}} y", anyOf: ["summary"]))
+        XCTAssertFalse(WorkflowTemplate.references("x {summary} y", anyOf: ["summary"]),
+                       "single braces are literal, not a reference")
+    }
+
     func test_usesRecipient_detectsAliases() {
         func workflow(body: String) -> Workflow {
             Workflow(name: "w", condition: "q",
