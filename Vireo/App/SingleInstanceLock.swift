@@ -28,10 +28,26 @@ enum SingleInstanceLock {
         return acquired
     }
 
-    /// Explain and quit — called from applicationDidFinishLaunching (an alert
-    /// needs a live NSApp; VireoApp.init is too early to present one).
+    /// Yield to the copy that owns the store — called from
+    /// applicationDidFinishLaunching (needs a live NSApp; VireoApp.init is too
+    /// early). If the owner is findable, FOCUS it and exit silently — standard
+    /// single-instance behavior, and what a notification click through
+    /// LaunchServices should feel like (field case 2026-07-08: clicking a
+    /// reminder banner launched the installed copy beside a running dev build
+    /// and greeted the user with a scary error). The alert remains only for
+    /// the can't-find-it case.
     @MainActor
     static func abortDuplicateLaunch() {
+        // Another process with our bundle id (installed vs dev builds share it).
+        let me = NSRunningApplication.current
+        if let owner = NSRunningApplication
+            .runningApplications(withBundleIdentifier: Bundle.main.bundleIdentifier ?? "")
+            .first(where: { $0 != me }) {
+            owner.activate()
+            DebugLog.log("launch: yielded to the running Vireo (pid \(owner.processIdentifier))")
+            NSApp.terminate(nil)
+            return
+        }
         let alert = NSAlert()
         alert.alertStyle = .critical
         alert.messageText = "Vireo is already running"
