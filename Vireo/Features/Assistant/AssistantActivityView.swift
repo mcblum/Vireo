@@ -825,7 +825,7 @@ private struct LogTextView: NSViewRepresentable {
 
 /// Live tail of the app's logs, kept in the Assistant drawer with the other advanced
 /// tools (Debug builds only). A footer switches between the **System log**
-/// (`/tmp/vireo.log` — sync/IMAP/reader/LLM-call diagnostics, level-filterable) and
+/// (`DebugLog.url` — sync/IMAP/reader/LLM-call diagnostics, level-filterable) and
 /// the **Raw LLM log** (`llm-calls.jsonl` — every request + raw response sent to the model).
 private struct AssistantLogView: View {
     @State private var lines: [String] = []
@@ -848,7 +848,7 @@ private struct AssistantLogView: View {
         var id: String { rawValue }
         var title: String { rawValue }
         var icon: String { self == .system ? "doc.text" : "curlybraces" }
-        var path: String { self == .system ? "/tmp/vireo.log" : LLMCallLog.url.path }
+        var path: String { self == .system ? DebugLog.url.path : LLMCallLog.url.path }
     }
 
     /// The level chips. `.all` passes everything (including legacy un-tagged lines).

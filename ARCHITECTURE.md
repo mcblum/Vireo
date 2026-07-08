@@ -47,7 +47,7 @@ notmuch database.**
 
 1. **L0** — `MessageListView.dismiss()`: selection advances, the thread id joins
    `optimisticallyHidden`, the row disappears. Synchronous. (`veil: hid N row(s)`
-   in /tmp/vireo.log.)
+   in ~/Library/Logs/Vireo/vireo.log.)
 2. **L1** — `AppState.trashWithMove`: one notmuch tag write
    (`+deleted -inbox -unread`, interactive lane), `inboxVersion` bumps, and the
    outcome event publishes — the undo log records **immediately**, so ⌘Z works
@@ -134,7 +134,7 @@ is per data dir, so `--smoke`/test runs with `VIREO_DATA_DIR` never collide.
    assistant training, and any future listener record what the user *decided*,
    immediately.
 5. **Prove it with the tripwires** before shipping anything that touches this
-   pipeline (all in /tmp/vireo.log):
+   pipeline (all in ~/Library/Logs/Vireo/vireo.log):
    - `veil: hid N row(s)` — the keypress marker
    - `notmuch: interactive <cmd> took Nms` — any >300ms interactive call names
      its subcommand; this line appearing during your feature = you broke rule 2

@@ -17,6 +17,9 @@ final class NotificationDelegate: NSObject, NSApplicationDelegate, UNUserNotific
         // corruption) — the lock was checked in VireoApp.init; the alert needs
         // a live NSApp, so the refusal happens here, before anything syncs.
         if !SingleInstanceLock.acquired { SingleInstanceLock.abortDuplicateLaunch(); return }
+        // Session marker — also forces DebugLog's lazy setup (0600 file creation +
+        // legacy /tmp/vireo.log removal) to run at launch, not at some later first log.
+        DebugLog.info("Vireo \(Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "?") launched")
         UNUserNotificationCenter.current().delegate = self
         NotificationCategory.registerAll()
         AppearanceMode.applyCurrent()   // pin light/dark before the window draws

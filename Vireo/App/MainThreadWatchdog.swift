@@ -5,7 +5,7 @@ import Foundation
 /// (ARCHITECTURE.md), but a rule can't catch code nobody thought to lane —
 /// this catches EVERYTHING, by construction: a background thread heartbeats
 /// the main queue, and any beat that lands late means the main thread was
-/// busy that whole time. Stalls log to /tmp/vireo.log with their duration:
+/// busy that whole time. Stalls log to the diagnostics log (DebugLog.url) with their duration:
 ///
 ///     main thread: STALLED ~412ms
 ///

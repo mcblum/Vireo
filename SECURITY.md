@@ -96,7 +96,7 @@ means the state on a fresh install with one mail account configured.
 | 2 | **Your SMTP server(s)** | Clicking Send; "verify" when saving an account | Credentials/token + the message you wrote, to your own submission server | On | Don't send mail |
 | 3 | **Your IMAP/SMTP host, TLS probe** | Saving/testing a server in Settings ▸ Servers | TLS handshake to host:port only — no credentials, no data (`Backend/Net/Connectivity.swift`) | On save only | — |
 | 4 | **accounts.google.com** (in your browser) + **oauth2.googleapis.com** (in-app POST) | Clicking "Sign in with Google…" on an OAuth account; then a token refresh before each sync/send | OAuth authorization (browser); client ID/secret + PKCE verifier + refresh token → access token (`Backend/Auth/OAuthService.swift`) | Off until you choose OAuth auth | Use password auth instead (Settings ▸ Accounts) |
-| 5 | **starfish.nationalmachine.io** (Sparkle update feed) | ~4 s after launch, then roughly every 30 min (`App/Updater.swift` registers `SUScheduledCheckInterval: 1800`); DMG download when an update is found | HTTP GET of `appcast.xml`. The request exposes your IP and a User-Agent carrying the app name/version and Sparkle version. Sparkle's system-profile reporting (`SUEnableSystemProfiling`) is **not** enabled — no hardware/locale profile is sent | **On** | No in-app toggle yet (Known gap #5). `defaults write io.nationalmachine.vireo SUEnableAutomaticChecks -bool NO` disables scheduled checks |
+| 5 | **starfish.nationalmachine.io** (Sparkle update feed) | ~4 s after launch, then roughly every 30 min (`App/Updater.swift` registers `SUScheduledCheckInterval: 1800`); DMG download when an update is found | HTTP GET of `appcast.xml`. The request exposes your IP and a User-Agent carrying the app name/version and Sparkle version. Sparkle's system-profile reporting (`SUEnableSystemProfiling`) is **not** enabled — no hardware/locale profile is sent | **On** | Settings ▸ Diagnostics ▸ "Check for updates automatically" (covers the scheduled checks AND the launch check); manual Vireo ▸ Check for Updates… always available |
 | 6 | **whoops.dearvireo.com** (self-hosted GlitchTip; no third-party service) — crash & stall reports | A crash on a previous run, or a main-thread stall ≥ 700 ms (rate-limited to one per 5 min), **only when opted in** | Stack trace, app version/build, macOS "production/development" tag, stall duration. Scrub list (`App/Telemetry.swift`): `sendDefaultPii = false`, `beforeSend` sets `event.user = nil` and `event.request = nil`; tracing and session tracking disabled. No mail content, addresses, or subjects — unless "Invasive diagnostics" is also on, which adds the last ~25 activity-log lines and current-view context that **can contain subject lines and sender names** (stated in that toggle's own caption) | **Off** (SDK never initializes) | Settings ▸ Diagnostics (main toggle); Settings ▸ Advanced ("Invasive diagnostics", separately default-off) |
 | 7 | **whoops.dearvireo.com** — Help ▸ Report an Issue… | You clicking **Send** on the form (works even with diagnostics off — the click is the consent for that one payload) | Your typed description; optionally your reply email; optionally app version, macOS version, and Mac model (e.g. "Mac15,6" — which hardware, not whose), attached only if the form's consent switch is on. The form shows the exact values before sending (`App/IssueReporter.swift`; payload shape pinned by `IssueReporterTests.testPayloadNeverGrowsUnauditedKeys`) | Nothing sent until you click Send | Don't use the form (an email fallback is offered) |
 | 8 | **Your LLM endpoint** (a URL you enter; e.g. your own Ollama server) | New-mail spam/phishing scan and optional summaries, once the assistant is enabled **and** a Base URL is set (`LLMConfig.isConfigured` — both required; the app is LLM-dormant otherwise) | **Message content goes to this server — say it plainly:** sender, subject, and up to ~2,000 characters of the cleaned message body per scanned message, plus brief thread-context snippets and your correction notes (`Backend/LLM/LLMClassifier.swift`, `Backend/LLM/LLMClient.swift`). Every call is recorded in the Assistant activity view so you can audit exactly what it saw and decided | **Off** — no endpoint is preconfigured; empty Base URL = zero LLM traffic | Settings ▸ Assistant (disable, or clear the Base URL) |
@@ -136,7 +136,7 @@ Everything lives on your Mac. Locations (all relocatable for testing with
 | Assistant activity log (sender, subject, verdict, model's raw response, optional one-line summaries) | `…/Vireo/llm-verdicts.json` | Plain JSON |
 | Spam filter training data | `…/Vireo/bogofilter/wordlist.db` | Plain file (token statistics derived from your mail) |
 | Subscriptions list, contacts cache | `…/Vireo/subscriptions.json`, `contacts-cache.json` | Plain JSON (sender names/addresses) |
-| Diagnostics log | **`/tmp/vireo.log`** — written in Release builds too, capped ~2 MB (`App/DebugLog.swift`) | Default `/tmp` file permissions; can contain subject lines and sender names. See Known gap #2 |
+| Diagnostics log | `~/Library/Logs/Vireo/vireo.log` — written in Release builds too, capped ~2 MB (`App/DebugLog.swift`) | Created 0600 (owner-only); can contain subject lines and sender names. Before 0.0.34 this lived at `/tmp/vireo.log`; the app deletes the legacy file on first launch |
 | UI state (onboarding flag, appearance, Sparkle scheduling) | `UserDefaults` (`~/Library/Preferences/io.nationalmachine.vireo.plist`) | No secrets stored there |
 
 **Nothing Vireo writes is encrypted at rest beyond FileVault**, except the two
@@ -165,11 +165,11 @@ Vireo is a one-person project, so this section is short and honest:
 
 What's inside the app you download, and how it gets there:
 
-- **Bundled helper binaries** — `mbsync` (isync) and `notmuch`, staged into
-  `Vireo.app/Contents/Helpers/` with their dependency dylibs (Xapian, GMime,
-  GLib, OpenSSL, Cyrus SASL, talloc, zlib, …) vendored into `Contents/libs/`
-  and relinked `@executable_path`-relative via `dylibbundler`
-  (`Packaging/build-helpers.sh`). **Honest caveat:** these are currently
+- **Bundled helper binaries** — `mbsync` (isync), `notmuch`, and `bogofilter`
+  (since 0.0.34), staged into `Vireo.app/Contents/Helpers/` with their
+  dependency dylibs (Xapian, GMime, GLib, OpenSSL, Cyrus SASL, talloc, zlib, …)
+  vendored into `Contents/libs/` and relinked `@executable_path`-relative via
+  `dylibbundler` (`Packaging/build-helpers.sh`). **Honest caveat:** these are currently
   copied from Homebrew's arm64 builds, not reproducibly built from source in
   this repo (Known gap #6). They are GPL; their source and these build scripts
   are published per the license (`Packaging/README.md`).
@@ -217,10 +217,11 @@ would be worse.
    POSIX permissions + FileVault only. A same-user process can read them —
    though such a process could also just read your Maildir. Roadmap: explore
    an agent/XPC broker so mbsync never needs an on-disk credential.
-2. **`/tmp/vireo.log` is written in Release builds and can contain subject
-   lines and sender names**, outside your protected home container and with
-   default `/tmp` permissions on a multi-user Mac. Roadmap: move it into
-   `~/Library/Logs`/the app container and tighten its mode.
+2. ~~**`/tmp/vireo.log` is written in Release builds and can contain subject
+   lines and sender names**, outside your protected home container.~~
+   **Fixed in 0.0.34:** the log moved to `~/Library/Logs/Vireo/vireo.log`,
+   created 0600, and the legacy `/tmp` file is deleted on first launch
+   (`App/DebugLog.swift`).
 3. **"Original" view renders the sender's unsanitized HTML.** Defense there is
    the WebKit configuration (JavaScript disabled, all network loads blocked
    until "Load images", `baseURL: nil`, links exit to the browser) — not the
@@ -230,19 +231,20 @@ would be worse.
    (Settings ▸ MCP) it binds 127.0.0.1 only, but any process on your Mac can
    then read and act on your mail through it. Acceptable under the same-user
    threat model (§1), but a token check is on the roadmap.
-5. **No in-app toggle for update checks.** Sparkle auto-checks (~every 30 min)
-   are on by default with no Settings switch; each check reveals your IP and
-   app version to the release host. `defaults write io.nationalmachine.vireo
-   SUEnableAutomaticChecks -bool NO` works today; a proper toggle is planned.
+5. ~~**No in-app toggle for update checks.**~~ **Fixed in 0.0.34:**
+   Settings ▸ Diagnostics ▸ "Check for updates automatically" (default on)
+   controls both the scheduled ~30-minute checks and the post-launch check
+   (`Features/Settings/DiagnosticsSettings.swift`, `App/Updater.swift`).
 6. **Bundled binaries are not reproducible builds.** `mbsync`/`notmuch` and
    their dylibs are copied from Homebrew (arm64-only) rather than built from
    pinned source in CI. Source and scripts are published; a from-source,
    pinned-version pipeline is the plan of record.
-7. **`bogofilter` is referenced but not currently staged by the packaging
-   scripts** (`Packaging/build-helpers.sh` bundles only `mbsync` and
-   `notmuch`), so in shipped builds the Bayesian spam layer only runs if
-   bogofilter happens to be installed on your system. Being fixed; noted here
-   because "bundled" would otherwise be an inaccurate claim.
+7. ~~**`bogofilter` is referenced but not currently staged by the packaging
+   scripts**, so in shipped builds the Bayesian spam layer only ran if
+   bogofilter happened to be installed on your system.~~ **Fixed in 0.0.34:**
+   bogofilter is staged, vendored, and verified alongside `mbsync`/`notmuch`
+   (`Packaging/build-helpers.sh`, `Packaging/smoke-test.sh` launches it in a
+   Homebrew-free environment).
 8. **Drafts are local-only and unencrypted**, like everything else at rest —
    worth flagging separately because people forget drafts contain unsent,
    sometimes sensitive text.

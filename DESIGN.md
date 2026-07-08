@@ -313,5 +313,5 @@ enforced at the resource, not by call-site discipline:
 - Background `tag` writes park BEFORE the write gate and never while holding it
   (priority inversion otherwise: user writes queue behind a parked background write).
 - **Tripwire:** an interactive call slower than 300ms logs
-  `notmuch: interactive <cmd> took Nms` to /tmp/vireo.log. If users report sluggish
+  `notmuch: interactive <cmd> took Nms` to ~/Library/Logs/Vireo/vireo.log. If users report sluggish
   nav, that line names the contention — check it before theorizing.

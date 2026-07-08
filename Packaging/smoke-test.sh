@@ -18,10 +18,10 @@ echo "==> Smoke-testing: $APP"
 CLEANENV=(env -i HOME=/tmp PATH=/usr/bin:/bin)
 
 # 1) Bundled helpers are present + executable.
-for t in mbsync notmuch; do
+for t in mbsync notmuch bogofilter; do
   [ -x "$APP/Contents/Helpers/$t" ] || fail "missing/not executable: Contents/Helpers/$t"
 done
-echo "  ✓ helpers present (mbsync, notmuch)"
+echo "  ✓ helpers present (mbsync, notmuch, bogofilter)"
 
 # 2) Nothing links to Homebrew/local paths — those would be absent on a clean Mac.
 escapes=""
@@ -33,12 +33,12 @@ done < <(find "$APP/Contents/Helpers" "$APP/Contents/libs" -type f -perm +111 2>
 echo "  ✓ no Homebrew/local dylib references (self-contained)"
 
 # 3) Helpers actually launch with no Homebrew present (dyld resolves every dylib).
-for t in mbsync notmuch; do
+for t in mbsync notmuch bogofilter; do
   err="$("${CLEANENV[@]}" "$APP/Contents/Helpers/$t" --version 2>&1 || true)"
   echo "$err" | grep -qiE "library not loaded|image not found|dyld|no such file" \
     && fail "$t won't launch on a clean Mac (dylib not bundled):"$'\n'"$err"
 done
-echo "  ✓ mbsync + notmuch launch with no Homebrew in PATH"
+echo "  ✓ mbsync + notmuch + bogofilter launch with no Homebrew in PATH"
 
 # 4) Bundled notmuch indexes a maildir using the config the app generates (clean env).
 T="$(mktemp -d)"; MAIL="$T/Mail"; mkdir -p "$MAIL/inbox/cur"

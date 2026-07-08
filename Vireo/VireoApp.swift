@@ -169,6 +169,7 @@ struct VireoApp: App {
         Window("Settings", id: "settings") {
             SettingsView()
                 .environmentObject(state)
+                .environmentObject(appUpdater)   // Diagnostics ▸ Software updates toggle
                 // Lower floor than before — with the sidebar layout the detail pane
                 // reflows/scrolls instead of a wide selector clipping off the edge.
                 .frame(minWidth: 600, minHeight: 480)

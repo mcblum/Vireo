@@ -46,10 +46,13 @@ final class AppUpdater: NSObject, ObservableObject, SPUStandardUserDriverDelegat
         if CommandLine.arguments.contains("--demo-update-pill") {
             updateReady = "0.0.31"
         }
-        // Also check shortly after launch so updates surface promptly (and so the toast is
+        // Also check shortly after launch so updates surface promptly (and so the pill is
         // easy to see during the beta) — goes through the gentle/background path below.
+        // Respects the Settings ▸ Diagnostics toggle: if the user turned automatic
+        // checks off, launch must not sneak one in (the toggle would be a lie).
         DispatchQueue.main.asyncAfter(deadline: .now() + 4) { [weak self] in
-            self?.updater.checkForUpdatesInBackground()
+            guard let self, self.updater.automaticallyChecksForUpdates else { return }
+            self.updater.checkForUpdatesInBackground()
         }
     }
 
