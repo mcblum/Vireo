@@ -508,7 +508,10 @@ struct ReaderView: View {
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
                 Spacer(minLength: 8)
-                Menu {
+                // Same icon treatment as the summary strip's refresh above.
+                TriageMenu(systemName: "ellipsis",
+                           help: "Change or cancel this reminder",
+                           side: 22, iconFont: .caption2) {
                     Section("Change to") {
                         SnoozeMenuItems { date in
                             rescheduleReminder(pending, to: date)
@@ -527,13 +530,7 @@ struct ReaderView: View {
                     Button("Cancel Reminder", role: .destructive) {
                         state.cancelReminder(pending)
                     }
-                } label: {
-                    Text("Change\u{2026}")
-                        .font(.caption.weight(.medium))
-                        .foregroundStyle(Theme.accent)
                 }
-                .menuStyle(.borderlessButton)
-                .fixedSize()
             }
             .frame(height: 24)
             .padding(.horizontal, Theme.gutter).padding(.vertical, 4)

@@ -62,6 +62,8 @@ struct TriageButton: View {
 struct TriageMenu<Content: View>: View {
     let systemName: String
     let help: String
+    var side: CGFloat = 24                                   // square hit box
+    var iconFont: Font = .system(size: 12, weight: .medium)  // strip variants pass .caption2
     @ViewBuilder var content: () -> Content
 
     @State private var hovering = false
@@ -72,8 +74,8 @@ struct TriageMenu<Content: View>: View {
             content()
         } label: {
             Image(systemName: systemName)
-                .font(.system(size: 12, weight: .medium))
-                .frame(width: 24, height: 24)
+                .font(iconFont)
+                .frame(width: side, height: side)
                 .foregroundStyle(Color.secondary)
                 .background(RoundedRectangle(cornerRadius: Theme.controlRadius)
                     .fill(hovering ? Color.secondary.opacity(0.18) : Color.secondary.opacity(0.06)))
