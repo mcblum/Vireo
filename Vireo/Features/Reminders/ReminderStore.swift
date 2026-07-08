@@ -52,6 +52,12 @@ final class ReminderStore: ObservableObject {
         Set(items.filter { $0.kind == .snooze }.map(\.messageID))
     }
 
+    /// Messages with a pending "Remind Me" (not snoozes — those left the inbox).
+    /// Drives the list rows' bell and the Reminders smart mailbox.
+    var reminderMessageIDs: Set<String> {
+        Set(items.filter { $0.kind == .reminder }.map(\.messageID))
+    }
+
     func add(_ reminder: MailReminder) {
         items.append(reminder)
         save()

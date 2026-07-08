@@ -88,6 +88,7 @@ struct ReaderView: View {
                 if let active = activeMessage {
                     metadataBox(active, count: messages.count)
                     summaryStrip()
+                    reminderStrip()
                     assistantBanner(active)
                     if !displayedAttachments.isEmpty { attachmentBar }
                     Divider()
@@ -114,6 +115,10 @@ struct ReaderView: View {
         // When new mail is indexed, silently refresh the open thread so a reply
         // that just arrived shows up without re-opening it (no veil, no re-mark).
         .onChange(of: state.inboxVersion) { Task { await refreshOpenThread() } }
+        // Reminder set/changed/cancelled → re-render so the reminder strip
+        // appears/updates/hides live (ReminderStore is its own ObservableObject;
+        // the strip reads `remindersTick` to register the dependency).
+        .onReceive(state.reminders.objectWillChange) { Task { @MainActor in remindersTick &+= 1 } }
         // Selecting a message in the conversation retargets the toolbar — keep the flag /
         // unread button state in sync with the now-active message.
         .onChange(of: selectedInThread) {
@@ -266,7 +271,12 @@ struct ReaderView: View {
             }
         }
         .padding(.horizontal, Theme.gutter)
-        .frame(height: Theme.toolbarHeight)
+        // Match the list bar's two-row height in narrow layouts so the bottom
+        // dividers stay on one line (pop-out message windows have no list
+        // column beside them — they keep the standard height).
+        .frame(height: !isWindow && state.listBarIsTwoRow
+                       ? Theme.toolbarHeight + Theme.listBarSecondRow
+                       : Theme.toolbarHeight)
     }
 
     /// Message metadata box — subject + mode toggle on top; then a bar with
@@ -475,6 +485,69 @@ struct ReaderView: View {
             .padding(.horizontal, Theme.gutter).padding(.vertical, 4)
             .background(Theme.accent.opacity(0.05))
         }
+    }
+
+    /// Pending "Remind Me" on the loaded conversation — an accent-tinted band
+    /// under the summary strip: the bell, when it fires (ReminderPhrase), and a
+    /// trailing menu to move or cancel it. Same constant-height treatment as the
+    /// summary strip so selection changes never shove the body around.
+    /// Bumped on every ReminderStore change; read below so SwiftUI re-evaluates.
+    @State private var remindersTick = 0
+
+    @ViewBuilder private func reminderStrip() -> some View {
+        let _ = remindersTick
+        if let id = loadedID,
+           let pending = state.reminders.pending(forMessageID: id),
+           pending.kind == .reminder {
+            HStack(spacing: 8) {
+                Image(systemName: "bell.fill")
+                    .font(.caption)
+                    .foregroundStyle(Theme.accent)
+                Text(ReminderPhrase.text(fire: pending.fireDate))
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                Spacer(minLength: 8)
+                Menu {
+                    Section("Change to") {
+                        SnoozeMenuItems { date in
+                            rescheduleReminder(pending, to: date)
+                        } custom: {
+                            state.customSnoozeRequest = CustomSnoozeRequest(kind: .reminder) { [weak state] date in
+                                guard let state else { return }
+                                if let live = state.reminders.pending(forMessageID: pending.messageID) {
+                                    state.cancelReminder(live)
+                                }
+                                state.remindThread(messageID: pending.messageID, at: date,
+                                                   subject: pending.subject, sender: pending.sender)
+                            }
+                        }
+                    }
+                    Divider()
+                    Button("Cancel Reminder", role: .destructive) {
+                        state.cancelReminder(pending)
+                    }
+                } label: {
+                    Text("Change\u{2026}")
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(Theme.accent)
+                }
+                .menuStyle(.borderlessButton)
+                .fixedSize()
+            }
+            .frame(height: 24)
+            .padding(.horizontal, Theme.gutter).padding(.vertical, 4)
+            .background(Theme.accent.opacity(0.12))
+        }
+    }
+
+    /// Swap a reminder's fire time: cancel + recreate with the same message.
+    private func rescheduleReminder(_ pending: MailReminder, to date: Date) {
+        if let live = state.reminders.pending(forMessageID: pending.messageID) {
+            state.cancelReminder(live)
+        }
+        state.remindThread(messageID: pending.messageID, at: date,
+                           subject: pending.subject, sender: pending.sender)
     }
 
     private func resummarize(_ id: String) {

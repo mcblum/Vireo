@@ -904,39 +904,42 @@ private struct AdvancedSettings: View {
     @State private var saved = false
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            Toggle("Invasive diagnostics", isOn: Binding(
-                get: { state.diagnostics.invasive ?? false },
-                set: { on in
-                    var d = state.diagnostics; d.invasive = on; state.diagnostics = d
-                }))
-            Text("For debugging volunteers. Only applies while crash reporting (Settings ▸ Diagnostics) is on: stall and error reports then also carry the last moments of Vireo's activity log and the open view — which can reveal **subject lines and sender names** to Vireo's report server. Never message bodies or passwords. Leave this off unless you're actively helping chase a problem.")
-                .font(.caption).foregroundStyle(.secondary)
-                .fixedSize(horizontal: false, vertical: true)
-            Divider().padding(.vertical, 2)
-            Text("Edit the configuration directly. Define a server once, then reuse it across accounts by name. Passwords live in Keychain, not here.")
-                .font(.caption).foregroundStyle(.secondary)
-            // GeometryReader on purpose: TextEditor reports its CONTENT width as its
-            // ideal width, so one long unbreakable config line (a 262-char regex
-            // saved-search, seen live) made the detail demand ~1900pt — collapsing
-            // the sidebar and overflowing the window. GeometryReader's ideal size is
-            // simply the proposed size, so the editor gets exactly the pane's width
-            // and long lines wrap inside it instead of driving the layout.
-            GeometryReader { proxy in
+        // The WHOLE pane is pinned to the measured pane size (GeometryReader's
+        // ideal is just its proposal, so nothing inside can inflate the layout).
+        // TextEditor's ideal size tracks its CONTENT — a 334-line config with a
+        // 262-char regex line made the un-pinned pane lay out thousands of
+        // points tall/wide, overflowing the window and collapsing the sidebar.
+        // With the VStack's height fixed, the editor gets exactly the leftover
+        // space and scrolls its content internally.
+        GeometryReader { proxy in
+            VStack(alignment: .leading, spacing: 8) {
+                Toggle("Invasive diagnostics", isOn: Binding(
+                    get: { state.diagnostics.invasive ?? false },
+                    set: { on in
+                        var d = state.diagnostics; d.invasive = on; state.diagnostics = d
+                    }))
+                Text("For debugging volunteers. Only applies while crash reporting (Settings ▸ Diagnostics) is on: stall and error reports then also carry the last moments of Vireo's activity log and the open view — which can reveal **subject lines and sender names** to Vireo's report server. Never message bodies or passwords. Leave this off unless you're actively helping chase a problem.")
+                    .font(.caption).foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                Divider().padding(.vertical, 2)
+                Text("Edit the configuration directly. Define a server once, then reuse it across accounts by name. Passwords live in Keychain, not here.")
+                    .font(.caption).foregroundStyle(.secondary)
                 TextEditor(text: $text)
                     .font(.system(.body, design: .monospaced))
-                    .frame(width: proxy.size.width, height: proxy.size.height)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .overlay(RoundedRectangle(cornerRadius: Theme.controlRadius).stroke(.quaternary))
+                if let error { Text(error).font(.caption).foregroundStyle(.red) }
+                if saved { Text("Saved ✓").font(.caption).foregroundStyle(.secondary) }
+                HStack {
+                    Button("Revert") { text = state.configJSON; error = nil; saved = false }
+                    Spacer()
+                    Button("Save") { save() }.keyboardShortcut("s", modifiers: .command)
+                }
             }
-            .overlay(RoundedRectangle(cornerRadius: Theme.controlRadius).stroke(.quaternary))
-            if let error { Text(error).font(.caption).foregroundStyle(.red) }
-            if saved { Text("Saved ✓").font(.caption).foregroundStyle(.secondary) }
-            HStack {
-                Button("Revert") { text = state.configJSON; error = nil; saved = false }
-                Spacer()
-                Button("Save") { save() }.keyboardShortcut("s", modifiers: .command)
-            }
+            .padding()
+            .frame(width: proxy.size.width, height: proxy.size.height, alignment: .topLeading)
         }
-        .padding()
+        .clipped()   // belt-and-braces: layout is pinned above; never paint past the pane
         .onAppear { text = state.configJSON }
     }
 

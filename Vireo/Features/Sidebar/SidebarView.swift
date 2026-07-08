@@ -440,7 +440,7 @@ struct SidebarView: View {
     /// is ALWAYS visible, unlike the smart-mailbox list (which is the contextual
     /// bottom area and vanishes whenever an account/group is selected).
     @ViewBuilder private func searchesSection(index: Int) -> some View {
-        if !state.savedSearches.isEmpty || state.snoozedCount > 0 {
+        if !state.savedSearches.isEmpty || state.snoozedCount > 0 || state.reminderCount > 0 {
             collapsibleHeader("NESTS", section: "nests")
                 .modifier(SavedSearchAlerts(
                     state: state, renamingSearch: $renamingSearch,
@@ -461,6 +461,16 @@ struct SidebarView: View {
                                selected: state.sidebarSelection == "snoozed",
                                badge: state.snoozedCount) {
                         state.sidebarSelection = "snoozed"
+                    }
+                }
+                // Messages with a pending "Remind Me" — appears only while any
+                // exist (the Snoozed pattern). Backed by an id-list query from
+                // ReminderStore, since plain reminders touch no tags.
+                if state.reminderCount > 0 || state.sidebarSelection == "reminders" {
+                    SidebarRow(title: "Reminders", icon: "bell",
+                               selected: state.sidebarSelection == "reminders",
+                               badge: state.reminderCount) {
+                        state.sidebarSelection = "reminders"
                     }
                 }
                 ForEach(Array(state.savedSearches.enumerated()), id: \.element.id) { i, saved in

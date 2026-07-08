@@ -27,6 +27,11 @@ struct MessageListView: View {
     /// A Bool (not the live width) with an equality guard, so dragging the split
     /// divider re-renders the header ONLY when it crosses the threshold.
     @State private var isCompactColumn = false
+    @State private var isTwoRowColumn = false   // narrower still: bar stacks search over buttons
+    // Mirror of ReminderStore's pending-reminder ids (the store is its own
+    // ObservableObject that this view doesn't observe) — @State so the table's
+    // bells re-render when it changes. Seeded onAppear, updated onReceive.
+    @State private var reminderIDs: Set<String> = []
 
     // Row heights live in Theme.listRowHeight (base 56, 86 with the AI-summary
     // line — uniform, not per-row, to keep the fast fixed-height table path)
@@ -136,6 +141,7 @@ struct MessageListView: View {
                     threads: displayedThreads,
                     verdicts: assistantVerdicts,
                     read: state.optimisticallyRead,
+                    reminders: reminderIDs,
                     version: listVersion,
                     badgeVersion: badgeVersion,
                     rowHeight: Theme.listRowHeight(withSummary: state.llm.isConfigured && state.llm.summaries,
@@ -198,6 +204,10 @@ struct MessageListView: View {
         // so the list's pill always agrees with the activity pane's "Trusted". The Task
         // defers past objectWillChange so we read the store AFTER the mutation lands.
         .onReceive(state.trustedSenders.objectWillChange) { Task { @MainActor in rebuildVerdicts() } }
+        // Reminder set/cancelled → refresh the bell overlay. The Task defers past
+        // objectWillChange so we read the post-change items.
+        .onReceive(state.reminders.objectWillChange) { Task { @MainActor in reminderIDs = state.reminders.reminderMessageIDs } }
+        .onAppear { reminderIDs = state.reminders.reminderMessageIDs }
         .onChange(of: optimisticallyHidden) { recompute() }                // triage hide/restore
         // Undo lifts the veil for its messages — a FAST undo (before the delete's
         // reconcile settles the row) otherwise leaves the id veiled forever: the
@@ -242,53 +252,91 @@ struct MessageListView: View {
     private func updateCompactColumn(_ width: CGFloat) {
         let compact = ListColumnLayout.isCompact(width: width)
         if compact != isCompactColumn { isCompactColumn = compact }
+        let twoRow = ListColumnLayout.isTwoRow(width: width)
+        if twoRow != isTwoRowColumn { isTwoRowColumn = twoRow }
+        // Mirror to AppState so the reader toolbar can match heights (dividers
+        // on one line). Equality-guarded — divider drags report every pixel.
+        if twoRow != state.listBarIsTwoRow { state.listBarIsTwoRow = twoRow }
     }
 
     /// Inline search + compose, in SwiftUI content (not the window toolbar) so
-    /// the compose panel can sit over it.
-    private var listBar: some View {
-        HStack(spacing: 12) {
-            SearchBarView(compact: isCompactColumn)
+    /// the compose panel can sit over it. Below `ListColumnLayout.twoRowWidth`
+    /// the single row can't fit (search field at its floor + three buttons bled
+    /// off the 320pt column minimum) — the bar stacks: search on top, action
+    /// buttons underneath. The taller bar means the top divider no longer meets
+    /// the reader toolbar's in two-row mode; acceptable at widths where the
+    /// reader is squeezed anyway.
+    @ViewBuilder private var listBar: some View {
+        if isTwoRowColumn {
+            // Two rows: buttons on top (refresh/summarize left, compose right),
+            // search below. Fixed total height — the reader toolbar reads
+            // `state.listBarIsTwoRow` and matches it, so the dividers under
+            // both stay on one line. (A safe-area/titlebar-strip version was
+            // tried and shoved the buttons off the top of the window.)
+            VStack(spacing: 2) {
+                HStack(spacing: 12) {
+                    refreshButton
+                    summarizeButton
+                    Spacer(minLength: 0)
+                    composeButton
+                }
+                SearchBarView(compact: true)
+            }
+            .padding(.horizontal, 12)
+            .frame(height: Theme.toolbarHeight + Theme.listBarSecondRow)
+        } else {
+            HStack(spacing: 12) {
+                SearchBarView(compact: isCompactColumn)
+                refreshButton
+                summarizeButton
+                composeButton
+            }
+            .padding(.horizontal, 12)
+            .frame(height: Theme.toolbarHeight)   // matches the reader toolbar → dividers align
+        }
+    }
 
+    private var refreshButton: some View {
+        HoverIconButton(size: CGSize(width: 32, height: 32),
+                        disabled: state.syncStatus == .syncing,
+                        action: { state.refreshMail() }) {
+            if state.syncStatus == .syncing {
+                ProgressView().controlSize(.small)
+            } else {
+                Image(systemName: "arrow.clockwise").font(.body)
+            }
+        }
+        .help(syncHelp)
+    }
+
+    /// Summarize THIS view (nests and Snoozed included) — the newest 20
+    /// rows of whatever the list is showing, not a hardcoded inbox.
+    @ViewBuilder private var summarizeButton: some View {
+        if state.llm.isConfigured && state.llm.summaries {
             HoverIconButton(size: CGSize(width: 32, height: 32),
-                            disabled: state.syncStatus == .syncing,
-                            action: { state.refreshMail() }) {
-                if state.syncStatus == .syncing {
+                            disabled: state.llmSummarizing,
+                            action: {
+                let scope = state.effectiveQuery
+                Task { await state.summarizeRecent(count: 20, scope: scope) }
+            }) {
+                if state.llmSummarizing {
                     ProgressView().controlSize(.small)
                 } else {
-                    Image(systemName: "arrow.clockwise").font(.body)
+                    Image(systemName: "sparkles").font(.body)
                 }
             }
-            .help(syncHelp)
-
-            // Summarize THIS view (nests and Snoozed included) — the newest 20
-            // rows of whatever the list is showing, not a hardcoded inbox.
-            if state.llm.isConfigured && state.llm.summaries {
-                HoverIconButton(size: CGSize(width: 32, height: 32),
-                                disabled: state.llmSummarizing,
-                                action: {
-                    let scope = state.effectiveQuery
-                    Task { await state.summarizeRecent(count: 20, scope: scope) }
-                }) {
-                    if state.llmSummarizing {
-                        ProgressView().controlSize(.small)
-                    } else {
-                        Image(systemName: "sparkles").font(.body)
-                    }
-                }
-                .help("Summarize this view (newest 20)")
-            }
-
-            HoverIconButton(action: { state.newDraft() }) {
-                Image(systemName: "square.and.pencil")
-                    .font(.title3)
-                    .foregroundStyle(Theme.accent)
-            }
-            .help("New Message (⌘N)")
-            .keyboardShortcut("n", modifiers: .command)
+            .help("Summarize this view (newest 20)")
         }
-        .padding(.horizontal, 12)
-        .frame(height: Theme.toolbarHeight)   // matches the reader toolbar → dividers align
+    }
+
+    private var composeButton: some View {
+        HoverIconButton(action: { state.newDraft() }) {
+            Image(systemName: "square.and.pencil")
+                .font(.title3)
+                .foregroundStyle(Theme.accent)
+        }
+        .help("New Message (⌘N)")
+        .keyboardShortcut("n", modifiers: .command)
     }
 
     /// Bottom bar — a child view (SyncFooter) on purpose: it's the only part of the
@@ -357,7 +405,11 @@ struct MessageListView: View {
     /// One row at ANY width: below the compact threshold the pills go icon-only
     /// (tooltips carry the labels) instead of wrapping into ragged rows.
     private var filterBar: some View {
-        HStack(alignment: .top, spacing: 8) {
+        // .top alignment exists for the wide-mode wrapping fallback (sort arrow
+        // stays pinned if pills flow to two lines). Icon-only pills are shorter
+        // than the sort button, so top-alignment floats them off vertical
+        // center — and compact mode is guaranteed single-line, so center there.
+        HStack(alignment: isCompactColumn ? .center : .top, spacing: 8) {
             // FlowLayout keeps whole-pill wrapping as the graceful fallback, but
             // the icon-only switch means the row fits single-line at every
             // reachable column width (icon pills ~150pt vs the ~300pt floor).
@@ -907,6 +959,21 @@ struct MessageListView: View {
             } label: {
                 Label("Remind Me", systemImage: "bell")
             }
+            // Live pending reminders on the selection — right-click rebuilds the
+            // row's menu (the eager-menu rule), so this reads current state.
+            let withReminders = targets.compactMap { t in
+                state.reminders.pending(forMessageID: t.topMessageID)
+                    .flatMap { $0.kind == .reminder ? $0 : nil }
+            }
+            if !withReminders.isEmpty {
+                Button(role: .destructive) {
+                    withReminders.forEach { state.cancelReminder($0) }
+                } label: {
+                    Label(withReminders.count > 1 ? "Cancel \(withReminders.count) Reminders"
+                                                  : "Cancel Reminder",
+                          systemImage: "bell.slash")
+                }
+            }
         }
         Divider()
         Button { perform(.archive, on: targets) } label: { Label(n > 1 ? "Archive \(n)" : "Archive", systemImage: "archivebox") }
@@ -1319,6 +1386,7 @@ private struct ThreadTableView: NSViewRepresentable {
     let threads: [ThreadSummary]
     let verdicts: [String: AssistantBadge]
     let read: Set<String>                  // optimistically-read thread ids → dot cleared per-row, no full reload
+    let reminders: Set<String>             // topMessageIDs with a pending reminder → bell per-row (read-set pattern)
     let version: Int                       // rebuild the flat model only when this changes
     let badgeVersion: Int                  // verdict badges changed → reload visible rows only, no rebuild
     let rowHeight: CGFloat
@@ -1395,6 +1463,9 @@ private struct ThreadTableView: NSViewRepresentable {
         // just those. (A full rebuild below already renders the adopted set.)
         let flippedRead = c.read == read ? [] : c.read.symmetricDifference(read)
         c.read = read
+        // Same single-row treatment for reminder bells (set/cancelled → one row).
+        let flippedReminders = c.reminders == reminders ? [] : c.reminders.symmetricDifference(reminders)
+        c.reminders = reminders
         let badgeChanged = c.badgeVersion != badgeVersion
         c.badgeVersion = badgeVersion
         // Sub-message focus: the focused child row draws its own accent fill, but
@@ -1414,9 +1485,10 @@ private struct ThreadTableView: NSViewRepresentable {
             c.rebuild()                               // full reload renders the new badges + read too
         } else if badgeChanged {
             c.reloadVisibleRows()                     // verdicts landed → refresh visible badges (and any visible read flip)
-        } else if !flippedRead.isEmpty || !focusFlipped.isEmpty {
+        } else if !flippedRead.isEmpty || !focusFlipped.isEmpty || !flippedReminders.isEmpty {
             c.reloadRows(forThreadIDs: flippedRead)   // opened-message dot → one row, not the whole list
             c.reloadRows(forMessageIDs: focusFlipped) // child focus highlight on/off
+            c.reloadRows(forThreadIDs: flippedReminders)   // bell appeared/disappeared
         }
         c.applySelection(selection)
         if let target = scrollTargetID {
@@ -1437,6 +1509,7 @@ private struct ThreadTableView: NSViewRepresentable {
         var expanded: Set<String> = []
         var previews: [String: [ParsedMessage]] = [:]
         var read: Set<String> = []          // optimistic-read overlay; flips reload single rows
+        var reminders: Set<String> = []     // pending-reminder overlay; flips reload single rows
         var appliedRowHeight: CGFloat = -1  // last rowHeight we applied (compare vs this, NOT the
                                             // NSTableView getter, which can drift and re-fire reloadData every click)
         var lastScrollTarget: String?
@@ -1633,6 +1706,7 @@ private struct ThreadTableView: NSViewRepresentable {
                 ThreadRow(thread: read.contains(t.id) ? t.markedRead() : t,   // optimistic-read overlay, per row
                           isExpanded: parent.expanded.contains(t.threadID),
                           badge: parent.verdicts[t.id],
+                          hasReminder: reminders.contains(t.topMessageID),
                           emphasis: emphasis,
                           onToggleExpand: { self.parent.onToggleExpand(t) })
                     .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
@@ -1963,6 +2037,7 @@ struct ThreadRow: View, Equatable {
     let thread: ThreadSummary
     var isExpanded: Bool = false
     var badge: AssistantBadge? = nil       // assistant verdict, when enabled
+    var hasReminder: Bool = false          // pending "Remind Me" → bell in the row
     // Selection emphasis is OBSERVED (not a stored bool) so selecting a row re-tints just
     // the text in place — the cell never rebuilds its SwiftUI tree or context menu, which
     // is what made selecting/arrowing through the list feel laggy.
@@ -1981,6 +2056,7 @@ struct ThreadRow: View, Equatable {
     // so it never participates in identity here.
     static func == (a: ThreadRow, b: ThreadRow) -> Bool {
         a.thread == b.thread && a.isExpanded == b.isExpanded && a.badge == b.badge
+            && a.hasReminder == b.hasReminder
     }
 
     // White on an emphasized selection; normal otherwise. Unselected secondary is a
@@ -2013,6 +2089,11 @@ struct ThreadRow: View, Equatable {
                 HStack(spacing: 6) {
                     if thread.isFlagged {
                         Image(systemName: "star.fill").font(.caption2).foregroundStyle(selected ? Color.white : Theme.flag)
+                    }
+                    if hasReminder {
+                        Image(systemName: "bell.fill").font(.caption2)
+                            .foregroundStyle(selected ? Color.white : Theme.accent)
+                            .help("Reminder set")
                     }
                     Text(thread.subject.isEmpty ? "(no subject)" : thread.subject)
                         .font(Theme.listBody(textSize)).foregroundStyle(selected ? primary : .primary).lineLimit(1)

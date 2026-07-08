@@ -22,4 +22,16 @@ enum ListColumnLayout {
     static func isCompact(width: CGFloat) -> Bool {
         width > 0 && width < compactWidth
     }
+
+    /// Column width below which even the compact single-row header can't fit —
+    /// the search field at its 140pt floor plus the refresh/summarize/compose
+    /// buttons bled off the edge at the 320pt column minimum. Below this the
+    /// header goes TWO rows: search bar on top, action buttons underneath.
+    static let twoRowWidth: CGFloat = 390
+
+    /// True when the header should stack into its two-row layout. Same
+    /// unmeasured-width guard as `isCompact`.
+    static func isTwoRow(width: CGFloat) -> Bool {
+        width > 0 && width < twoRowWidth
+    }
 }

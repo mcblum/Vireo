@@ -15,6 +15,11 @@ enum Theme {
     /// bottom dividers line up across columns.
     static let toolbarHeight: CGFloat = 48
 
+    /// Extra toolbar height when the narrow list column stacks its action
+    /// buttons above the search bar (ListColumnLayout.isTwoRow). The reader
+    /// toolbar adds the same amount so the dividers keep lining up.
+    static let listBarSecondRow: CGFloat = 34
+
     /// Height of the bottom bars (sidebar Settings row, list sync/count footer)
     /// so their top dividers line up across columns.
     static let bottomBarHeight: CGFloat = 40

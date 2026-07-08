@@ -394,6 +394,11 @@ final class AppState: ObservableObject {
     }
     let mcpServer = MCPServer()
 
+    /// The narrow list column stacked its bar into two rows (set by
+    /// MessageListView's width reader, equality-guarded there) — the reader
+    /// toolbar reads it to match heights so the dividers stay aligned.
+    @Published var listBarIsTwoRow = false
+
     /// Crash/error reporting opt-in (config.json `diagnostics`). Off by default;
     /// toggling in Settings ▸ Diagnostics starts/stops the reporter live. Telemetry
     /// also starts once at launch (VireoApp.init) for a user who already opted in.
@@ -971,6 +976,14 @@ final class AppState: ObservableObject {
         reminderTimer = Timer.scheduledTimer(withTimeInterval: 60, repeats: true) { [weak self] _ in
             Task { @MainActor in self?.processDueReminders() }
         }
+        reminderCount = reminders.reminderMessageIDs.count
+        reminders.$items
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] items in
+                let count = items.filter { $0.kind == .reminder }.count
+                if let self, self.reminderCount != count { self.reminderCount = count }
+            }
+            .store(in: &eventCancellables)
     }
     private var reminderTimer: Timer?
 
@@ -1822,6 +1835,13 @@ final class AppState: ObservableObject {
         case "flagged": return .tag("flagged")
         case "spam":    return .tag("spam")
         case "snoozed": return .tag("snoozed")
+        case "reminders":
+            // Plain reminders touch no tags (by design), so the smart mailbox is
+            // an id-list query straight from the store. Empty list → a term that
+            // can never match (an empty freeText would mean "everything").
+            let ids = reminders.reminderMessageIDs
+            guard !ids.isEmpty else { return .freeText("id:vireo-no-pending-reminders") }
+            return .freeText("(" + ids.sorted().map(NotmuchClient.idTerm).joined(separator: " or ") + ")")
         case "all":     return .freeText("*")
         case "inbox", .none: return .inbox
         case .some(let id):
@@ -2773,6 +2793,10 @@ final class AppState: ObservableObject {
     let nestNotifier = NestNotifier()
     /// Snoozed-conversation count — drives the conditional sidebar row.
     @Published var snoozedCount = 0
+    /// Pending "Remind Me" count — drives the conditional Reminders sidebar row.
+    /// Mirrored from ReminderStore (its own ObservableObject) at launch and on
+    /// every store change so AppState observers see it.
+    @Published var reminderCount = 0
     /// A pending "Custom…" date+time pick (sheet presented at the window root).
     @Published var customSnoozeRequest: CustomSnoozeRequest?
 
