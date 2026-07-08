@@ -20,6 +20,17 @@ struct ReleaseNote: Identifiable {
 enum ReleaseNotes {
     static let all: [ReleaseNote] = [
         ReleaseNote(
+            version: "0.0.36",
+            date: "July 2026",
+            headline: "Your mail, on autopilot \u{2014} with your hand on the switch",
+            changes: [
+                "Workflows: tell Vireo \u{201C}when mail matching this search arrives, do this\u{201D} \u{2014} move it to a folder, archive, mark read, flag, tag, mark spam (trains the filter like a click), set a reminder, post a notification, or ping a webhook (Slack, Home Assistant, ntfy\u{2026}). The condition is the same friendly syntax as the search bar, so you can paste it there and see exactly what it matches.",
+                "Ask Claude to write one: agents connected through the MCP server can draft, test, and refine workflows \u{2014} but everything an agent creates arrives switched OFF, badged \u{201C}Needs review\u{201D}, and runs only after you read the plain-English summary and enable it in Settings \u{25B8} Workflows.",
+                "The preview pane shows what WOULD happen before anything does: live match count, the actual messages, and the concrete plan per message (\u{201C}\u{2192} School \u{B7} webhook hooks.slack.com \u{B7} mark read\u{201D}) \u{2014} updating as you type. One more click applies the workflow to those existing messages, undoable as a single \u{2318}Z.",
+                "Nothing leaves your Mac without a yes: a workflow\u{2019}s webhook host must be explicitly authorized when you enable it (HTTPS only, revocable any time in Settings \u{25B8} Workflows), every firing lands in an activity log you can audit, and bulk applies cap their webhook pings so a big backlog can\u{2019}t flood a channel.",
+                "Everything a workflow does rides the same rails as your own clicks \u{2014} undo, spam training, the activity trail \u{2014} and a workflow acts on each message at most once, even across relaunches. No retroactive storms: a newly enabled workflow starts from now, and touching the past is always the explicit, previewed choice above.",
+            ]),
+        ReleaseNote(
             version: "0.0.35",
             date: "July 2026",
             headline: "One click means one click",

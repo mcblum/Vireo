@@ -1,0 +1,237 @@
+import XCTest
+@testable import Vireo
+
+/// Workflow model: tolerant decode (the NotificationPipeline contract),
+/// unknown-type parking, round-trips, and the plain-English summary.
+final class WorkflowTests: XCTestCase {
+
+    func test_minimalJSON_decodesWithDefaults() throws {
+        let json = #"{"name": "School mail", "condition": "from:*@school.org"}"#
+        let wf = try JSONDecoder().decode(Workflow.self, from: Data(json.utf8))
+        XCTAssertEqual(wf.name, "School mail")
+        XCTAssertEqual(wf.condition, "from:*@school.org")
+        XCTAssertFalse(wf.enabled, "a missing enabled key must NEVER silently enable automation")
+        XCTAssertEqual(wf.source, .user)
+        XCTAssertFalse(wf.pendingReview)
+        XCTAssertEqual(wf.trigger, .messageReceived)
+        XCTAssertFalse(wf.stopProcessing)
+        XCTAssertTrue(wf.actions.isEmpty)
+        XCTAssertFalse(wf.needsNewerVireo)
+    }
+
+    func test_fullDefinition_roundTrips() throws {
+        let wf = Workflow(name: "Kids' school mail", enabled: true, source: .mcp,
+                          pendingReview: true, condition: "from:*@lakecountryschool.org",
+                          stopProcessing: true,
+                          actions: [
+                              .move(folder: "School"),
+                              .webhook(url: "https://hooks.slack.com/services/X",
+                                       method: "POST", body: "School mail: {{subject}} — {{from}}",
+                                       headers: ["X-Custom": "1"]),
+                              .markRead,
+                              .tag(add: ["school"], remove: ["inbox"]),
+                              .notify(priority: .timeSensitive, body: nil),
+                              .setReminder(after: "2h", at: nil),
+                          ])
+        let data = try JSONEncoder().encode(wf)
+        let back = try JSONDecoder().decode(Workflow.self, from: data)
+        XCTAssertEqual(back, wf)
+    }
+
+    func test_unknownActionType_decodesAsUnknown_andParksTheWorkflow() throws {
+        let json = #"{"name": "Future", "condition": "is:unread", "actions": [{"type": "llmSummarize"}]}"#
+        let wf = try JSONDecoder().decode(Workflow.self, from: Data(json.utf8))
+        XCTAssertEqual(wf.actions, [.unknown(type: "llmSummarize")])
+        XCTAssertTrue(wf.needsNewerVireo, "unknown actions park the workflow, never fail the config")
+    }
+
+    func test_unknownTrigger_parksTheWorkflow_andRoundTripsRaw() throws {
+        let json = #"{"name": "Later", "trigger": "scheduled", "condition": "is:newsletter", "actions": [{"type": "archive"}]}"#
+        let wf = try JSONDecoder().decode(Workflow.self, from: Data(json.utf8))
+        XCTAssertEqual(wf.trigger, .unknown("scheduled"))
+        XCTAssertTrue(wf.needsNewerVireo)
+        // A newer Vireo's trigger survives an open/save cycle in this one.
+        let back = try JSONDecoder().decode(Workflow.self, from: try JSONEncoder().encode(wf))
+        XCTAssertEqual(back.trigger, .unknown("scheduled"))
+    }
+
+    func test_actionEncoding_usesHumanReadableTypeStrings() throws {
+        let data = try JSONEncoder().encode([WorkflowAction.move(folder: "School")])
+        let text = String(decoding: data, as: UTF8.self)
+        XCTAssertTrue(text.contains(#""type":"move""#))
+        XCTAssertTrue(text.contains(#""folder":"School""#), "human-readable folder names, not UUIDs")
+    }
+
+    func test_webhookHosts_collectsDistinctHosts() {
+        let wf = Workflow(name: "w", condition: "is:unread", actions: [
+            .webhook(url: "https://hooks.slack.com/a", method: "POST", body: nil, headers: nil),
+            .webhook(url: "https://hooks.slack.com/b", method: "POST", body: nil, headers: nil),
+            .webhook(url: "https://ha.example.net/api", method: "POST", body: nil, headers: nil),
+        ])
+        XCTAssertEqual(wf.webhookHosts, ["hooks.slack.com", "ha.example.net"])
+    }
+
+    func test_summary_isPlainEnglish() {
+        let wf = Workflow(name: "School", condition: "from:*@school.org",
+                          actions: [.move(folder: "School"), .markRead])
+        XCTAssertEqual(wf.summary, "When mail matching “from:*@school.org” arrives → move to School, mark read")
+    }
+
+    // MARK: - Config embedding
+
+    func test_configWithoutWorkflowsKey_stillLoads() throws {
+        let cfg = try ConfigFile.parse(#"{"servers": [], "accounts": []}"#)
+        XCTAssertTrue(cfg.workflows.isEmpty)
+        XCTAssertTrue(cfg.authorizedWebhookHosts.isEmpty)
+    }
+
+    func test_configRoundTrip_keepsWorkflowsAndWebhookHosts() throws {
+        var cfg = MailConfig(servers: [], accounts: [])
+        cfg.workflows = [Workflow(name: "w", condition: "is:unread", actions: [.archive])]
+        cfg.authorizedWebhookHosts = ["hooks.slack.com"]
+        let back = try ConfigFile.parse(ConfigFile.jsonString(cfg))
+        XCTAssertEqual(back.workflows, cfg.workflows)
+        XCTAssertEqual(back.authorizedWebhookHosts, ["hooks.slack.com"])
+    }
+
+    func test_configWithOneBadWorkflowAction_doesNotEatTheConfig() throws {
+        let json = """
+        {"servers": [], "accounts": [], "workflows": [
+            {"name": "ok", "condition": "is:unread", "actions": [{"type": "archive"}]},
+            {"name": "future", "condition": "is:unread", "actions": [{"type": "teleport"}]}
+        ]}
+        """
+        let cfg = try ConfigFile.parse(json)
+        XCTAssertEqual(cfg.workflows.count, 2)
+        XCTAssertFalse(cfg.workflows[0].needsNewerVireo)
+        XCTAssertTrue(cfg.workflows[1].needsNewerVireo)
+    }
+
+    // MARK: - Plan hash (the apply_workflow handshake)
+
+    func test_planHash_isStable_andOrderInsensitive() {
+        let id = UUID()
+        let actions: [WorkflowAction] = [.archive, .markRead]
+        let a = AppState.workflowPlanHash(workflowID: id, actions: actions, messageIDs: ["m1", "m2"])
+        let b = AppState.workflowPlanHash(workflowID: id, actions: actions, messageIDs: ["m2", "m1"])
+        XCTAssertEqual(a, b, "same plan, any discovery order — same hash")
+        let c = AppState.workflowPlanHash(workflowID: id, actions: actions, messageIDs: ["m1", "m3"])
+        XCTAssertNotEqual(a, c, "a changed mailbox must invalidate the staged plan")
+        let d = AppState.workflowPlanHash(workflowID: id, actions: [.trash], messageIDs: ["m1", "m2"])
+        XCTAssertNotEqual(a, d, "changed actions must invalidate the staged plan")
+    }
+}
+
+/// Template rendering + the reminder-time parser (pure helpers).
+final class WorkflowTemplateTests: XCTestCase {
+
+    func test_render_substitutesAllVariables() {
+        let ctx = WorkflowTemplate.Context(subject: "Field trip", from: "Lake Country School",
+                                           fromAddress: "news@school.org", date: "2026-07-08",
+                                           messageID: "abc@school", snippet: "Dear parents…")
+        let out = WorkflowTemplate.render(
+            "{{subject}} | {{from}} | {{fromAddress}} | {{date}} | {{messageID}} | {{snippet}}",
+            context: ctx)
+        XCTAssertEqual(out, "Field trip | Lake Country School | news@school.org | 2026-07-08 | abc@school | Dear parents…")
+    }
+
+    func test_render_toleratesWhitespaceInBraces_andDollarSigns() {
+        let ctx = WorkflowTemplate.Context(subject: "Refund: $50")
+        XCTAssertEqual(WorkflowTemplate.render("Re: {{ subject }}", context: ctx), "Re: Refund: $50")
+    }
+
+    func test_render_leavesUnknownVariablesAlone() {
+        let out = WorkflowTemplate.render("{{subject}} {{nope}}",
+                                          context: .init(subject: "Hi"))
+        XCTAssertEqual(out, "Hi {{nope}}")
+    }
+
+    func test_usesSnippet_detection() {
+        let with = Workflow(name: "w", condition: "q", actions: [
+            .webhook(url: "https://x.y/z", method: "POST", body: "{{ snippet }}", headers: nil)])
+        let without = Workflow(name: "w", condition: "q", actions: [
+            .notify(priority: .standard, body: "{{subject}}")])
+        XCTAssertTrue(WorkflowTemplate.usesSnippet(with))
+        XCTAssertFalse(WorkflowTemplate.usesSnippet(without))
+    }
+
+    func test_snippet_collapsesWhitespace_andCaps() {
+        let body = "Line one\n\n   Line   two\n" + String(repeating: "x", count: 400)
+        let snip = WorkflowTemplate.snippet(body: body, isHTML: false)
+        XCTAssertTrue(snip.hasPrefix("Line one Line two"))
+        XCTAssertEqual(snip.count, 200)
+    }
+
+    // MARK: - Reminder times
+
+    func test_fireDate_after_units() {
+        let now = Date(timeIntervalSince1970: 1_000_000)
+        XCTAssertEqual(WorkflowReminderTime.fireDate(after: "30m", now: now),
+                       now.addingTimeInterval(1800))
+        XCTAssertEqual(WorkflowReminderTime.fireDate(after: "2h", now: now),
+                       now.addingTimeInterval(7200))
+        XCTAssertEqual(WorkflowReminderTime.fireDate(after: "1d", now: now),
+                       now.addingTimeInterval(86400))
+    }
+
+    func test_fireDate_at_todayOrTomorrow() {
+        var cal = Calendar(identifier: .gregorian)
+        cal.timeZone = TimeZone(identifier: "America/Chicago")!
+        // 09:00 → 18:00 same day.
+        let morning = cal.date(from: DateComponents(year: 2026, month: 7, day: 8, hour: 9))!
+        let evening = WorkflowReminderTime.fireDate(at: "18:00", now: morning, calendar: cal)!
+        XCTAssertEqual(cal.component(.day, from: evening), 8)
+        XCTAssertEqual(cal.component(.hour, from: evening), 18)
+        // 20:00 → 18:00 TOMORROW.
+        let night = cal.date(from: DateComponents(year: 2026, month: 7, day: 8, hour: 20))!
+        let tomorrow = WorkflowReminderTime.fireDate(at: "18:00", now: night, calendar: cal)!
+        XCTAssertEqual(cal.component(.day, from: tomorrow), 9)
+    }
+
+    func test_fireDate_invalidInputs_returnNil() {
+        XCTAssertNil(WorkflowReminderTime.fireDate(after: "soon"))
+        XCTAssertNil(WorkflowReminderTime.fireDate(after: "-2h"))
+        XCTAssertNil(WorkflowReminderTime.fireDate(at: "25:00"))
+        XCTAssertNil(WorkflowReminderTime.fireDate(at: "18"))
+        XCTAssertNil(WorkflowReminderTime.fireDate())
+    }
+}
+
+/// Webhook transport policy (pure parts).
+final class WorkflowWebhookTests: XCTestCase {
+    func test_backoff_isExponential() {
+        XCTAssertEqual(WorkflowWebhook.backoff(beforeAttempt: 2), 2)
+        XCTAssertEqual(WorkflowWebhook.backoff(beforeAttempt: 3), 4)
+    }
+}
+
+/// Grouped undo: same-group same-kind ops merge; menu label comes from the group.
+final class WorkflowUndoGroupingTests: XCTestCase {
+    func test_merge_combinesIDsMovesAndUnread() {
+        let gid = UUID()
+        var a = UndoableOperation(id: UUID(), kind: .move,
+                                  messageIDs: ["m1"],
+                                  moves: [.init(accountMaildir: "acct", from: "School", to: "INBOX", messageIDs: ["m1"])],
+                                  unreadMessageIDs: ["m1"], destinationName: "School",
+                                  groupID: gid, groupLabel: "Workflow “School”")
+        let b = UndoableOperation(id: UUID(), kind: .move,
+                                  messageIDs: ["m2", "m1"],
+                                  moves: [.init(accountMaildir: "acct", from: "School", to: "INBOX", messageIDs: ["m2"])],
+                                  unreadMessageIDs: [], destinationName: "School",
+                                  groupID: gid, groupLabel: "Workflow “School”")
+        a.merge(b)
+        XCTAssertEqual(a.messageIDs, ["m1", "m2"], "ids dedupe on merge")
+        XCTAssertEqual(a.moves.count, 2)
+        XCTAssertEqual(a.unreadMessageIDs, ["m1"])
+    }
+
+    func test_menuName_prefersGroupLabel() {
+        let op = UndoableOperation(id: UUID(), kind: .trash, messageIDs: ["m"], moves: [],
+                                   unreadMessageIDs: [], destinationName: nil,
+                                   groupID: UUID(), groupLabel: "Workflow “School”")
+        XCTAssertEqual(op.menuName, "Workflow “School”")
+        let plain = UndoableOperation(id: UUID(), kind: .trash, messageIDs: ["m"], moves: [],
+                                      unreadMessageIDs: [], destinationName: nil)
+        XCTAssertEqual(plain.menuName, "Delete")
+    }
+}

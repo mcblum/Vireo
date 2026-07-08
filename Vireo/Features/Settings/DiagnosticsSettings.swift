@@ -37,6 +37,15 @@ struct DiagnosticsSettings: View {
                 Text("**Never included:** your email, addresses, subjects, message bodies, account names, or passwords. Reports carry no personal information and can't identify you.")
                     .font(.caption).foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
+
+                Toggle("Invasive diagnostics", isOn: Binding(
+                    get: { state.diagnostics.invasive ?? false },
+                    set: { state.diagnostics.invasive = $0 }
+                ))
+                .disabled(!state.diagnostics.enabled)
+                Text("For debugging volunteers. Only applies while crash reporting is on: stall and error reports then also carry the last moments of Vireo's activity log and the open view — which can reveal **subject lines and sender names** to Vireo's report server. Never message bodies or passwords. Leave this off unless you're actively helping chase a problem.")
+                    .font(.caption).foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
             }
 
             Section {

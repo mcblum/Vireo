@@ -1,0 +1,248 @@
+import Foundation
+
+/// Mail automation: trigger → condition → actions (WORKFLOWS.md). The condition
+/// is ONE friendly-syntax query (the search bar's language, compiled through
+/// `SearchQueryTranslator`); actions are the existing triage verbs — a workflow
+/// is a robot clicking the same buttons, never a second mail-mutation path.
+///
+/// Declarative JSON in config.json: human-readable (`"folder": "School"`, not
+/// UUIDs), editable in Settings ▸ Advanced, and exactly the shape an LLM emits
+/// through the MCP server. Agents propose, the user disposes: an MCP-created
+/// workflow arrives DISABLED with `pendingReview` set, and nothing runs until
+/// the user reads the plain-English summary and clicks Enable.
+struct Workflow: Identifiable, Codable, Hashable {
+    /// Who authored it — shown as a badge in Settings ▸ Workflows.
+    enum Source: String, Codable { case user, mcp }
+
+    var id: UUID
+    var name: String
+    /// Off by default everywhere: a missing key never silently enables
+    /// standing automation, and MCP-created workflows always start false.
+    var enabled: Bool = false
+    var source: Source = .user
+    /// Set on MCP create/update; cleared when the user enables (or explicitly
+    /// dismisses) in Settings ▸ Workflows.
+    var pendingReview: Bool = false
+    var trigger: WorkflowTrigger = .messageReceived
+    /// Friendly search syntax (`from:*@school.org is:unread`) — same language,
+    /// same translator as the search bar and the MCP tools. Paste it into the
+    /// search bar to SEE what it matches.
+    var condition: String
+    /// Mail.app rules semantics: when this workflow fires on a message, later
+    /// workflows in the array skip that message.
+    var stopProcessing: Bool = false
+    /// Run in order; a failure logs and CONTINUES to the next.
+    var actions: [WorkflowAction]
+
+    init(id: UUID = UUID(), name: String, enabled: Bool = false,
+         source: Source = .user, pendingReview: Bool = false,
+         trigger: WorkflowTrigger = .messageReceived, condition: String,
+         stopProcessing: Bool = false, actions: [WorkflowAction]) {
+        self.id = id
+        self.name = name
+        self.enabled = enabled
+        self.source = source
+        self.pendingReview = pendingReview
+        self.trigger = trigger
+        self.condition = condition
+        self.stopProcessing = stopProcessing
+        self.actions = actions
+    }
+
+    // Tolerant decode (the NotificationPipeline pattern): unknown keys ignored,
+    // missing optionals defaulted. An unknown trigger or action type does NOT
+    // fail the whole config — it decodes as `.unknown`, and `needsNewerVireo`
+    // disables the workflow with a visible note instead.
+    enum CodingKeys: String, CodingKey {
+        case id, name, enabled, source, pendingReview, trigger, condition, stopProcessing, actions
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decodeIfPresent(UUID.self, forKey: .id) ?? UUID()
+        name = try c.decode(String.self, forKey: .name)
+        enabled = try c.decodeIfPresent(Bool.self, forKey: .enabled) ?? false
+        source = try c.decodeIfPresent(Source.self, forKey: .source) ?? .user
+        pendingReview = try c.decodeIfPresent(Bool.self, forKey: .pendingReview) ?? false
+        trigger = WorkflowTrigger(rawValue: try c.decodeIfPresent(String.self, forKey: .trigger) ?? "messageReceived")
+        condition = try c.decode(String.self, forKey: .condition)
+        stopProcessing = try c.decodeIfPresent(Bool.self, forKey: .stopProcessing) ?? false
+        actions = try c.decodeIfPresent([WorkflowAction].self, forKey: .actions) ?? []
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(id, forKey: .id)
+        try c.encode(name, forKey: .name)
+        try c.encode(enabled, forKey: .enabled)
+        try c.encode(source, forKey: .source)
+        if pendingReview { try c.encode(pendingReview, forKey: .pendingReview) }
+        try c.encode(trigger.rawValue, forKey: .trigger)
+        try c.encode(condition, forKey: .condition)
+        if stopProcessing { try c.encode(stopProcessing, forKey: .stopProcessing) }
+        try c.encode(actions, forKey: .actions)
+    }
+
+    /// This config was written by a newer Vireo — don't run what we can't
+    /// faithfully execute, don't destroy what we can't represent. The UI shows
+    /// a "needs a newer Vireo" note instead of the enable toggle.
+    var needsNewerVireo: Bool {
+        if case .unknown = trigger { return true }
+        return actions.contains { if case .unknown = $0 { return true } else { return false } }
+    }
+
+    /// Every distinct host this workflow's webhook actions target — the
+    /// per-host consent unit (each must be authorized once, at enable time).
+    var webhookHosts: [String] {
+        var hosts: [String] = []
+        for action in actions {
+            if case let .webhook(url, _, _, _) = action,
+               let host = URL(string: url)?.host, !hosts.contains(host) {
+                hosts.append(host)
+            }
+        }
+        return hosts
+    }
+
+    /// Plain-English rendering for the review list:
+    /// "When mail matching `from:*@x.org` arrives → move to School, notify, mark read".
+    var summary: String {
+        let verb: String
+        switch trigger {
+        case .messageReceived:   verb = "When mail matching “\(condition)” arrives"
+        case .unknown(let raw):  verb = "On \(raw) (needs a newer Vireo)"
+        }
+        guard !actions.isEmpty else { return verb }
+        return verb + " → " + actions.map(\.summary).joined(separator: ", ")
+    }
+}
+
+/// v1 ships ONE trigger; the enum exists so more slot in without migration.
+/// Anything unrecognized (a v2 trigger from a newer Vireo) parks the workflow
+/// with a "needs a newer Vireo" note rather than misfiring.
+enum WorkflowTrigger: Hashable {
+    case messageReceived
+    case unknown(String)
+
+    init(rawValue: String) {
+        self = rawValue == "messageReceived" ? .messageReceived : .unknown(rawValue)
+    }
+
+    var rawValue: String {
+        switch self {
+        case .messageReceived:  return "messageReceived"
+        case .unknown(let raw): return raw
+        }
+    }
+}
+
+/// One workflow step. All local verbs ride AppState's triage machinery (undo,
+/// spam training, the activity log all keep working); `webhook` is the one
+/// gated egress. Encoded as `{"type": "move", "folder": "School", …}` — the
+/// shape an LLM emits. Unknown types decode as `.unknown` (tolerated, never run).
+enum WorkflowAction: Hashable, Codable {
+    case move(folder: String)
+    case archive
+    case trash
+    case markSpam
+    case markRead
+    case flag
+    case tag(add: [String], remove: [String])
+    case notify(priority: NotificationPipeline.Priority, body: String?)
+    case setReminder(after: String?, at: String?)
+    case webhook(url: String, method: String, body: String?, headers: [String: String]?)
+    case unknown(type: String)
+
+    enum CodingKeys: String, CodingKey {
+        case type, folder, add, remove, priority, body, after, at, url, method, headers
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        let type = try c.decodeIfPresent(String.self, forKey: .type) ?? ""
+        switch type {
+        case "move":
+            self = .move(folder: try c.decodeIfPresent(String.self, forKey: .folder) ?? "")
+        case "archive":  self = .archive
+        case "trash":    self = .trash
+        case "markSpam": self = .markSpam
+        case "markRead": self = .markRead
+        case "flag":     self = .flag
+        case "tag":
+            self = .tag(add: try c.decodeIfPresent([String].self, forKey: .add) ?? [],
+                        remove: try c.decodeIfPresent([String].self, forKey: .remove) ?? [])
+        case "notify":
+            let raw = try c.decodeIfPresent(String.self, forKey: .priority)
+            self = .notify(priority: raw.flatMap(NotificationPipeline.Priority.init(rawValue:)) ?? .standard,
+                           body: try c.decodeIfPresent(String.self, forKey: .body))
+        case "setReminder":
+            self = .setReminder(after: try c.decodeIfPresent(String.self, forKey: .after),
+                                at: try c.decodeIfPresent(String.self, forKey: .at))
+        case "webhook":
+            self = .webhook(url: try c.decodeIfPresent(String.self, forKey: .url) ?? "",
+                            method: try c.decodeIfPresent(String.self, forKey: .method) ?? "POST",
+                            body: try c.decodeIfPresent(String.self, forKey: .body),
+                            headers: try c.decodeIfPresent([String: String].self, forKey: .headers))
+        default:
+            self = .unknown(type: type)
+        }
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        switch self {
+        case let .move(folder):
+            try c.encode("move", forKey: .type)
+            try c.encode(folder, forKey: .folder)
+        case .archive:  try c.encode("archive", forKey: .type)
+        case .trash:    try c.encode("trash", forKey: .type)
+        case .markSpam: try c.encode("markSpam", forKey: .type)
+        case .markRead: try c.encode("markRead", forKey: .type)
+        case .flag:     try c.encode("flag", forKey: .type)
+        case let .tag(add, remove):
+            try c.encode("tag", forKey: .type)
+            if !add.isEmpty { try c.encode(add, forKey: .add) }
+            if !remove.isEmpty { try c.encode(remove, forKey: .remove) }
+        case let .notify(priority, body):
+            try c.encode("notify", forKey: .type)
+            try c.encode(priority.rawValue, forKey: .priority)
+            try c.encodeIfPresent(body, forKey: .body)
+        case let .setReminder(after, at):
+            try c.encode("setReminder", forKey: .type)
+            try c.encodeIfPresent(after, forKey: .after)
+            try c.encodeIfPresent(at, forKey: .at)
+        case let .webhook(url, method, body, headers):
+            try c.encode("webhook", forKey: .type)
+            try c.encode(url, forKey: .url)
+            try c.encode(method, forKey: .method)
+            try c.encodeIfPresent(body, forKey: .body)
+            try c.encodeIfPresent(headers, forKey: .headers)
+        case let .unknown(type):
+            try c.encode(type, forKey: .type)
+        }
+    }
+
+    /// Short phrase for the plain-English workflow summary and per-message
+    /// action plans ("move to School", "webhook hooks.slack.com").
+    var summary: String {
+        switch self {
+        case let .move(folder):       return "move to \(folder)"
+        case .archive:                return "archive"
+        case .trash:                  return "trash"
+        case .markSpam:               return "mark as spam"
+        case .markRead:               return "mark read"
+        case .flag:                   return "flag"
+        case let .tag(add, remove):
+            let parts = add.map { "+\($0)" } + remove.map { "-\($0)" }
+            return "tag \(parts.joined(separator: " "))"
+        case let .notify(priority, _): return priority == .standard ? "notify" : "notify (\(priority.label.lowercased()))"
+        case let .setReminder(after, at):
+            if let after { return "remind after \(after)" }
+            if let at { return "remind at \(at)" }
+            return "remind"
+        case let .webhook(url, _, _, _):
+            return "webhook \(URL(string: url)?.host ?? url)"
+        case let .unknown(type):      return "\(type) (needs a newer Vireo)"
+        }
+    }
+}

@@ -1,6 +1,17 @@
-# Workflows — spec (target: 0.0.35+)
+# Workflows — spec (SHIPPED in 0.0.36)
 
-Status: DRAFT for review · Owner: Matt · Written 2026-07-08
+Status: IMPLEMENTED 2026-07-08 (0.0.36) · Owner: Matt · Written 2026-07-08
+
+> Implementation notes: engine = `Backend/Workflows/` (WorkflowEngine +
+> WorkflowStateStore + WorkflowActivityLog + WorkflowTemplate +
+> WorkflowWebhook), model = `Models/Workflow.swift`, UI =
+> `Features/Settings/WorkflowsSettings.swift`, MCP tools in
+> `Backend/MCP/MCPTools.swift`. §8 (pipelines stored/executed as workflows)
+> is DEFERRED to 0.0.37+: workflow `notify` posts per message while pipeline
+> banners batch fresh matches into one ("+N more") — migrating in the
+> engine's debut release would silently change notification behavior; the
+> migration needs batching semantics first. Everything else below shipped,
+> including `webhook` (originally slated for the release after the engine).
 
 Mail automation: **trigger → condition → actions**, n8n-shaped but Vireo-flavored.
 The headline use case is LLM authorship — you tell Claude:

@@ -266,9 +266,9 @@ actor NotmuchClient {
 
     /// `notmuch show` → one fully-parsed message (structured headers + best body)
     /// for the reader. `--include-html` inlines the HTML part's content.
-    func show(messageID: String) async throws -> ParsedMessage {
+    func show(messageID: String, lane: Lane = .interactive) async throws -> ParsedMessage {
         let data = try await run(["show", "--format=json", "--include-html",
-                                  "--entire-thread=false", Self.idTerm(messageID)])
+                                  "--entire-thread=false", Self.idTerm(messageID)], lane: lane)
         let parsed = try parseShow(data, fallbackID: messageID)
         return await enrich(parsed)
     }

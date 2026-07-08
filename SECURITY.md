@@ -103,6 +103,7 @@ means the state on a fresh install with one mail account configured.
 | 9 | **A sender's unsubscribe URL** | You clicking Unsubscribe on a subscription (RFC 8058 one-click lists only) | One POST (`List-Unsubscribe=One-Click`) to the URL the sender put in their own header — this reveals your IP to the sender (`AppState.unsubscribe`). Non-one-click lists open the page in your browser instead | Only on click | Don't use the button |
 | 10 | **Sender-controlled image hosts** | You clicking **Load images** on a message | Whatever remote resources that message references — including tracking pixels; that is inherent to loading remote images. Blocked by default at the network layer; the choice resets per message | **Blocked** | It's already off; the button is the opt-in |
 | 11 | **Your default browser / OS handlers** | Clicking a link in a message, a `mailto:`, "Open System Settings", the Gmail app-passwords help link | Nothing is fetched by Vireo — the URL is handed to macOS (`NSWorkspace.open`) | On click | — |
+| 12 | **Workflow webhook hosts** (HTTPS URLs you or your agent configure, e.g. hooks.slack.com) | A workflow with a `webhook` action firing on a matching message (since 0.0.36; `Backend/Workflows/WorkflowWebhook.swift`) | The rendered template body — only the fields it names: `{{subject}}`, `{{from}}`, `{{fromAddress}}`, `{{date}}`, `{{messageID}}`, `{{snippet}}` (first ~200 chars). HTTPS only; 10s timeout; 3 attempts then drop. Every firing is logged to the workflow activity view | **Off** — each distinct HOST must be explicitly authorized in the enable-workflow confirmation; unauthorized hosts fail closed. Webhooks are rate-capped per run (50/arrival tick, 20/retroactive apply) | Settings ▸ Workflows (disable the workflow, or Revoke the host under "Webhook access") |
 
 **Inbound, for completeness:** Settings ▸ MCP can start an in-app MCP server so
 local AI agents can drive Vireo. It is **off by default** and binds
@@ -110,7 +111,13 @@ local AI agents can drive Vireo. It is **off by default** and binds
 `Backend/MCP/MCPServer.swift`) — never reachable off-box. Optionally
 (Settings ▸ MCP ▸ Require authentication, since 0.0.34) it also demands a
 Keychain-held bearer token on every request; see Known gap #4 for why that's
-opt-in rather than forced.
+opt-in rather than forced. Since 0.0.36 the MCP surface includes workflow
+tools (`list/upsert/delete/test/apply_workflow`) — an agent can PROPOSE a
+standing automation, but every MCP-created/updated workflow is saved
+**disabled + pending review** and cannot run until a human enables it in
+Settings ▸ Workflows (same posture as "no tool sends mail"); retroactive
+applies additionally require the workflow to be user-enabled and a two-step
+plan-hash confirmation.
 
 **Not in the app at all:** no analytics, no ad SDKs, no favicon or avatar
 fetching (contact photos come from your local macOS Contacts, with the
@@ -258,6 +265,6 @@ would be worse.
 
 ---
 
-*This document describes the code as of version 0.0.34. If you find any claim
+*This document describes the code as of version 0.0.36. If you find any claim
 here that the code contradicts, that's a bug in one of the two — report it
 either way: matt@mattblum.com.*

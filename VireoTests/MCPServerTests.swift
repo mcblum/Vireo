@@ -96,6 +96,8 @@ final class MCPServerTests: XCTestCase {
         }
         // The committed surface — renaming a tool is a breaking change for agents.
         XCTAssertEqual(seen, ["search_mail", "read_thread", "triage",
-                              "list_mailboxes", "save_nest", "compose_draft"])
+                              "list_mailboxes", "save_nest", "compose_draft",
+                              "list_workflows", "upsert_workflow", "delete_workflow",
+                              "test_workflow", "apply_workflow"])
     }
 }

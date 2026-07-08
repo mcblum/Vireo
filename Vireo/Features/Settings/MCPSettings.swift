@@ -76,7 +76,7 @@ struct MCPSettings: View {
                             Task { try? await Task.sleep(for: .seconds(2)); copied = false }
                         }
                     }
-                    Text("Tools: search_mail (Vireo's search syntax, including is:human), read_thread, triage (archive/trash/flag/spam/move — all undoable), list_mailboxes, save_nest, compose_draft.")
+                    Text("Tools: search_mail (Vireo's search syntax, including is:human), read_thread, triage (archive/trash/flag/spam/move — all undoable), list_mailboxes, save_nest, compose_draft, plus workflows (list/upsert/delete/test/apply — a workflow an agent creates stays OFF until you enable it in Settings ▸ Workflows).")
                         .font(.caption).foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
                 }

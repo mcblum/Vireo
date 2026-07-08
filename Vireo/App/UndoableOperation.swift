@@ -14,16 +14,41 @@ struct UndoableOperation: Identifiable, Equatable {
     let id: UUID
     let kind: Kind
     /// Bare Message-IDs (no angle brackets) for the local notmuch re-tag selector.
-    let messageIDs: [String]
+    var messageIDs: [String]
     /// Server move-backs to replay (empty for `.archive`, which was tag-only).
-    let moves: [MoveBack]
+    var moves: [MoveBack]
     /// The subset still unread when the op ran — restore returns exactly these
     /// to unread (a message the user had read comes back read).
-    let unreadMessageIDs: [String]
+    var unreadMessageIDs: [String]
     /// Display name of where a move sent the mail, for the toast ("Moved to Receipts").
     let destinationName: String?
+    /// Workflow-firing group: same-kind ops sharing a `groupID` merge into one
+    /// stack entry, and `undo()` pulls the whole group in one gesture.
+    /// `groupLabel` names it in the Edit menu ("Undo Workflow “School mail”").
+    var groupID: UUID?
+    var groupLabel: String?
+
+    init(id: UUID, kind: Kind, messageIDs: [String], moves: [MoveBack],
+         unreadMessageIDs: [String], destinationName: String?,
+         groupID: UUID? = nil, groupLabel: String? = nil) {
+        self.id = id
+        self.kind = kind
+        self.messageIDs = messageIDs
+        self.moves = moves
+        self.unreadMessageIDs = unreadMessageIDs
+        self.destinationName = destinationName
+        self.groupID = groupID
+        self.groupLabel = groupLabel
+    }
 
     enum Kind: Equatable { case trash, archive, move, markSpam, markNotSpam }
+
+    /// Fold another same-kind op from the same group into this entry.
+    mutating func merge(_ other: UndoableOperation) {
+        messageIDs += other.messageIDs.filter { !messageIDs.contains($0) }
+        moves += other.moves
+        unreadMessageIDs += other.unreadMessageIDs.filter { !unreadMessageIDs.contains($0) }
+    }
 
     /// A batch of messages to move on the server from one folder to another, within one
     /// account. `from` is where the original op put them (Trash / Spam / INBOX / the
@@ -33,6 +58,7 @@ struct UndoableOperation: Identifiable, Equatable {
 
     /// Short verb for the Edit ▸ Undo menu item ("Undo Delete").
     var menuName: String {
+        if let groupLabel { return groupLabel }
         switch kind {
         case .trash:       return "Delete"
         case .archive:     return "Archive"

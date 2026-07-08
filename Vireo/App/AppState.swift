@@ -84,7 +84,21 @@ enum MailEvent {
 
 /// Who triggered an event, so a listener can ignore the app's own automatic decisions
 /// (e.g. don't train the Bayesian filter on the LLM's auto-verdicts — that's a feedback loop).
-enum MailEventSource { case user, automatic }
+enum MailEventSource: Equatable {
+    case user, automatic
+    /// A workflow's robot click (WORKFLOWS.md). Carries the workflow name (the
+    /// undo group's label) and a per-run id so the undo log can group one
+    /// firing's whole batch into a single "Undo Workflow …".
+    case workflow(name: String, runID: UUID)
+
+    /// Workflow decisions train classifiers like clicks ("trains bogofilter
+    /// like a click" — WORKFLOWS.md §4); only the app's OWN automatic verdicts
+    /// are skipped (training on them would be a feedback loop).
+    var trainsClassifiers: Bool {
+        if case .automatic = self { return false }
+        return true
+    }
+}
 
 /// Root observable state. Owns the backend services and the current selection.
 /// Kept deliberately thin — views read from here, services do the work.
@@ -113,6 +127,14 @@ final class AppState: ObservableObject {
     /// Notification rules on search semantics ("notify me for is:human
     /// arrivals") — see NotificationPipeline. Persisted in config.json.
     @Published var pipelines: [NotificationPipeline] = []
+    /// Mail automations (trigger → condition → actions) — see Workflow and
+    /// WorkflowEngine.swift. Persisted in config.json; runtime state
+    /// (seen-watermark, receipts) lives in its own stores.
+    @Published var workflows: [Workflow] = []
+    /// Hosts the user has explicitly authorized for the `webhook` action —
+    /// THE one workflow egress. Granted per host at enable time; revocable in
+    /// Settings ▸ Workflows. Persisted in config.json (hosts aren't secrets).
+    @Published var authorizedWebhookHosts: [String] = []
 
     // Sync.
     enum SyncStatus: Equatable { case idle, syncing, failed(String) }
@@ -528,7 +550,7 @@ final class AppState: ObservableObject {
         // them would be a feedback loop.
         mailEvents.sink { [weak self] event in
             guard case let .spamDecision(_, files, isSpam, _, source) = event,
-                  source == .user, !files.isEmpty, let self else { return }
+                  source.trainsClassifiers, !files.isEmpty, let self else { return }
             Task { await self.spamFilter.train(files: files, asSpam: isSpam) }
         }.store(in: &eventCancellables)
 
@@ -560,14 +582,31 @@ final class AppState: ObservableObject {
 
         // The undo log records every USER-initiated reversible op as it's published, so
         // ⌘Z / the list toast can replay its inverse. Like the others, it's just another
-        // subscriber — no triage verb calls it directly.
+        // subscriber — no triage verb calls it directly. Workflow-initiated ops record
+        // too, GROUPED per firing (runID) so ⌘Z reverses the whole batch as one
+        // "Undo Workflow …"; the app's own automatic decisions never record.
         mailEvents.sink { [weak self] event in
             guard let self else { return }
             switch event {
-            case let .outcome(o) where o.source == .user:
-                self.recordUndoable(outcome: o)
-            case let .spamDecision(ids, files, isSpam, _, source) where source == .user:
-                self.recordUndoableSpam(messageIDs: ids, files: files, isSpam: isSpam)
+            case let .outcome(o):
+                switch o.source {
+                case .user:
+                    self.recordUndoable(outcome: o)
+                case let .workflow(name, runID):
+                    self.recordUndoable(outcome: o, groupID: runID, groupLabel: "Workflow “\(name)”")
+                case .automatic:
+                    break
+                }
+            case let .spamDecision(ids, files, isSpam, _, source):
+                switch source {
+                case .user:
+                    self.recordUndoableSpam(messageIDs: ids, files: files, isSpam: isSpam)
+                case let .workflow(name, runID):
+                    self.recordUndoableSpam(messageIDs: ids, files: files, isSpam: isSpam,
+                                            groupID: runID, groupLabel: "Workflow “\(name)”")
+                case .automatic:
+                    break
+                }
             default: break
             }
         }.store(in: &eventCancellables)
@@ -731,6 +770,8 @@ final class AppState: ObservableObject {
         savedSearches = cfg.savedSearches
         signatures = hydratedSignatures(cfg.signatures)
         pipelines = cfg.pipelines
+        workflows = cfg.workflows
+        authorizedWebhookHosts = cfg.authorizedWebhookHosts
         defaultAccount = cfg.defaultAccount
         // Legacy dev configs carried a per-account plain-text `signature`
         // string (pre-library; never in a release). Upgrade it into the
@@ -761,7 +802,8 @@ final class AppState: ObservableObject {
     private var currentConfig: MailConfig {
         MailConfig(servers: servers, accounts: accounts, groups: groups,
                    savedSearches: savedSearches, signatures: signatures,
-                   pipelines: pipelines,
+                   pipelines: pipelines, workflows: workflows,
+                   authorizedWebhookHosts: authorizedWebhookHosts,
                    defaultAccount: defaultAccount, llm: llm,
                    mcp: mcpConfig, diagnostics: diagnostics)
     }
@@ -779,6 +821,8 @@ final class AppState: ObservableObject {
         savedSearches = cfg.savedSearches
         signatures = hydratedSignatures(cfg.signatures)
         pipelines = cfg.pipelines
+        workflows = cfg.workflows
+        authorizedWebhookHosts = cfg.authorizedWebhookHosts
         llm = cfg.llm ?? .default   // didSet persists + rebuilds the spam pipeline
         mcpConfig = cfg.mcp ?? .default   // didSet restarts the MCP listener
         diagnostics = cfg.diagnostics ?? .default   // didSet starts/stops the reporter
@@ -1127,6 +1171,10 @@ final class AppState: ObservableObject {
         if changed {
             Task { await nestNotifier.check(nests: savedSearches, notmuch: notmuch) }
             Task { await nestNotifier.check(pipelines: compiledPipelines(), notmuch: notmuch) }
+            // Workflows: evaluate the lastmod window, at-most-once per message
+            // per workflow (durable seen-watermark). Detached like the
+            // notifiers; self-guards overlap.
+            Task { await runWorkflows() }
         }
     }
 
@@ -2138,6 +2186,50 @@ final class AppState: ObservableObject {
         saveConfig()
     }
 
+    // MARK: - Workflows (CRUD — the engine lives in WorkflowEngine.swift)
+
+    func addWorkflow(_ workflow: Workflow) {
+        workflows.append(workflow)
+        saveConfig()
+        if workflow.enabled { Task { await runWorkflows() } }   // prime the watermark now
+    }
+
+    func updateWorkflow(_ workflow: Workflow) {
+        guard let i = workflows.firstIndex(where: { $0.id == workflow.id }) else { return }
+        let wasEnabled = workflows[i].enabled
+        workflows[i] = workflow
+        saveConfig()
+        if workflow.enabled && !wasEnabled {
+            // Prime immediately: mail arriving before the next sync tick would
+            // otherwise be judged against no watermark and skipped silently.
+            Task { await runWorkflows() }
+        } else if !workflow.enabled && wasEnabled {
+            // Dropping the toggle drops its memory — re-enabling re-primes,
+            // so the disabled stretch never fires retroactively.
+            workflowState.drop(workflow.id)
+        }
+    }
+
+    func removeWorkflow(_ id: UUID) {
+        workflows.removeAll { $0.id == id }
+        workflowState.drop(id)
+        saveConfig()
+    }
+
+    /// Grant the `webhook` egress for these hosts — called from the enable
+    /// flow after the user explicitly confirms them (never implicitly).
+    func authorizeWebhookHosts(_ hosts: [String]) {
+        let new = hosts.filter { !authorizedWebhookHosts.contains($0) }
+        guard !new.isEmpty else { return }
+        authorizedWebhookHosts.append(contentsOf: new)
+        saveConfig()
+    }
+
+    func revokeWebhookHost(_ host: String) {
+        authorizedWebhookHosts.removeAll { $0 == host }
+        saveConfig()
+    }
+
     /// A pipeline banner click runs the rule's query as a deliberate all-mail
     /// search — the same view the rule watches.
     func revealSearch(_ query: String) {
@@ -2425,16 +2517,17 @@ final class AppState: ObservableObject {
     /// `files` are captured here (before any move) so a subscriber can resolve the source
     /// folders. Used for archive (tag-only); trash and move publish inline so they can
     /// capture the pre-move paths in the same awaited step.
-    private func publishOutcome(_ kind: MailEvent.Outcome.Kind, matching selector: String) {
+    private func publishOutcome(_ kind: MailEvent.Outcome.Kind, matching selector: String,
+                                source: MailEventSource = .user) {
         Task {
             let files = (try? await notmuch.files(matching: selector)) ?? []
             mailEvents.send(.outcome(.init(kind: kind,
                                            messageIDs: files.compactMap { Self.messageID(fromFile: $0) },
-                                           files: files, source: .user)))
+                                           files: files, source: source)))
         }
     }
 
-    private func trashWithMove(selector: String) {
+    private func trashWithMove(selector: String, source: MailEventSource = .user) {
         Task {
             // Capture file locations BEFORE tagging (notmuch still resolves them).
             let files = await capturedFiles(matching: selector)
@@ -2451,7 +2544,7 @@ final class AppState: ObservableObject {
             // the trash executor will.
             mailEvents.send(.outcome(.init(kind: .trashed(destinations: [:]),
                                            messageIDs: files.compactMap { Self.messageID(fromFile: $0) },
-                                           files: files, source: .user,
+                                           files: files, source: source,
                                            unreadMessageIDs: unreadIDs)))
             await mailOps.enqueue(Self.intents(from: files, kind: .trash))
         }
@@ -2588,7 +2681,7 @@ final class AppState: ObservableObject {
     /// undo via `moveToFolder`); otherwise just drop the `inbox` tag (the Gmail-style
     /// archive, which is also the right behavior for servers with no Archive folder).
     /// A multi-account selection is handled per account.
-    private func archiveWithMove(selector: String) {
+    private func archiveWithMove(selector: String, source: MailEventSource = .user) {
         Task {
             let files = await capturedFiles(matching: selector)
             let maildirs = Set(files.compactMap { Self.folderLocation($0)?.accountMaildir })
@@ -2596,7 +2689,7 @@ final class AppState: ObservableObject {
             for maildir in maildirs {
                 guard let account = accounts.first(where: { $0.maildir == maildir }) else { continue }
                 if let archive = archiveMailFolder(for: account) {
-                    moveToFolder(selector: selector, to: archive)   // scopes to this account internally
+                    moveToFolder(selector: selector, to: archive, source: source)   // scopes to this account internally
                 } else {
                     taggedOnly.append(maildir)
                 }
@@ -2605,7 +2698,7 @@ final class AppState: ObservableObject {
             if maildirs.isEmpty { taggedOnly = [""] }
             for maildir in taggedOnly {
                 let sel = maildir.isEmpty ? selector : "(\(selector)) and path:\(maildir)/**"
-                publishOutcome(.archived, matching: sel)
+                publishOutcome(.archived, matching: sel, source: source)
                 try? await notmuch.tag(remove: ["inbox"], matching: sel)
             }
             if !taggedOnly.isEmpty { inboxVersion += 1 }
@@ -2618,7 +2711,8 @@ final class AppState: ObservableObject {
     /// so mbsync relocates the local maildir file, and only THEN drop the `inbox`
     /// tag. Doing it in this order means the message is never invisible: it stays
     /// in the Inbox until its file lands in the destination, then cleanly moves.
-    private func moveToFolder(selector: String, to folder: MailFolder) {
+    private func moveToFolder(selector: String, to folder: MailFolder,
+                              source: MailEventSource = .user) {
         Task {
             let scoped = "(\(selector)) and path:\(folder.accountMaildir)/**"
             guard accounts.contains(where: { $0.maildir == folder.accountMaildir }) else { return }
@@ -2637,7 +2731,7 @@ final class AppState: ObservableObject {
             // the moving copies only (a thread can span accounts).
             mailEvents.send(.outcome(.init(kind: .moved(destination: folder.relativePath),
                                            messageIDs: locations.map { $0.messageID },
-                                           files: srcFiles, source: .user)))
+                                           files: srcFiles, source: source)))
             // The move rides the op queue; the drain's ONE sync pulls it down and
             // only then drops the `inbox` tag (postSyncInboxUntagIDs) — same
             // never-invisible ordering as before, without a sync per move.
@@ -2770,10 +2864,24 @@ final class AppState: ObservableObject {
         applyTags(add: on ? ["unread"] : [], remove: on ? [] : ["unread"], to: selector(threads: threads))
     }
 
-    // Message-level (reader, single-message focus).
-    func archive(messageID id: String)    { archiveWithMove(selector: selector(message: id)) }
-    func trash(messageID id: String)      { trashWithMove(selector: selector(message: id)) }
-    func move(messageID id: String, to folder: MailFolder) { moveToFolder(selector: selector(message: id), to: folder) }
+    // Message-level (reader, single-message focus). `source` defaults to the
+    // user; the workflow engine passes `.workflow` so events attribute (undo
+    // grouping, loop safety) without a second mutation path.
+    func archive(messageID id: String, source: MailEventSource = .user) {
+        archiveWithMove(selector: selector(message: id), source: source)
+    }
+    func trash(messageID id: String, source: MailEventSource = .user) {
+        trashWithMove(selector: selector(message: id), source: source)
+    }
+    func move(messageID id: String, to folder: MailFolder, source: MailEventSource = .user) {
+        moveToFolder(selector: selector(message: id), to: folder, source: source)
+    }
+    /// Raw notmuch tag edit on one message — the workflow `tag` action
+    /// (power users; feeds nests/queries). Same path as flag/read: tag-only,
+    /// not undoable, mbsync propagates flags on the normal cadence.
+    func setWorkflowTags(add: [String], remove: [String], messageID id: String) {
+        applyTags(add: add, remove: remove, to: selector(message: id))
+    }
 
     // Whole-thread (reader conversation view) — `thread:{id:X}` = the thread
     // containing message X, so the verb hits every message in the conversation.
@@ -2787,6 +2895,13 @@ final class AppState: ObservableObject {
     let reminders = ReminderStore()
     /// Per-nest new-mail notifications (SavedSearch.notify).
     let nestNotifier = NestNotifier()
+    /// Workflows engine state: durable per-workflow seen-watermark + firing
+    /// receipts. The engine itself is an AppState extension (WorkflowEngine.swift),
+    /// evaluated once per index tick from `indexNewMail`.
+    let workflowState = WorkflowStateStore()
+    let workflowActivity = WorkflowActivityLog()
+    /// Engine overlap guard — one evaluation pass at a time.
+    var workflowRunInFlight = false
     /// Snoozed-conversation count — drives the conditional sidebar row.
     @Published var snoozedCount = 0
     /// Pending "Remind Me" count — drives the conditional Reminders sidebar row.
@@ -4097,7 +4212,10 @@ final class AppState: ObservableObject {
     }
 
     /// Record a trash / archive / move for undo (mail-event subscriber).
-    private func recordUndoable(outcome o: MailEvent.Outcome) {
+    /// A workflow firing passes its group (runID + label) so the whole batch
+    /// coalesces into ONE stack entry — "Undo Workflow …" reverses it all.
+    private func recordUndoable(outcome o: MailEvent.Outcome,
+                                groupID: UUID? = nil, groupLabel: String? = nil) {
         let locations = Self.locations(from: o.files)
         let kind: UndoableOperation.Kind
         let moves: [UndoableOperation.MoveBack]
@@ -4117,24 +4235,40 @@ final class AppState: ObservableObject {
         }
         pushUndo(UndoableOperation(id: UUID(), kind: kind, messageIDs: o.messageIDs,
                                    moves: moves, unreadMessageIDs: o.unreadMessageIDs,
-                                   destinationName: destinationName))
+                                   destinationName: destinationName,
+                                   groupID: groupID, groupLabel: groupLabel))
     }
 
     /// Record a mark-spam / mark-not-spam for undo. The op moved the mail to Spam (spam)
     /// or INBOX (not-spam); undo moves it back to where it came from and flips the tags.
-    private func recordUndoableSpam(messageIDs ids: [String], files: [String], isSpam: Bool) {
+    private func recordUndoableSpam(messageIDs ids: [String], files: [String], isSpam: Bool,
+                                    groupID: UUID? = nil, groupLabel: String? = nil) {
         let locations = Self.locations(from: files)
         let dest = isSpam
             ? destinationMap(for: locations) { self.spamFolderName(for: $0) }
             : Dictionary(uniqueKeysWithValues: Set(locations.map(\.accountMaildir)).map { ($0, "INBOX") })
         let moves = UndoableOperation.moveBacks(locations: locations) { dest[$0] }
         pushUndo(UndoableOperation(id: UUID(), kind: isSpam ? .markSpam : .markNotSpam,
-                                   messageIDs: ids, moves: moves, unreadMessageIDs: [], destinationName: nil))
+                                   messageIDs: ids, moves: moves, unreadMessageIDs: [], destinationName: nil,
+                                   groupID: groupID, groupLabel: groupLabel))
     }
 
     /// Push an op onto the (capped) stack and surface it as the list toast.
+    /// Grouped (workflow) ops MERGE into their group's existing entry of the
+    /// same kind — a 50-message firing is one stack slot, not 50 (the cap
+    /// would otherwise silently truncate the batch) — and never toast: the
+    /// user isn't mid-gesture; the activity log is their receipt.
     private func pushUndo(_ op: UndoableOperation) {
         guard !op.messageIDs.isEmpty else { return }
+        if let gid = op.groupID {
+            if let i = undoStack.lastIndex(where: { $0.groupID == gid && $0.kind == op.kind }) {
+                undoStack[i].merge(op)
+                return
+            }
+            undoStack.append(op)
+            if undoStack.count > undoStackLimit { undoStack.removeFirst(undoStack.count - undoStackLimit) }
+            return
+        }
         undoStack.append(op)
         if undoStack.count > undoStackLimit { undoStack.removeFirst(undoStack.count - undoStackLimit) }
         undoToast = op
@@ -4143,14 +4277,22 @@ final class AppState: ObservableObject {
     /// Reverse the most recent reversible op (⌘Z / the list toast's Undo). LIFO.
     /// A held send outranks mailbox ops — ⌘Z right after clicking Send means
     /// "stop that email", not "un-archive something from earlier".
+    /// A grouped entry pulls its whole group (a workflow firing that produced
+    /// ops of different kinds still reverses as one gesture).
     func undo() {
         if let pending = pendingSends.last(where: { $0.canUndo }) {
             undoSend(pending)
             return
         }
         guard let op = undoStack.popLast() else { return }
+        var ops = [op]
+        if let gid = op.groupID {
+            while let i = undoStack.lastIndex(where: { $0.groupID == gid }) {
+                ops.append(undoStack.remove(at: i))
+            }
+        }
         undoToast = nil
-        Task { await applyInverse(op) }
+        Task { for o in ops { await applyInverse(o) } }
     }
 
     /// Apply an op's inverse: restore the local tags (instant) and replay the server

@@ -105,6 +105,79 @@ enum MCPTools {
                 "required": ["to"],
             ],
         ],
+        [
+            "name": "list_workflows",
+            "description": "The user's mail workflows (trigger → condition → actions): full definitions, enabled/pending-review state, and recent firing counts.",
+            "inputSchema": ["type": "object", "properties": [String: Any]()],
+        ],
+        [
+            "name": "upsert_workflow",
+            "description": """
+            Create or update a mail workflow. `workflow` is the full definition: \
+            {name, condition, actions, stopProcessing?, id? (update)}. The condition is \
+            search_mail's friendly syntax; actions run in order, each \
+            {"type": "move"|"archive"|"trash"|"markSpam"|"markRead"|"flag"|"tag"|"notify"|"setReminder"|"webhook", …} \
+            (move: folder; tag: add/remove arrays; notify: priority timeSensitive/standard/quiet + \
+            templated body; setReminder: after "2h" or at "18:00"; webhook: HTTPS url/method/body/headers, \
+            templated with {{subject}} {{from}} {{fromAddress}} {{date}} {{messageID}} {{snippet}}). \
+            The workflow is saved DISABLED and pending review — the user must enable it in Vireo's \
+            Settings ▸ Workflows; webhook hosts are authorized there too. Use test_workflow first to check the condition.
+            """,
+            "inputSchema": [
+                "type": "object",
+                "properties": [
+                    "workflow": ["type": "object", "description": "the full workflow definition"],
+                ],
+                "required": ["workflow"],
+            ],
+        ],
+        [
+            "name": "delete_workflow",
+            "description": "Delete a workflow this server created (source \"mcp\"). User-created workflows refuse — the user deletes those in Settings ▸ Workflows.",
+            "inputSchema": [
+                "type": "object",
+                "properties": [
+                    "id": ["type": "string", "description": "the workflow's id (from list_workflows)"],
+                ],
+                "required": ["id"],
+            ],
+        ],
+        [
+            "name": "test_workflow",
+            "description": """
+            Dry-run a workflow: evaluate its condition over the last N days and return what WOULD \
+            have matched plus a per-message action plan. No side effects — this is your self-check \
+            loop before upsert_workflow. Pass either an existing workflow's id or an inline \
+            {condition, actions, name?} definition.
+            """,
+            "inputSchema": [
+                "type": "object",
+                "properties": [
+                    "id": ["type": "string", "description": "an existing workflow's id"],
+                    "workflow": ["type": "object", "description": "or an inline definition to test"],
+                    "days": ["type": "integer", "description": "window in days (default 7)"],
+                ],
+            ],
+        ],
+        [
+            "name": "apply_workflow",
+            "description": """
+            Retroactively run an ALREADY-ENABLED workflow over its existing matches. Two-step: \
+            the first call returns the plan (match count + a plan_hash); call again with \
+            confirm=true and that plan_hash to run it. The count staged is the count that runs — \
+            if mail changed in between, the hash mismatches and you re-stage. Refuses workflows \
+            the user hasn't enabled.
+            """,
+            "inputSchema": [
+                "type": "object",
+                "properties": [
+                    "id": ["type": "string", "description": "the workflow's id (from list_workflows)"],
+                    "confirm": ["type": "boolean", "description": "true to execute a previously staged plan"],
+                    "plan_hash": ["type": "string", "description": "the hash returned by the staging call"],
+                ],
+                "required": ["id"],
+            ],
+        ],
     ]
 
     // MARK: - Execution (tools/call)
@@ -117,6 +190,11 @@ enum MCPTools {
         case "list_mailboxes": return try listMailboxes(state: state)
         case "save_nest":      return try saveNest(args, state: state)
         case "compose_draft":  return try composeDraft(args, state: state)
+        case "list_workflows":  return try listWorkflows(state: state)
+        case "upsert_workflow": return try await upsertWorkflow(args, state: state)
+        case "delete_workflow": return try deleteWorkflow(args, state: state)
+        case "test_workflow":   return try await testWorkflow(args, state: state)
+        case "apply_workflow":  return try await applyWorkflow(args, state: state)
         default: throw MCPToolError("unknown tool: \(name)")
         }
     }
@@ -294,6 +372,202 @@ enum MCPTools {
         guard let url = comps.url else { throw MCPToolError("could not build the draft") }
         state.openMailto(url)
         return "Draft opened in Vireo's composer. The user reviews and sends it — this tool cannot send."
+    }
+
+    // MARK: - Workflows (WORKFLOWS.md §6 — agents propose, the user disposes)
+
+    private static func listWorkflows(state: AppState) throws -> String {
+        let rows: [[String: Any]] = state.workflows.map { wf in
+            var row = encodedDictionary(wf)
+            row["summary"] = wf.summary
+            row["recent_firings"] = state.workflowActivity.count(for: wf.id)
+            if wf.needsNewerVireo { row["needs_newer_vireo"] = true }
+            let unauthorized = wf.webhookHosts.filter { !state.authorizedWebhookHosts.contains($0) }
+            if !unauthorized.isEmpty { row["unauthorized_webhook_hosts"] = unauthorized }
+            return row
+        }
+        return json(["workflows": rows,
+                     "authorized_webhook_hosts": state.authorizedWebhookHosts])
+    }
+
+    private static func upsertWorkflow(_ args: [String: Any], state: AppState) async throws -> String {
+        guard let dict = args["workflow"] as? [String: Any] else {
+            throw MCPToolError("workflow (an object) is required")
+        }
+        var workflow = try decodeWorkflow(dict)
+        guard !workflow.name.trimmingCharacters(in: .whitespaces).isEmpty else {
+            throw MCPToolError("workflow.name is required")
+        }
+        guard !workflow.condition.trimmingCharacters(in: .whitespaces).isEmpty else {
+            throw MCPToolError("workflow.condition is required")
+        }
+        guard !workflow.actions.isEmpty else { throw MCPToolError("workflow.actions must not be empty") }
+        if case .unknown(let raw) = workflow.trigger {
+            throw MCPToolError("unknown trigger \"\(raw)\" — this Vireo supports: messageReceived")
+        }
+        for action in workflow.actions {
+            if case .unknown(let type) = action {
+                throw MCPToolError("unknown action type \"\(type)\"")
+            }
+            if case .webhook(let url, _, _, _) = action {
+                guard let u = URL(string: url), u.scheme?.lowercased() == "https", u.host != nil else {
+                    throw MCPToolError("webhook url must be a valid HTTPS URL: \(url)")
+                }
+            }
+        }
+        // The condition must actually execute — notmuch is the validator.
+        let compiled = state.workflowMatchSelector(workflow)
+        do { _ = try await state.notmuch.count(.freeText(compiled), output: .messages, lane: .background) }
+        catch { throw MCPToolError("condition does not compile to a runnable query: \(error)") }
+
+        var warnings: [String] = []
+        for action in workflow.actions {
+            if case .move(let folderName) = action {
+                let anyAccountHasIt = state.accounts.contains {
+                    state.workflowResolveFolder(named: folderName, accountMaildir: $0.maildir) != nil
+                }
+                if !anyAccountHasIt {
+                    warnings.append("no account has a folder named \"\(folderName)\" — the move will fail until one exists")
+                }
+            }
+        }
+        let unauthorized = workflow.webhookHosts.filter { !state.authorizedWebhookHosts.contains($0) }
+
+        // Agents propose, the user disposes: MCP-created/updated workflows are
+        // ALWAYS disabled + pending review, whatever the payload said.
+        workflow.enabled = false
+        workflow.pendingReview = true
+        workflow.source = .mcp
+
+        let verb: String
+        if let i = state.workflows.firstIndex(where: { $0.id == workflow.id }) {
+            state.updateWorkflow(workflow)
+            _ = i
+            verb = "updated"
+        } else if let i = state.workflows.firstIndex(where: { $0.name == workflow.name && $0.source == .mcp }) {
+            workflow.id = state.workflows[i].id
+            state.updateWorkflow(workflow)
+            verb = "updated"
+        } else {
+            state.addWorkflow(workflow)
+            verb = "created"
+        }
+
+        var result: [String: Any] = [
+            "status": "\(verb) — DISABLED, pending the user's review",
+            "id": workflow.id.uuidString,
+            "summary": workflow.summary,
+            "next_step": "Tell the user to review and enable it in Vireo → Settings → Workflows.",
+        ]
+        if !warnings.isEmpty { result["warnings"] = warnings }
+        if !unauthorized.isEmpty {
+            result["webhook_consent_needed"] = unauthorized
+            result["webhook_note"] = "The user will be asked to authorize these hosts when enabling."
+        }
+        return json(result)
+    }
+
+    private static func deleteWorkflow(_ args: [String: Any], state: AppState) throws -> String {
+        guard let idString = args["id"] as? String, let id = UUID(uuidString: idString) else {
+            throw MCPToolError("id (a workflow UUID from list_workflows) is required")
+        }
+        guard let workflow = state.workflows.first(where: { $0.id == id }) else {
+            throw MCPToolError("no workflow with id \(idString)")
+        }
+        guard workflow.source == .mcp else {
+            throw MCPToolError("\"\(workflow.name)\" was created by the user — only they can delete it (Settings ▸ Workflows)")
+        }
+        state.removeWorkflow(id)
+        return "Deleted workflow \"\(workflow.name)\"."
+    }
+
+    private static func testWorkflow(_ args: [String: Any], state: AppState) async throws -> String {
+        let workflow: Workflow
+        if let idString = args["id"] as? String, let id = UUID(uuidString: idString) {
+            guard let existing = state.workflows.first(where: { $0.id == id }) else {
+                throw MCPToolError("no workflow with id \(idString)")
+            }
+            workflow = existing
+        } else if let dict = args["workflow"] as? [String: Any] {
+            var inline = dict
+            if inline["name"] == nil { inline["name"] = "test" }
+            workflow = try decodeWorkflow(inline)
+        } else {
+            throw MCPToolError("pass an existing workflow's id or an inline workflow definition")
+        }
+        let days = max(1, min(args["days"] as? Int ?? 7, 365))
+        let preview = await state.workflowPreview(for: workflow, withinDays: days, displayLimit: 30)
+        let rows: [[String: Any]] = preview.items.map { item in
+            [
+                "message_id": item.thread.topMessageID,
+                "date": iso.string(from: item.thread.date),
+                "from": item.thread.authors,
+                "subject": item.thread.subject,
+                "plan": item.planLines,
+            ]
+        }
+        return json([
+            "window_days": days,
+            "total_matches": preview.totalMatches,
+            "shown": rows.count,
+            "matches": rows,
+            "note": "Dry run — nothing was changed.",
+        ])
+    }
+
+    private static func applyWorkflow(_ args: [String: Any], state: AppState) async throws -> String {
+        guard let idString = args["id"] as? String, let id = UUID(uuidString: idString) else {
+            throw MCPToolError("id (a workflow UUID from list_workflows) is required")
+        }
+        guard let workflow = state.workflows.first(where: { $0.id == id }) else {
+            throw MCPToolError("no workflow with id \(idString)")
+        }
+        guard workflow.enabled else {
+            throw MCPToolError("\"\(workflow.name)\" is not enabled — the user must enable it in Settings ▸ Workflows before a retroactive apply")
+        }
+        let selector = state.workflowMatchSelector(workflow)
+        let ids = (try? await state.notmuch.messageIDs(matching: selector,
+                                                       limit: AppState.workflowApplyCap,
+                                                       lane: .background)) ?? []
+        let hash = AppState.workflowPlanHash(workflowID: workflow.id,
+                                             actions: workflow.actions, messageIDs: ids)
+
+        let confirmed = args["confirm"] as? Bool ?? false
+        guard confirmed else {
+            return json([
+                "staged": true,
+                "workflow": workflow.name,
+                "message_count": ids.count,
+                "plan": workflow.actions.map(\.summary),
+                "plan_hash": hash,
+                "next_step": "Show the user this count. To run it, call apply_workflow again with confirm=true and this plan_hash.",
+            ])
+        }
+        guard (args["plan_hash"] as? String) == hash else {
+            throw MCPToolError("plan_hash mismatch — the mailbox changed since staging. Re-stage (call without confirm) and confirm the new count.")
+        }
+        let outcome = await state.applyWorkflowRetroactively(workflow)
+        var result: [String: Any] = [
+            "applied": outcome.applied,
+            "with_failures": outcome.failures,
+            "undo": "The user can undo the whole batch with ⌘Z in Vireo.",
+        ]
+        if outcome.webhooksCapped { result["webhooks_capped_at"] = AppState.workflowApplyWebhookCap }
+        return json(result)
+    }
+
+    /// Decode a workflow from a tools/call JSON object via the same tolerant
+    /// Codable path config.json uses — one schema, one truth.
+    private static func decodeWorkflow(_ dict: [String: Any]) throws -> Workflow {
+        let data = try JSONSerialization.data(withJSONObject: dict)
+        do { return try JSONDecoder().decode(Workflow.self, from: data) }
+        catch { throw MCPToolError("workflow does not decode: \(error)") }
+    }
+
+    private static func encodedDictionary(_ workflow: Workflow) -> [String: Any] {
+        guard let data = try? JSONEncoder().encode(workflow),
+              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return [:] }
+        return obj
     }
 
     /// Pretty JSON for tool output — structured enough for agents, readable

@@ -7,7 +7,7 @@ struct SettingsView: View {
         case accounts = "Accounts", servers = "Servers", folders = "Folders"
         case groups = "Groups", signatures = "Signatures"
         case appearance = "Appearance"
-        case spam = "Spam", assistant = "Assistant"
+        case spam = "Spam", assistant = "Assistant", workflows = "Workflows"
         case notifications = "Notifications", mcp = "MCP"
         case diagnostics = "Diagnostics", advanced = "Advanced"
         var id: String { rawValue }
@@ -22,6 +22,7 @@ struct SettingsView: View {
             case .appearance:    "circle.lefthalf.filled"
             case .spam:          "hand.raised"
             case .assistant:     "sparkles"
+            case .workflows:     "arrow.trianglehead.branch"
             case .notifications: "bell"
             case .mcp:           "puzzlepiece.extension"
             case .diagnostics:   "ladybug"
@@ -35,7 +36,7 @@ struct SettingsView: View {
             ("Appearance",              [.appearance]),
             ("Mail",                    [.accounts, .servers, .folders, .groups]),
             ("Composing",               [.signatures]),
-            ("Filtering",               [.spam, .assistant]),
+            ("Filtering",               [.spam, .assistant, .workflows]),
             ("Notifications & Access",  [.notifications, .mcp]),
             ("Privacy & Advanced",      [.diagnostics, .advanced]),
         ]
@@ -88,6 +89,7 @@ struct SettingsView: View {
         case .appearance: AppearanceSettings()
         case .spam:      SpamSettings(openAssistant: { tab = .assistant })
         case .assistant: AssistantSettings(openSpam: { tab = .spam })
+        case .workflows: WorkflowsSettings()
         case .notifications: NotificationSettings()
         case .mcp:       MCPSettings()
         case .diagnostics: DiagnosticsSettings()
@@ -913,15 +915,6 @@ private struct AdvancedSettings: View {
         // space and scrolls its content internally.
         GeometryReader { proxy in
             VStack(alignment: .leading, spacing: 8) {
-                Toggle("Invasive diagnostics", isOn: Binding(
-                    get: { state.diagnostics.invasive ?? false },
-                    set: { on in
-                        var d = state.diagnostics; d.invasive = on; state.diagnostics = d
-                    }))
-                Text("For debugging volunteers. Only applies while crash reporting (Settings ▸ Diagnostics) is on: stall and error reports then also carry the last moments of Vireo's activity log and the open view — which can reveal **subject lines and sender names** to Vireo's report server. Never message bodies or passwords. Leave this off unless you're actively helping chase a problem.")
-                    .font(.caption).foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
-                Divider().padding(.vertical, 2)
                 Text("Edit the configuration directly. Define a server once, then reuse it across accounts by name. Passwords live in Keychain, not here.")
                     .font(.caption).foregroundStyle(.secondary)
                 TextEditor(text: $text)

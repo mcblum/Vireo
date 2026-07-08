@@ -16,7 +16,11 @@ final class NotificationDelegate: NSObject, NSApplicationDelegate, UNUserNotific
         // A second Vireo on the same mail store must not run (index/sync
         // corruption) — the lock was checked in VireoApp.init; the alert needs
         // a live NSApp, so the refusal happens here, before anything syncs.
-        if !SingleInstanceLock.acquired { SingleInstanceLock.abortDuplicateLaunch(); return }
+        // EXCEPT under XCTest: the unit-test HOST never syncs or writes the
+        // store (startAutoSync's guard), so it may coexist with the installed
+        // app — otherwise `xcodebuild test` dies whenever real Vireo is open.
+        let isTestHost = ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] != nil
+        if !SingleInstanceLock.acquired && !isTestHost { SingleInstanceLock.abortDuplicateLaunch(); return }
         // Session marker — also forces DebugLog's lazy setup (0600 file creation +
         // legacy /tmp/vireo.log removal) to run at launch, not at some later first log.
         DebugLog.info("Vireo \(Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "?") launched")

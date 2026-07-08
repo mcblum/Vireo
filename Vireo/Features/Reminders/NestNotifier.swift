@@ -71,6 +71,31 @@ final class NestNotifier {
         try? await UNUserNotificationCenter.current().add(request)
     }
 
+    /// A workflow `notify` action's banner — same delivery-style vocabulary as
+    /// pipelines, but the body is the workflow's rendered template and the
+    /// click reveals the workflow's condition as a search (the same view the
+    /// rule watches). Public: the engine posts one per firing message.
+    static func postWorkflow(named name: String, body: String, subtitle: String,
+                             condition: String, messageID: String,
+                             priority: NotificationPipeline.Priority) async {
+        guard await ReminderStore.ensureAuthorized() else { return }
+        let content = UNMutableNotificationContent()
+        content.title = name
+        if !subtitle.isEmpty { content.subtitle = ReminderStore.cleanSender(subtitle) }
+        content.body = body
+        switch priority {
+        case .timeSensitive: content.interruptionLevel = .timeSensitive
+        case .standard:      content.interruptionLevel = .active
+        case .quiet:         content.interruptionLevel = .passive
+        }
+        if priority != .quiet { content.sound = .default }
+        content.userInfo = ["pipelineQuery": condition, "messageIDs": [messageID]]
+        content.categoryIdentifier = NotificationCategory.nestAlert
+        let request = UNNotificationRequest(identifier: "workflow-\(name)-\(UUID().uuidString)",
+                                            content: content, trigger: nil)   // deliver now
+        try? await UNUserNotificationCenter.current().add(request)
+    }
+
     private static func post(pipeline: NotificationPipeline, fresh: [ThreadSummary]) async {
         guard await ReminderStore.ensureAuthorized() else { return }
         let content = UNMutableNotificationContent()
