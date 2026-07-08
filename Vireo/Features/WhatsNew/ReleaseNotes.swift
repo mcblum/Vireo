@@ -29,6 +29,7 @@ enum ReleaseNotes {
                 "The preview pane shows what WOULD happen before anything does: live match count, the actual messages, and the concrete plan per message (\u{201C}\u{2192} School \u{B7} webhook hooks.slack.com \u{B7} mark read\u{201D}) \u{2014} updating as you type. One more click applies the workflow to those existing messages, undoable as a single \u{2318}Z.",
                 "Nothing leaves your Mac without a yes: a workflow\u{2019}s webhook host must be explicitly authorized when you enable it (HTTPS only, revocable any time in Settings \u{25B8} Workflows), every firing lands in an activity log you can audit, and bulk applies cap their webhook pings so a big backlog can\u{2019}t flood a channel.",
                 "Everything a workflow does rides the same rails as your own clicks \u{2014} undo, spam training, the activity trail \u{2014} and a workflow acts on each message at most once, even across relaunches. No retroactive storms: a newly enabled workflow starts from now, and touching the past is always the explicit, previewed choice above.",
+                "Fixed a rare crash within seconds of launch: Vireo could scan an account\u{2019}s mail folders at the exact moment the first sync was rearranging them. Folder scanning now always happens off the main path and shrugs off files changing underneath it.",
             ]),
         ReleaseNote(
             version: "0.0.35",
