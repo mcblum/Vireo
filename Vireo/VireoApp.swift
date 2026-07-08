@@ -525,7 +525,7 @@ struct RootView: View {
                 Button("Open System Settings") { AppState.openNotificationSettings() }
                 Button("Not Now", role: .cancel) {}
             } message: {
-                Text("macOS shows Vireo's notifications as banners, which disappear after a few seconds. Choose the \u{201C}Alerts\u{201D} style in System Settings \u{25B8} Notifications \u{25B8} Vireo and reminders will stay until you dismiss them.")
+                Text("macOS dismisses Vireo's notifications after a few seconds. In System Settings \u{25B8} Notifications \u{25B8} Vireo, set the alert style to \u{201C}Persistent\u{201D} (called \u{201C}Alerts\u{201D} before macOS 26) and reminders will stay until you dismiss them.")
             }
             .alert("Vireo crashed last time — sorry", isPresented: $showCrashFeedbackPrompt) {
                 Button("Add a Note…") { openWindow(id: "crash-feedback") }
