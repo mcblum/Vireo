@@ -24,6 +24,10 @@ struct WorkflowsSettings: View {
     @State private var deleting: Workflow?
     @State private var applying: Workflow?
     @State private var applyResult: String?
+    /// User-draggable list width (the splitter), persisted.
+    @AppStorage("workflowListWidth") private var listWidth = 240.0
+    @State private var splitterBaseWidth: CGFloat?
+    @State private var splitterCursorPushed = false
 
     struct WebhookConsentRequest: Identifiable {
         var id: UUID { workflow.id }
@@ -39,8 +43,8 @@ struct WorkflowsSettings: View {
                 emptyState
             } else {
                 HStack(spacing: 0) {
-                    list.frame(width: 240)
-                    Divider()
+                    list.frame(width: CGFloat(listWidth))
+                    splitter
                     detail
                 }
             }
@@ -82,6 +86,29 @@ struct WorkflowsSettings: View {
         guard let id = state.requestedWorkflowID else { return }
         selectedID = id
         state.requestedWorkflowID = nil
+    }
+
+    /// The list/detail divider, draggable within sane bounds (Rule #0: it
+    /// changes the cursor so it reads as draggable).
+    private var splitter: some View {
+        Rectangle().fill(Color.clear)
+            .frame(width: 7)
+            .overlay(Divider())
+            .contentShape(Rectangle())
+            .onHover { inside in
+                if inside, !splitterCursorPushed {
+                    NSCursor.resizeLeftRight.push(); splitterCursorPushed = true
+                } else if !inside, splitterCursorPushed {
+                    NSCursor.pop(); splitterCursorPushed = false
+                }
+            }
+            .gesture(DragGesture(minimumDistance: 1)
+                .onChanged { v in
+                    let base = splitterBaseWidth ?? CGFloat(listWidth)
+                    splitterBaseWidth = base
+                    listWidth = Double(min(max(base + v.translation.width, 180), 380))
+                }
+                .onEnded { _ in splitterBaseWidth = nil })
     }
 
     private var emptyState: some View {
@@ -140,7 +167,10 @@ struct WorkflowsSettings: View {
             .disabled(workflow.needsNewerVireo || workflow.actions.isEmpty)
 
             VStack(alignment: .leading, spacing: 1) {
+                // Callout, not body: names are the row's whole payload and the
+                // column is narrow — smaller type shows meaningfully more.
                 Text(workflow.name)
+                    .font(.callout)
                     .fontWeight(workflow.id == selectedID ? .semibold : .regular)
                     .lineLimit(1).truncationMode(.tail)
                 if workflow.pendingReview {
@@ -171,14 +201,22 @@ struct WorkflowsSettings: View {
     @ViewBuilder private var detail: some View {
         if let workflow = selected {
             VStack(spacing: 0) {
-                Form {
-                    workflowSection(workflow)
-                    actionsSection
-                    previewSection(workflow)
-                    activitySection(workflow)
-                    webhookHostsSection
+                // Hand-built section cards, NOT a grouped Form: form rows
+                // restack/clip overlays, which put the condition editor's
+                // autocomplete dropdown BEHIND the rows below it. A plain
+                // VStack honors zIndex, so the dropdown floats as it should.
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 14) {
+                        workflowSection(workflow)
+                        triggerSection
+                            .zIndex(10)   // autocomplete dropdown floats over the cards below
+                        actionsSection
+                        previewSection(workflow)
+                        activitySection(workflow)
+                        webhookHostsSection
+                    }
+                    .padding(16)
                 }
-                .formStyle(.grouped)
                 saveBar(workflow)
             }
             .alert("Apply “\(applying?.name ?? "")” to \(preview?.totalMatches ?? 0) existing message\((preview?.totalMatches ?? 0) == 1 ? "" : "s")?",
@@ -201,9 +239,26 @@ struct WorkflowsSettings: View {
         }
     }
 
+    /// Grouped-form-look section chrome for the hand-built detail (title
+    /// caption over a rounded card), shared by every section below.
+    private func card<Content: View>(_ title: String,
+                                     @ViewBuilder content: () -> Content) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text(title)
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(.secondary)
+            VStack(alignment: .leading, spacing: 10, content: content)
+                .padding(12)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(RoundedRectangle(cornerRadius: Theme.radius)
+                    .fill(Color(nsColor: .controlBackgroundColor)))
+                .overlay(RoundedRectangle(cornerRadius: Theme.radius).stroke(.quaternary))
+        }
+    }
+
     @ViewBuilder
     private func workflowSection(_ workflow: Workflow) -> some View {
-        Section("Workflow") {
+        card("Workflow") {
             if workflow.pendingReview {
                 HStack(spacing: 8) {
                     Image(systemName: "eyes")
@@ -216,8 +271,19 @@ struct WorkflowsSettings: View {
             }
 
             LabeledField(label: "Name", text: $stagedName)
-            conditionEditor
             Toggle("Stop later workflows on match", isOn: $stagedStop)
+        }
+    }
+
+    /// Trigger = when the workflow wakes. v1 ships ONE (email is received);
+    /// the picker exists so v2 triggers (reminder fired, scheduled, …) slot in
+    /// without redesign. Conditions narrow WHICH received mail fires it.
+    private var triggerSection: some View {
+        card("Trigger") {
+            LabeledPicker(label: "When", selection: .constant("messageReceived")) {
+                Text("Email is received").tag("messageReceived")
+            }
+            conditionEditor
         }
     }
 
@@ -230,7 +296,7 @@ struct WorkflowsSettings: View {
     private var conditionEditor: some View {
         VStack(alignment: .leading, spacing: 6) {
             HStack(spacing: 5) {
-                Text("Condition").foregroundStyle(.secondary)
+                Text("Conditions").foregroundStyle(.secondary)
                 FieldHelpDot(text: "Friendly search syntax — the same language as the search bar. Type a field like from: for suggestions, or use the slider button to browse filters.")
                 Spacer()
                 if !stagedChips.isEmpty {
@@ -273,7 +339,7 @@ struct WorkflowsSettings: View {
     }
 
     private var actionsSection: some View {
-        Section("Actions — run in order") {
+        card("Actions — run in order") {
             if stagedDrafts.isEmpty {
                 Text("No actions yet. A workflow can't be enabled until it does something.")
                     .font(.caption).foregroundStyle(.secondary)
@@ -305,7 +371,7 @@ struct WorkflowsSettings: View {
 
     @ViewBuilder
     private func previewSection(_ workflow: Workflow) -> some View {
-        Section("Preview — what would happen") {
+        card("Preview — what would happen") {
             if let preview {
                 HStack {
                     Text("\(preview.totalMatches) matching message\(preview.totalMatches == 1 ? "" : "s") in the store")
@@ -361,7 +427,7 @@ struct WorkflowsSettings: View {
     private func activitySection(_ workflow: Workflow) -> some View {
         let recent = state.workflowActivity.recent(for: workflow.id, limit: 10)
         if !recent.isEmpty {
-            Section("Recent activity") {
+            card("Recent activity") {
                 ForEach(recent) { entry in
                     VStack(alignment: .leading, spacing: 2) {
                         HStack {
@@ -394,7 +460,7 @@ struct WorkflowsSettings: View {
     }
 
     private var webhookHostsSection: some View {
-        Section("Webhook access") {
+        card("Webhook access") {
             if state.authorizedWebhookHosts.isEmpty {
                 Text("No hosts authorized. A workflow with a webhook action asks for its host the first time you enable it — nothing leaves your machine without that consent.")
                     .font(.caption).foregroundStyle(.secondary)

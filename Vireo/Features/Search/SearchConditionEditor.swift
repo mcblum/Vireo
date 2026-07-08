@@ -27,10 +27,9 @@ struct SearchConditionEditor: View {
     @FocusState private var focused: Bool
 
     var body: some View {
+        // Field ABOVE the chips, the search bar's own order (bar on top,
+        // chip strip below).
         VStack(alignment: .leading, spacing: 6) {
-            if !chips.isEmpty {
-                WorkflowChipsStrip(chips: $chips, groupOps: $groupOps, armedID: armedChip)
-            }
             HStack(spacing: 6) {
                 field
                 HoverIconButton(size: CGSize(width: 22, height: 22), action: browseFilters) {
@@ -46,13 +45,18 @@ struct SearchConditionEditor: View {
                     .onChange(of: g.size.height) { fieldHeight = $0 }
             })
             // The dropdown hangs below the field, floating over whatever the
-            // pane puts underneath — the bar's own overlay discipline.
+            // pane puts underneath — the bar's own overlay discipline. The
+            // HOST must not clip or restack it (no Form rows above; see
+            // WorkflowsSettings' section cards).
             .overlay(alignment: .topLeading) {
                 if focused, !suggestions.isEmpty || contactsPending || dateFieldWanted != nil {
                     dropdown.offset(y: fieldHeight + 4)
                 }
             }
             .zIndex(10)
+            if !chips.isEmpty {
+                WorkflowChipsStrip(chips: $chips, groupOps: $groupOps, armedID: armedChip)
+            }
         }
         .zIndex(10)
     }
