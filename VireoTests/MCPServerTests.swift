@@ -47,6 +47,37 @@ final class MCPServerTests: XCTestCase {
         XCTAssertEqual(parsed?.headers["x-custom-thing"], "v")
     }
 
+    // MARK: bearer-token auth (Settings ▸ MCP ▸ Require authentication)
+
+    func test_authorized_exactBearerToken_passes() {
+        XCTAssertTrue(MCPServer.authorized(header: "Bearer abc123", token: "abc123"))
+    }
+
+    func test_authorized_schemeIsCaseInsensitive() {
+        XCTAssertTrue(MCPServer.authorized(header: "bearer abc123", token: "abc123"))
+        XCTAssertTrue(MCPServer.authorized(header: "BEARER abc123", token: "abc123"))
+    }
+
+    func test_authorized_wrongToken_missingHeader_wrongScheme_allRefused() {
+        XCTAssertFalse(MCPServer.authorized(header: "Bearer nope", token: "abc123"))
+        XCTAssertFalse(MCPServer.authorized(header: nil, token: "abc123"))
+        XCTAssertFalse(MCPServer.authorized(header: "Basic abc123", token: "abc123"))
+        XCTAssertFalse(MCPServer.authorized(header: "abc123", token: "abc123"))
+        XCTAssertFalse(MCPServer.authorized(header: "Bearer", token: "abc123"))
+        // Prefix of the real token must not pass.
+        XCTAssertFalse(MCPServer.authorized(header: "Bearer abc", token: "abc123"))
+    }
+
+    func test_mcpConfig_decodesPreAuthConfigs_requireAuthDefaultsOff() throws {
+        // config.json written before the field existed must keep decoding —
+        // a decode failure silently resets the user's MCP settings.
+        let legacy = Data(#"{"enabled":true,"port":9001}"#.utf8)
+        let cfg = try JSONDecoder().decode(MCPConfig.self, from: legacy)
+        XCTAssertTrue(cfg.enabled)
+        XCTAssertEqual(cfg.port, 9001)
+        XCTAssertFalse(cfg.isAuthRequired)
+    }
+
     // MARK: tool metadata
 
     @MainActor

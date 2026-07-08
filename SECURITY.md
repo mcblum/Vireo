@@ -107,8 +107,10 @@ means the state on a fresh install with one mail account configured.
 **Inbound, for completeness:** Settings ▸ MCP can start an in-app MCP server so
 local AI agents can drive Vireo. It is **off by default** and binds
 `127.0.0.1` only (`requiredLocalEndpoint` pins loopback,
-`Backend/MCP/MCPServer.swift`) — never reachable off-box. It has no
-authentication; see Known gap #4.
+`Backend/MCP/MCPServer.swift`) — never reachable off-box. Optionally
+(Settings ▸ MCP ▸ Require authentication, since 0.0.34) it also demands a
+Keychain-held bearer token on every request; see Known gap #4 for why that's
+opt-in rather than forced.
 
 **Not in the app at all:** no analytics, no ad SDKs, no favicon or avatar
 fetching (contact photos come from your local macOS Contacts, with the
@@ -227,10 +229,15 @@ would be worse.
    until "Load images", `baseURL: nil`, links exit to the browser) — not the
    SwiftSoup allowlist, which only applies in Reader view. WebKit's HTML/CSS
    parser is the remaining attack surface, unsandboxed app included.
-4. **The opt-in MCP server has no authentication.** When enabled
-   (Settings ▸ MCP) it binds 127.0.0.1 only, but any process on your Mac can
-   then read and act on your mail through it. Acceptable under the same-user
-   threat model (§1), but a token check is on the roadmap.
+4. **The opt-in MCP server's authentication is itself opt-in.** Since 0.0.34,
+   Settings ▸ MCP ▸ "Require authentication" makes the server refuse any
+   request without a Keychain-held bearer token (401 before any dispatch,
+   `Backend/MCP/MCPServer.swift`), with one-click token regeneration. It
+   defaults to OFF for frictionless local-agent setup — the server is already
+   opt-in and loopback-only, and the same-user threat model (§1) applies.
+   Turn it on if other software on your Mac shouldn't be able to drive your
+   mail. Remaining honest caveat: with auth off, any local process can use
+   the server while it's running.
 5. ~~**No in-app toggle for update checks.**~~ **Fixed in 0.0.34:**
    Settings ▸ Diagnostics ▸ "Check for updates automatically" (default on)
    controls both the scheduled ~30-minute checks and the post-launch check

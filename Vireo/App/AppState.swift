@@ -426,11 +426,44 @@ final class AppState: ObservableObject {
     /// changes and once at launch (the property initializer can't — `self`).
     func applyMCPServerState() {
         mcpServer.state = self
+        if mcpConfig.isAuthRequired {
+            guard let token = mcpAuthToken(createIfMissing: true) else {
+                // Fail CLOSED: auth demanded but no token available (Keychain
+                // refusal) — an open server would silently drop the protection.
+                mcpServer.failWithoutStarting("couldn't create the auth token (Keychain)")
+                return
+            }
+            mcpServer.requiredToken = token
+        } else {
+            mcpServer.requiredToken = nil
+        }
         if mcpConfig.enabled {
             mcpServer.start(port: mcpConfig.port)
         } else {
             mcpServer.stop()
         }
+    }
+
+    /// The MCP bearer token (Keychain `mcp-token`, service "Vireo") — created on
+    /// first use when Require authentication is on. Config.json never sees it.
+    func mcpAuthToken(createIfMissing: Bool) -> String? {
+        if let existing = try? Keychain.get(account: "mcp-token", service: "Vireo"),
+           !existing.isEmpty {
+            return existing
+        }
+        guard createIfMissing else { return nil }
+        let token = SymmetricKey(size: .bits256).withUnsafeBytes { raw in
+            raw.map { String(format: "%02x", $0) }.joined()
+        }
+        do { try Keychain.set(token, account: "mcp-token", service: "Vireo") } catch { return nil }
+        return token
+    }
+
+    /// Mint a fresh MCP token (invalidates the old one everywhere) and rebind
+    /// the listener. For "the token leaked / I pasted it somewhere public."
+    func mcpRegenerateAuthToken() {
+        Keychain.delete(account: "mcp-token", service: "Vireo")
+        applyMCPServerState()
     }
     /// Mailing lists the user is on (harvested from List-Unsubscribe headers as mail
     /// is opened) — drives the Subscriptions screen + one-click unsubscribe.

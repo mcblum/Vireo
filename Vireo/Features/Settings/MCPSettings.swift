@@ -9,6 +9,9 @@ struct MCPSettings: View {
     @EnvironmentObject var state: AppState
     @State private var portText = ""
     @State private var copied = false
+    // The token lives in the Keychain, invisible to SwiftUI — bump this after
+    // Regenerate so body re-runs and the connect command shows the new token.
+    @State private var tokenEpoch = 0
 
     var body: some View {
         Form {
@@ -32,6 +35,29 @@ struct MCPSettings: View {
 
                 if state.mcpConfig.enabled {
                     StatusIndicator(status: statusInfo)
+                }
+            }
+
+            Section("Authentication") {
+                Toggle("Require authentication", isOn: Binding(
+                    get: { state.mcpConfig.isAuthRequired },
+                    set: { state.mcpConfig.requireAuth = $0 }
+                ))
+                Text("Off: any process on this Mac can talk to the server (it is still never reachable from the network). On: Vireo generates a token — kept in your Keychain — and refuses connections without it. The connect command below includes the token automatically.")
+                    .font(.caption).foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                if state.mcpConfig.isAuthRequired {
+                    HStack(spacing: 8) {
+                        Text("Token compromised?")
+                            .font(.caption).foregroundStyle(.secondary)
+                        TextPillButton(title: "Regenerate", tint: Theme.accent) {
+                            state.mcpRegenerateAuthToken()
+                            tokenEpoch += 1
+                        }
+                        Spacer()
+                    }
+                    Text("Regenerating invalidates the old token — reconnect agents with the new command.")
+                        .font(.caption2).foregroundStyle(.tertiary)
                 }
             }
 
@@ -60,7 +86,11 @@ struct MCPSettings: View {
     }
 
     private var connectCommand: String {
-        "claude mcp add --transport http vireo http://127.0.0.1:\(state.mcpConfig.port)/mcp"
+        var cmd = "claude mcp add --transport http vireo http://127.0.0.1:\(state.mcpConfig.port)/mcp"
+        if state.mcpConfig.isAuthRequired, let token = state.mcpAuthToken(createIfMissing: true) {
+            cmd += " --header \"Authorization: Bearer \(token)\""
+        }
+        return cmd
     }
 
     private var statusInfo: StatusInfo {

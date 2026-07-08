@@ -10,8 +10,11 @@ import Network
 /// (GET) are declined with 405, which spec-compliant clients handle.
 ///
 /// Two hard rules, enforced here:
-///   • Binds 127.0.0.1 ONLY — never reachable off-box, no auth needed (the
-///     Ollama model). `requiredLocalEndpoint` pins the loopback interface.
+///   • Binds 127.0.0.1 ONLY — never reachable off-box (the Ollama model).
+///     `requiredLocalEndpoint` pins the loopback interface. Optionally
+///     (Settings ▸ MCP ▸ Require authentication) every request must also carry
+///     `Authorization: Bearer <token>` — defense against other local processes
+///     driving your mail.
 ///   • Tools run through AppState's own verbs on the main actor (see MCPTools)
 ///     — the mailEvents bus keeps undo, spam training, and the assistant's
 ///     reconcile working exactly as if the user clicked the button.
@@ -21,6 +24,11 @@ final class MCPServer {
 
     /// Tool execution target. Weak — AppState owns the server, not vice versa.
     @MainActor weak var state: AppState?
+
+    /// When non-nil, every request must present `Authorization: Bearer <this>`
+    /// or it's refused with 401 before any JSON-RPC dispatch. Set (with the
+    /// Keychain-held token) by AppState before start(); nil = open loopback.
+    var requiredToken: String?
 
     private var listener: NWListener?
     private(set) var port: UInt16?
@@ -65,6 +73,14 @@ final class MCPServer {
         port = nil
     }
 
+    /// Refuse to start and surface why (e.g. auth required but no token could
+    /// be created) — the Settings status line shows `lastError`.
+    func failWithoutStarting(_ message: String) {
+        stop()
+        lastError = message
+        DebugLog.error("mcp: \(message)")
+    }
+
     var isRunning: Bool { listener != nil }
 
     // MARK: - HTTP plumbing
@@ -93,6 +109,14 @@ final class MCPServer {
     }
 
     private func handle(_ request: HTTPRequest, on conn: NWConnection) {
+        if let token = requiredToken,
+           !Self.authorized(header: request.headers["authorization"], token: token) {
+            send(conn, status: "401 Unauthorized",
+                 body: Self.encode(["jsonrpc": "2.0", "id": NSNull(),
+                                    "error": ["code": -32001,
+                                              "message": "unauthorized: this Vireo requires Authorization: Bearer <token> (Settings ▸ MCP)"]]))
+            return
+        }
         guard request.method == "POST" else {
             send(conn, status: "405 Method Not Allowed", body: Data())
             return
@@ -127,6 +151,15 @@ final class MCPServer {
 
     private static func encode(_ object: [String: Any]) -> Data {
         (try? JSONSerialization.data(withJSONObject: object)) ?? Data("{}".utf8)
+    }
+
+    /// `Authorization: Bearer <token>` check — scheme case-insensitive, value
+    /// exact. Pure and unit-tested (MCPServerTests).
+    static func authorized(header: String?, token: String) -> Bool {
+        guard let header else { return false }
+        let parts = header.split(separator: " ", maxSplits: 1).map(String.init)
+        guard parts.count == 2, parts[0].lowercased() == "bearer" else { return false }
+        return parts[1].trimmingCharacters(in: .whitespaces) == token
     }
 
     // MARK: - JSON-RPC / MCP dispatch
