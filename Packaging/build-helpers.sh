@@ -16,8 +16,10 @@ command -v dylibbundler >/dev/null || brew install dylibbundler
 # Fast path for now: copy the arm64 Homebrew builds.
 BREW="$(brew --prefix)"
 # Preflight ALL tools first with a fix-it message — a missing formula otherwise
-# surfaces as a bare `cp` error mid-release. (Real incident 2026-07-08:
-# `brew install gh` autoremoved bogofilter, which was only marked a dependency.)
+# surfaces as a bare `cp` error mid-release. NOTE: "bundled in the app" still
+# means COPIED FROM HOMEBREW HERE — the build machine must keep these formulae
+# installed. (Real incident 2026-07-08: bogofilter was uninstalled as
+# "we bundle it now" and the release died mid-staging.)
 for tool in mbsync notmuch bogofilter; do
   src="$BREW/bin/$tool"
   [ -e "$src" ] || { formula=$tool; [ "$tool" = mbsync ] && formula=isync
