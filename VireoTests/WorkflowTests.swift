@@ -188,6 +188,29 @@ final class WorkflowTemplateTests: XCTestCase {
                        "{{summary|nope}}", "an unknown name anywhere leaves the whole token literal")
     }
 
+    func test_render_jsonEscaping_keepsPayloadValid() throws {
+        let ctx = WorkflowTemplate.Context(
+            subject: #"Re: "urgent" — line one"# + "\nline two\ttabbed \\ backslash",
+            body: "Dear parents,\n\"Field trip\" forms…")
+        let template = #"{"subject": "{{subject}}", "body": "{{body}}"}"#
+        let rendered = WorkflowTemplate.render(template, context: ctx, escaping: .json)
+        // The proof is parseability: the rendered payload must be valid JSON
+        // and round-trip the original values exactly.
+        let obj = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(rendered.utf8)) as? [String: String])
+        XCTAssertEqual(obj["subject"], ctx.subject)
+        XCTAssertEqual(obj["body"], ctx.body)
+        // No escaping mode leaves values raw (notify banners, text payloads).
+        XCTAssertTrue(WorkflowTemplate.render("{{subject}}", context: ctx).contains("\"urgent\""))
+    }
+
+    func test_bodyText_stripsAndCaps_preservingNewlines() {
+        let long = "line one\nline two\n" + String(repeating: "x", count: 9000)
+        let out = WorkflowTemplate.bodyText(body: long, isHTML: false)
+        XCTAssertTrue(out.hasPrefix("line one\nline two\n"), "newlines survive — LLM prompts want structure")
+        XCTAssertTrue(out.hasSuffix("[… truncated]"))
+        XCTAssertLessThan(out.count, 8100)
+    }
+
     func test_references_seesNamesInsideChains() {
         XCTAssertTrue(WorkflowTemplate.references("x {{summary|snippet}} y", anyOf: ["summary"]))
         XCTAssertTrue(WorkflowTemplate.references("x {{summary|snippet}} y", anyOf: ["snippet"]))

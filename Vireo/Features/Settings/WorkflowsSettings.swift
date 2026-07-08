@@ -980,7 +980,7 @@ struct WorkflowActionDraftRow: View {
                 ForEach(["POST", "PUT", "GET"], id: \.self) { Text($0).tag($0) }
             }
             LabeledField(label: "Body", text: $draft.body,
-                         help: "Optional. Variables: {{subject}} {{from}} {{fromAddress}} {{to}} {{date}} {{messageID}} {{snippet}} {{summary}} — {{sender}}/{{recipient}} work too, and {{summary|snippet}} falls back when no summary exists (using {{summary}} waits for the assistant, up to 45s). Single braces stay literal, so JSON bodies are safe.")
+                         help: "Optional. Variables: {{subject}} {{from}} {{fromAddress}} {{to}} {{date}} {{messageID}} {{snippet}} {{summary}} {{body}} (full plain text, capped ~8,000 chars) — {{sender}}/{{recipient}} work too, and {{summary|snippet}} falls back when no summary exists ({{summary}} waits for the assistant, up to 45s). When the content type is JSON (the default), values are JSON-escaped automatically — quotes and newlines in mail can't corrupt the payload. Single braces stay literal.")
         case .archive, .trash, .markSpam, .markRead, .flag:
             EmptyView()
         }

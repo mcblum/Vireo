@@ -120,9 +120,11 @@ enum MCPTools {
             (move: folder; tag: add/remove arrays; notify: priority timeSensitive/standard/quiet + \
             templated body; setReminder: after "2h" or at "18:00"; webhook: HTTPS url/method/body/headers, \
             templated with {{subject}} {{from}} {{fromAddress}} {{to}} {{date}} {{messageID}} {{snippet}} \
-            {{summary}} (the assistant's one-liner; notify/webhook wait up to 45s for it on live arrivals) — \
-            {{sender}}/{{recipient}} are aliases, {{summary|snippet}} chains fall back to the first \
-            non-empty value; double braces only, single braces stay literal). \
+            {{summary}} (the assistant's one-liner; notify/webhook wait up to 45s for it on live arrivals) \
+            and {{body}} (full plain text, capped ~8,000 chars) — {{sender}}/{{recipient}} are aliases, \
+            {{summary|snippet}} chains fall back to the first non-empty value; double braces only, single \
+            braces stay literal. Webhook bodies with a JSON content type (the default) get substituted \
+            values JSON-escaped automatically). \
             The workflow is saved DISABLED and pending review — the user must enable it in Vireo's \
             Settings ▸ Workflows; webhook hosts are authorized there too. Use test_workflow first to check the condition.
             """,

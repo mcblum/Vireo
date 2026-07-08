@@ -22,16 +22,24 @@ enum WorkflowTemplate {
         var messageID = ""
         var snippet = ""
         var summary = ""
+        var body = ""
     }
 
-    static let variableNames = ["subject", "from", "fromAddress", "to", "date", "messageID", "snippet", "summary"]
+    static let variableNames = ["subject", "from", "fromAddress", "to", "date", "messageID", "snippet", "summary", "body"]
+
+    /// How substituted VALUES are escaped. `.json` (webhook bodies whose
+    /// effective Content-Type is JSON) string-escapes quotes, backslashes,
+    /// and control characters so a subject like `Re: "urgent"` — or a whole
+    /// email body — can sit inside a JSON string without corrupting it.
+    enum Escaping { case none, json }
 
     private static func values(for context: Context) -> [String: String] {
         ["subject": context.subject, "fromAddress": context.fromAddress,
          "from": context.from, "sender": context.from,
          "to": context.to, "recipient": context.to,
          "date": context.date, "messageID": context.messageID,
-         "snippet": context.snippet, "summary": context.summary]
+         "snippet": context.snippet, "summary": context.summary,
+         "body": context.body]
     }
 
     /// `{{name}}` or a chain (first non-empty wins) — `{{a|b}}` and `{{a||b}}`
@@ -43,7 +51,8 @@ enum WorkflowTemplate {
     private static let tokenRegex = try? NSRegularExpression(
         pattern: "\\{\\{\\s*([A-Za-z]+(?:\\s*\\|{1,2}\\s*[A-Za-z]+)*)\\s*\\}\\}")
 
-    static func render(_ template: String, context: Context) -> String {
+    static func render(_ template: String, context: Context,
+                       escaping: Escaping = .none) -> String {
         guard template.contains("{{"), let regex = tokenRegex else { return template }
         let map = values(for: context)
         let ns = template as NSString
@@ -55,13 +64,37 @@ enum WorkflowTemplate {
                 .split(separator: "|")
                 .map { $0.trimmingCharacters(in: .whitespaces) }
             if names.allSatisfy({ map[$0] != nil }) {
-                out += names.lazy.compactMap { map[$0] }.first { !$0.isEmpty } ?? ""
+                let value = names.lazy.compactMap { map[$0] }.first { !$0.isEmpty } ?? ""
+                out += escaping == .json ? jsonEscaped(value) : value
             } else {
                 out += ns.substring(with: match.range)   // unknown name → literal
             }
             cursor = match.range.location + match.range.length
         }
         out += ns.substring(from: cursor)
+        return out
+    }
+
+    /// JSON string-escape (the value goes INSIDE quotes the template already
+    /// has — we escape content, never add quoting).
+    static func jsonEscaped(_ s: String) -> String {
+        var out = ""
+        out.reserveCapacity(s.count)
+        for scalar in s.unicodeScalars {
+            switch scalar {
+            case "\"": out += "\\\""
+            case "\\": out += "\\\\"
+            case "\n": out += "\\n"
+            case "\r": out += "\\r"
+            case "\t": out += "\\t"
+            default:
+                if scalar.value < 0x20 {
+                    out += String(format: "\\u%04x", scalar.value)
+                } else {
+                    out.unicodeScalars.append(scalar)
+                }
+            }
+        }
         return out
     }
 
@@ -96,6 +129,23 @@ enum WorkflowTemplate {
             default:                                return []
             }
         }
+    }
+
+    /// The whole message as plain text for `{{body}}` (HTML stripped), capped —
+    /// an LLM prompt or automation payload never needs 200KB of styled
+    /// newsletter markup (the MCP read_thread cap, same reasoning). Unlike
+    /// `snippet`, newlines are preserved.
+    static func bodyText(body: String, isHTML: Bool, limit: Int = 8000) -> String {
+        var text = body
+        if isHTML {
+            #if canImport(SwiftSoup)
+            text = (try? SwiftSoup.parse(body).text()) ?? body
+            #endif
+        }
+        if text.count > limit {
+            text = String(text.prefix(limit)) + "\n[… truncated]"
+        }
+        return text
     }
 
     /// First ~200 chars of the message as plain text (HTML stripped when the

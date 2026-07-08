@@ -126,7 +126,8 @@ extension AppState {
                          retroactive: Bool, budget: WorkflowRunBudget) async -> (taken: [String], failures: [String]) {
         let meta = await workflowMessageMeta(messageID: messageID,
                                              wantSnippet: WorkflowTemplate.usesSnippet(workflow),
-                                             wantRecipient: WorkflowTemplate.usesRecipient(workflow))
+                                             wantRecipient: WorkflowTemplate.usesRecipient(workflow),
+                                             wantBody: WorkflowTemplate.uses(workflow, anyOf: ["body"]))
         let source = MailEventSource.workflow(name: workflow.name, runID: runID)
         var taken: [String] = []
         var failures: [String] = []
@@ -265,11 +266,22 @@ extension AppState {
 
         let workflowID = workflow.id
         let workflowName = workflow.name
+        // JSON bodies get their substituted VALUES string-escaped so a quote
+        // or newline in a subject/body can't corrupt the payload. The default
+        // Content-Type (no override, body present) IS application/json, so
+        // escaping is on unless the user explicitly set a non-JSON type.
+        // Header values render unescaped — headers aren't JSON strings.
+        let explicitContentType = headers?.first {
+            $0.key.caseInsensitiveCompare("Content-Type") == .orderedSame
+        }?.value
+        let bodyEscaping: WorkflowTemplate.Escaping =
+            (explicitContentType?.localizedCaseInsensitiveContains("json") ?? true) ? .json : .none
+
         // Renders and sends; on a first-attempt failure schedules the detached
         // retries and returns the reason (the caller decides whether that
         // lands in this receipt or just the log).
         let send: @MainActor (WorkflowTemplate.Context) async -> String? = { [weak self] context in
-            let renderedBody = body.map { WorkflowTemplate.render($0, context: context) }
+            let renderedBody = body.map { WorkflowTemplate.render($0, context: context, escaping: bodyEscaping) }
             let renderedHeaders = headers?.mapValues { WorkflowTemplate.render($0, context: context) }
             do {
                 try await WorkflowWebhook.attempt(url: url, method: method,
@@ -312,12 +324,13 @@ extension AppState {
         var messageID = ""
         var snippet = ""
         var summary = ""
+        var body = ""
         var accountMaildir: String?
 
         var templateContext: WorkflowTemplate.Context {
             .init(subject: subject, from: from, fromAddress: fromAddress, to: to,
                   date: date.map { WorkflowEngineFormat.iso.string(from: $0) } ?? "",
-                  messageID: messageID, snippet: snippet, summary: summary)
+                  messageID: messageID, snippet: snippet, summary: summary, body: body)
         }
     }
 
@@ -325,7 +338,8 @@ extension AppState {
     /// The full message parse (for `{{snippet}}` / `{{to}}`) only happens when
     /// a template asks.
     func workflowMessageMeta(messageID: String, wantSnippet: Bool,
-                             wantRecipient: Bool = false) async -> WorkflowMessageMeta {
+                             wantRecipient: Bool = false,
+                             wantBody: Bool = false) async -> WorkflowMessageMeta {
         var meta = WorkflowMessageMeta()
         meta.messageID = messageID
         if let t = try? await notmuch.search(.freeText(NotmuchClient.idTerm(messageID)),
@@ -339,10 +353,13 @@ extension AppState {
             meta.fromAddress = MailSender.address(file: file) ?? ""
             meta.accountMaildir = Self.folderLocation(file)?.accountMaildir
         }
-        if wantSnippet || wantRecipient,
+        if wantSnippet || wantRecipient || wantBody,
            let parsed = try? await notmuch.show(messageID: messageID, lane: .background) {
             if wantSnippet {
                 meta.snippet = WorkflowTemplate.snippet(body: parsed.body, isHTML: parsed.isHTML)
+            }
+            if wantBody {
+                meta.body = WorkflowTemplate.bodyText(body: parsed.body, isHTML: parsed.isHTML)
             }
             meta.to = parsed.to.map(\.address).joined(separator: ", ")
         }
