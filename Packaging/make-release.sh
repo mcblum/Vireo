@@ -46,6 +46,22 @@ echo "==> [3/5] Sign + notarize + staple the app (incl. Sparkle's nested helpers
 bash Packaging/sign-and-notarize.sh "$APP"
 
 VERSION="$(defaults read "$ROOT/$APP/Contents/Info.plist" CFBundleShortVersionString)"
+BUILD="$(defaults read "$ROOT/$APP/Contents/Info.plist" CFBundleVersion)"
+# Sparkle compares CFBundleVersion, NOT the marketing string — a release whose
+# build number didn't move is INVISIBLE to installed copies (real incident:
+# 0.0.34 shipped with build 33 = 0.0.33's, so no .33 install was ever offered
+# it). Refuse to package unless the build number beats the published appcast.
+FEED="https://starfish.nationalmachine.io/vireo/releases/-/raw/main/appcast.xml"
+PUBLISHED="$(curl -fsS --max-time 10 "$FEED" 2>/dev/null | sed -n 's/.*<sparkle:version>\([0-9][0-9]*\)<.*/\1/p' | sort -n | tail -1)"
+if [ -n "$PUBLISHED" ]; then
+  if [ "$BUILD" -le "$PUBLISHED" ] 2>/dev/null; then
+    echo "ERROR: CFBundleVersion=$BUILD but the appcast already serves sparkle:version=$PUBLISHED." >&2
+    echo "Bump CURRENT_PROJECT_VERSION in project.yml (Sparkle compares the build number)." >&2
+    exit 1
+  fi
+else
+  echo "WARN: could not read the published appcast — build-number check skipped (offline?)." >&2
+fi
 DMG="Vireo-$VERSION.dmg"
 
 # Optional: upload dSYMs to GlitchTip so notarized-Release crashes symbolicate.

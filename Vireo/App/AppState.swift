@@ -800,11 +800,28 @@ final class AppState: ObservableObject {
     enum SaveResult: Equatable { case saved, unverified(reason: String, localNetwork: Bool) }
 
     // Servers. `replacingName` handles edits where the name (the id) changed.
+    // The name IS the identity by design (the raw-JSON config stays readable,
+    // "server": "Mail in a Box" not a UUID) — which makes rename a cascade:
+    // every account pointing at the old name must follow, or it's orphaned.
     func upsertServer(_ server: MailServer, replacingName: String? = nil) {
         let key = replacingName ?? server.name
         if let i = servers.firstIndex(where: { $0.name == key }) { servers[i] = server }
         else { servers.append(server) }
+        if let old = replacingName, old != server.name {
+            accounts = Self.cascadeServerRename(accounts: accounts, from: old, to: server.name)
+        }
         saveConfig()
+    }
+
+    /// Re-point accounts at a renamed server. Pure (nonisolated) — unit-tested
+    /// without an AppState (whose saveConfig writes the real config.json).
+    nonisolated static func cascadeServerRename(accounts: [Account], from old: String, to new: String) -> [Account] {
+        accounts.map { account in
+            guard account.server == old else { return account }
+            var moved = account
+            moved.server = new
+            return moved
+        }
     }
 
     func removeServer(named name: String) {

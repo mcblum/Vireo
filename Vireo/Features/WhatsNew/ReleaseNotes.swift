@@ -28,6 +28,7 @@ enum ReleaseNotes {
                 "Vireo\u{2019}s diagnostics log moved from /tmp \u{2014} where other users of a shared Mac could in principle read it \u{2014} into your own Library/Logs folder, readable by you alone. The old /tmp copy is cleaned up automatically.",
                 "The Bayesian spam filter (bogofilter) is now actually bundled inside Vireo.app. It was supposed to be all along \u{2014} without it, spam screening quietly leaned on the AI layer alone unless you happened to have bogofilter installed yourself. Fresh installs get the full local filter out of the box.",
                 "The MCP agent server can now require authentication: flip \u{201C}Require authentication\u{201D} in Settings \u{25B8} MCP and Vireo generates a token (kept in your Keychain), refuses connections without it, and includes it in the copy-paste connect command. Off by default \u{2014} the server is already opt-in and local-only \u{2014} but on means no other software on your Mac can quietly drive your mail through it. A Regenerate button invalidates a leaked token instantly.",
+                "Settings fixes: the Advanced JSON editor no longer stretches the window when the config holds a long line (it stays put and wraps), and renaming a server now brings its accounts along instead of silently orphaning them.",
             ]),
         ReleaseNote(
             version: "0.0.33",
