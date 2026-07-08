@@ -125,7 +125,8 @@ extension AppState {
     func executeWorkflow(_ workflow: Workflow, on messageID: String, runID: UUID,
                          retroactive: Bool, budget: WorkflowRunBudget) async -> (taken: [String], failures: [String]) {
         let meta = await workflowMessageMeta(messageID: messageID,
-                                             wantSnippet: WorkflowTemplate.usesSnippet(workflow))
+                                             wantSnippet: WorkflowTemplate.usesSnippet(workflow),
+                                             wantRecipient: WorkflowTemplate.usesRecipient(workflow))
         let source = MailEventSource.workflow(name: workflow.name, runID: runID)
         var taken: [String] = []
         var failures: [String] = []
@@ -262,21 +263,24 @@ extension AppState {
         var subject = ""
         var from = ""
         var fromAddress = ""
+        var to = ""
         var date: Date?
         var messageID = ""
         var snippet = ""
         var accountMaildir: String?
 
         var templateContext: WorkflowTemplate.Context {
-            .init(subject: subject, from: from, fromAddress: fromAddress,
+            .init(subject: subject, from: from, fromAddress: fromAddress, to: to,
                   date: date.map { WorkflowEngineFormat.iso.string(from: $0) } ?? "",
                   messageID: messageID, snippet: snippet)
         }
     }
 
     /// Everything a firing needs to render templates and write its receipt.
-    /// The body parse (for `{{snippet}}`) only happens when a template asks.
-    func workflowMessageMeta(messageID: String, wantSnippet: Bool) async -> WorkflowMessageMeta {
+    /// The full message parse (for `{{snippet}}` / `{{to}}`) only happens when
+    /// a template asks.
+    func workflowMessageMeta(messageID: String, wantSnippet: Bool,
+                             wantRecipient: Bool = false) async -> WorkflowMessageMeta {
         var meta = WorkflowMessageMeta()
         meta.messageID = messageID
         if let t = try? await notmuch.search(.freeText(NotmuchClient.idTerm(messageID)),
@@ -290,8 +294,12 @@ extension AppState {
             meta.fromAddress = MailSender.address(file: file) ?? ""
             meta.accountMaildir = Self.folderLocation(file)?.accountMaildir
         }
-        if wantSnippet, let parsed = try? await notmuch.show(messageID: messageID, lane: .background) {
-            meta.snippet = WorkflowTemplate.snippet(body: parsed.body, isHTML: parsed.isHTML)
+        if wantSnippet || wantRecipient,
+           let parsed = try? await notmuch.show(messageID: messageID, lane: .background) {
+            if wantSnippet {
+                meta.snippet = WorkflowTemplate.snippet(body: parsed.body, isHTML: parsed.isHTML)
+            }
+            meta.to = parsed.to.map(\.address).joined(separator: ", ")
         }
         return meta
     }

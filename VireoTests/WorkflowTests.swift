@@ -144,12 +144,35 @@ final class WorkflowTemplateTests: XCTestCase {
 
     func test_render_substitutesAllVariables() {
         let ctx = WorkflowTemplate.Context(subject: "Field trip", from: "Lake Country School",
-                                           fromAddress: "news@school.org", date: "2026-07-08",
+                                           fromAddress: "news@school.org", to: "matt@mattblum.com",
+                                           date: "2026-07-08",
                                            messageID: "abc@school", snippet: "Dear parents…")
         let out = WorkflowTemplate.render(
-            "{{subject}} | {{from}} | {{fromAddress}} | {{date}} | {{messageID}} | {{snippet}}",
+            "{{subject}} | {{from}} | {{fromAddress}} | {{to}} | {{date}} | {{messageID}} | {{snippet}}",
             context: ctx)
-        XCTAssertEqual(out, "Field trip | Lake Country School | news@school.org | 2026-07-08 | abc@school | Dear parents…")
+        XCTAssertEqual(out, "Field trip | Lake Country School | news@school.org | matt@mattblum.com | 2026-07-08 | abc@school | Dear parents…")
+    }
+
+    func test_render_acceptsAliases_andSingleBraces() {
+        let ctx = WorkflowTemplate.Context(subject: "Groceries?", from: "Kess",
+                                           to: "matt@mattblum.com")
+        // Matt's exact examples from the field.
+        XCTAssertEqual(WorkflowTemplate.render("From Kess: {subject}", context: ctx),
+                       "From Kess: Groceries?")
+        XCTAssertEqual(WorkflowTemplate.render("New email from {sender} to {recipient}", context: ctx),
+                       "New email from Kess to matt@mattblum.com")
+        XCTAssertEqual(WorkflowTemplate.render("New email from {from} to {to}", context: ctx),
+                       "New email from Kess to matt@mattblum.com")
+    }
+
+    func test_usesRecipient_detectsAliasesAndBraceStyles() {
+        func workflow(body: String) -> Workflow {
+            Workflow(name: "w", condition: "q",
+                     actions: [.notify(priority: .standard, body: body)])
+        }
+        XCTAssertTrue(WorkflowTemplate.usesRecipient(workflow(body: "to {to}")))
+        XCTAssertTrue(WorkflowTemplate.usesRecipient(workflow(body: "to {{ recipient }}")))
+        XCTAssertFalse(WorkflowTemplate.usesRecipient(workflow(body: "just {subject}")))
     }
 
     func test_render_toleratesWhitespaceInBraces_andDollarSigns() {

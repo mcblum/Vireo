@@ -4,45 +4,66 @@ import SwiftSoup
 #endif
 
 /// Template variables for workflow string fields (`notify` bodies, `webhook`
-/// bodies/headers): `{{subject}}`, `{{from}}`, `{{fromAddress}}`, `{{date}}`,
-/// `{{messageID}}`, `{{snippet}}`. Straight substitution — no arbitrary code,
+/// bodies/headers): `{{subject}}`, `{{from}}`, `{{fromAddress}}`, `{{to}}`,
+/// `{{date}}`, `{{messageID}}`, `{{snippet}}` — plus the names people
+/// naturally type: `{{sender}}` = from, `{{recipient}}` = to, and SINGLE
+/// braces work too (`{subject}`). Straight substitution — no arbitrary code,
 /// no shell, no nesting.
 enum WorkflowTemplate {
     struct Context {
         var subject = ""
         var from = ""
         var fromAddress = ""
+        var to = ""
         var date = ""
         var messageID = ""
         var snippet = ""
     }
 
-    static let variableNames = ["subject", "from", "fromAddress", "date", "messageID", "snippet"]
+    static let variableNames = ["subject", "from", "fromAddress", "to", "date", "messageID", "snippet"]
 
     static func render(_ template: String, context: Context) -> String {
-        guard template.contains("{{") else { return template }
+        guard template.contains("{") else { return template }
         var out = template
         let values: [(String, String)] = [
-            ("subject", context.subject), ("from", context.from),
-            ("fromAddress", context.fromAddress), ("date", context.date),
+            ("subject", context.subject), ("fromAddress", context.fromAddress),
+            ("from", context.from), ("sender", context.from),
+            ("to", context.to), ("recipient", context.to),
+            ("date", context.date),
             ("messageID", context.messageID), ("snippet", context.snippet),
         ]
         for (name, value) in values {
-            // Tolerate whitespace inside the braces: {{ subject }} == {{subject}}.
+            // Double braces first, then single (a {{x}} left half-replaced by
+            // the single-brace pass would strand stray braces). Whitespace
+            // inside the braces is tolerated: {{ subject }} == {{subject}}.
             // The replacement must be template-escaped or `$` in mail subjects
             // becomes a capture-group reference.
+            let escaped = NSRegularExpression.escapedTemplate(for: value)
             out = out.replacingOccurrences(of: "\\{\\{\\s*\(name)\\s*\\}\\}",
-                                           with: NSRegularExpression.escapedTemplate(for: value),
-                                           options: .regularExpression)
+                                           with: escaped, options: .regularExpression)
+            out = out.replacingOccurrences(of: "\\{\\s*\(name)\\s*\\}",
+                                           with: escaped, options: .regularExpression)
         }
         return out
     }
 
-    /// Whether any of the workflow's templated strings reference `{{snippet}}` —
-    /// the one variable that costs a full message parse, so the engine only
-    /// fetches the body when something actually asks for it.
+    /// Whether any templated string references one of `names` (either brace
+    /// style, any alias) — the engine only pays for metadata a template asks for.
+    static func uses(_ workflow: Workflow, anyOf names: [String]) -> Bool {
+        let pattern = "\\{\\{?\\s*(\(names.joined(separator: "|")))\\s*\\}?\\}"
+        return templatedStrings(of: workflow).contains {
+            $0.range(of: pattern, options: .regularExpression) != nil
+        }
+    }
+
+    /// `{{snippet}}` costs a full message parse — only fetched when asked for.
     static func usesSnippet(_ workflow: Workflow) -> Bool {
-        templatedStrings(of: workflow).contains { $0.range(of: "\\{\\{\\s*snippet\\s*\\}\\}", options: .regularExpression) != nil }
+        uses(workflow, anyOf: ["snippet"])
+    }
+
+    /// `{{to}}`/`{{recipient}}` need the parsed headers too.
+    static func usesRecipient(_ workflow: Workflow) -> Bool {
+        uses(workflow, anyOf: ["to", "recipient"])
     }
 
     static func templatedStrings(of workflow: Workflow) -> [String] {
