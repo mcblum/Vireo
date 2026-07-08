@@ -141,7 +141,8 @@ New tools (all behind the existing opt-in server + its auth token):
 | `list_workflows`   | Full definitions + enabled/pending state + recent activity counts |
 | `upsert_workflow`  | Create/update. Validates schema, compiles the condition, resolves folder names, rejects unknown actions. **Created/updated workflows are DISABLED + pending-review** — the response says so and tells the agent to direct the user to Settings ▸ Workflows |
 | `delete_workflow`  | Only workflows with `source: "mcp"`; user-created ones refuse |
-| `test_workflow`    | Dry-run: evaluates the condition over the last N days and returns what WOULD have matched + a per-message action plan. No side effects. The agent's self-check loop |
+| `test_workflow`    | Dry-run: evaluates the condition over the last N days and returns what WOULD have matched + a per-message action plan. No side effects. The agent's self-check loop — same evaluation the UI preview pane (§7) renders |
+| `apply_workflow`   | v1.5: retroactive apply over existing matches (§9.2). Requires the workflow to be USER-ENABLED already; returns the plan + requires an explicit `confirm: true` second call with the returned plan hash — an agent can stage it, but the count the user approved is the count that runs |
 
 Authoring flow Claude follows: `test_workflow` the condition → refine →
 `upsert_workflow` → tell Matt "review and enable in Settings ▸ Workflows".
@@ -153,9 +154,19 @@ JSON editor):
 - List: name, plain-English rendering ("When mail from *@lakecountryschool.org
   arrives → move to School, Slack, mark read"), enable toggle, source badge
   (Claude/you), pending-review highlight, per-row activity count.
-- Detail: the JSON, the activity log tail, Test button (same dry-run as MCP).
-- A visual builder is explicitly v2+ — the spec's bet is that query-as-condition
-  + LLM authoring makes hand-built UIs less urgent.
+- **Detail = the PREVIEW PANE (Datadog-style, Matt's ruling 2026-07-08).**
+  Like writing a Datadog log rule: the workflow's condition is live-evaluated
+  against the real store and the pane shows what WOULD happen —
+  - the matching messages (newest first, capped display, true total count),
+  - per message, the concrete action plan ("→ School · webhook slack.com ·
+    mark read") with template variables rendered from the real message,
+  - updating live as the condition/actions are edited (600ms debounce, the
+    search bar's own discipline; queries are millisecond-cheap).
+  This pane IS the review step for a pending MCP-created workflow, the Test
+  button, and the gateway to retroactive apply (§9.2) — one surface, three jobs.
+- A visual builder for conditions is explicitly v2+ — the spec's bet is that
+  query-as-condition + LLM authoring + the preview pane make hand-built rule
+  UIs less urgent.
 
 ## 8. Pipelines migration
 
@@ -164,19 +175,25 @@ JSON editor):
 simple lens), but each pipeline is stored/executed AS a workflow under the
 hood; existing config migrates one-time, tolerantly. No user-visible change.
 
-## 9. Open questions (Matt to rule)
+## 9. Decisions & open questions
 
-1. **Slack first-class or webhook-only v1?** Webhook covers it (Slack incoming
-   webhooks), keeps Vireo vendor-free. A `slack` sugar-action could come later.
-2. **Retroactive apply:** "run this workflow over existing mail" (Gmail's
-   'also apply to matching conversations'). Powerful; scary at 87k messages.
-   Propose: v1 offers it ONLY through `test_workflow` output + explicit
-   "Apply to these N" confirmation, capped.
-3. **Per-account scoping:** condition can express it (`path:` clauses), but a
-   first-class `account:` field might read better in the UI. Lean: condition-only.
-4. **Where does `scheduled` rank?** The newsletter-digest trigger is the most
-   requested non-arrival shape; it drags in timer infra + dedupe-by-window.
-   Propose v2.
+1. **Slack: webhook-only in v1.** RULED (Matt, 2026-07-08). Slack incoming
+   webhooks cover it; Vireo stays vendor-free. A `slack` sugar-action may come
+   later.
+2. **Retroactive apply: YES, through the preview pane.** RULED (Matt,
+   2026-07-08). The preview (§7) shows the true match count and per-message
+   action plans; an "Apply to these N messages" button runs the workflow over
+   the existing matches after one confirmation. Applies run through the same
+   engine path (logged, undoable as a group, seen-set marked so arrival
+   processing never double-fires). Webhook actions during a retroactive apply
+   are rate-limited (batched/coalesced or capped with a warning) — 4,000
+   Slack pings is never what anyone meant.
+3. **Per-account scoping** (open): condition can express it (`path:` clauses),
+   but a first-class `account:` field might read better in the UI.
+   Lean: condition-only.
+4. **Where does `scheduled` rank?** (open) The newsletter-digest trigger is
+   the most requested non-arrival shape; it drags in timer infra +
+   dedupe-by-window. Propose v2.
 
 ## 10. Sequencing
 
