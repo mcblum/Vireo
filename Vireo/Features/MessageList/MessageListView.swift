@@ -1,0 +1,2115 @@
+import SwiftUI
+import AppKit
+
+/// Virtualized list of threads for the current query. `List` lazily renders only
+/// visible rows, so tens of thousands of messages scroll smoothly. Selecting a
+/// row sets `selectedMessageID` to the thread's top message (opened in the reader).
+///
+/// Rows carry hover-revealed triage actions (archive / trash / flag / unread),
+/// and the list is keyboard-driven: j/k or arrows move the selection, and
+/// e/#/u/s/r/a/f act on the focused thread (see `handleKey`).
+struct MessageListView: View {
+    @EnvironmentObject var state: AppState
+    @EnvironmentObject var activity: LLMActivityLog   // assistant verdicts, shown inline
+    @Environment(\.openWindow) private var openWindow
+    @State private var threads: [ThreadSummary] = []               // ALL matched threads for the query
+    @State private var isLoading = false                           // a query-change search is in flight
+    @State private var loadedQuery = ""                            // last query we showed results for
+    @State private var expanded: Set<String> = []                  // expanded threadIDs
+    @State private var previews: [String: [ParsedMessage]] = [:]   // threadID → messages (newest first)
+    @State private var threadsByQuery: [String: [ThreadSummary]] = [:]  // last results per folder/search (instant switch-back)
+    @State private var scrollTarget: String?                       // row to scroll into view (query change / keyboard nav)
+    @State private var optimisticallyHidden: Set<String> = []      // trashed/archived/moved rows, dropped instantly; cleared on reload
+    @State private var dirty: [ThreadSummary] = []                 // threads touched by triage → reconcile just these, not the whole mailbox
+    @State private var lastMailArrived = 0                         // mirrors state.mailArrived to tell new mail from triage
+    /// Narrow-column header mode (see ListColumnLayout): folds the search bar's
+    /// auxiliary buttons into an overflow menu and the filter pills to icon-only.
+    /// A Bool (not the live width) with an equality guard, so dragging the split
+    /// divider re-renders the header ONLY when it crosses the threshold.
+    @State private var isCompactColumn = false
+
+    // Row heights live in Theme.listRowHeight (base 56, 86 with the AI-summary
+    // line — uniform, not per-row, to keep the fast fixed-height table path)
+    // and scale with the user's Text Size setting; a change flows through
+    // ThreadTableView's rowHeight compare → one reloadData.
+    @AppStorage(TextSize.storageKey) private var textSizeRaw = TextSize.standard.rawValue
+    // The list is a WINDOW of the newest threads, not the whole mailbox. A no-limit
+    // `notmuch search` on a large store returned 70k+ threads in ~7.6s — and re-ran on
+    // every triage — which dominated the app's sluggishness. We cap the list and let
+    // `notmuch` search cover everything older. `firstPageLimit` paints instantly; the
+    // background load fills out to `listLimit`. (Nobody scrolls tens of thousands of rows.)
+    private static let firstPageLimit = 400
+    /// Default newest-N window for the list, configurable in Settings (0 = no cap). The
+    /// full mailbox is always reachable via search; "Load all" in the footer lifts the cap
+    /// for the current view when you want the complete timeline in context.
+    @AppStorage("pmListLimit") private var listLimitSetting = 2000
+    @State private var loadAll = false   // user lifted the cap for this view (reset on folder/search change)
+    @State private var listIsCapped = false   // a full search hit the limit (more exist beyond the window).
+                                              // Set by reload(), NOT derived from threads.count — triage
+                                              // removes rows scoped, which would otherwise drop the count
+                                              // below the cap and wrongly hide "Load all".
+
+    /// The list is showing a capped window and more exist beyond it.
+    private var isCapped: Bool { !loadAll && listIsCapped }
+
+    // The visible list, verdict map, and count are CACHED, recomputed only when the
+    // underlying data changes (recompute()) — never on selection.
+    @State private var displayedCache: [ThreadSummary] = []
+    @State private var verdictsCache: [String: AssistantBadge] = [:]
+    @State private var messageCountCache = 0
+    @State private var listVersion = 0   // bumps only when the cached data changes; ThreadList is Equatable on this
+    @State private var badgeVersion = 0  // bumps when verdict badges change → reload visible rows, not a full rebuild
+
+    /// The visible list: base threads narrowed by the filter chips, minus optimistically
+    /// hidden rows. Reads the cache — see `recompute()`.
+    private var displayedThreads: [ThreadSummary] { displayedCache }
+    private var assistantVerdicts: [String: AssistantBadge] { verdictsCache }
+    private var messageCount: Int { messageCountCache }
+
+    /// Rebuild the cached view (filtered list, verdicts, count) from `threads`. Call
+    /// only when an INPUT changes — threads, filter chips, optimistic hides, or
+    /// assistant verdicts — never on selection. This is the one O(n) pass per change.
+    private func recompute() {
+        let base = state.filtered(threads)
+        let display = optimisticallyHidden.isEmpty ? base : base.filter { !optimisticallyHidden.contains($0.id) }
+        // NOTE: the optimistic-read dot is applied PER-ROW in ThreadTableView (the `read`
+        // set), not baked in here — so opening a message reloads one row instead of
+        // recomputing + reloading the whole list (that was the "Load all" selection lag).
+        displayedCache = display
+        messageCountCache = displayedCache.reduce(0) { $0 + $1.matched }
+        listVersion += 1
+    }
+
+    /// Rebuild the assistant-verdict badge map. Kept SEPARATE from recompute() so triage /
+    /// filter passes don't pay this O(n) scan, and so a verdict landing during the
+    /// assistant's catch-up bumps `badgeVersion` (reload only the visible rows) instead of
+    /// a full table rebuild — which used to stutter scroll while classifying 87k.
+    private func rebuildVerdicts() {
+        guard state.llm.isConfigured, !activity.byMessage.isEmpty else {
+            if !verdictsCache.isEmpty { verdictsCache = [:]; badgeVersion += 1 }
+            return
+        }
+        var out: [String: AssistantBadge] = [:]
+        for thread in displayedCache {
+            if let entry = activity.byMessage[thread.topMessageID],
+               let badge = AssistantBadge(entry, isTrusted: MailSender.extractAddress(entry.from)
+                   .map(state.trustedSenders.contains) ?? false) {
+                out[thread.id] = badge
+            }
+        }
+        // Sub-messages of expanded threads badge/summarize like top-level rows —
+        // same dict, keyed by their own message id (bounded: only open threads).
+        for (threadID, msgs) in previews where expanded.contains(threadID) {
+            for m in msgs where out[m.id] == nil {
+                if let entry = activity.byMessage[m.id],
+                   let badge = AssistantBadge(entry, isTrusted: MailSender.extractAddress(entry.from)
+                       .map(state.trustedSenders.contains) ?? false) {
+                    out[m.id] = badge
+                }
+            }
+        }
+        verdictsCache = out
+        badgeVersion += 1
+    }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            // zIndex lifts the bar above later siblings so the search autocomplete
+            // dropdown (an overlay hanging below the bar) draws over the list.
+            listBar.zIndex(10)
+            // Active structured query gets its own full-width, wrapping band
+            // (Datadog-style) — complex queries need more room than the bar has.
+            if !state.searchChips.isEmpty { SearchChipsStrip() }
+            Divider()        // meets the reader's toolbar divider (search bar = toolbarHeight)
+            filterBar
+            Divider()
+            if isLoading {
+                skeletonList
+            } else if displayedThreads.isEmpty {
+                // Fill the column so an empty folder doesn't let the pane collapse
+                // (the footer must stay pinned to the bottom).
+                emptyState.frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else {
+                // NSTableView-backed (ThreadTableView): reuses ~visible row views,
+                // constant row height, native scroll — the full 56k mailbox is instant.
+                ThreadTableView(
+                    threads: displayedThreads,
+                    verdicts: assistantVerdicts,
+                    read: state.optimisticallyRead,
+                    version: listVersion,
+                    badgeVersion: badgeVersion,
+                    rowHeight: Theme.listRowHeight(withSummary: state.llm.isConfigured && state.llm.summaries,
+                                                   textSize: TextSize.from(textSizeRaw)),
+                    expanded: expanded,
+                    previews: previews,
+                    focusedID: state.focusedMessageID,
+                    // Selecting a thread clears any single-message focus (back to the
+                    // conversation); sub-message taps set focus instead.
+                    selection: Binding(
+                        get: { state.selectedMessageIDs },
+                        set: { state.selectedMessageIDs = $0; state.focusedMessageID = nil }
+                    ),
+                    scrollTargetID: scrollTarget,
+                    onToggleExpand: { toggleExpand($0) },
+                    onSelectChild: { top, id in state.focusMessage(top: top, id: id) },
+                    onClearFocus: { if state.focusedMessageID != nil { state.focusedMessageID = nil } },
+                    menu: { AnyView(contextMenu(for: $0)) },
+                    onMove: { moveSelection(by: $0) },
+                    onChar: { handleTriageChar($0) },
+                    onDelete: { let t = selectedThreads; if !t.isEmpty { perform(.trash, on: t) } },
+                    onSelectAll: { state.selectedMessageIDs = Set(displayedThreads.map(\.id)) }
+                )
+            }
+            // Footer: sync status (left) + message count (right). Top stays reserved
+            // for newest mail.
+            Divider()
+            footer
+        }
+        // The system split divider to the reader is hidden (its color was too dark);
+        // draw our own trailing hairline in the standard separator color so it matches
+        // every other divider in the app.
+        .overlay(alignment: .trailing) {
+            Rectangle().fill(Color(nsColor: .separatorColor)).frame(width: 1).ignoresSafeArea()
+        }
+        // Transient "· Undo" toast for the last reversible triage action. Undo also
+        // clears the optimistic-hide set so a just-undone row reappears immediately,
+        // even if its triage reload hadn't committed yet.
+        .overlay(alignment: .bottom) {
+            if let op = state.undoToast {
+                UndoToast(operation: op,
+                          onUndo: { optimisticallyHidden = []; state.undo() },
+                          onDismiss: { if state.undoToast?.id == op.id { state.undoToast = nil } })
+                    .padding(.bottom, Theme.bottomBarHeight + Theme.sidebarBottomInset + 10)
+                    .transition(.move(edge: .bottom).combined(with: .opacity))
+            }
+        }
+        .animation(.spring(response: 0.32, dampingFraction: 0.86), value: state.undoToast?.id)
+        .task(id: state.reloadKey) { await reload() }
+        .onChange(of: loadAll) { if loadAll { Task { await reload() } } }   // "Load all" → re-query uncapped
+        // Recompute the cached view ONLY when an input changes (never on selection).
+        .onChange(of: state.sortNewestFirst) { threads = sortedByDate(threads); recompute() }
+        .onChange(of: state.listFilters) { recompute(); rebuildVerdicts() }   // filter chips → re-narrow (+ badges for the new subset)
+        // Child badges/summaries key off expanded threads' previews — refresh the
+        // map when a thread opens and again when its previews finish loading.
+        // (A ViewModifier, not two inline onChange — the body chain is at the
+        // type-checker's limit, the SidebarView lesson.)
+        .modifier(ChildBadgeRefresh(expanded: expanded, previews: previews, refresh: rebuildVerdicts))
+        // Trusting/untrusting a sender ("Not Spam", Settings) re-badges rows right away,
+        // so the list's pill always agrees with the activity pane's "Trusted". The Task
+        // defers past objectWillChange so we read the store AFTER the mutation lands.
+        .onReceive(state.trustedSenders.objectWillChange) { Task { @MainActor in rebuildVerdicts() } }
+        .onChange(of: optimisticallyHidden) { recompute() }                // triage hide/restore
+        // Undo lifts the veil for its messages — a FAST undo (before the delete's
+        // reconcile settles the row) otherwise leaves the id veiled forever: the
+        // restored message matches every fresh query, so the prune keeps the veil
+        // and the row never comes back ("undo didn't work").
+        .onReceive(state.mailEvents) { event in
+            if case let .undone(ids) = event { optimisticallyHidden.subtract(ids) }
+        }
+        // optimistic-read dot now flows via ThreadTableView's `read` overlay (reloads the
+        // single touched row), so no whole-list recompute here.
+        // Verdict changes refresh the inline pills, but `revision` bumps on EVERY verdict
+        // — during a sync the assistant classifies many messages in a burst, and each
+        // bump would otherwise drive a full list recompute + table reload. Debounce so
+        // the badges settle once per burst instead of churning the table.
+        .task(id: activity.revision) {
+            try? await Task.sleep(for: .milliseconds(300))
+            guard !Task.isCancelled else { return }
+            rebuildVerdicts()   // badges only → reload visible rows, not a full list rebuild
+        }
+        .onChange(of: state.inboxVersion) { refreshExpandedPreviews() }    // new mail → refresh open threads
+        // Reading a thread marks the whole conversation read, but the expanded
+        // sub-rows render from previews captured at expand time — their pink
+        // dots survived the click (reads don't re-query by design, so nothing
+        // refetched). Mirror the optimistic read overlay onto the cache.
+        .onChange(of: state.optimisticallyRead) { syncPreviewReadState() }
+        .onChange(of: state.revealTick) { revealSelectedThread() }   // Assistant "open" → scroll to it
+        // Reader triaged the open message → advance selection to the next one (+ hide it),
+        // exactly like triaging from the list, so it flows to the next message.
+        .onChange(of: state.advanceTick) {
+            if let id = state.advancePastThreadID,
+               let t = displayedThreads.first(where: { $0.id == id }) { dismiss([t]) }
+        }
+        // Measure the COLUMN (not the window — the sidebar/reader widths are
+        // independent) to drive the compact header. A ViewModifier, not inline
+        // onChange — the body chain is at the type-checker's limit (SidebarView lesson).
+        .modifier(ColumnWidthReader(onWidth: updateCompactColumn))
+        .frame(minWidth: WindowFloors.list)
+    }
+
+    /// Equality-guarded flip: live divider drags report every pixel, but the
+    /// header only re-renders when the width actually crosses the threshold.
+    private func updateCompactColumn(_ width: CGFloat) {
+        let compact = ListColumnLayout.isCompact(width: width)
+        if compact != isCompactColumn { isCompactColumn = compact }
+    }
+
+    /// Inline search + compose, in SwiftUI content (not the window toolbar) so
+    /// the compose panel can sit over it.
+    private var listBar: some View {
+        HStack(spacing: 12) {
+            SearchBarView(compact: isCompactColumn)
+
+            HoverIconButton(size: CGSize(width: 32, height: 32),
+                            disabled: state.syncStatus == .syncing,
+                            action: { state.refreshMail() }) {
+                if state.syncStatus == .syncing {
+                    ProgressView().controlSize(.small)
+                } else {
+                    Image(systemName: "arrow.clockwise").font(.body)
+                }
+            }
+            .help(syncHelp)
+
+            // Summarize THIS view (nests and Snoozed included) — the newest 20
+            // rows of whatever the list is showing, not a hardcoded inbox.
+            if state.llm.isConfigured && state.llm.summaries {
+                HoverIconButton(size: CGSize(width: 32, height: 32),
+                                disabled: state.llmSummarizing,
+                                action: {
+                    let scope = state.effectiveQuery
+                    Task { await state.summarizeRecent(count: 20, scope: scope) }
+                }) {
+                    if state.llmSummarizing {
+                        ProgressView().controlSize(.small)
+                    } else {
+                        Image(systemName: "sparkles").font(.body)
+                    }
+                }
+                .help("Summarize this view (newest 20)")
+            }
+
+            HoverIconButton(action: { state.newDraft() }) {
+                Image(systemName: "square.and.pencil")
+                    .font(.title3)
+                    .foregroundStyle(Theme.accent)
+            }
+            .help("New Message (⌘N)")
+            .keyboardShortcut("n", modifiers: .command)
+        }
+        .padding(.horizontal, 12)
+        .frame(height: Theme.toolbarHeight)   // matches the reader toolbar → dividers align
+    }
+
+    /// Bottom bar — a child view (SyncFooter) on purpose: it's the only part of the
+    /// list that reads the high-frequency SyncActivity progress, so per-tick renders
+    /// during a sync touch just that small view, never this whole body.
+    private var footer: some View {
+        SyncFooter(messageCount: messageCount, isCapped: isCapped,
+                   isLoadingAll: loadAll && listIsCapped, loadAll: $loadAll)
+    }
+
+    /// Placeholder rows while a folder/search query loads — interaction never
+    /// blocks (the sidebar/filters update instantly), only the results wait.
+    /// Shown when the current mailbox has no messages to display. The most
+    /// important case is a fresh account mid-initial-sync — explain it rather
+    /// than render a blank pane the user can't make sense of.
+    @ViewBuilder private var emptyState: some View {
+        if state.syncStatus == .syncing {
+            ContentUnavailableView {
+                VStack(spacing: 14) {
+                    // The brand bird, looping — a first sync can run for minutes, so
+                    // give the wait some life instead of a static symbol.
+                    VireoBirdMark(color: Theme.accent)
+                        .frame(width: 104, height: 92)
+                    Text("Performing initial sync")
+                }
+            } description: {
+                SyncingEmptyDescription()
+            }
+        } else if !state.searchChips.isEmpty {
+            // A structured search that matched nothing — offer the chip drops
+            // that would rescue it, with live counts (ZeroResultsRescue).
+            ZeroResultsRescue()
+        } else if !state.listFilters.isEmpty {
+            // The quick filters are sticky across views — switch to a view with
+            // no unread and an unexplained empty pane reads as "didn't load".
+            // Name the filter and offer the one-click out.
+            VStack(spacing: 14) {
+                NestEmptyState(message: "No matching messages",
+                               detail: "Nothing in this view matches the \(filterNames) filter\(state.listFilters.count > 1 ? "s" : "").")
+                TextPillButton(title: "Clear Filters", tint: Theme.accent) {
+                    state.listFilters = []
+                }
+            }
+        } else {
+            NestEmptyState(message: "No messages")
+        }
+    }
+
+    /// "Unread + Flagged" — the active quick filters, for the empty-state text.
+    private var filterNames: String {
+        ListFilter.allCases.filter { state.listFilters.contains($0) }
+            .map(\.rawValue).joined(separator: " + ")
+    }
+
+    private var skeletonList: some View {
+        ScrollView {
+            VStack(spacing: 0) {
+                ForEach(0..<14, id: \.self) { _ in SkeletonRow() }
+            }
+            .padding(.horizontal, 4)
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+    }
+
+    /// Quick filters under the search bar (applied client-side, instantly).
+    /// One row at ANY width: below the compact threshold the pills go icon-only
+    /// (tooltips carry the labels) instead of wrapping into ragged rows.
+    private var filterBar: some View {
+        HStack(alignment: .top, spacing: 8) {
+            // FlowLayout keeps whole-pill wrapping as the graceful fallback, but
+            // the icon-only switch means the row fits single-line at every
+            // reachable column width (icon pills ~150pt vs the ~300pt floor).
+            FlowLayout(spacing: 8) {
+                ForEach(ListFilter.allCases) { filter in
+                    FilterChip(filter: filter,
+                               active: state.listFilters.contains(filter),
+                               iconOnly: isCompactColumn) {
+                        if state.listFilters.contains(filter) { state.listFilters.remove(filter) }
+                        else { state.listFilters.insert(filter) }
+                    }
+                }
+            }
+            Spacer(minLength: 8)
+            sortButton   // pinned top-right, outside the wrapping flow
+        }
+        .padding(.horizontal, 12).padding(.vertical, 8)
+    }
+
+    /// Date sort toggle: newest-first (↓) ↔ oldest-first (↑).
+    private var sortButton: some View {
+        HoverIconButton(size: CGSize(width: 26, height: 24),
+                        action: { state.sortNewestFirst.toggle() }) {
+            Image(systemName: state.sortNewestFirst ? "arrow.down" : "arrow.up")
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(.secondary)
+        }
+        .help(state.sortNewestFirst ? "Newest first — click for oldest first"
+                                    : "Oldest first — click for newest first")
+    }
+
+    private var syncHelp: String {
+        switch state.syncStatus {
+        case .idle: return "Sync mail"
+        case .syncing: return "Syncing…"
+        case .failed(let e): return "Last sync failed: \(e)"
+        }
+    }
+
+    /// Order threads by date per the current sort preference (client-side, since the
+    /// whole result set is loaded — so a sort toggle never re-fetches/re-decodes 54k).
+    private func sortedByDate(_ list: [ThreadSummary]) -> [ThreadSummary] {
+        state.sortNewestFirst ? list.sorted { $0.date > $1.date }
+                              : list.sorted { $0.date < $1.date }
+    }
+
+    // MARK: Gmail-style reply bump
+
+    /// Newest sent-message time per thread, for the reply bump (see `bumped`).
+    /// Refreshed by each full reload; empty outside inbox-flavored views.
+    @State private var sentThreadDates: [String: Date] = [:]
+    /// How far back the bump looks: newest N sent threads (~weeks of mail). One
+    /// cheap capped summary query per reload; older replies just don't bump.
+    private static let sentBumpLimit = 400
+
+    /// notmuch dates a thread by its newest message MATCHING the query. Your own
+    /// replies aren't tagged `inbox` (inbox = physically in an INBOX folder, so a
+    /// cross-client archive still mirrors), which left a replied-to thread sorted
+    /// at its newest *received* message — below notifications that arrived after
+    /// you replied. Lift such threads to your reply's time, like Gmail does.
+    private func bumped(_ t: ThreadSummary) -> ThreadSummary {
+        guard let sent = sentThreadDates[t.threadID], sent > t.date else { return t }
+        return t.withDate(sent)
+    }
+
+    /// The standard result pipeline: reply-bump each thread, then sort.
+    private func prepared(_ list: [ThreadSummary]) -> [ThreadSummary] {
+        sortedByDate(sentThreadDates.isEmpty ? list : list.map(bumped))
+    }
+
+    /// Load the sent-activity map when this view can use it (any query scoped to
+    /// the inbox — the plain inbox and group inboxes both render `tag:inbox`).
+    private func refreshSentDates(for query: String) async {
+        guard query.contains("tag:inbox") else {
+            if !sentThreadDates.isEmpty { sentThreadDates = [:] }
+            return
+        }
+        let clause = state.sentFolderClause()
+        guard !clause.isEmpty else { return }
+        let sent = (try? await state.notmuch.search(.freeText("(\(clause))"),
+                                                    limit: Self.sentBumpLimit,
+                                                    lane: .background)) ?? []
+        sentThreadDates = Dictionary(sent.map { ($0.threadID, $0.date) },
+                                     uniquingKeysWith: max)
+    }
+
+    private func reload() async {
+        // notmuch search is millisecond-fast; the whole mailbox loads at once and the
+        // fixed-row-height List virtualizes it. Show a skeleton only when the query
+        // itself changes (folder switch / search), never on a sync/mark-read refresh.
+        let query = state.effectiveQuery.string
+        let queryChanged = query != loadedQuery
+        // List window. A fresh folder/search starts capped again; "Load all" lifts it.
+        if queryChanged { loadAll = false }
+        let useAll = (!queryChanged && loadAll) || listLimitSetting <= 0
+        let limit: Int? = useAll ? nil : listLimitSetting
+        // Debounce same-query refreshes. Each triage (delete/archive/move/spam) bumps
+        // inboxVersion → a re-query; deleting several in a row would otherwise run a full
+        // re-search per click. The optimistic hide already updated the view, so coalesce
+        // the bursts: a newer bump cancels this task (.task(id:)) before the search runs.
+        // A query change (folder switch / search) is never debounced — it's immediate.
+        if !queryChanged {
+            try? await Task.sleep(nanoseconds: 250_000_000)
+            if Task.isCancelled { return }
+        }
+        // Triage-only refresh (no new mail, no folder/search change): reconcile just the
+        // threads triage touched — re-fetch each and splice — instead of re-querying the
+        // whole mailbox. This is what makes triage O(touched) and "Load all" cheap.
+        // Untracked changes leave `dirty` empty, so they fall through to the full re-query.
+        // Triage FIRST, unconditionally — the user is waiting on it. Even when new
+        // mail also arrived, the touched threads reconcile before the splice's
+        // probe queries run (probes-before-triage made delete feel ~1s sluggish
+        // under post-delete sync contention — the 2026-07-07 regression).
+        if !queryChanged, !dirty.isEmpty {
+            await reconcileDirty()
+            if state.mailArrived == lastMailArrived { return }   // pure triage — done
+        }
+        // New-mail tick with a known DB revision: splice only the threads whose
+        // messages actually changed since the last commit (a lastmod window)
+        // instead of re-querying + rebuilding the whole list — this is what makes
+        // an 8s index tick during a long download O(changed), not O(mailbox).
+        // Falls back to the full path when the window is unknown (first load, DB
+        // swap) or big (initial sync), where one re-query beats many splices.
+        if !queryChanged, state.mailArrived != lastMailArrived,
+           await spliceChangedThreads(query: query) == true {
+            return
+        }
+        lastMailArrived = state.mailArrived
+        dirty = []   // a full re-query supersedes any pending scoped work
+        // Reply-bump data first — it's a fast capped query, and preparing rows
+        // below needs it (a bump-less first paint would visibly re-order rows a
+        // beat later when the full results land).
+        await refreshSentDates(for: query)
+        if Task.isCancelled { return }
+        // Cache folder/account views (not per-keystroke searches) for instant switch-back.
+        let cacheable = state.searchText.isEmpty
+        if queryChanged {
+            if cacheable, let cached = threadsByQuery[query] {
+                threads = prepared(cached); recompute(); isLoading = false   // show last-known, refresh below
+            } else {
+                // First visit, no cache. Render a fast first page NOW instead of blocking on
+                // the full whole-mailbox search; the complete list loads just below.
+                let t0 = Date()
+                let page = prepared((try? await state.notmuch.search(state.effectiveQuery, limit: Self.firstPageLimit, includeSnoozed: state.isExplicitSearch)) ?? [])
+                if Task.isCancelled { return }
+                DebugLog.info("reload: first page \(page.count) rows in \(Int(Date().timeIntervalSince(t0) * 1000))ms")
+                if page.isEmpty { threads = []; recompute(); isLoading = true }   // nothing yet → skeleton
+                else { threads = page; recompute(); isLoading = false }
+            }
+        }
+        // Revision probe BEFORE the authoritative search (but after the fast first
+        // paint, so keystroke searches don't pay for it): changes landing between
+        // this probe and the commit fall inside the NEXT splice window — re-splicing
+        // already-seen truth is a no-op, missing a window would strand a row.
+        let revisionAtLoad = (try? await state.notmuch.databaseRevision()) ?? nil
+        let tFull = Date()
+        let fresh = prepared((try? await state.notmuch.search(state.effectiveQuery, limit: limit, includeSnoozed: state.isExplicitSearch)) ?? [])
+        DebugLog.info("reload: list \(fresh.count) rows (limit=\(limit.map(String.init) ?? "all")) in \(Int(Date().timeIntervalSince(tFull) * 1000))ms (queryChanged=\(queryChanged))")
+        // A newer query (a keystroke in the search field) or a sync bump may have
+        // superseded us while the search ran. `.task(id:)` cancels us, but the await
+        // above can still resolve afterward — committing here would overwrite the newer
+        // results (e.g. the slow full-inbox query landing on top of fast search results,
+        // leaving the inbox showing while the search box stays populated). Bail instead.
+        if Task.isCancelled { return }
+        // Same results as already shown (a version bump that changed nothing):
+        // committing anyway would force a FULL table rebuild for a visually
+        // identical list — most of the redraw flashing during background churn.
+        // The result is still authoritative as of the probe, so advance the
+        // splice window — and settle the cap flag (an uncapped "Load all" whose
+        // results match the capped window must still stop the footer spinner) —
+        // before bailing.
+        if !queryChanged, fresh == threads {
+            listIsCapped = limit.map { fresh.count >= $0 } ?? false
+            indexRevision = revisionAtLoad
+            return
+        }
+        threads = fresh
+        // The window is capped iff this full search actually hit the limit (more exist).
+        // Recorded here so later triage shrinking `threads` doesn't wrongly flip it.
+        listIsCapped = limit.map { fresh.count >= $0 } ?? false
+        // Keep optimistic hides ONLY for rows still present in the fresh results — i.e.
+        // a delete/move whose tag hasn't committed yet. Clearing them all made a
+        // multi-delete flicker (each message's reload cleared the veil before the
+        // others were tagged, so they popped back in, then vanished again). On a query
+        // change the veil is irrelevant, so drop it entirely.
+        if queryChanged { optimisticallyHidden = [] }
+        else { optimisticallyHidden = optimisticallyHidden.intersection(Set(fresh.map(\.id))) }
+        // Optimistic reads: notmuch is now authoritative. Drop ids it confirms read (or
+        // that left the view), keeping only rows STILL unread in the fresh data — i.e. a
+        // read whose tag hasn't committed yet — so the dot never flickers back.
+        // Guarded: assigning an unchanged set still publishes app-wide.
+        if queryChanged {
+            if !state.optimisticallyRead.isEmpty { state.optimisticallyRead = [] }
+        } else {
+            let pruned = state.optimisticallyRead.intersection(Set(fresh.filter(\.isUnread).map(\.id)))
+            if pruned != state.optimisticallyRead { state.optimisticallyRead = pruned }
+        }
+        recompute()
+        rebuildVerdicts()   // new thread set → refresh badges (separate from recompute)
+        // Re-fetch open threads' sub-message previews off the COMMITTED reload,
+        // not just the new-mail tick: that tick can fire from a mid-sync index
+        // pass, before a reply's file is in the index — the refetch then returns
+        // the same stale list and nothing re-triggers when the row itself
+        // catches up (seen live: a thread row showing "20" over children stuck
+        // at 19). Whatever query produced these rows also sees their new mail.
+        refreshExpandedPreviews()
+        if cacheable { threadsByQuery[query] = fresh }
+        loadedQuery = query
+        indexRevision = revisionAtLoad   // arm the incremental splice from this commit
+        isLoading = false
+        state.dismissLaunchOverlayWhenReady()   // first full list commit → launch splash can go
+        // On a query change (notably clearing the search), keep the selected thread
+        // selected and scroll it into view so the user sees where it sits in the timeline.
+        if queryChanged { revealSelectedThread() }
+        state.prefetchThreads(Array(fresh.prefix(50)))   // warm the reader cache for the top only
+        #if DEV_NO_WEBKIT
+        DebugLog.log("list: \(threads.count) threads for query=\(query)")
+        #endif
+    }
+
+    /// The DB revision the list last committed (full load or splice). nil until the
+    /// first full commit, or when the probe fails — either way the next new-mail
+    /// tick takes the full path and re-arms.
+    @State private var indexRevision: NotmuchClient.DatabaseRevision? = nil
+    /// Above this many changed threads, one full re-query (a single table rebuild)
+    /// beats N scoped re-fetches — notably during the initial big download.
+    private static let spliceLimit = 50
+
+    /// Incremental new-mail path: resolve which threads changed since the last
+    /// committed revision (lastmod window) and splice exactly those rows in/out.
+    /// Returns nil to demand a full re-query (unknown/stale revision, probe
+    /// failure, oversized window); true when the tick is fully handled. All the
+    /// splice work is idempotent re-fetch-of-truth, so a cancelled pass simply
+    /// leaves the window unadvanced and the superseding reload re-covers it.
+    private func spliceChangedThreads(query: String) async -> Bool? {
+        guard let last = indexRevision,
+              let now = (try? await state.notmuch.databaseRevision()) ?? nil,
+              now.uuid == last.uuid else { return nil }
+        guard now.revision > last.revision else {   // quiet tick — nothing to do
+            lastMailArrived = state.mailArrived
+            return true
+        }
+        guard let changed = try? await state.notmuch.changedThreadIDs(
+                  from: last.revision + 1, to: now.revision, limit: Self.spliceLimit + 1),
+              changed.count <= Self.spliceLimit else { return nil }
+        if Task.isCancelled { return true }   // a newer reload owns the retry
+
+        // Threads still pending in `dirty` are the user's own triage, reconciled
+        // (with the veil/read-overlay bookkeeping) by reload() BEFORE this runs —
+        // don't fight the veil by re-splicing them here.
+        let handled = Set(dirty.map(\.threadID))
+        let pending = changed.filter { !handled.contains($0) }
+        guard !pending.isEmpty else {
+            indexRevision = now
+            lastMailArrived = state.mailArrived
+            return true
+        }
+
+        // Reply-bump data, same as the full path — a fresh reply must lift its
+        // thread when the Sent copy is what changed. One cheap capped query,
+        // paid only when there is actually something to splice.
+        await refreshSentDates(for: query)
+
+        let base = state.effectiveQuery
+        var touched = 0
+        let t0 = Date()
+        for tid in pending {
+            if Task.isCancelled { return true }
+            let fresh = (try? await state.notmuch.search(base.and(.thread(tid)), limit: 1, lane: .background)) ?? []
+            if let i = threads.firstIndex(where: { $0.threadID == tid }) {
+                if let updated = fresh.first {
+                    if bumped(updated) != threads[i] { threads[i] = bumped(updated); touched += 1 }
+                } else {
+                    threads.remove(at: i); touched += 1        // left this view
+                }
+            } else if let updated = fresh.first {
+                threads = sortedByDate(threads + [bumped(updated)])   // new arrival
+                touched += 1
+            }
+        }
+        indexRevision = now
+        lastMailArrived = state.mailArrived
+        if touched > 0 {
+            recompute()
+            rebuildVerdicts()
+            refreshExpandedPreviews()
+        }
+        DebugLog.info("splice: \(changed.count) changed thread(s), \(touched) row change(s) in \(Int(Date().timeIntervalSince(t0) * 1000))ms (rev \(last.revision + 1)..\(now.revision))")
+        return true
+    }
+
+    /// Reconcile ONLY the threads triage touched: re-fetch each within the current query
+    /// and splice the authoritative result into `threads` — replace it (its count / flags /
+    /// unread changed) or remove it (it left this view). notmuch is single-writer, so this
+    /// runs after the triage's tag commits (the reload it triggers fires post-write). On
+    /// cancellation it leaves `dirty` intact so the next reload retries — re-fetch is
+    /// idempotent, so re-splicing the same truth is a no-op.
+    private func reconcileDirty() async {
+        var seen = Set<String>()
+        let targets = dirty.filter { seen.insert($0.threadID).inserted }   // unique threads
+        let base = state.effectiveQuery
+        var resolved = Set<String>()   // threadIDs fully settled → drop from dirty
+        var unveil = Set<String>()     // thread ids confirmed gone → lift their veil
+        var clearRead = Set<String>()  // thread ids notmuch confirms read → drop the read overlay
+        let t0 = Date()
+        for t in targets {
+            if Task.isCancelled { break }   // dirty intact → next reload retries
+            let fresh = (try? await state.notmuch.search(base.and(.thread(t.threadID)), limit: 1)) ?? []
+            if let i = threads.firstIndex(where: { $0.threadID == t.threadID }) {
+                if let updated = fresh.first {
+                    threads[i] = bumped(updated)                          // still here → new count/flags/unread
+                    if !updated.isUnread { clearRead.insert(t.id) }       // read committed → drop overlay
+                    // A pending HIDE (trash/archive/move) that STILL matches the query means
+                    // its tag hasn't committed yet — keep it veiled so it doesn't flicker
+                    // back, and keep it dirty so a later reconcile removes it once the tag
+                    // lands. A non-hidden change (flag/unread) is settled.
+                    if !optimisticallyHidden.contains(t.id) { resolved.insert(t.threadID) }
+                } else {
+                    threads.remove(at: i)                                 // confirmed gone from this view
+                    unveil.insert(t.id); clearRead.insert(t.id); resolved.insert(t.threadID)
+                }
+            } else {
+                if let updated = fresh.first { threads = sortedByDate(threads + [bumped(updated)]) }   // re-entered (rare)
+                unveil.insert(t.id); clearRead.insert(t.id); resolved.insert(t.threadID)
+            }
+        }
+        if !clearRead.isEmpty { state.optimisticallyRead.subtract(clearRead) }   // read overlay reconciles per-row
+        dirty.removeAll { resolved.contains($0.threadID) }
+        if !unveil.isEmpty { optimisticallyHidden.subtract(unveil) }   // one mutation → one recompute via onChange
+        else { recompute() }                                            // no veil change → reflect any thread updates
+        DebugLog.info("reconcile: \(targets.count) thread(s), \(resolved.count) resolved in \(Int(Date().timeIntervalSince(t0) * 1000))ms")
+    }
+
+    /// Keep the selected thread visible across a query change: if it's in the new
+    /// results, ask the list to scroll to it.
+    private func revealSelectedThread() {
+        guard let sel = state.selectedMessageIDs.first,
+              displayedThreads.contains(where: { $0.id == sel }) else { scrollTarget = nil; return }
+        // Re-trigger even if the same row was the previous target.
+        scrollTarget = nil
+        DispatchQueue.main.async { scrollTarget = sel }
+    }
+
+    /// Expand/collapse a thread's inline message preview, loading it on first open.
+    private func toggleExpand(_ thread: ThreadSummary) {
+        if expanded.contains(thread.threadID) {
+            expanded.remove(thread.threadID)
+            return
+        }
+        expanded.insert(thread.threadID)
+        guard previews[thread.threadID] == nil else { return }
+        loadPreview(threadID: thread.threadID, top: thread.topMessageID)
+    }
+
+    /// Re-fetch the inline previews for any currently-expanded threads. Called when
+    /// new mail is indexed so an open thread picks up replies (the previews are
+    /// otherwise cached in @State for the session).
+    private func refreshExpandedPreviews() {
+        for tid in expanded {
+            guard let top = threads.first(where: { $0.threadID == tid })?.topMessageID else { continue }
+            loadPreview(threadID: tid, top: top)
+        }
+    }
+
+    /// Clear the unread dot on cached sub-rows whose thread the user just read.
+    /// The overlay is keyed by ROW id (the thread's top message id); opening a
+    /// thread reads the whole conversation, so every cached sub-message follows.
+    private func syncPreviewReadState() {
+        guard !state.optimisticallyRead.isEmpty else { return }
+        for (tid, msgs) in previews where msgs.contains(where: \.isUnread) {
+            guard let row = threads.first(where: { $0.threadID == tid }),
+                  state.optimisticallyRead.contains(row.id) else { continue }
+            previews[tid] = msgs.map { $0.markedRead() }
+        }
+    }
+
+    private func loadPreview(threadID: String, top: String) {
+        Task {
+            let msgs = (try? await state.notmuch.showThread(messageID: top)) ?? []
+            previews[threadID] = msgs.sorted { $0.date > $1.date }   // newest first
+            // Expanding is reading intent: backfill summaries for the newest
+            // few sub-messages that have none (paced; see AppState).
+            state.summarizeExpandedThread(msgs)
+        }
+    }
+
+    // MARK: - Triage actions
+
+    private enum Action { case archive, trash, move(MailFolder), markSpam, notSpam, toggleFlag, toggleUnread, reply, replyAll, forward, snooze(Date), remind(Date) }
+
+    /// Run a triage verb on one or more threads (a single row, the whole
+    /// selection, or a right-click target set). For actions that remove threads
+    /// from the view (archive/trash), advance the selection past them first so
+    /// triage keeps flowing.
+    private func perform(_ action: Action, on targets: [ThreadSummary]) {
+        guard !targets.isEmpty else { return }
+        // Record the touched threads so the reload they trigger reconciles just these
+        // (re-fetch + splice), instead of re-querying the whole mailbox. Reply/forward
+        // don't change the list, so they don't dirty anything.
+        switch action {
+        case .reply, .replyAll, .forward: break
+        default:                          dirty.append(contentsOf: targets)
+        }
+        switch action {
+        case .archive:
+            dismiss(targets)
+            state.archive(targets)
+        case .trash:
+            dismiss(targets)
+            state.trash(targets)
+        case .move(let folder):
+            dismiss(targets)
+            state.move(targets, to: folder)
+        case .markSpam:
+            dismiss(targets)
+            state.markSpam(targets)
+        case .notSpam:
+            // In the Spam folder, not-spam moves it out → hide it. In the inbox it's
+            // just dismissing the assistant's flag — the message stays put.
+            if state.sidebarSelection == "spam" { dismiss(targets) }
+            state.markNotSpam(targets)
+        case .toggleFlag:
+            targets.forEach { state.toggleFlag($0) }
+        case .toggleUnread:
+            // One batched write, not N concurrent ones (which collide on notmuch's
+            // single-writer lock and silently fail). The whole selection takes one
+            // state: if any are unread, mark all read; otherwise mark all unread.
+            state.setUnread(!targets.contains { $0.isUnread }, threads: targets)
+        case .snooze(let date):
+            // Leaves every view until the wake (like archive, but with a return
+            // ticket) — hide optimistically like the other removals.
+            dismiss(targets)
+            state.snooze(targets, until: date)
+        case .remind(let date):
+            state.remind(targets, at: date)   // nothing moves; just the scheduled ping
+        case .reply, .replyAll, .forward:
+            if let t = targets.first { openReply(action, for: t) }   // only meaningful for one
+        }
+    }
+
+    /// Right-click acts on the whole selection if the clicked row is part of it,
+    /// otherwise just that row (standard macOS behaviour).
+    private func contextTargets(_ thread: ThreadSummary) -> [ThreadSummary] {
+        let sel = state.selectedMessageIDs
+        // Only a genuine multi-selection needs the O(n) gather over all threads; the
+        // common case (single selection, or right-clicking a non-selected row) is just
+        // this one row. The context menu is built eagerly per cell on every rebuild, so
+        // this must stay cheap.
+        guard sel.count > 1, sel.contains(thread.id) else { return [thread] }
+        return threads.filter { sel.contains($0.id) }
+    }
+
+    @ViewBuilder private func contextMenu(for thread: ThreadSummary) -> some View {
+        let targets = contextTargets(thread)
+        let n = targets.count
+        Button { perform(.toggleFlag, on: targets) } label: {
+            Label(thread.isFlagged ? "Unflag" : "Flag", systemImage: thread.isFlagged ? "star.slash" : "star")
+        }
+        Button { perform(.toggleUnread, on: targets) } label: {
+            Label(thread.isUnread ? "Mark as Read" : "Mark as Unread",
+                  systemImage: thread.isUnread ? "envelope.open" : "envelope.badge")
+        }
+        if n == 1 {
+            Divider()
+            Button { openWindow(id: "message", value: thread.topMessageID) } label: {
+                Label("Open in New Window", systemImage: "macwindow.on.rectangle")
+            }
+            // Export the thread's top message as a raw .eml (a copy of its
+            // maildir file) — parity with File ▸ Save As….
+            Button { state.exportMessage(messageID: thread.topMessageID, subject: thread.subject) } label: {
+                Label("Save As…", systemImage: "square.and.arrow.down")
+            }
+            // Datadog-style include/exclude: turn a property of THIS message into a
+            // search chip. Sender address is resolved lazily (the row only has a
+            // display string).
+            Menu {
+                Button { addSenderChip(thread, domain: false, negated: false) } label: {
+                    Label("Mail from this Sender", systemImage: "person.crop.circle.badge.checkmark")
+                }
+                Button { addSenderChip(thread, domain: false, negated: true) } label: {
+                    Label("Exclude this Sender", systemImage: "person.crop.circle.badge.minus")
+                }
+                Divider()
+                Button { addSenderChip(thread, domain: true, negated: false) } label: {
+                    Label("Mail from this Domain", systemImage: "at.circle")
+                }
+                Button { addSenderChip(thread, domain: true, negated: true) } label: {
+                    Label("Exclude this Domain", systemImage: "at.circle.fill")
+                }
+            } label: {
+                Label("Search", systemImage: "magnifyingglass")
+            }
+            // Screening correction loop — the row only has a display string, so
+            // (like the Search items) the address resolves lazily on click and
+            // no checkmark is shown; the reader's sender menu has the stateful
+            // version.
+            Menu {
+                Button { setSenderOverride(.automated, for: thread) } label: {
+                    Label("as Automated", systemImage: "gearshape.2")
+                }
+                Button { setSenderOverride(.person, for: thread) } label: {
+                    Label("as a Person", systemImage: "person.fill.checkmark")
+                }
+                Divider()
+                Button { setSenderOverride(nil, for: thread) } label: {
+                    Label("Use Heuristics", systemImage: "wand.and.stars")
+                }
+            } label: {
+                Label("Treat Sender", systemImage: "person.crop.circle.badge.questionmark")
+            }
+            Divider()
+            Button { perform(.reply, on: targets) } label: { Label("Reply", systemImage: "arrowshape.turn.up.left") }
+            Button { perform(.replyAll, on: targets) } label: { Label("Reply All", systemImage: "arrowshape.turn.up.left.2") }
+            Button { perform(.forward, on: targets) } label: { Label("Forward", systemImage: "arrowshape.turn.up.right") }
+        }
+        Divider()
+        if state.sidebarSelection == "snoozed" {
+            // Already sleeping — the only time verb that makes sense is waking it.
+            Button {
+                targets.forEach { t in
+                    if let pending = state.reminders.pending(forMessageID: t.topMessageID) {
+                        state.cancelReminder(pending)
+                    }
+                }
+                dismiss(targets)
+            } label: {
+                Label(n > 1 ? "Wake \(n) Now" : "Wake Now", systemImage: "sunrise")
+            }
+        } else {
+            // Snooze = archive with a return ticket; Remind Me leaves it in place
+            // and pings later. Both post a system notification at the chosen time.
+            Menu {
+                SnoozeMenuItems { date in perform(.snooze(date), on: targets) } custom: {
+                    state.customSnoozeRequest = CustomSnoozeRequest(kind: .snooze) { date in
+                        perform(.snooze(date), on: targets)
+                    }
+                }
+            } label: {
+                Label(n > 1 ? "Snooze \(n)" : "Snooze", systemImage: "clock")
+            }
+            Menu {
+                SnoozeMenuItems { date in perform(.remind(date), on: targets) } custom: {
+                    state.customSnoozeRequest = CustomSnoozeRequest(kind: .reminder) { date in
+                        perform(.remind(date), on: targets)
+                    }
+                }
+            } label: {
+                Label("Remind Me", systemImage: "bell")
+            }
+        }
+        Divider()
+        Button { perform(.archive, on: targets) } label: { Label(n > 1 ? "Archive \(n)" : "Archive", systemImage: "archivebox") }
+        Menu {
+            MoveToFolderItems(state: state) { folder in perform(.move(folder), on: targets) }
+        } label: {
+            Label(n > 1 ? "Move \(n) to Folder" : "Move to Folder", systemImage: "folder")
+        }
+        if state.sidebarSelection == "spam" {
+            // In the Spam folder the only meaningful move is rescuing it.
+            Button { perform(.notSpam, on: targets) } label: {
+                Label(n > 1 ? "Not Spam (\(n))" : "Not Spam", systemImage: "checkmark.shield")
+            }
+        } else {
+            Button { perform(.markSpam, on: targets) } label: {
+                Label(n > 1 ? "Mark \(n) as Spam" : "Mark as Spam", systemImage: "xmark.bin")
+            }
+            // The assistant flagged one of these (Flag?) but it's still in the inbox —
+            // it's unsure, so also offer to dismiss the flag as not spam.
+            if targets.contains(where: { assistantVerdicts[$0.id]?.kind == .wouldFlag }) {
+                Button { perform(.notSpam, on: targets) } label: {
+                    Label(n > 1 ? "Mark \(n) as not spam" : "Mark as not spam", systemImage: "checkmark.shield")
+                }
+            }
+        }
+        Button(role: .destructive) { perform(.trash, on: targets) } label: { Label(n > 1 ? "Trash \(n)" : "Trash", systemImage: "trash") }
+        // Unsubscribe — shown when this sender is a known mailing list (recorded from
+        // a List-Unsubscribe header when the mail was opened).
+        if let sub = subscription(for: thread) {
+            Divider()
+            Button {
+                state.unsubscribe(sub.info, from: EmailAddress(name: sub.senderName, address: sub.senderEmail))
+            } label: {
+                Label("Unsubscribe", systemImage: "bell.slash")
+            }
+        }
+    }
+
+    /// A recorded subscription whose sender matches this thread's authors (heuristic;
+    /// only senders the user has opened are in the store).
+    private func subscription(for thread: ThreadSummary) -> Subscription? {
+        state.subscriptions.all.first {
+            !$0.unsubscribed && thread.authors.localizedCaseInsensitiveContains($0.senderName)
+        }
+    }
+
+    /// Turn this row's sender (or sender domain) into a search chip — the
+    /// include/exclude affordance. The summary row has no structured address, so
+    /// resolve it from the message file first; a failed lookup just does nothing.
+    private func addSenderChip(_ thread: ThreadSummary, domain: Bool, negated: Bool) {
+        Task {
+            guard let addr = await state.senderAddress(ofMessageID: thread.topMessageID) else { return }
+            let value = domain
+                ? "*" + (addr.split(separator: "@").last.map(String.init) ?? addr)
+                : addr
+            state.addSearchChip(field: "from", value: value, negated: negated)
+        }
+    }
+
+    /// Record a screening override for this row's sender. Same lazy address
+    /// resolution as `addSenderChip`; a failed lookup just does nothing.
+    private func setSenderOverride(_ verdict: SenderOverrideStore.Verdict?, for thread: ThreadSummary) {
+        Task {
+            guard let addr = await state.senderAddress(ofMessageID: thread.topMessageID) else { return }
+            state.setSenderOverride(verdict, for: addr)
+        }
+    }
+
+    /// Reply/forward need the parsed message; the list only holds a summary, so
+    /// load the thread's top message on demand, then hand off to the composer.
+    private func openReply(_ action: Action, for thread: ThreadSummary) {
+        Task {
+            // Target the latest message NOT sent by us, so the quote is the most recent
+            // inbound reply — not the thread's root message (which `topMessageID` is).
+            let msgs = (try? await state.notmuch.showThread(messageID: thread.topMessageID)) ?? []
+            guard let m = state.replyTarget(in: msgs) else { return }
+            switch action {
+            case .reply:    state.reply(to: m, all: false)
+            case .replyAll: state.reply(to: m, all: true)
+            case .forward:  state.forward(m)
+            default: break
+            }
+        }
+    }
+
+    /// Triage a set of rows out of the view *now*: move the selection past them and
+    /// hide them immediately. The server move/tag runs in the background; the next
+    /// reload (after it commits) clears the optimistic set, with notmuch authoritative.
+    private func dismiss(_ targets: [ThreadSummary]) {
+        advanceSelectionPast(targets)
+        optimisticallyHidden.formUnion(targets.map(\.id))
+        DebugLog.info("veil: hid \(targets.count) row(s)")   // keypress marker for latency triage
+    }
+
+    /// After archiving/trashing `targets`, select the nearest remaining thread so
+    /// triage keeps flowing (rather than landing on an empty selection).
+    private func advanceSelectionPast(_ targets: [ThreadSummary]) {
+        let visible = displayedThreads
+        let ids = Set(targets.map(\.id))
+        guard let last = visible.lastIndex(where: { ids.contains($0.id) }) else { return }
+        let next = visible[(last + 1)...].first { !ids.contains($0.id) }
+            ?? visible[..<last].last { !ids.contains($0.id) }
+        state.selectedMessageIDs = next.map { [$0.id] } ?? []
+    }
+
+    /// Move the (collapsed) selection by `offset` from the last selected row (j/k).
+    /// Unlike native arrow nav, a programmatic selection doesn't auto-scroll, so we
+    /// nudge the list to the new row.
+    private func moveSelection(by offset: Int) {
+        let visible = displayedThreads
+        guard !visible.isEmpty else { return }
+        let targetID: String
+        if let idx = visible.lastIndex(where: { state.selectedMessageIDs.contains($0.id) }) {
+            targetID = visible[min(max(idx + offset, 0), visible.count - 1)].id
+        } else {
+            targetID = visible[0].id
+        }
+        state.selectedMessageIDs = [targetID]
+        scrollTarget = nil
+        DispatchQueue.main.async { scrollTarget = targetID }
+    }
+
+    private var selectedThreads: [ThreadSummary] {
+        displayedThreads.filter { state.selectedMessageIDs.contains($0.id) }
+    }
+
+    /// Single-key triage from the table (e/#/s/u/r/a/f), acting on the whole selection.
+    /// Returns whether the key was consumed (j/k/arrows/delete/⌘A are handled in the
+    /// table view itself). Never fires while the search field or composer has focus —
+    /// the table only receives keys when it's first responder.
+    private func handleTriageChar(_ ch: Character) -> Bool {
+        let targets = selectedThreads
+        guard !targets.isEmpty else { return false }
+        switch ch {
+        case "e": perform(.archive, on: targets);      return true
+        case "#": perform(.trash, on: targets);        return true
+        case "s": perform(.toggleFlag, on: targets);   return true
+        case "u": perform(.toggleUnread, on: targets); return true
+        case "r": perform(.reply, on: targets);        return true
+        case "a": perform(.replyAll, on: targets);     return true
+        case "f": perform(.forward, on: targets);      return true
+        default:  return false
+        }
+    }
+}
+
+/// Bottom bar: a determinate sync bar (while pulling) over a row with the sync
+/// status on the left and the message total on the right. Split out of
+/// MessageListView so the high-frequency SyncActivity progress ticks (~100 per
+/// big pull) re-render only this small view — the list body never reads them.
+private struct SyncFooter: View {
+    @EnvironmentObject var state: AppState
+    @EnvironmentObject var syncActivity: SyncActivity
+    let messageCount: Int
+    let isCapped: Bool
+    /// "Load all" was clicked and the uncapped reload hasn't committed yet — the
+    /// pill's spot shows a spinner so the click visibly does something.
+    let isLoadingAll: Bool
+    @Binding var loadAll: Bool
+
+    /// Only surface a numeric sync progress bar/count for a substantial pull. Routine
+    /// background syncs — a spam/trash message or two arriving, a flag change — are just
+    /// a quiet spinner, not a "Synced 1/1" flash the user doesn't care about.
+    private static let syncProgressThreshold = 25
+
+    var body: some View {
+        VStack(spacing: 5) {
+            if state.syncStatus == .syncing, let p = syncActivity.progress, p.total >= Self.syncProgressThreshold {
+                ProgressView(value: Double(min(p.done, p.total)), total: Double(p.total))
+                    .progressViewStyle(.linear)
+            }
+            HStack(spacing: 8) {
+                syncStatusLine
+                if state.syncStatus != .syncing, let work = syncActivity.backgroundWork {
+                    HStack(spacing: 5) {
+                        ProgressView().controlSize(.mini)
+                        Text(work)
+                    }
+                    .foregroundStyle(.secondary)
+                }
+                Spacer(minLength: 8)
+                // Hide the count while syncing — the sync line owns this row then,
+                // and a partially-indexed count would just be misleading noise.
+                if messageCount > 0, state.syncStatus != .syncing {
+                    Text("\(messageCount.formatted()) messages").monospacedDigit()
+                }
+                // Lift the newest-N cap for this view so the whole timeline is in context
+                // (e.g. after clearing a search). Right-justified pill, only when capped.
+                if isCapped, state.syncStatus != .syncing {
+                    TextPillButton(title: "Load all", tint: Theme.accent, filled: true) { loadAll = true }
+                }
+                // While the uncapped re-query runs, the pill's spot spins instead of
+                // going blank — big mailboxes take a beat and the click needs feedback.
+                if isLoadingAll {
+                    HStack(spacing: 5) {
+                        ProgressView().controlSize(.mini)
+                        Text("Loading all messages…")
+                    }
+                    .foregroundStyle(.secondary)
+                }
+            }
+            .font(.caption2).foregroundStyle(.secondary)
+        }
+        .padding(.horizontal, 12)
+        // Taller by the sidebar's floating bottom inset so the top divider meets
+        // the sidebar's Settings row (see Theme.sidebarBottomInset).
+        .frame(height: Theme.bottomBarHeight + Theme.sidebarBottomInset)
+    }
+
+    @ViewBuilder private var syncStatusLine: some View {
+        switch state.syncStatus {
+        case .syncing:
+            // Numeric count only for substantial pulls; routine background syncs stay a
+            // quiet spinner (no "Synced 1/1" for a stray spam/trash message).
+            if let p = syncActivity.progress, p.total >= Self.syncProgressThreshold {
+                Text("Synced \(p.done.formatted())/\(p.total.formatted())")
+            } else {
+                HStack(spacing: 6) { ProgressView().controlSize(.mini); Text("Syncing…") }
+            }
+        case .failed(let message):
+            HStack(spacing: 6) {
+                Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.orange)
+                Text("Sync failed: \(message)").lineLimit(1)
+                TextPillButton(title: "Retry", tint: Theme.accent) { state.refreshMail() }
+            }
+            // The single caption line truncates real errors — the tooltip carries
+            // the whole message.
+            .help("Sync failed: \(message)")
+        case .idle:
+            if let last = state.lastSyncDate {
+                // Re-render each minute so the relative time stays current.
+                TimelineView(.periodic(from: .now, by: 60)) { _ in
+                    HStack(spacing: 5) {
+                        Image(systemName: "checkmark.circle.fill").foregroundStyle(.green.opacity(0.7))
+                        Text(Self.syncedLabel(last))
+                    }
+                }
+            }
+        }
+    }
+
+    /// "Synchronized just now" right after a sync, then "Last synced 2 minutes ago".
+    private static func syncedLabel(_ date: Date) -> String {
+        let elapsed = Date().timeIntervalSince(date)
+        guard elapsed >= 12 else { return "Synchronized just now" }
+        let f = RelativeDateTimeFormatter()
+        f.unitsStyle = .full
+        return "Last synced " + f.localizedString(for: date, relativeTo: Date())
+    }
+}
+
+/// The "Downloading messages…" line under the initial-sync empty state — its own
+/// view so per-message progress ticks re-render just this Text, not the list body.
+private struct SyncingEmptyDescription: View {
+    @EnvironmentObject var syncActivity: SyncActivity
+    var body: some View {
+        if let p = syncActivity.progress, p.total > 0 {
+            Text("Downloading messages… \(p.done.formatted()) of \(p.total.formatted()). They'll appear here as they're indexed.")
+        } else {
+            Text("Downloading messages. They'll appear here as they're indexed.")
+        }
+    }
+}
+
+/// A redacted placeholder shaped like a ThreadRow, shown while results load.
+struct SkeletonRow: View {
+    @State private var pulse = false
+    var body: some View {
+        HStack(spacing: 10) {
+            Circle().fill(Color.secondary.opacity(0.12)).frame(width: 7, height: 7)
+            VStack(alignment: .leading, spacing: 6) {
+                RoundedRectangle(cornerRadius: Theme.controlRadius).fill(Color.secondary.opacity(0.14)).frame(width: 150, height: 11)
+                RoundedRectangle(cornerRadius: Theme.controlRadius).fill(Color.secondary.opacity(0.10)).frame(maxWidth: 240, minHeight: 10, maxHeight: 10)
+            }
+            Spacer()
+        }
+        .padding(.vertical, 9).padding(.horizontal, 6)
+        .opacity(pulse ? 0.55 : 1)
+        .animation(.easeInOut(duration: 0.8).repeatForever(autoreverses: true), value: pulse)
+        .onAppear { pulse = true }
+    }
+}
+
+/// Refresh the verdict/summary badge map when thread expansion or the loaded
+/// previews change — extracted so MessageListView's body chain stays inside
+/// the type-checker's budget.
+private struct ChildBadgeRefresh: ViewModifier {
+    let expanded: Set<String>
+    let previews: [String: [ParsedMessage]]
+    let refresh: () -> Void
+    func body(content: Content) -> some View {
+        content
+            .onChange(of: expanded) { refresh() }
+            .onChange(of: previews) { refresh() }
+    }
+}
+
+/// Reports the message-list column's width (via a background GeometryReader, so
+/// it never participates in the layout) — extracted as a ViewModifier for the
+/// same type-checker-budget reason as `ChildBadgeRefresh`.
+private struct ColumnWidthReader: ViewModifier {
+    let onWidth: (CGFloat) -> Void
+    func body(content: Content) -> some View {
+        content.background(GeometryReader { geo in
+            Color.clear
+                .onAppear { onWidth(geo.size.width) }
+                .onChange(of: geo.size.width) { _, width in onWidth(width) }
+        })
+    }
+}
+
+/// One message inside an expanded thread, rendered like a top-level row (sender,
+/// subject, date, unread dot) but indented behind a thread arrow — so it reads as a
+/// full email, not a sparse one-liner. Tapping opens just that message in the reader.
+struct ThreadChildRow: View {
+    let message: ParsedMessage
+    var focused: Bool = false
+    /// This sub-message's own assistant verdict/summary (keyed by its id in the
+    /// shared badge map — top-level rows key by thread top).
+    var badge: AssistantBadge? = nil
+    let onOpen: () -> Void
+
+    @State private var hovering = false
+    /// Text Size setting — same scaling as the parent ThreadRow.
+    @AppStorage(TextSize.storageKey) private var textSizeRaw = TextSize.standard.rawValue
+    private var textSize: TextSize { TextSize.from(textSizeRaw) }
+
+    var body: some View {
+        Button(action: onOpen) {
+            HStack(spacing: 10) {
+                // Indent + thread arrow marks this as a sub-message; the dot mirrors a
+                // top-level row's unread indicator.
+                Image(systemName: "arrow.turn.down.right")
+                    .font(.callout)
+                    .foregroundStyle(focused ? AnyShapeStyle(.tint) : AnyShapeStyle(.quaternary))
+                    .frame(width: 14)
+                    .padding(.leading, 14)
+                Circle()
+                    .fill(message.isUnread ? Theme.accent : .clear)
+                    .frame(width: 7, height: 7)
+
+                VStack(alignment: .leading, spacing: 4) {
+                    HStack(spacing: 6) {
+                        Text(message.from.display)
+                            .font(message.isUnread ? Theme.listSubject(textSize) : Theme.listBody(textSize))
+                            .foregroundStyle(.primary)
+                            .lineLimit(1)
+                        Spacer(minLength: 6)
+                        Text(message.date, format: .dateTime.month().day().hour().minute())
+                            .font(Theme.listCaption(textSize)).foregroundStyle(.secondary)
+                    }
+                    HStack(spacing: 6) {
+                        if message.isFlagged {
+                            Image(systemName: "star.fill").font(.caption2).foregroundStyle(Theme.flag)
+                        }
+                        Text(message.subject.isEmpty ? "(no subject)" : message.subject)
+                            .font(Theme.listDetail(textSize)).foregroundStyle(.secondary).lineLimit(1)
+                        if !message.attachments.isEmpty {
+                            Image(systemName: "paperclip").font(.caption2).foregroundStyle(.secondary)
+                        }
+                    }
+                    // The sub-message's own AI summary, mirroring the parent row.
+                    if let summary = badge?.summary, !summary.isEmpty {
+                        Text(summary)
+                            .font(Theme.listSummary(textSize))
+                            .foregroundStyle(.secondary)
+                            .lineLimit(2)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+            }
+            .padding(.vertical, 7).padding(.trailing, 8)
+            // Fill the CELL height (rows are taller when summaries are on) so the
+            // hover background and hit target span the full row, per the list-row
+            // standard — content-hugging chrome read as a floating chip.
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
+            .contentShape(Rectangle())
+            .background(
+                RoundedRectangle(cornerRadius: Theme.controlRadius)
+                    .fill(focused ? Theme.accent.opacity(0.16)
+                          : (hovering ? Color.secondary.opacity(0.10) : .clear))
+            )
+        }
+        .buttonStyle(.plain)
+        .onHover { hovering = $0 }
+    }
+}
+
+/// One rendered row: a thread, or a sub-message inside an expanded thread.
+private enum ThreadRowItem: Identifiable {
+    case thread(ThreadSummary)
+    case child(ParsedMessage, parentTop: String)
+    var id: String {
+        switch self {
+        case .thread(let t):   return "t:" + t.id
+        case .child(let m, _): return "c:" + m.id
+        }
+    }
+    var isThread: Bool { if case .thread = self { return true }; return false }
+}
+
+/// The selectable thread list, backed by AppKit's `NSTableView`. SwiftUI's `List`
+/// can't disable its automatic diffing, and `LazyVStack` never frees off-screen rows
+/// — both melt down at tens of thousands of rows. `NSTableView` reuses a tiny pool of
+/// row views (only the ~visible rows ever exist), uses a constant row height (no
+/// measurement), and scrolls natively, so the full 56k mailbox is instant. Row CONTENT
+/// is still our SwiftUI `ThreadRow`, hosted in each reused cell, so the look is identical.
+/// (See kean.blog/post/not-list — same diagnosis and fix.)
+private struct ThreadTableView: NSViewRepresentable {
+    let threads: [ThreadSummary]
+    let verdicts: [String: AssistantBadge]
+    let read: Set<String>                  // optimistically-read thread ids → dot cleared per-row, no full reload
+    let version: Int                       // rebuild the flat model only when this changes
+    let badgeVersion: Int                  // verdict badges changed → reload visible rows only, no rebuild
+    let rowHeight: CGFloat
+    let expanded: Set<String>
+    let previews: [String: [ParsedMessage]]
+    let focusedID: String?
+    @Binding var selection: Set<String>    // selected THREAD ids
+    let scrollTargetID: String?
+    let onToggleExpand: (ThreadSummary) -> Void
+    let onSelectChild: (_ threadTop: String, _ messageID: String) -> Void
+    let onClearFocus: () -> Void           // clicking a thread row returns to its conversation
+    let menu: (ThreadSummary) -> AnyView
+    let onMove: (Int) -> Void              // j / k
+    let onChar: (Character) -> Bool        // e/#/s/u/r/a/f → was it handled?
+    let onDelete: () -> Void
+    let onSelectAll: () -> Void
+
+    func makeCoordinator() -> Coordinator { Coordinator(self) }
+
+    func makeNSView(context: Context) -> NSScrollView {
+        let table = PMTableView()
+        table.coord = context.coordinator
+        table.headerView = nil
+        table.backgroundColor = .clear
+        table.style = .plain
+        table.usesAutomaticRowHeights = false
+        table.rowHeight = rowHeight
+        context.coordinator.appliedRowHeight = rowHeight
+        table.intercellSpacing = .zero
+        table.selectionHighlightStyle = .regular
+        table.allowsMultipleSelection = true
+        table.allowsEmptySelection = true
+        table.allowsColumnReordering = false
+        table.allowsColumnResizing = false
+        let col = NSTableColumn(identifier: NSUserInterfaceItemIdentifier("main"))
+        col.resizingMask = .autoresizingMask
+        table.addTableColumn(col)
+        table.dataSource = context.coordinator
+        table.delegate = context.coordinator
+
+        let scroll = NSScrollView()
+        scroll.documentView = table
+        scroll.hasVerticalScroller = true
+        scroll.drawsBackground = false
+        context.coordinator.table = table
+        context.coordinator.rebuild()
+        // Take key focus once so arrow keys work without a click first (but never on
+        // later updates — that would steal focus from the search field).
+        DispatchQueue.main.async { [weak table] in
+            guard let table, table.window?.firstResponder is NSText == false else { return }
+            table.window?.makeFirstResponder(table)
+        }
+        // Persist the column width as the user drags the divider (after initial layout
+        // settles, so a transient launch width never clobbers the saved value).
+        let coordinator = context.coordinator
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) { [weak scroll] in
+            if let scroll { coordinator.observeColumnWidth(scroll) }
+        }
+        return scroll
+    }
+
+    func updateNSView(_ scroll: NSScrollView, context: Context) {
+        let c = context.coordinator
+        c.parent = self
+        // Row height only changes when the summaries toggle flips — reload all rows then.
+        // Compare against our OWN last-applied value (not `t.rowHeight`, whose getter can
+        // drift), so this can't fire a scroll-resetting reloadData on every click.
+        if let t = c.table, c.appliedRowHeight != rowHeight {
+            c.appliedRowHeight = rowHeight
+            t.rowHeight = rowHeight
+            t.reloadData()
+        }
+        // Adopt the new optimistic-read set, noting which rows' dot flipped so we can reload
+        // just those. (A full rebuild below already renders the adopted set.)
+        let flippedRead = c.read == read ? [] : c.read.symmetricDifference(read)
+        c.read = read
+        let badgeChanged = c.badgeVersion != badgeVersion
+        c.badgeVersion = badgeVersion
+        // Sub-message focus: the focused child row draws its own accent fill, but
+        // a focus change hits none of the other reload triggers — re-render the
+        // rows whose focus flipped or the selection highlight never shows.
+        let focusFlipped: Set<String> = c.focusedID == focusedID
+            ? [] : Set([c.focusedID, focusedID].compactMap { $0 })
+        c.focusedID = focusedID
+        // Rebuild on data/expansion changes AND when an expanded thread's previews finish
+        // loading (async) — otherwise the just-expanded children never appear until some
+        // later change forces a rebuild (the "click the caret 3 times" bug).
+        if c.version != version || c.expanded != expanded || c.previews != previews {
+            DebugLog.log("list: FULL rebuild — version \(c.version != version) expanded \(c.expanded != expanded) previews \(c.previews != previews)")
+            c.version = version
+            c.expanded = expanded
+            c.previews = previews
+            c.rebuild()                               // full reload renders the new badges + read too
+        } else if badgeChanged {
+            c.reloadVisibleRows()                     // verdicts landed → refresh visible badges (and any visible read flip)
+        } else if !flippedRead.isEmpty || !focusFlipped.isEmpty {
+            c.reloadRows(forThreadIDs: flippedRead)   // opened-message dot → one row, not the whole list
+            c.reloadRows(forMessageIDs: focusFlipped) // child focus highlight on/off
+        }
+        c.applySelection(selection)
+        if let target = scrollTargetID {
+            if target != c.lastScrollTarget { c.lastScrollTarget = target; c.scrollTo(id: target) }
+        } else {
+            c.lastScrollTarget = nil   // cleared → a later set to the same id scrolls again
+        }
+    }
+
+    final class Coordinator: NSObject, NSTableViewDataSource, NSTableViewDelegate {
+        var parent: ThreadTableView
+        weak var table: NSTableView?
+        var items: [ThreadRowItem] = []
+        private var indexByID: [String: Int] = [:]
+        var version = Int.min
+        var badgeVersion = Int.min          // verdict badges; bumps reload visible rows only
+        var focusedID: String?              // last-applied sub-message focus (flips reload its rows)
+        var expanded: Set<String> = []
+        var previews: [String: [ParsedMessage]] = [:]
+        var read: Set<String> = []          // optimistic-read overlay; flips reload single rows
+        var appliedRowHeight: CGFloat = -1  // last rowHeight we applied (compare vs this, NOT the
+                                            // NSTableView getter, which can drift and re-fire reloadData every click)
+        var lastScrollTarget: String?
+        private var applyingSelection = false
+        // True between a user's click/arrow changing the table selection and the deferred
+        // write of that selection into `parent.selection`. While set, `applySelection`
+        // must NOT push the (now-stale) `parent.selection` back onto the table — otherwise
+        // a concurrent `updateNSView` (a sync tick, an assistant verdict) reverts the click
+        // before the deferred write lands. THIS was "clicking the second message doesn't select it".
+        private var pendingUserSelection = false
+        private var widthObserver: NSObjectProtocol?
+        private weak var contentPane: NSView?
+
+        init(_ parent: ThreadTableView) { self.parent = parent }
+        deinit { if let widthObserver { NotificationCenter.default.removeObserver(widthObserver) } }
+
+        /// Watch the enclosing split-view column and persist its width as the user drags,
+        /// so it survives relaunch (SwiftUI keeps re-applying the column's `ideal`, so we
+        /// feed that `ideal` from this saved value — see VireoApp `pmContentColWidth`).
+        func observeColumnWidth(_ scroll: NSView) {
+            guard widthObserver == nil else { return }
+            var node: NSView? = scroll
+            while let cur = node {
+                if let split = cur.superview as? NSSplitView {
+                    contentPane = cur   // the column = the split's child our list lives in
+                    widthObserver = NotificationCenter.default.addObserver(
+                        forName: NSSplitView.didResizeSubviewsNotification, object: split, queue: .main
+                    ) { [weak self] _ in self?.persistColumnWidth() }
+                    return
+                }
+                node = cur.superview
+            }
+        }
+        private func persistColumnWidth() {
+            guard let w = contentPane?.frame.width, w > 100 else { return }
+            // Clamp before persisting: during a transient layout overflow the pane can
+            // briefly measure far wider than the column's real max, and saving THAT would
+            // make the stored `ideal` exceed the window next launch (pushing the sidebar
+            // off-canvas). Keep it within the column's [min, max] bounds.
+            let clamped = min(max(Double(w), 240), 560)
+            let prev = UserDefaults.standard.double(forKey: "pmContentColWidth")
+            if abs(prev - clamped) > 6 { UserDefaults.standard.set(clamped, forKey: "pmContentColWidth") }
+        }
+
+        /// Flatten threads (+ expanded children) into the row model. O(threads), run
+        /// only when the data or expansion changes — never on selection or scroll.
+        func rebuild() {
+            let t0 = Date()
+            defer {   // latency triage: a slow full rebuild is a main-thread stall
+                let ms = Int(Date().timeIntervalSince(t0) * 1000)
+                if ms > 50 { DebugLog.info("list: rebuild \(items.count) row(s) took \(ms)ms") }
+            }
+            var out: [ThreadRowItem] = []
+            out.reserveCapacity(parent.threads.count)
+            for t in parent.threads {
+                out.append(.thread(t))
+                if parent.expanded.contains(t.threadID) {
+                    for m in parent.previews[t.threadID] ?? [] { out.append(.child(m, parentTop: t.topMessageID)) }
+                }
+            }
+            items = out
+            indexByID = [:]
+            indexByID.reserveCapacity(out.count)
+            for (i, item) in out.enumerated() { indexByID[item.id] = i }
+            // Pin the scroll position across the full reload — reloadData can
+            // shift the visible rect while re-hosted cells settle (the "view
+            // jumps up, then back" flicker). Clamp in case the content shrank.
+            let scroll = table?.enclosingScrollView
+            let saved = scroll?.documentVisibleRect.origin
+            table?.reloadData()
+            if let scroll, let saved, saved.y > 0, let doc = scroll.documentView {
+                let maxY = max(0, doc.frame.height - scroll.contentView.bounds.height)
+                scroll.contentView.scroll(to: NSPoint(x: saved.x, y: min(saved.y, maxY)))
+                scroll.reflectScrolledClipView(scroll.contentView)
+            }
+            applySelection(parent.selection)
+        }
+
+        func applySelection(_ ids: Set<String>) {
+            // Don't fight an in-flight user selection (see pendingUserSelection): the table
+            // already shows what the user picked; forcing the stale binding value back would
+            // revert it.
+            guard let table, !pendingUserSelection else { return }
+            var rows = IndexSet()
+            for id in ids { if let i = indexByID["t:" + id] { rows.insert(i) } }
+            guard rows != table.selectedRowIndexes else { return }
+            applyingSelection = true
+            table.selectRowIndexes(rows, byExtendingSelection: false)
+            applyingSelection = false
+        }
+
+        /// Reload only the rows for these thread ids (e.g. an optimistic-read dot flip on
+        /// open) — O(changed), not a whole-table reload. Index lookup is O(1) via indexByID.
+        func reloadRows(forThreadIDs ids: Set<String>) {
+            guard let table else { return }
+            var rows = IndexSet()
+            for id in ids { if let i = indexByID["t:" + id] { rows.insert(i) } }
+            guard !rows.isEmpty else { return }
+            table.reloadData(forRowIndexes: rows, columnIndexes: IndexSet(integer: 0))
+        }
+
+        /// Reload the row(s) showing these MESSAGE ids — child rows and, when the
+        /// id is a thread top, the parent row too (focus can sit on either).
+        func reloadRows(forMessageIDs ids: Set<String>) {
+            guard let table, !ids.isEmpty else { return }
+            var rows = IndexSet()
+            for id in ids {
+                if let i = indexByID["c:" + id] { rows.insert(i) }
+                if let i = indexByID["t:" + id] { rows.insert(i) }
+            }
+            guard !rows.isEmpty else { return }
+            table.reloadData(forRowIndexes: rows, columnIndexes: IndexSet(integer: 0))
+        }
+
+        /// Reload only the on-screen rows — used when verdict badges change. O(visible),
+        /// so the assistant classifying 87k threads doesn't churn the whole table.
+        func reloadVisibleRows() {
+            guard let table else { return }
+            let r = table.rows(in: table.visibleRect)
+            guard r.length > 0 else { return }
+            table.reloadData(forRowIndexes: IndexSet(integersIn: r.location..<(r.location + r.length)),
+                             columnIndexes: IndexSet(integer: 0))
+        }
+
+        func scrollTo(id: String) {
+            guard let table, let i = indexByID["t:" + id] ?? indexByID["c:" + id] else { return }
+            table.scrollRowToVisible(i)
+        }
+
+        func item(at row: Int) -> ThreadRowItem? { items.indices.contains(row) ? items[row] : nil }
+
+        // MARK: NSTableViewDataSource / Delegate
+        func numberOfRows(in tableView: NSTableView) -> Int { items.count }
+
+        func tableView(_ tableView: NSTableView, viewFor tableColumn: NSTableColumn?, row: Int) -> NSView? {
+            let id = NSUserInterfaceItemIdentifier("pmcell")
+            let cell = (tableView.makeView(withIdentifier: id, owner: self) as? HostingCell) ?? HostingCell(id: id)
+            cell.configure(item: items[row], coordinator: self)
+            return cell
+        }
+
+        /// Custom row view so the native selection highlight is the brand accent, not the
+        /// user's macOS system accent (NSTableView's `.regular` style paints with the
+        /// system color otherwise — which read as a different pink than the sidebar).
+        func tableView(_ tableView: NSTableView, rowViewForRow row: Int) -> NSTableRowView? {
+            let id = NSUserInterfaceItemIdentifier("pmrow")
+            if let v = tableView.makeView(withIdentifier: id, owner: self) as? BrandSelectionRowView { return v }
+            let v = BrandSelectionRowView()
+            v.identifier = id
+            return v
+        }
+
+        // Children aren't "selected" — clicking one focuses the sub-message instead
+        // (handled in PMTableView.mouseDown); arrow nav then skips them.
+        func tableView(_ tableView: NSTableView, shouldSelectRow row: Int) -> Bool {
+            items[row].isThread
+        }
+
+        func tableViewSelectionDidChange(_ notification: Notification) {
+            guard !applyingSelection, table != nil else { return }
+            // Mark a user selection in flight so applySelection won't revert it from a
+            // concurrent updateNSView before the deferred write below commits it.
+            pendingUserSelection = true
+            // Defer the binding write OUT of this AppKit delegate callback. Writing
+            // `parent.selection` mutates an @Published on AppState, and SwiftUI flushes
+            // `updateNSView` SYNCHRONOUSLY in response — which calls reloadData/
+            // selectRowIndexes, re-entering the table while we're still inside its own
+            // selection delegate ("reentrant operation in its NSTableView delegate"
+            // warning). That synchronous re-entry also re-fires the reader's
+            // `.task(id:)` on every selection change — the reader-reload cycle behind
+            // the "insane resources" report. Hopping to the next runloop tick lets this
+            // callback return first; the row highlight is already drawn by AppKit, so
+            // only the reader-pane load (already async) shifts by an imperceptible tick.
+            // Re-read the live selection at flush time so rapid arrow-nav always lands
+            // on the final row and stale indices (post-rebuild) are skipped.
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                self.pendingUserSelection = false   // always clear, even if we bail below
+                guard let table = self.table, !self.applyingSelection else { return }
+                let ids = table.selectedRowIndexes.compactMap { i -> String? in
+                    guard self.items.indices.contains(i), case .thread(let t) = self.items[i] else { return nil }
+                    return t.id
+                }
+                let newSelection = Set(ids)
+                if self.parent.selection != newSelection { self.parent.selection = newSelection }
+            }
+        }
+
+        /// The SwiftUI content for one row, told whether it's drawn over an emphasized
+        /// (key) selection so it can flip to white text for contrast.
+        @ViewBuilder func content(for item: ThreadRowItem, emphasis: RowEmphasis) -> some View {
+            switch item {
+            case .thread(let t):
+                ThreadRow(thread: read.contains(t.id) ? t.markedRead() : t,   // optimistic-read overlay, per row
+                          isExpanded: parent.expanded.contains(t.threadID),
+                          badge: parent.verdicts[t.id],
+                          emphasis: emphasis,
+                          onToggleExpand: { self.parent.onToggleExpand(t) })
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
+                    .contextMenu { self.parent.menu(t) }
+            case .child(let m, let top):
+                ThreadChildRow(message: m, focused: m.id == parent.focusedID,
+                               badge: parent.verdicts[m.id]) {
+                    self.parent.onSelectChild(top, m.id)
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
+            }
+        }
+    }
+}
+
+/// A reusable table cell that hosts the SwiftUI row content. When the row's selection
+/// emphasis changes, AppKit sets `backgroundStyle`, which we forward to the hosted view
+/// so its text contrasts against the native selection fill.
+/// Hosting view for message-list rows. A SwiftUI cell in an NSTableView otherwise
+/// swallows the FIRST click just to take focus, so the row only selects on the second
+/// ("two clicks to enter the list"). We force THIS view to be the hit target and select
+/// the row ourselves on mouseDown — one click. Right-clicks aren't intercepted, so they
+/// still reach NSHostingView → SwiftUI's `.contextMenu`.
+private final class RowHostingView<Content: View>: NSHostingView<Content> {
+    /// Rebuild this row's SwiftUI root just before its `.contextMenu` is presented, so the
+    /// menu reflects the LIVE selection. The row's tree (and thus its eager context menu) is
+    /// only built at `configure` time and deliberately NOT rebuilt on selection changes — so
+    /// a menu baked when the row had a single/empty selection would otherwise act on just that
+    /// one row even after the user multi-selects. Firing this on right-click re-reads the
+    /// current selection right before AppKit reads the menu.
+    var onContextMenu: (() -> Void)?
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        guard let sv = superview else { return super.hitTest(point) }
+        return bounds.contains(convert(point, from: sv)) ? self : nil
+    }
+    override func rightMouseDown(with event: NSEvent) {
+        onContextMenu?()
+        super.rightMouseDown(with: event)
+    }
+    // Control-click (and any path where AppKit queries the menu directly rather than through
+    // rightMouseDown) also lands here; the rebuild is idempotent, so covering both is safe.
+    override func menu(for event: NSEvent) -> NSMenu? {
+        onContextMenu?()
+        return super.menu(for: event)
+    }
+    override func mouseDown(with event: NSEvent) {
+        var v: NSView? = superview
+        while let cur = v {
+            if let table = cur as? PMTableView {
+                // Select the row ourselves (one-click), then — for thread rows — let SwiftUI
+                // process the same event so in-row controls (the expand caret, hover triage
+                // buttons) fire on this click instead of needing a second one. Child rows are
+                // fully handled by selectFromClick, so we don't double-dispatch them.
+                let handledChild = table.selectFromClick(on: self, event: event)
+                if !handledChild { super.mouseDown(with: event) }
+                return
+            }
+            v = cur.superview
+        }
+        super.mouseDown(with: event)
+    }
+}
+
+private final class HostingCell: NSTableCellView {
+    private let host = RowHostingView(rootView: AnyView(EmptyView()))
+    private let emphasis = RowEmphasis()   // selection tint, updated WITHOUT rebuilding the row
+    private var item: ThreadRowItem?
+    private weak var coordinator: ThreadTableView.Coordinator?
+
+    init(id: NSUserInterfaceItemIdentifier) {
+        super.init(frame: .zero)
+        identifier = id
+        host.translatesAutoresizingMaskIntoConstraints = false
+        // Fixed-height, edge-pinned cell: the TABLE dictates row size
+        // (usesAutomaticRowHeights = false + the constraints below), so the hosting
+        // view must NOT drive its container's layout. With the default sizingOptions,
+        // assigning `rootView` inside the table's `viewFor` delegate call requests a
+        // re-tile of the table mid-callback — the "reentrant operation in its
+        // NSTableView delegate" warning. Opting out stops that re-entry at the source.
+        host.sizingOptions = []
+        // Rebuild the row (and its eagerly-built context menu) against the live selection the
+        // instant before a right-click opens it — see RowHostingView.onContextMenu.
+        host.onContextMenu = { [weak self] in self?.refreshForContextMenu() }
+        addSubview(host)
+        NSLayoutConstraint.activate([
+            host.leadingAnchor.constraint(equalTo: leadingAnchor),
+            host.trailingAnchor.constraint(equalTo: trailingAnchor),
+            host.topAnchor.constraint(equalTo: topAnchor),
+            host.bottomAnchor.constraint(equalTo: bottomAnchor),
+        ])
+    }
+    required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+
+    func configure(item: ThreadRowItem, coordinator: ThreadTableView.Coordinator) {
+        self.item = item
+        self.coordinator = coordinator
+        emphasis.on = (backgroundStyle == .emphasized)
+        rebuildRoot()
+    }
+    private func rebuildRoot() {
+        guard let item, let coordinator else { return }
+        host.rootView = AnyView(coordinator.content(for: item, emphasis: emphasis))
+    }
+    /// Regenerate this row's SwiftUI tree so its `.contextMenu` re-reads the current
+    /// selection (via `contextTargets`), then flush the update synchronously so the fresh
+    /// menu is in place before AppKit presents it on this same right-click.
+    func refreshForContextMenu() {
+        rebuildRoot()
+        host.layoutSubtreeIfNeeded()
+    }
+    // Selection changes only the row's text tint. Update the observed emphasis instead of
+    // rebuilding the hosted SwiftUI tree — rebuilding here (which also rebuilt the eager
+    // context menu) is what made selecting/arrowing through the list feel laggy.
+    override var backgroundStyle: NSView.BackgroundStyle {
+        didSet { if backgroundStyle != oldValue { emphasis.on = (backgroundStyle == .emphasized) } }
+    }
+}
+
+/// Per-cell selection tint, observed by `ThreadRow`. Toggling `on` re-tints the row's text
+/// in place — no SwiftUI tree or context-menu rebuild (see HostingCell.backgroundStyle).
+final class RowEmphasis: ObservableObject { @Published var on = false }
+
+/// Draws the selected-row fill in the brand accent instead of the macOS system accent.
+/// Full-width fill (the table is `.plain`, intercellSpacing zero); dimmed when the table
+/// isn't the key view, matching AppKit's emphasized/unemphasized behavior.
+private final class BrandSelectionRowView: NSTableRowView {
+    override func drawSelection(in dirtyRect: NSRect) {
+        guard selectionHighlightStyle != .none, isSelected else { return }
+        (isEmphasized ? Theme.accentNSColor : Theme.accentNSColor.withAlphaComponent(0.5)).setFill()
+        bounds.fill()
+    }
+}
+
+/// NSTableView subclass: routes keyboard triage + child clicks to the coordinator.
+private final class PMTableView: NSTableView {
+    weak var coord: ThreadTableView.Coordinator?
+    override var acceptsFirstResponder: Bool { true }
+    // Act on the very first click even when the table isn't yet first responder
+    // (otherwise the first click after launch is swallowed just focusing the table,
+    // and the row only selects on the second click).
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+
+    override func keyDown(with event: NSEvent) {
+        guard let coord else { return super.keyDown(with: event) }
+        let cmd = event.modifierFlags.contains(.command)
+        let chars = event.charactersIgnoringModifiers ?? ""
+        if cmd, chars.lowercased() == "a" { coord.parent.onSelectAll(); return }
+        if cmd { return super.keyDown(with: event) }
+        switch Int(event.keyCode) {
+        case 51, 117: coord.parent.onDelete(); return       // delete / forward-delete → trash
+        default: break
+        }
+        if let ch = chars.first {
+            switch ch {
+            case "j": coord.parent.onMove(1);  return
+            case "k": coord.parent.onMove(-1); return
+            default: if coord.parent.onChar(ch) { return }   // e/#/s/u/r/a/f
+            }
+        }
+        super.keyDown(with: event)   // arrows: native selection move + scroll
+    }
+
+    override func mouseDown(with event: NSEvent) {
+        let p = convert(event.locationInWindow, from: nil)
+        let r = row(at: p)
+        if r >= 0, case .child(let m, let top)? = coord?.item(at: r) {
+            coord?.parent.onSelectChild(top, m.id)   // open the sub-message; don't select
+            return
+        }
+        if r >= 0 { coord?.parent.onClearFocus() }   // thread-row click → back to its conversation
+        super.mouseDown(with: event)
+    }
+
+    /// Called from a row's hosting view on the first mouseDown so a single click selects
+    /// (the SwiftUI cell would otherwise eat the first click). Honors ⌘/⇧ and routes a
+    /// sub-message row to the conversation instead of selecting it.
+    /// Returns true if the click was a sub-message row (fully handled here — the caller
+    /// must NOT also dispatch it to SwiftUI, or the child's open action would double-fire).
+    @discardableResult
+    func selectFromClick(on view: NSView, event: NSEvent) -> Bool {
+        let r = row(for: view)
+        guard r >= 0 else { return false }
+        window?.makeFirstResponder(self)
+        if case .child(let m, let top)? = coord?.item(at: r) {
+            coord?.parent.onSelectChild(top, m.id)
+            return true
+        }
+        // Any click on a thread row shows its conversation — clear a sub-message focus
+        // even when re-clicking the already-selected row (which fires no selection change,
+        // so the selection binding wouldn't otherwise clear the focus).
+        coord?.parent.onClearFocus()
+        let mods = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+        if mods.contains(.command) {
+            if selectedRowIndexes.contains(r) { deselectRow(r) }
+            else { selectRowIndexes(IndexSet([r]), byExtendingSelection: true) }
+        } else if mods.contains(.shift), selectedRow >= 0 {
+            selectRowIndexes(IndexSet(integersIn: min(selectedRow, r)...max(selectedRow, r)), byExtendingSelection: false)
+        } else {
+            selectRowIndexes(IndexSet([r]), byExtendingSelection: false)
+        }
+        return false
+    }
+}
+
+/// Generic `NSTableView`-backed list — the shared component for the app's smaller
+/// scrollable lists (the assistant activity log, subscriptions). Same engine as the
+/// message list's `ThreadTableView`: reused row views, native scroll, rows rendered
+/// FULL-WIDTH (edge-to-edge). Rows self-size to their hosted SwiftUI content (these
+/// lists are small and variable-height), and rows aren't table-selectable — each row
+/// owns its own clicks/hover, so buttons inside it work and the highlight is whatever
+/// the SwiftUI row draws (full width, since the cell spans the column). Bump `version`
+/// whenever the items' data changes so the table reloads. See DESIGN.md `## Tables`.
+struct NativeList<Item: Identifiable, RowContent: View>: NSViewRepresentable {
+    let items: [Item]
+    let version: Int                       // bump when item data changes → reload
+    var topToken: Int = 0                  // bump to scroll back to the top (newest)
+    let content: (Item) -> RowContent
+
+    func makeCoordinator() -> Coordinator { Coordinator(self) }
+
+    func makeNSView(context: Context) -> NSScrollView {
+        let table = NSTableView()
+        table.headerView = nil
+        table.backgroundColor = .clear
+        table.style = .plain
+        // Measure each row explicitly at the CURRENT column width (see heightOfRow):
+        // `usesAutomaticRowHeights` under-measures multi-line SwiftUI rows (NSHostingView
+        // reports its unwrapped/ideal height), so tall rows overlapped — and it never
+        // re-measured when the panel was resized.
+        table.usesAutomaticRowHeights = false
+        table.intercellSpacing = .zero
+        table.selectionHighlightStyle = .none    // rows draw their own hover; no native selection
+        table.allowsEmptySelection = true
+        let col = NSTableColumn(identifier: NSUserInterfaceItemIdentifier("main"))
+        col.resizingMask = .autoresizingMask
+        table.addTableColumn(col)
+        table.dataSource = context.coordinator
+        table.delegate = context.coordinator
+        // Re-measure all rows when the table's width changes (panel resize) — heights
+        // are width-dependent (text reflows), and the table caches them otherwise.
+        table.postsFrameChangedNotifications = true
+        NotificationCenter.default.addObserver(context.coordinator,
+            selector: #selector(Coordinator.tableFrameChanged),
+            name: NSView.frameDidChangeNotification, object: table)
+        let scroll = NSScrollView()
+        scroll.documentView = table
+        scroll.hasVerticalScroller = true
+        scroll.drawsBackground = false
+        context.coordinator.table = table
+        context.coordinator.rebuild()
+        return scroll
+    }
+
+    func updateNSView(_ scroll: NSScrollView, context: Context) {
+        let c = context.coordinator
+        c.parent = self
+        if c.version != version { c.version = version; c.rebuild() }
+        if c.topToken != topToken {
+            c.topToken = topToken
+            if !items.isEmpty { c.table?.scrollRowToVisible(0) }
+        }
+    }
+
+    final class Coordinator: NSObject, NSTableViewDataSource, NSTableViewDelegate {
+        var parent: NativeList
+        weak var table: NSTableView?
+        var version = Int.min
+        var topToken = 0
+        private let sizer = NSHostingView(rootView: AnyView(EmptyView()))   // offscreen, for height measurement
+        private var lastWidth: CGFloat = -1
+        private var resizeWork: DispatchWorkItem?
+        init(_ parent: NativeList) { self.parent = parent }
+        deinit { NotificationCenter.default.removeObserver(self) }
+        func rebuild() { table?.reloadData() }
+        func numberOfRows(in tableView: NSTableView) -> Int { parent.items.count }
+        func tableView(_ tableView: NSTableView, viewFor tableColumn: NSTableColumn?, row: Int) -> NSView? {
+            let id = NSUserInterfaceItemIdentifier("nlcell")
+            let cell = (tableView.makeView(withIdentifier: id, owner: self) as? GenericHostingCell) ?? GenericHostingCell(id: id)
+            cell.host.rootView = AnyView(parent.content(parent.items[row]))
+            return cell
+        }
+        /// Height for the row's SwiftUI content at the table's current width (so wrapped
+        /// text gets the space it needs and rows never overlap).
+        func tableView(_ tableView: NSTableView, heightOfRow row: Int) -> CGFloat {
+            let width = tableView.bounds.width
+            guard width > 1, row < parent.items.count else { return 44 }
+            sizer.rootView = AnyView(parent.content(parent.items[row]).frame(width: width))
+            return max(sizer.fittingSize.height.rounded(.up), 1)
+        }
+        @objc func tableFrameChanged() {
+            guard let table, table.bounds.width != lastWidth else { return }
+            lastWidth = table.bounds.width
+            // Re-measuring every row (NSHostingView.fittingSize ×N) on EACH resize frame made
+            // dragging the inspector painfully slow. Coalesce to one pass once the drag settles;
+            // rows keep their current heights mid-drag (a brief, harmless visual lag).
+            resizeWork?.cancel()
+            let work = DispatchWorkItem { [weak self] in
+                guard let self, let table = self.table else { return }
+                table.noteHeightOfRows(withIndexesChanged: IndexSet(integersIn: 0..<self.parent.items.count))
+            }
+            resizeWork = work
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.08, execute: work)
+        }
+        // Not table-selectable — rows handle their own clicks so inner buttons work.
+        func tableView(_ tableView: NSTableView, shouldSelectRow row: Int) -> Bool { false }
+    }
+}
+
+/// A reusable self-sizing cell that hosts arbitrary SwiftUI content for `NativeList`.
+final class GenericHostingCell: NSTableCellView {
+    let host = NSHostingView(rootView: AnyView(EmptyView()))
+    init(id: NSUserInterfaceItemIdentifier) {
+        super.init(frame: .zero)
+        identifier = id
+        host.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(host)
+        NSLayoutConstraint.activate([
+            host.leadingAnchor.constraint(equalTo: leadingAnchor),
+            host.trailingAnchor.constraint(equalTo: trailingAnchor),
+            host.topAnchor.constraint(equalTo: topAnchor),
+            host.bottomAnchor.constraint(equalTo: bottomAnchor),
+        ])
+    }
+    required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+}
+
+struct ThreadRow: View, Equatable {
+    let thread: ThreadSummary
+    var isExpanded: Bool = false
+    var badge: AssistantBadge? = nil       // assistant verdict, when enabled
+    // Selection emphasis is OBSERVED (not a stored bool) so selecting a row re-tints just
+    // the text in place — the cell never rebuilds its SwiftUI tree or context menu, which
+    // is what made selecting/arrowing through the list feel laggy.
+    @ObservedObject var emphasis: RowEmphasis
+    var onToggleExpand: () -> Void = {}
+
+    @State private var hovering = false
+    /// Text Size setting: row typography scales with it (row HEIGHT scales in
+    /// step via Theme.listRowHeight, so Large never clips). An @AppStorage
+    /// change invalidates the hosted row directly — it bypasses the Equatable
+    /// gate below, which only filters parent-pushed updates.
+    @AppStorage(TextSize.storageKey) private var textSizeRaw = TextSize.standard.rawValue
+    private var textSize: TextSize { TextSize.from(textSizeRaw) }
+
+    // Equatable short-circuits re-render on unchanged data. Emphasis is observed separately,
+    // so it never participates in identity here.
+    static func == (a: ThreadRow, b: ThreadRow) -> Bool {
+        a.thread == b.thread && a.isExpanded == b.isExpanded && a.badge == b.badge
+    }
+
+    // White on an emphasized selection; normal otherwise. Unselected secondary is a
+    // deliberate primary-tint (darker than system `.secondary`) so the date/summary line
+    // is comfortably readable rather than washed out.
+    private var selected: Bool { emphasis.on }
+    private var primary: Color { selected ? .white : .primary }
+    private var secondary: Color { selected ? .white.opacity(0.9) : .primary.opacity(0.72) }
+
+    var body: some View {
+        HStack(spacing: 10) {
+            // Leading unread dot (fixed-width gutter keeps text aligned whether
+            // or not the dot is present). Nudged right so it sits centered in the
+            // gutter between the row edge and the text (offset, so text stays put).
+            Circle()
+                .fill(thread.isUnread ? (selected ? Color.white : Theme.accent) : .clear)
+                .frame(width: 7, height: 7)
+                .offset(x: 3)
+
+            VStack(alignment: .leading, spacing: 4) {
+                HStack(spacing: 6) {
+                    Text(thread.authors)
+                        .font(thread.isUnread ? Theme.listSubject(textSize) : Theme.listBody(textSize))
+                        .foregroundStyle(primary)
+                        .lineLimit(1)
+                    Spacer(minLength: 6)
+                    Text(thread.dateRelative)
+                        .font(Theme.listCaption(textSize)).foregroundStyle(secondary)
+                }
+                HStack(spacing: 6) {
+                    if thread.isFlagged {
+                        Image(systemName: "star.fill").font(.caption2).foregroundStyle(selected ? Color.white : Theme.flag)
+                    }
+                    Text(thread.subject.isEmpty ? "(no subject)" : thread.subject)
+                        .font(Theme.listBody(textSize)).foregroundStyle(selected ? primary : .primary).lineLimit(1)
+                    if thread.hasAttachment {
+                        Image(systemName: "paperclip").font(.caption2).foregroundStyle(secondary)
+                    }
+                    if thread.total > 1 {
+                        // Tappable count: expands the thread to preview its messages.
+                        Button(action: onToggleExpand) {
+                            HStack(spacing: 2) {
+                                Image(systemName: isExpanded ? "chevron.down" : "chevron.right")
+                                    .font(.system(size: 7, weight: .bold))
+                                Text("\(thread.total)").font(.caption2).monospacedDigit()
+                            }
+                            .padding(.horizontal, 5).padding(.vertical, 1)
+                            .background(isExpanded ? AnyShapeStyle(Theme.accent.opacity(0.25)) : AnyShapeStyle(.quaternary), in: Capsule())
+                        }
+                        .buttonStyle(.plain)
+                        .help(isExpanded ? "Collapse thread" : "Show \(thread.total) messages")
+                    }
+                    if let badge, badge.kind != .summaryOnly {
+                        Spacer(minLength: 6)
+                        AssistantPill(badge: badge)
+                    }
+                }
+                // Apple-style one-line AI summary, when generated.
+                if let summary = badge?.summary, !summary.isEmpty {
+                    Text(summary)
+                        .font(Theme.listSummary(textSize))
+                        .foregroundStyle(secondary)
+                        .lineLimit(2)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+        }
+        .padding(.vertical, 7)
+        .padding(.horizontal, 4)
+        .contentShape(Rectangle())
+        // Background-only hover. The selected row's fill is drawn by the native
+        // NSTableView selection beneath this, so suppress hover while selected.
+        .background(
+            RoundedRectangle(cornerRadius: Theme.controlRadius)
+                .fill(!selected && hovering ? Color.secondary.opacity(0.10) : .clear)
+        )
+        .onHover { hovering = $0 }
+    }
+}
+
+/// The assistant's verdict for a row, derived from a logged `LLMActivity`.
+struct AssistantBadge: Equatable {
+    enum Kind { case ok, trusted, wouldFlag, spam, error, summaryOnly }
+    let kind: Kind
+    let reason: String
+    /// One-line AI summary of the message, when generated (else empty).
+    let summary: String
+
+    /// `isTrusted`: the sender is on the live allowlist — it supersedes any stale
+    /// logged verdict, mirroring the activity pane's `effectivelyTrusted` (a sender
+    /// you vouched for is never shown as OK/spam/error).
+    init?(_ a: LLMActivity, isTrusted: Bool = false) {
+        if isTrusted || a.verdict == "trusted" {
+            kind = .trusted   // allowlisted sender — deliberately not scanned
+        } else {
+            switch a.verdict {
+            case "ham":     kind = .ok
+            case "spam":    kind = (a.applied == true) ? .spam : .wouldFlag
+            case "error":   kind = .error   // the model couldn't be reached / parsed for this one
+            case "summary": kind = .summaryOnly   // on-demand summary, no verdict — no pill
+            default:        return nil
+            }
+        }
+        reason = a.reason ?? ""
+        summary = a.summary ?? ""
+    }
+
+    var display: (text: String, color: Color) {
+        switch kind {
+        case .ok:        return ("OK", .green)
+        case .trusted:   return ("Trusted", .blue)
+        case .wouldFlag:   return ("Flag?", .yellow)
+        case .spam:        return ("Spam", .red)
+        case .error:       return ("Error", .gray)
+        case .summaryOnly: return ("", .secondary)   // never rendered — no pill for summary-only
+        }
+    }
+}
+
+/// Small inline pill showing the assistant's verdict; hover reveals the reason.
+private struct AssistantPill: View {
+    let badge: AssistantBadge
+    var body: some View {
+        let d = badge.display
+        Text(d.text)
+            .font(.system(size: 9, weight: .semibold))
+            .padding(.horizontal, 5).padding(.vertical, 1)
+            .background(Capsule().fill(d.color.opacity(0.18)))
+            .foregroundStyle(d.color)
+            .help(badge.reason.isEmpty ? "Assistant: \(d.text)" : badge.reason)
+    }
+}

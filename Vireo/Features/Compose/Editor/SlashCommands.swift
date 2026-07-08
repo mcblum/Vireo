@@ -1,0 +1,150 @@
+import AppKit
+
+/// One entry in the slash menu. The action runs against the controller after the
+/// typed "/query" has been removed, so block transforms land on a clean line.
+struct SlashCommand: Identifiable {
+    let id: String
+    let title: String
+    let subtitle: String
+    let icon: String            // SF Symbol
+    let keywords: [String]      // lowercase; matched against the typed query
+    let run: (RichTextController) -> Void
+}
+
+extension RichTextController {
+
+    /// The v1 command set — block formatting only (plus inline code), each mapping
+    /// to an existing controller command.
+    static let slashCommands: [SlashCommand] = [
+        SlashCommand(id: "text", title: "Text", subtitle: "Plain paragraph",
+                     icon: "text.alignleft", keywords: ["text", "body", "paragraph", "plain"],
+                     run: { $0.setBlock(.body) }),
+        SlashCommand(id: "h1", title: "Heading 1", subtitle: "Large section heading",
+                     icon: "textformat.size.larger", keywords: ["h1", "heading 1", "heading", "title", "large"],
+                     run: { $0.setBlock(.heading1) }),
+        SlashCommand(id: "h2", title: "Heading 2", subtitle: "Smaller heading",
+                     icon: "textformat.size", keywords: ["h2", "heading 2", "heading", "subtitle", "small"],
+                     run: { $0.setBlock(.heading2) }),
+        SlashCommand(id: "quote", title: "Quote", subtitle: "Block quote",
+                     icon: "text.quote", keywords: ["quote", "blockquote", "citation"],
+                     run: { $0.setBlock(.quote) }),
+        SlashCommand(id: "bullet", title: "Bulleted List", subtitle: "Unordered list",
+                     icon: "list.bullet", keywords: ["bullet", "list", "unordered", "ul", "dash"],
+                     run: { $0.setBlock(.bulletList) }),
+        SlashCommand(id: "numbered", title: "Numbered List", subtitle: "Ordered list",
+                     icon: "list.number", keywords: ["numbered", "number", "ordered", "ol", "list"],
+                     run: { $0.setBlock(.numberedList) }),
+        SlashCommand(id: "code", title: "Code Block", subtitle: "Monospaced block",
+                     icon: "chevron.left.forwardslash.chevron.right", keywords: ["code", "block", "mono", "monospace", "pre"],
+                     run: { $0.setBlock(.codeBlock) }),
+    ]
+
+    /// Commands matching the current query (prefix/substring on any keyword).
+    var filteredSlashCommands: [SlashCommand] {
+        let q = slashQuery.lowercased()
+        guard !q.isEmpty else { return Self.slashCommands }
+        return Self.slashCommands.filter { cmd in
+            cmd.keywords.contains { $0.hasPrefix(q) } || cmd.title.lowercased().contains(q)
+        }
+    }
+
+    // MARK: - Detection
+
+    /// Recompute whether a slash menu should be open at the caret. Triggered on
+    /// every text change and selection change. The trigger is a "/" at the start of
+    /// a line or after whitespace, followed only by word characters up to the caret.
+    func updateSlashState() {
+        guard let tv = textView else { dismissSlash(); return }
+        let sel = tv.selectedRange()
+        guard sel.length == 0 else { dismissSlash(); return }
+        let ns = tv.string as NSString
+        let caret = sel.location
+        let slash = unichar(UInt8(ascii: "/"))
+
+        func isWordChar(_ u: unichar) -> Bool {
+            Unicode.Scalar(u).map { CharacterSet.alphanumerics.contains($0) } ?? false
+        }
+        func isSpace(_ u: unichar) -> Bool {
+            Unicode.Scalar(u).map { CharacterSet.whitespacesAndNewlines.contains($0) } ?? false
+        }
+
+        // Walk back from the caret over word characters; the token must begin "/".
+        var i = caret
+        while i > 0, ns.character(at: i - 1) != slash {
+            guard isWordChar(ns.character(at: i - 1)) else { dismissSlash(); return }
+            i -= 1
+            if caret - i > 24 { dismissSlash(); return }   // runaway guard
+        }
+        let slashIdx = i - 1
+        guard slashIdx >= 0, ns.character(at: slashIdx) == slash else { dismissSlash(); return }
+        // The "/" must start a line or follow whitespace (not e.g. "https://").
+        if slashIdx > 0 {
+            guard isSpace(ns.character(at: slashIdx - 1)) else { dismissSlash(); return }
+        }
+
+        let query = ns.substring(with: NSRange(location: i, length: caret - i))
+        let wasVisible = slashVisible
+        slashLocation = slashIdx
+        if slashQuery != query || !wasVisible { slashSelection = 0 }   // reset highlight as query narrows
+        slashQuery = query
+        slashCaretRect = caretRect(at: slashIdx)
+        slashVisible = true
+    }
+
+    // MARK: - Menu navigation & commit
+
+    func moveSlashSelection(_ delta: Int) {
+        let count = filteredSlashCommands.count
+        guard count > 0 else { return }
+        slashSelection = (slashSelection + delta + count) % count
+    }
+
+    /// Run the highlighted command (Return/Tab). No-op when nothing matches.
+    func commitSlashSelected() {
+        let cmds = filteredSlashCommands
+        guard slashSelection >= 0, slashSelection < cmds.count else { return }
+        commitSlash(cmds[slashSelection])
+    }
+
+    /// Delete the typed "/query", then run the command on the now-clean line.
+    func commitSlash(_ cmd: SlashCommand) {
+        guard let tv = textView, let ts = tv.textStorage else { return }
+        let start = slashLocation
+        let end = tv.selectedRange().location
+        let length = max(0, min(end, ts.length) - start)
+        dismissSlash()
+        withEdit(ts, tv) {
+            ts.replaceCharacters(in: NSRange(location: start, length: length), with: "")
+        }
+        tv.setSelectedRange(NSRange(location: start, length: 0))
+        cmd.run(self)
+        tv.window?.makeFirstResponder(tv)
+        syncToDraft()
+    }
+
+    func dismissSlash() {
+        guard slashVisible || slashCaretRect != nil else { return }
+        slashVisible = false
+        slashQuery = ""
+        slashCaretRect = nil
+    }
+
+    // MARK: - Geometry
+
+    /// Caret rectangle for a character index, in the editor scroll view's content
+    /// coordinates — which align with the SwiftUI overlay drawn over the editor.
+    /// Both the text view and the clip view are flipped, so y grows downward to
+    /// match SwiftUI.
+    func caretRect(at location: Int) -> CGRect? {
+        guard let tv = textView, let lm = tv.layoutManager, let tc = tv.textContainer,
+              let scroll = tv.enclosingScrollView else { return nil }
+        let clamped = max(0, min(location, (tv.string as NSString).length))
+        let glyphRange = lm.glyphRange(forCharacterRange: NSRange(location: clamped, length: 0),
+                                       actualCharacterRange: nil)
+        var rect = lm.boundingRect(forGlyphRange: glyphRange, in: tc)
+        let origin = tv.textContainerOrigin
+        rect.origin.x += origin.x
+        rect.origin.y += origin.y
+        return scroll.contentView.convert(rect, from: tv)
+    }
+}

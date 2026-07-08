@@ -1,0 +1,57 @@
+import XCTest
+@testable import Vireo
+
+/// Query composition rules — especially the "*" hazard: notmuch honors "*" as
+/// match-all only as the ENTIRE query; embedded in an expression it degrades to
+/// a term wildcard and silently corrupts results (verified against a live
+/// index: "(*) AND (from:/a/ or from:/b/)" returned a wrong subset). This bug
+/// made a freshly-saved nest show wrong/empty results, since an active nest's
+/// scope is all-mail.
+final class NotmuchQueryTests: XCTestCase {
+
+    func test_andWithAllMailScope_dropsTheStar() {
+        let nest = NotmuchQuery.freeText("(from:/a/ or from:/b/)")
+        XCTAssertEqual(NotmuchQuery.freeText("*").and(nest).string, nest.string)
+        XCTAssertEqual(nest.and(.freeText("*")).string, nest.string)
+    }
+
+    func test_andOfRealQueries_stillParenthesizes() {
+        let q = NotmuchQuery.inbox.and(.freeText("from:medium.com"))
+        XCTAssertEqual(q.string, "(tag:inbox) AND (from:medium.com)")
+    }
+
+    func test_markAllReadOnAllMail_composesToPlainTagQuery() {
+        // The pre-existing sibling bug: "Mark All as Read" on All Mail built
+        // "(*) AND (tag:unread)" — 1592 messages on the live index vs the true
+        // unread count. Now it must compose to the tag query alone.
+        XCTAssertEqual(NotmuchQuery.freeText("*").and(.tag("unread")).string, "tag:unread")
+    }
+
+    // MARK: - Standard exclusions (excluding)
+
+    func test_excluding_hidesSnoozedByDefault() {
+        let q = NotmuchClient.excluding(.inbox)
+        XCTAssertTrue(q.contains("not tag:snoozed"))
+        XCTAssertTrue(q.contains("not tag:deleted"))
+        XCTAssertTrue(q.contains("not tag:spam"))
+    }
+
+    func test_excluding_explicitSearchLiftsSnoozedOnly() {
+        // The Gmail model: a deliberate search finds snoozed mail — but trash
+        // and spam stay hidden (they have their own explicit views).
+        let q = NotmuchClient.excluding(.freeText("from:acme"), includeSnoozed: true)
+        XCTAssertFalse(q.contains("not tag:snoozed"))
+        XCTAssertTrue(q.contains("not tag:deleted"))
+        XCTAssertTrue(q.contains("not tag:spam"))
+    }
+
+    func test_excluding_snoozedViewOptsInByNamingTheTag() {
+        let q = NotmuchClient.excluding(.tag("snoozed"))
+        XCTAssertFalse(q.contains("not tag:snoozed"))
+    }
+
+    func test_excluding_spamCheckedTagDoesNotOptIntoSpam() {
+        let q = NotmuchClient.excluding(.freeText("tag:spam-checked"))
+        XCTAssertTrue(q.contains("not tag:spam"))
+    }
+}

@@ -1,0 +1,167 @@
+# Vireo Architecture — the mail-operation pipeline
+
+This document exists because **roughly half of all rework on Vireo has been one
+recurring bug**: user interactions (delete, arrow keys, selection) turning sluggish
+because background work got in front of them. It has been "fixed" repeatedly with
+ordering changes, and each new feature broke it again. This is the structural
+answer, and the rules that keep it fixed. Treat every rule here as BINDING —
+alongside DESIGN.md (UI standards) and STYLEGUIDE.md (components).
+
+## The one-sentence model
+
+**User actions touch only instant layers; everything the server needs to hear
+about becomes data on a queue; one worker executes it serially; one sync runs
+per drain — and interactive reads always outrank background work at the
+notmuch database.**
+
+## The four layers
+
+```
+┌───────────────────────────────────────────────────────────────────────────┐
+│ L0  DISPLAY OVERLAYS                                        ~0 ms, main    │
+│     optimisticallyHidden / optimisticallyRead (MessageListView)            │
+│     Pure in-memory id-sets. A delete adds the id; the inbox never shows    │
+│     ids in the set. Un-delete removes it. No I/O of any kind.              │
+├───────────────────────────────────────────────────────────────────────────┤
+│ L1  LOCAL TRUTH                                             ~ms, durable   │
+│     notmuch tags (NotmuchClient, lane: .interactive)                       │
+│     The user action's tag write (+deleted, +spam, -inbox…). Local DB       │
+│     only. Survives restart; feeds every view/query; the veil covers the    │
+│     window until the tag's reconcile lands.                                │
+├───────────────────────────────────────────────────────────────────────────┤
+│ L2  THE OP QUEUE                                            NEW (2026-07)  │
+│     MailOpQueue + MailIntent (App/MailOpQueue.swift)                       │
+│     Every SERVER side effect a user op owes — IMAP moves for trash,        │
+│     restore, spam route/rescue, folder moves — expressed as pure data      │
+│     and drained by ONE serial worker. See "The queue contract" below.     │
+├───────────────────────────────────────────────────────────────────────────┤
+│ L3  SYNC + RECONCILE                                        post-drain     │
+│     syncMail (serialized chain) → retagAfterIndex → the self-heal matrix:  │
+│     reconcileSpamRouting / NotSpam / Restore / Trash (incl. orphan purge)  │
+│     ONE sync per queue drain — never one per click. Reconciles run after   │
+│     each OK sync and re-route anything the server didn't hear about.      │
+└───────────────────────────────────────────────────────────────────────────┘
+```
+
+## Walkthrough: what happens when you press Delete
+
+1. **L0** — `MessageListView.dismiss()`: selection advances, the thread id joins
+   `optimisticallyHidden`, the row disappears. Synchronous. (`veil: hid N row(s)`
+   in /tmp/vireo.log.)
+2. **L1** — `AppState.trashWithMove`: one notmuch tag write
+   (`+deleted -inbox -unread`, interactive lane), `inboxVersion` bumps, and the
+   outcome event publishes — the undo log records **immediately**, so ⌘Z works
+   before any network happens.
+3. **L2** — the file locations captured before tagging become
+   `MailIntent(kind: .trash)` entries on `AppState.mailOps`. The click handler's
+   involvement ends here. **No IMAP connection, no sync, no await on anything
+   slow has happened on the user's action path.**
+4. The queue's worker (already running if a burst is in progress) drains intents
+   serially, batched by account × kind × destination — ten rapid deletes on one
+   account become ONE IMAP conversation with one `UID MOVE` batch
+   (`ops: executing N intent(s) [acct|trash]`).
+5. **L3** — when the queue empties, ONE `syncMail` chains
+   (`mbsync` relocates files, `notmuch new` reindexes, hygiene retags), the
+   list splices the changes in (lastmod window), and the veil is pruned against
+   fresh truth.
+
+**Undo before step 4 executed:** `applyInverse` restores tags (L1) and enqueues
+the inverse intent (`.restoreFromTrash`). The queue cancels the pair —
+`ops: N intent pair(s) cancelled out before reaching the network` — and the
+server never hears about either. Delete → undo → mark-spam → undo costs zero
+network operations, exactly as a queue design should.
+
+## The queue contract (MailOpQueue)
+
+- **Intents are pure data**: `{accountMaildir, messageID, sourceFolder, kind}`.
+  Kinds: `.trash`, `.restoreFromTrash(to:)`, `.routeSpam`, `.rescueSpam`,
+  `.moveTo(folder:)`, `.moveBack(from:to:)`.
+- **Coalescing** (`MailOpQueue.merging`, unit-tested): an incoming intent that is
+  the *inverse* of a pending one (trash↔restore, routeSpam↔rescueSpam, same
+  account + message) removes both. Duplicates (reconciles re-offering owed work)
+  collapse. Once an intent's batch has been handed to the executor it is
+  committed — a later inverse *executes* (restores) rather than cancelling.
+- **Serial worker**: one batch at a time. No concurrent per-click IMAP
+  conversations competing with each other, mbsync, or the UI's notmuch reads.
+- **One drain = one sync** (`onDrain` → `syncMail`), then deferred completions:
+  folder-moves drop their `inbox` tag only *after* the sync has physically
+  relocated the file (`postSyncInboxUntagIDs`) — the message is never invisible.
+- **Failure policy**: the executor logs and moves on. Tags (L1) already hold the
+  user's truth; the post-sync reconciles (L3) detect tag-vs-folder disagreement
+  and re-route with a per-file attempt cap; local files whose server copy is
+  definitively gone get purged (orphan cleanup). Nothing retries in a loop and
+  nothing is silently lost.
+- **Trash-folder resolution happens at execution time** on both sides (trash
+  and restore use the same explicit-override-or-LIST resolution), so undo
+  records don't need to know server folder names in advance
+  (`AppState.resolveTrashAtExecution` sentinel).
+
+## The interactive lane (NotmuchClient)
+
+The other half of the fix (commit `0754ccf`), for READS: every `NotmuchClient`
+call carries a lane. `.interactive` (default — reader `show`, list reload,
+triage reconcile, user tag writes) takes right-of-way; `.background` (sync
+retag pass, screening tag-storms, classifier, catch-up, reconcile queries,
+splice probes, sent-dates) **parks in `InteractiveGate` until no interactive
+call is in flight**. Background tag writes park *before* the write gate, never
+while holding it (priority inversion otherwise).
+
+## One process per mail store (SingleInstanceLock)
+
+Two Vireo processes on one maildir corrupt state no matter how correct each is
+alone: mbsync races itself on the sync channels, and two notmuch writers
+interleave tag/flag synchronization (field case 2026-07-07: the installed
+release ran beside a dev build for hours — mail ended up `deleted`+`unread`
+simultaneously, invisible locally, unread on the phone). macOS only prevents
+double-launching the SAME bundle, so `SingleInstanceLock` flocks a file in the
+support directory at launch; a second copy explains itself and quits. The lock
+is per data dir, so `--smoke`/test runs with `VIREO_DATA_DIR` never collide.
+
+## Rules for new features (this is how it stays fixed)
+
+1. **A user action may touch L0 + one L1 tag write + an event publish + an
+   enqueue. Nothing else.** If your new verb wants IMAP, a sync, or a slow
+   query on the action path — it doesn't. It emits a `MailIntent` (add a kind
+   if needed, with its inverse pair declared in `isInverse`).
+2. **Code that runs without a user gesture passes `lane: .background`** on every
+   notmuch call. No "it's just one quick query" exceptions — that is how every
+   prior regression started.
+3. **Never call `refreshMail`/`syncMail` from an operation.** Syncs belong to:
+   the timer, the ↻ button, the queue's drain, and (rarely) explicit awaited
+   flows like send. If you think you need a sync "so the change shows up",
+   what you actually need is a tag (L1) — the list already reflects tags.
+4. **Events publish at action time, not execution time** — the undo log,
+   assistant training, and any future listener record what the user *decided*,
+   immediately.
+5. **Prove it with the tripwires** before shipping anything that touches this
+   pipeline (all in /tmp/vireo.log):
+   - `veil: hid N row(s)` — the keypress marker
+   - `notmuch: interactive <cmd> took Nms` — any >300ms interactive call names
+     its subcommand; this line appearing during your feature = you broke rule 2
+   - `list: rebuild N row(s) took Nms` — table rebuilds >50ms
+   - `ops: executing … / cancelled out …` — queue behavior
+   - `reconcile: N thread(s) in Nms` / `splice: …` — should stay ~tens of ms
+   - `main thread: STALLED ~Nms` — the MainThreadWatchdog heartbeat caught the
+     main thread blocked. This is the catch-all: lanes and rules prevent the
+     KNOWN sources, the watchdog catches whatever nobody thought to lane.
+
+## What is deliberately NOT on the queue
+
+- **Tag-only ops** (read/unread, flag, archive-without-folder, snooze tags):
+  L1 is their entire effect; mbsync propagates flags on the normal sync cadence.
+- **Reconciles** (L3): they are the self-heal lane, already serialized behind
+  sync completion, and they own the orphan-purge policy. They repair; the queue
+  acts.
+- **Send** (`PendingSend` undo-hold → SMTP): a distinct pipeline with its own
+  undo semantics; validation happens at Send-click (see ComposeView).
+
+## Known gaps / future work
+
+- The L0 overlays are maintained by the list view and pruned against fresh
+  query results; deriving them *from* the queue's pending intents would give
+  one source of truth for "acted on but not yet indexed" (nice-to-have — the
+  current pruning is correct in practice).
+- `.moveTo`/`.moveBack` pairs don't auto-cancel (rare; both execute, correct
+  either way).
+- Sidebar unread counts and contact refresh still run interactive-lane;
+  flip to `.background` if they ever show up in the tripwire lines.

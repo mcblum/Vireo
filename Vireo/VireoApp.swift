@@ -1,0 +1,658 @@
+import SwiftUI
+import AppKit
+import UniformTypeIdentifiers
+import Sparkle
+
+/// App entry point. Wires the root window: sidebar | message list | reader,
+/// with compose presented as a sheet over it.
+@main
+struct VireoApp: App {
+    @StateObject private var state: AppState
+    /// Sparkle auto-updater + gentle-reminder toast (auto-check, silent download; see Updater.swift).
+    @StateObject private var appUpdater = AppUpdater()
+    /// Notification clicks (snooze wake-ups, nest alerts) route back into AppState.
+    @NSApplicationDelegateAdaptor(NotificationDelegate.self) private var notificationDelegate
+
+    init() {
+        // Crash/error reporting — OPT-IN, off by default (see Telemetry). Started
+        // before AppState is constructed so a crash during app-state init is captured
+        // too, but only for a user who has enabled diagnostics; otherwise a no-op.
+        // (SwiftUI builds @StateObject wrappers before init's body, so `state` gets an
+        // explicit initializer rather than an inline default to guarantee this ordering.)
+        SingleInstanceLock.acquire()   // FIRST: two Vireos on one mail store corrupt it
+        Telemetry.startIfEnabled()
+        MainThreadWatchdog.start()   // stall tripwire — see ARCHITECTURE.md
+        _state = StateObject(wrappedValue: AppState())
+    }
+
+    var body: some Scene {
+        WindowGroup {
+            RootView()
+                .environmentObject(state)
+                .environmentObject(state.llmActivity)   // so the list can show verdicts inline
+                .environmentObject(state.syncActivity)  // high-frequency sync progress, isolated from AppState
+                .environmentObject(state.searchField)  // live typing, isolated the same way
+                .environmentObject(appUpdater)          // drives the sidebar "Relaunch to update" pill
+                // Floor only; the real min (WindowFloors) is enforced
+                // authoritatively on the window in WindowStatePersistence.
+                .frame(minWidth: WindowFloors.windowMinWidth,
+                       minHeight: WindowFloors.windowMinHeight)
+                .onAppear { NotificationDelegate.state = state }
+        }
+        .windowStyle(.hiddenTitleBar)
+        .commands {
+            CommandGroup(replacing: .newItem) {
+                Button("New Message") { state.newDraft() }
+                    .keyboardShortcut("n", modifiers: .command)
+            }
+            // File ▸ Save As… — export the message the reader is showing (the
+            // focused sub-message, else the newest of the thread) as a raw .eml.
+            // Inserted after New (NOT `replacing: .saveItem`) — a non-document
+            // SwiftUI app has no .saveItem group, so "replacing" renders nothing.
+            CommandGroup(after: .newItem) {
+                Button("Save As…") { state.exportSelectedMessage() }
+                    .keyboardShortcut("s", modifiers: [.command, .shift])
+                    .disabled(state.selectedMessageID == nil)
+            }
+            // File ▸ Print… — prints the reader's currently-displayed message via
+            // the registered web view (see MessagePrinter). Disabled with nothing
+            // selected; a no-op in DEV_NO_WEBKIT builds (no web view ever registers).
+            CommandGroup(replacing: .printItem) {
+                Button("Print…") { MessagePrinter.printCurrentMessage() }
+                    .keyboardShortcut("p", modifiers: .command)
+                    .disabled(state.selectedMessageID == nil)
+            }
+            // ⌘Z is contextual: inside a text editor (the composer, the Query
+            // Workbench) it drives that editor's own undo/redo via the focused
+            // responder's undo manager; anywhere else it replays the last reversible
+            // mailbox op (trash / archive / move / mark spam) via AppState.undo().
+            // See UndoableOperation.
+            CommandGroup(replacing: .undoRedo) {
+                Button(state.composeDraft == nil && !state.queryWorkbenchActive
+                       ? (state.canUndoSend ? "Undo Send"
+                          : state.undoStack.last.map { "Undo \($0.menuName)" } ?? "Undo")
+                       : "Undo") {
+                    if let um = NSApplication.shared.keyWindow?.firstResponder?.undoManager, um.canUndo {
+                        um.undo()          // e.g. typing in the rich editor / workbench
+                    } else {
+                        state.undo()       // reversible mailbox op
+                    }
+                }
+                .keyboardShortcut("z", modifiers: .command)
+                .disabled(state.composeDraft == nil && !state.queryWorkbenchActive
+                          && !state.canUndo)
+
+                Button("Redo") {
+                    NSApplication.shared.keyWindow?.firstResponder?.undoManager?.redo()
+                }
+                .keyboardShortcut("z", modifiers: [.command, .shift])
+                // Mailbox ops have no redo; text editors do.
+                .disabled(state.composeDraft == nil && !state.queryWorkbenchActive)
+            }
+            // Message menu — reply verbs for the current selection, Mail-style.
+            // (⌘R is safe from the web view's reload: content JS/navigation are
+            // ours, and menu key equivalents win over responder-chain handling.)
+            CommandMenu("Message") {
+                Button("Reply") { state.replyToSelection(all: false) }
+                    .keyboardShortcut("r", modifiers: .command)
+                    .disabled(state.selectedMessageID == nil || state.composeDraft != nil)
+                Button("Reply All") { state.replyToSelection(all: true) }
+                    .keyboardShortcut("r", modifiers: [.command, .shift])
+                    .disabled(state.selectedMessageID == nil || state.composeDraft != nil)
+                Divider()
+                // Parity with the row / message context menus — every triage verb
+                // reachable from the menu bar, acting on the selected conversation.
+                Menu("Snooze") {
+                    SnoozeMenuItems { date in state.snoozeSelection(until: date) } custom: {
+                        state.customSnoozeRequest = CustomSnoozeRequest(kind: .snooze) { date in
+                            state.snoozeSelection(until: date)
+                        }
+                    }
+                }
+                .disabled(state.selectedMessageID == nil)
+                Menu("Remind Me") {
+                    SnoozeMenuItems { date in state.remindSelection(at: date) } custom: {
+                        state.customSnoozeRequest = CustomSnoozeRequest(kind: .reminder) { date in
+                            state.remindSelection(at: date)
+                        }
+                    }
+                }
+                .disabled(state.selectedMessageID == nil)
+                Divider()
+                Button("Archive") {
+                    if let id = state.selectedMessageID { state.archiveThread(messageID: id) }
+                }
+                .disabled(state.selectedMessageID == nil)
+                Button("Trash") {
+                    if let id = state.selectedMessageID { state.trashThread(messageID: id) }
+                }
+                .disabled(state.selectedMessageID == nil)
+            }
+            CommandGroup(replacing: .appSettings) { SettingsMenuCommand() }
+            // Custom About panel (app icon, version, developer credit) in place of the default.
+            CommandGroup(replacing: .appInfo) { AboutMenuCommand() }
+            // "Check for Updates…" in the app menu, just under "About Vireo".
+            CommandGroup(after: .appInfo) {
+                CheckForUpdatesCommand(updater: appUpdater.updater)
+            }
+            // Replace the synthesized "Vireo Help" item (which opens a non-existent
+            // help book → "No help is available") with real, working entries.
+            CommandGroup(replacing: .help) { HelpMenuCommands(state: state) }
+        }
+
+        // Standalone reader windows — "Open in New Window" on any message. Keyed by
+        // message id, so opening the same message twice focuses the existing window.
+        WindowGroup(id: "message", for: String.self) { $messageID in
+            if let messageID {
+                ReaderView(overrideMessageID: messageID)
+                    .environmentObject(state)
+                    .environmentObject(state.llmActivity)
+                    .frame(minWidth: 620, minHeight: 440)
+            }
+        }
+        .defaultSize(width: 780, height: 700)
+
+        // Popped-out compose windows — "Open in separate window" on the compose panel.
+        WindowGroup(id: "compose", for: UUID.self) { $draftID in
+            if let draftID {
+                ComposeWindowView(draftID: draftID)
+                    .environmentObject(state)
+                    .frame(minWidth: 520, minHeight: 440)
+            }
+        }
+        .defaultSize(width: 640, height: 580)
+
+        // Settings as a normal, resizable, single-instance window (VSCode-style)
+        // rather than a fixed preferences panel. Opened from the sidebar or ⌘,.
+        // (The assistant activity log is a bottom drawer in the main window, not a
+        // separate window — see RootView.assistantDrawer.)
+        Window("Settings", id: "settings") {
+            SettingsView()
+                .environmentObject(state)
+                // Lower floor than before — with the sidebar layout the detail pane
+                // reflows/scrolls instead of a wide selector clipping off the edge.
+                .frame(minWidth: 600, minHeight: 480)
+        }
+        .defaultSize(width: 840, height: 640)
+
+        // Custom About window (replaces the system About panel).
+        Window("About Vireo", id: "about") {
+            AboutView()
+        }
+        .windowResizability(.contentSize)
+
+        // "What's New in Vireo" — auto-shown once per version on launch (see
+        // RootView's gate) and on demand from the Help menu.
+        Window("What's New in Vireo", id: "whatsnew") {
+            WhatsNewView()
+        }
+        .windowResizability(.contentSize)
+        .defaultPosition(.center)
+
+        // Help ▸ Report an Issue… — in-app form that posts to the GlitchTip
+        // instance (see ReportIssueView / IssueReporter).
+        Window("Report an Issue", id: "report-issue") {
+            ReportIssueView()
+        }
+        .windowResizability(.contentSize)
+        .defaultPosition(.center)
+
+        // Post-crash "what were you doing?" note, offered by RootView's alert on
+        // the launch after a crash (opted-in users only — see CrashFeedbackView).
+        Window("Help Fix a Crash", id: "crash-feedback") {
+            CrashFeedbackView()
+        }
+        .windowResizability(.contentSize)
+        .defaultPosition(.center)
+    }
+}
+
+/// Help menu — replaces the broken default "Vireo Help" item with working entries.
+private struct HelpMenuCommands: View {
+    let state: AppState
+    @Environment(\.openWindow) private var openWindow
+    var body: some View {
+        Button("What's New in Vireo") { openWindow(id: "whatsnew") }
+        Button("Setup Wizard…") { state.showOnboarding = true }
+        Divider()
+        Button("Report an Issue…") { openWindow(id: "report-issue") }
+    }
+}
+
+/// "About Vireo" → opens the custom About window (see AboutView).
+private struct AboutMenuCommand: View {
+    @Environment(\.openWindow) private var openWindow
+    var body: some View {
+        Button("About Vireo") { openWindow(id: "about") }
+    }
+}
+
+/// ⌘, → opens the Settings window. (Lives in a view so it can read `openWindow`,
+/// which isn't available directly in the `.commands` builder.)
+private struct SettingsMenuCommand: View {
+    @Environment(\.openWindow) private var openWindow
+    var body: some View {
+        Button("Settings…") { openWindow(id: "settings") }
+            .keyboardShortcut(",", modifiers: .command)
+    }
+}
+
+/// Deliberate small-display floors for the main window. The columns get hard
+/// minimum thicknesses (below the sidebar/list floors the header UIs clip even
+/// in their compact layouts — see `ListColumnLayout`), and the window's minimum
+/// reserves those two floors plus breathing room for the reader, which keeps
+/// contracting FIRST per the holding priorities below. Kept coherent by
+/// `WindowFloorsTests`.
+enum WindowFloors {
+    static let sidebar: CGFloat = 180
+    static let list: CGFloat = 320
+    /// Not a split-item minimum (the reader must stay the squeeze release valve,
+    /// e.g. for the assistant inspector) — just the share the window min reserves.
+    static let readerRoom: CGFloat = 380
+    static let windowMinWidth: CGFloat = 880    // sidebar + list + readerRoom
+    static let windowMinHeight: CGFloat = 560
+}
+
+/// Restores/saves the window frame and the split-view divider positions across
+/// launches (SwiftUI's NavigationSplitView/inspector don't autosave dragged column
+/// widths on their own). Window frame uses NSWindow's autosave; each AppKit
+/// NSSplitView under the window gets a stable autosaveName keyed by its position.
+/// Also the authoritative enforcement point for `WindowFloors` (the SwiftUI
+/// `.frame(minWidth:)` is only a hint on the content).
+private struct WindowStatePersistence: NSViewRepresentable {
+    let name: String
+    func makeNSView(context: Context) -> NSView { let v = NSView(); apply(from: v); return v }
+    func updateNSView(_ nsView: NSView, context: Context) { apply(from: nsView) }
+
+    private func apply(from view: NSView) {
+        DispatchQueue.main.async {
+            guard let window = view.window else { return }
+            if window.frameAutosaveName != name { window.setFrameAutosaveName(name) }
+            // Recover a window that frame restoration left positioned off every screen.
+            if !NSScreen.screens.contains(where: { $0.frame.intersects(window.frame) }) { window.center() }
+            enforceMinimumSize(window)
+            configureSplitViews(window.contentView, path: "root")
+        }
+    }
+    /// The window floor: below it some column must clip (the sidebar/list mins
+    /// no longer fit alongside a usable reader). Idempotent; also grows a frame
+    /// that autosave restored from a build with a smaller floor.
+    private func enforceMinimumSize(_ window: NSWindow) {
+        let floor = NSSize(width: WindowFloors.windowMinWidth, height: WindowFloors.windowMinHeight)
+        if window.contentMinSize != floor { window.contentMinSize = floor }
+        let content = window.contentRect(forFrameRect: window.frame).size
+        if content.width < floor.width || content.height < floor.height {
+            window.setContentSize(NSSize(width: max(content.width, floor.width),
+                                         height: max(content.height, floor.height)))
+        }
+    }
+    private func configureSplitViews(_ view: NSView?, path: String) {
+        guard let view else { return }
+        if let split = view as? NSSplitView {
+            if (split.autosaveName ?? "").isEmpty {
+                split.autosaveName = "\(name).\(path)"   // stable per hierarchy position
+            }
+            // Squeeze ORDER: when the inspector grows (or the window shrinks),
+            // the READER gives up width — not the sidebar or the list. All
+            // columns default to equal holding priority, and AppKit was
+            // squeezing/collapsing the LEADING columns first (the sidebar
+            // vanished to a sliver as the drawer was dragged wider). Raising
+            // the sidebar/content priorities makes the detail pane the one
+            // that contracts. The toolbar's sidebar toggle still collapses
+            // normally — priorities affect resizing, not explicit collapse.
+            // The same pass pins each column's minimum thickness (WindowFloors)
+            // so no divider/inspector drag can crush a column below what its
+            // compact header layout needs. The reader deliberately gets NO
+            // minimum — it stays the pane that contracts first.
+            if let controller = split.delegate as? NSSplitViewController {
+                for item in controller.splitViewItems {
+                    switch item.behavior {
+                    case .sidebar:
+                        if item.holdingPriority.rawValue < 261 {
+                            item.holdingPriority = NSLayoutConstraint.Priority(261)
+                        }
+                        if item.minimumThickness < WindowFloors.sidebar {
+                            item.minimumThickness = WindowFloors.sidebar
+                        }
+                    case .contentList:
+                        if item.holdingPriority.rawValue < 260 {
+                            item.holdingPriority = NSLayoutConstraint.Priority(260)
+                        }
+                        if item.minimumThickness < WindowFloors.list {
+                            item.minimumThickness = WindowFloors.list
+                        }
+                    default:
+                        break   // detail + inspector keep their (lower) defaults
+                    }
+                }
+            }
+        }
+        // Hide the hairline NavigationSplitView paints between the message list and the
+        // reader — a discrete NSSplitDividerView leaf. Zeroing its alpha is a safe leaf
+        // tweak (re-classing the split view corrupts its KVO); we draw our own matching
+        // line in SwiftUI (see MessageListView's trailing separator).
+        if NSStringFromClass(type(of: view)) == "NSSplitDividerView" { view.alphaValue = 0 }
+        for (i, sub) in view.subviews.enumerated() { configureSplitViews(sub, path: "\(path).\(i)") }
+    }
+}
+
+/// Reports the window's content width via the NSWindow resize notification, so the
+/// inspector's max can scale with the window WITHOUT a GeometryReader in the layout
+/// tree (which mutated @State mid-layout and jolted the split view on every reader load).
+/// Fires only on real window resizes; the callback is dispatched async so it never
+/// mutates SwiftUI state inside a layout pass.
+private struct WindowWidthReader: NSViewRepresentable {
+    var onChange: (CGFloat) -> Void
+    func makeNSView(context: Context) -> NSView {
+        let v = Tracker(); v.onChange = onChange; return v
+    }
+    func updateNSView(_ nsView: NSView, context: Context) { (nsView as? Tracker)?.onChange = onChange }
+
+    final class Tracker: NSView {
+        var onChange: ((CGFloat) -> Void)?
+        private var observer: NSObjectProtocol?
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            if let observer { NotificationCenter.default.removeObserver(observer); self.observer = nil }
+            guard let window else { return }
+            report(window)
+            observer = NotificationCenter.default.addObserver(
+                forName: NSWindow.didResizeNotification, object: window, queue: .main
+            ) { [weak self] _ in self?.report(window) }
+        }
+        private func report(_ window: NSWindow) {
+            let w = window.contentLayoutRect.width
+            guard w > 1 else { return }
+            DispatchQueue.main.async { [weak self] in self?.onChange?(w) }   // out of the layout pass
+        }
+        deinit { if let observer { NotificationCenter.default.removeObserver(observer) } }
+    }
+}
+
+/// Three-pane root: Sidebar | MessageList | Reader. Compose is a sheet.
+struct RootView: View {
+    @EnvironmentObject var state: AppState
+    @EnvironmentObject var appUpdater: AppUpdater
+    @Environment(\.openWindow) private var openWindow
+    /// Last app version we showed the What's New window for. Empty on a fresh
+    /// install, so the first launch surfaces it once, then never again for that
+    /// version (until the next release bumps the marketing version).
+    @AppStorage("lastSeenWhatsNewVersion") private var lastSeenWhatsNewVersion = ""
+    /// One-time consent for crash reporting, for EXISTING users who upgrade into the
+    /// version that added it. Fresh installs are offered it in the setup wizard (which
+    /// marks this asked), so they never see this prompt. Fires once, after What's New.
+    @AppStorage("diagnosticsConsentAsked") private var diagnosticsConsentAsked = false
+    @State private var showDiagnosticsConsent = false
+    /// Launch-after-a-crash prompt (opted-in users only): offer to attach the
+    /// user's own account to the crash report that was just sent. The SDK's
+    /// callback fires async after start, so this arrives by notification rather
+    /// than a launch-time check; no persistence needed — `crashedLastRun` is
+    /// per-launch, so it can't re-fire on the next clean start.
+    @State private var showCrashFeedbackPrompt = false
+    /// Persisted sidebar/column visibility (collapsed state survives relaunch).
+    @AppStorage("columnVisibility") private var columnVisibilityRaw = "automatic"
+    /// Persisted width of the message-list column. SwiftUI re-applies the column's
+    /// `ideal` on every layout (overriding the AppKit divider autosave), so we drive
+    /// `ideal` from this stored value and write it back as the user drags (see
+    /// ThreadTableView's width observer). That makes the width actually stick.
+    @AppStorage("pmContentColWidth") private var contentColWidth = 440.0
+    /// Total window content width, tracked live so the inspector's max can be capped
+    /// RELATIVE to the window — a fixed max wide enough to be useful on a big display
+    /// shoves the sidebar off-canvas on a smaller one. Measured on the outermost view
+    /// (past the inspector) so it reflects the whole window, not the shrinking content.
+    @State private var windowWidth: CGFloat = 1200
+
+    /// Widest the inspector may go without the leading columns losing their minimums
+    /// (sidebar 200 + list 240 + a comfortable reader ~460, plus cushion ≈ 900 reserved),
+    /// so it can never shove the sidebar off-canvas. Never below the old safe 460 floor;
+    /// grows on wide displays.
+    private var inspectorMaxWidth: CGFloat { max(460, windowWidth - 900) }
+
+    private var columnVisibility: Binding<NavigationSplitViewVisibility> {
+        Binding(
+            get: {
+                switch columnVisibilityRaw {
+                case "all":          return .all
+                case "detailOnly":   return .detailOnly
+                case "doubleColumn": return .doubleColumn
+                default:             return .automatic
+                }
+            },
+            set: { v in
+                switch v {
+                case .all:          columnVisibilityRaw = "all"
+                case .detailOnly:   columnVisibilityRaw = "detailOnly"
+                case .doubleColumn: columnVisibilityRaw = "doubleColumn"
+                default:            columnVisibilityRaw = "automatic"
+                }
+            })
+    }
+
+    /// Surface the What's New window when the running build is a *newer* release than
+    /// the last one we showed — never on mere difference. A plain `!=` ping-ponged:
+    /// dev/test builds share `lastSeenWhatsNewVersion` (it's UserDefaults, keyed by
+    /// bundle id — `VIREO_DATA_DIR` doesn't touch it), so an older dev build alternating
+    /// with the installed release kept replaying old notes. So: compare numerically, only
+    /// move the marker forward, and on a fresh install (empty marker) adopt the current
+    /// version silently — nothing is "new" to a brand-new user.
+    private func showWhatsNewIfNeeded() {
+        let version = ReleaseNotes.appVersion
+        guard !version.isEmpty, ReleaseNotes.current != nil else { return }
+
+        // Fresh install: set the high-water mark and skip the window.
+        if lastSeenWhatsNewVersion.isEmpty {
+            lastSeenWhatsNewVersion = version
+            return
+        }
+        // Only show for a strictly newer version, and never move the marker backward
+        // (an older dev build must not re-arm the window for the real install).
+        guard VersionOrder.isNewer(version, than: lastSeenWhatsNewVersion) else { return }
+        lastSeenWhatsNewVersion = version
+        openWindow(id: "whatsnew")
+    }
+
+    /// After What's New, ask an existing user once whether to turn on crash reporting
+    /// — the feature that landed after they installed. Skipped for anyone who'd already
+    /// be asked elsewhere: fresh installs (offered it in onboarding, which sets the
+    /// flag), users who already enabled it, and anyone still in the setup wizard.
+    private func maybeAskDiagnosticsConsent() {
+        guard !diagnosticsConsentAsked,
+              !state.diagnostics.enabled,
+              !state.accounts.isEmpty,
+              !state.showOnboarding else { return }
+        showDiagnosticsConsent = true
+    }
+
+    var body: some View {
+        splitView
+            // Brand accent for standard controls (segmented pickers, bordered buttons,
+            // toggles) and any `.tint`-driven styling. Explicit `Theme.accent` reads
+            // cover the rest; this catches what reads the environment tint.
+            .tint(Theme.accent)
+            .background(WindowStatePersistence(name: "VireoMain"))
+            .task { state.startAutoSync() }   // sync on open, then on an interval
+            .task { showWhatsNewIfNeeded(); maybeAskDiagnosticsConsent() }  // once per version, on first launch of it
+            // Crash-feedback offer: the SDK reports "last run crashed" async after
+            // start (when it sends the stored crash), hence notification + a check
+            // for the race where it fired before this view existed.
+            .task { if Telemetry.crashedLastRunEventID != nil { showCrashFeedbackPrompt = true } }
+            .onReceive(NotificationCenter.default.publisher(for: Telemetry.crashedLastRunNotification)) { _ in
+                showCrashFeedbackPrompt = true
+            }
+            .onOpenURL { state.openMailto($0) }  // mailto: opens when Vireo is the default client
+            .overlay(alignment: .bottomTrailing) { draftTray }
+            // Assistant inspector: a resizable trailing panel that pushes the reader over.
+            // It lives on the whole split view (not the detail): attaching it to the detail
+            // made the reader an inner split that re-collapsed around the WKWebView on every
+            // message load. The old sidebar-push bug was a corrupt persisted message-list
+            // width (now clamped in `splitView`) + the inspector's max being too wide — not
+            // the placement; the bounded max here keeps the sidebar safe.
+            .inspector(isPresented: $state.showAssistantDrawer) {
+                AssistantPanel()
+                    .environmentObject(state)
+                    .inspectorColumnWidth(min: 300, ideal: 360, max: inspectorMaxWidth)
+            }
+            // Compose is a modal slab over the WHOLE window — placed AFTER the inspector
+            // so its scrim + slab cover the assistant too. (Before the inspector, the
+            // assistant column sat uncovered to the right of the compose panel.)
+            .overlay { composePanel }
+            // Held sends ("Sending — Undo"), above the compose slab so the toast
+            // survives the user opening another draft mid-hold.
+            .overlay(alignment: .bottom) { sendToasts }
+            // Custom snooze/remind date+time pick — menus can't host pickers, so
+            // the Custom… items park a request here and this sheet resolves it.
+            .sheet(item: $state.customSnoozeRequest) { request in
+                CustomSnoozeSheet(request: request) { state.customSnoozeRequest = nil }
+            }
+            // One-time crash-reporting consent for existing users (see
+            // maybeAskDiagnosticsConsent). Either answer records that we've asked.
+            .alert("Vireo can now report crashes", isPresented: $showDiagnosticsConsent) {
+                Button("Enable Crash Reports") {
+                    state.diagnostics.enabled = true    // didSet starts the reporter
+                    diagnosticsConsentAsked = true
+                }
+                Button("Not Now", role: .cancel) { diagnosticsConsentAsked = true }
+            } message: {
+                Text("If Vireo ever crashes, it can send us the stack trace and your Vireo and macOS versions so we can find the bug and fix it — to Vireo's own server, never a third party.\n\nYour mail is never included: no addresses, subjects, message bodies, or passwords. You can change this anytime in Settings › Diagnostics.")
+            }
+            // Launch-after-a-crash: offer to attach the user's own account to the
+            // crash report that just went out (see CrashFeedbackView).
+            .alert("Vireo crashed last time — sorry", isPresented: $showCrashFeedbackPrompt) {
+                Button("Add a Note…") { openWindow(id: "crash-feedback") }
+                Button("No Thanks", role: .cancel) {}
+            } message: {
+                Text("The crash report was sent automatically. If you have a moment, a note about what you were doing right before is often the missing clue.")
+            }
+            .animation(.spring(response: 0.34, dampingFraction: 0.86), value: state.composeDraft?.id)
+            .animation(.spring(response: 0.3, dampingFraction: 0.85), value: state.minimizedDrafts.count)
+            .animation(.spring(response: 0.32, dampingFraction: 0.86), value: state.pendingSends.map(\.id))
+            .animation(.spring(response: 0.35, dampingFraction: 0.85), value: appUpdater.updateReady != nil)
+            // First-run setup wizard — covers the empty state until the user has a
+            // syncing account (or bails). Below the launch splash, so the splash
+            // fades into it; finishing fades it out over the live inbox underneath.
+            .overlay {
+                if state.showOnboarding {
+                    OnboardingView().transition(.opacity)
+                }
+            }
+            .animation(.easeOut(duration: 0.5), value: state.showOnboarding)
+            // Launch splash — the icon come to life while the first list load runs.
+            // Topmost overlay (after compose) so nothing peeks through; AppState flips
+            // showLaunchOverlay when ready and it fades out.
+            .overlay {
+                if state.showLaunchOverlay {
+                    LaunchOverlay().transition(.opacity)
+                }
+            }
+            .animation(.easeOut(duration: 0.5), value: state.showLaunchOverlay)
+            .sheet(isPresented: $state.presentAddAccount) {
+                AccountForm(original: Account(
+                    displayName: "", address: "", username: "",
+                    server: state.servers.first?.name ?? "",
+                    maildir: "", keychainService: "Vireo", authMethod: .password
+                ), isNew: true)
+                .environmentObject(state)
+            }
+            // Track the window's content width to cap `inspectorMaxWidth` relative to the
+            // window. Read from the NSWindow's resize notification (NOT a GeometryReader) —
+            // a GeometryReader here mutated @State mid-layout on every message-click/reader
+            // relayout, which shoved the whole split view up off the top.
+            .background(WindowWidthReader { windowWidth = $0 })
+    }
+
+    /// Three-pane layout. NavigationSplitView (not HSplitView) because it's the
+    /// only stable option with the WKWebView reader — HSplitView re-measures around
+    /// the self-sizing web view and loops. Generous column widths keep the sidebar
+    /// and list resizable; the sidebar's built-in toggle collapses it.
+    @ViewBuilder private var splitView: some View {
+        if state.accounts.isEmpty {
+            NavigationSplitView(columnVisibility: columnVisibility) {
+                SidebarView()
+                    .navigationSplitViewColumnWidth(min: WindowFloors.sidebar, ideal: 235, max: 380)
+            } detail: {
+                ContentUnavailableView {
+                    Label("No mail accounts", systemImage: "tray")
+                } description: {
+                    Text("Add an account to get started.")
+                } actions: {
+                    Button("Add Account") { state.presentAddAccount = true }
+                }
+            }
+        } else {
+            NavigationSplitView(columnVisibility: columnVisibility) {
+                SidebarView()
+                    .navigationSplitViewColumnWidth(min: WindowFloors.sidebar, ideal: 235, max: 380)
+            } content: {
+                MessageListView()
+                    // Clamp the stored width into the column's real bounds: a corrupt/
+                    // oversized value (e.g. one saved during a transient overflow) must not
+                    // make `ideal` exceed `max` — that's what shoved the sidebar off-canvas.
+                    .navigationSplitViewColumnWidth(min: WindowFloors.list, ideal: min(max(contentColWidth, WindowFloors.list), 560), max: 560)
+            } detail: {
+                // Deliberate raw-query mode swaps the detail pane for the Query
+                // Workbench (one conditional — the split view itself is untouched;
+                // see HANDOFF: nested-split/WKWebView re-measure landmines).
+                if state.queryWorkbenchActive {
+                    QueryWorkbenchView()
+                } else {
+                    ReaderView()
+                }
+            }
+        }
+    }
+
+    /// Notion-style compose: a full-height panel that slides in from the right
+    /// over a dimming scrim. Extends over the toolbar/search area. Tapping the
+    /// scrim (or Esc / the minimize chevron) collapses it to a draft pill.
+    @ViewBuilder private var composePanel: some View {
+        if let draft = state.composeDraft {
+            ZStack(alignment: .trailing) {
+                Color.black.opacity(0.18)
+                    .onTapGesture { state.minimizeCompose() }
+                    .transition(.opacity)
+
+                GeometryReader { geo in
+                    ComposeView(draft: draft)
+                        .environmentObject(state)
+                        .frame(width: min(max(geo.size.width * 0.62, 560), 880),
+                               height: geo.size.height)
+                        .frame(maxWidth: .infinity, alignment: .trailing)
+                        .shadow(color: .black.opacity(0.28), radius: 20, x: -6, y: 0)
+                }
+                .transition(.move(edge: .trailing))
+                // The compose subtree can't receive drops inside an overlay (an
+                // embedded NSViewRepresentable breaks SwiftUI drop hit-testing),
+                // so the panel's drop target lives here, outside it. "composeDrop"
+                // is the shared space the editor area reports its frame in, so the
+                // drop location resolves to body (inline) vs attach band.
+                .coordinateSpace(name: "composeDrop")
+                .onDrop(of: [.fileURL], delegate: ComposePanelDropDelegate(draft: draft))
+            }
+            .ignoresSafeArea()
+        }
+    }
+
+    /// One "Sending — Undo" toast per held send, stacked oldest-on-top.
+    @ViewBuilder private var sendToasts: some View {
+        if !state.pendingSends.isEmpty {
+            VStack(spacing: 8) {
+                ForEach(state.pendingSends) { pending in
+                    SendToast(pending: pending, onUndo: { state.undoSend(pending) })
+                }
+            }
+            .padding(.bottom, 24)
+            .transition(.move(edge: .bottom).combined(with: .opacity))
+        }
+    }
+
+    /// Minimized drafts as pills at the bottom-right (hidden while the panel is open).
+    @ViewBuilder private var draftTray: some View {
+        if state.composeDraft == nil && !state.minimizedDrafts.isEmpty {
+            HStack(spacing: 10) {
+                ForEach(state.minimizedDrafts) { DraftPill(draft: $0).environmentObject(state) }
+            }
+            .padding(20)
+            .transition(.move(edge: .bottom).combined(with: .opacity))
+        }
+    }
+}

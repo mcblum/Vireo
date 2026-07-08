@@ -1,0 +1,1050 @@
+import SwiftUI
+import AppKit
+
+/// Right-side panel (VSCode-style, like the chat sidebar) hosting the assistant's
+/// activity inside the main window — toggled from the sidebar's Assistant row.
+/// Today it's the decision log + a control footer; the structure leaves room for
+/// an interactive assistant later.
+/// The tabs in the assistant drawer.
+enum AssistantTab: String, CaseIterable, Identifiable {
+    case activity, subscriptions, logs, chat
+    var id: String { rawValue }
+    var icon: String {
+        switch self {
+        case .activity:      return "list.bullet.rectangle"
+        case .subscriptions: return "bell.slash"
+        case .logs:          return "doc.text"
+        case .chat:          return "bubble.left.and.bubble.right"
+        }
+    }
+    var title: String {
+        switch self {
+        case .activity:      return "Activity"
+        case .subscriptions: return "Subscriptions"
+        case .logs:          return "Logs"
+        case .chat:          return "Chat"
+        }
+    }
+}
+
+struct AssistantPanel: View {
+    @EnvironmentObject var state: AppState
+    @Environment(\.colorScheme) private var scheme
+    @Environment(\.openWindow) private var openWindow
+    @State private var confirmingReset = false
+    @State private var tab: AssistantTab = .activity
+
+    private var modeBinding: Binding<AssistantMode> {
+        Binding(get: { state.llm.mode },
+                set: { var updated = state.llm; updated.mode = $0; state.llm = updated })
+    }
+    private var modelBinding: Binding<String> {
+        Binding(get: { state.llm.model },
+                set: { var updated = state.llm; updated.model = $0; state.llm = updated })
+    }
+    /// Chat is a dead-end "coming soon" pane until the assistant is configured —
+    /// hide the tab entirely so a stranger never lands on it.
+    private var visibleTabs: [AssistantTab] {
+        state.llm.isConfigured ? AssistantTab.allCases : AssistantTab.allCases.filter { $0 != .chat }
+    }
+    /// Synced models, always including the current selection.
+    private var modelOptions: [String] {
+        guard !state.llm.model.isEmpty, !state.availableModels.contains(state.llm.model) else { return state.availableModels }
+        return [state.llm.model] + state.availableModels
+    }
+
+    var body: some View {
+        // No manual left border — the inspector draws its own separator; a second one
+        // showed as a stray stroke. One opaque base grey behind everything so the
+        // whole panel matches the reader pane and doesn't shift on focus loss.
+        VStack(spacing: 0) {
+            header
+            Divider()
+            content
+            // The mode/model footer is only meaningful for the LLM-backed tabs, and only
+            // when the assistant is actually on.
+            if state.llm.isConfigured && tab != .subscriptions && tab != .logs {
+                Divider()
+                footer
+            }
+        }
+        // The `.inspector` inherits the SIDEBAR's vibrancy material, so its
+        // background AND its leading separator both shift with window focus — just
+        // like the far-left sidebar, and unlike the content panes. Pin the whole
+        // pane to the opaque content (window) background so the header/footer read
+        // like the index search bar and reader toolbar and never change on focus,
+        // and draw our own stable full-height leading divider.
+        .background(Color(nsColor: .windowBackgroundColor))
+        // Pin the inspector's vibrancy to its calm/inactive state so macOS stops
+        // drawing the focus-only highlight border around the panel (the "double
+        // border" when focused). With the system in its inactive look it no longer
+        // paints the leading divider either — so we draw our own, always.
+        .background(InspectorMaterialPin())
+        .overlay(alignment: .leading) {
+            Rectangle()
+                .fill(scheme == .dark ? Color(red: 0x3a / 255.0, green: 0x3a / 255.0, blue: 0x42 / 255.0)   // #3a3a42
+                                      : Color(red: 0xd4 / 255.0, green: 0xd4 / 255.0, blue: 0xda / 255.0))   // #d4d4da
+                .frame(width: 1)
+                .ignoresSafeArea()   // reach the very top of the header, no gap
+                .allowsHitTesting(false)   // never swallow the inspector's resize handle
+        }
+        // Populate the model list so the footer picker is usable without a trip
+        // to Settings.
+        .task { if state.availableModels.isEmpty, state.llm.isConfigured { _ = await state.syncLLMModels() } }
+        // The Chat tab is hidden while unconfigured — don't leave the panel stuck
+        // on a tab that no longer exists in the picker.
+        .onChange(of: state.llm.isConfigured) {
+            if !state.llm.isConfigured && tab == .chat { tab = .activity }
+        }
+    }
+
+    /// The selected tab's content.
+    @ViewBuilder private var content: some View {
+        switch tab {
+        case .activity:
+            // Activity is an AI feature — when the assistant is off, guide the user to
+            // turn it on rather than showing an empty log. (Logs & Subscriptions still work.)
+            if state.llm.isConfigured {
+                AssistantActivityView(log: state.llmActivity,
+                                      trustedSenders: state.trustedSenders,
+                                      retrying: state.retryingMessageIDs,
+                                      onReveal: { entry in
+                                          if let mid = entry.messageID {
+                                              // Already-moved mail lives in Spam — switch there so it can be highlighted.
+                                              state.revealMessage(mid, in: entry.applied == true ? "spam" : "inbox")
+                                          }
+                                      },
+                                      onApprove: { state.approveFlagged($0) },
+                                      onReject: { state.rejectFlagged($0, reason: $1) },
+                                      onUnspam: { state.unmarkSpam($0) },
+                                      onRetry: { state.retryAssistant($0) },
+                                      onReclassifySpam: { state.flagAsSpam($0, reason: "") })
+            } else {
+                aiDisabledPrompt
+            }
+        case .subscriptions:
+            SubscriptionsList(store: state.subscriptions) { sub in
+                state.unsubscribe(sub.info, from: EmailAddress(name: sub.senderName, address: sub.senderEmail))
+            }
+        case .logs:
+            AssistantLogView()
+        case .chat:
+            if state.llm.isConfigured {
+                ContentUnavailableView("Chat is coming soon", systemImage: "bubble.left.and.bubble.right",
+                    description: Text("A conversational assistant — ask about your mail, draft replies — will live here."))
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else {
+                aiDisabledPrompt
+            }
+        }
+    }
+
+    /// Shown on the AI tabs when the assistant is unconfigured — the inspector itself
+    /// is always available (for Logs and this setup nudge), the AI panes just aren't
+    /// populated. This is the designated connect-an-endpoint CTA.
+    private var aiDisabledPrompt: some View {
+        ContentUnavailableView {
+            Label("AI assistant is off", systemImage: "sparkles")
+        } description: {
+            Text("Vireo's AI features are optional — and dormant until you connect a local model server (like Ollama). Your mail never goes to a third party. Once connected, the assistant can catch spam & phishing the filter misses and generate one-line message summaries.")
+        } actions: {
+            Button("Set Up in Settings…") {
+                state.requestedSettingsTab = .assistant
+                openWindow(id: "settings")
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+
+    private var header: some View {
+        HStack(spacing: 8) {
+            // The drawer's primary nav: just tabs (Activity / Subscriptions / Chat).
+            Picker("", selection: $tab) {
+                ForEach(visibleTabs) { t in
+                    Image(systemName: t.icon).help(t.title).tag(t)
+                }
+            }
+            .pickerStyle(.segmented).labelsHidden().fixedSize()
+            Spacer()
+            if tab == .activity && state.llm.isConfigured {
+                if state.llmBusy { ProgressView().controlSize(.small) }
+                Menu {
+                    Button("Scan next 20") { Task { await state.previewLLM(count: 20) } }
+                        .disabled(state.llmBusy || state.llm.baseURL.isEmpty)
+                    Divider()
+                    Button("Forget all decisions…", role: .destructive) { confirmingReset = true }
+                        .disabled(state.llmActivity.byMessage.isEmpty)
+                } label: {
+                    Image(systemName: "ellipsis")
+                }
+                .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
+                .confirmationDialog("Forget all assistant decisions?",
+                                    isPresented: $confirmingReset, titleVisibility: .visible) {
+                    Button("Forget All Decisions", role: .destructive) { state.resetAssistantDecisions() }
+                    Button("Cancel", role: .cancel) {}
+                } message: {
+                    Text("Removes every assistant verdict (the llm-reviewed / llm-spam / llm-ham tags) and the saved reasons. This can't be undone.")
+                }
+            }
+            Button { state.showAssistantDrawer = false } label: { Image(systemName: "chevron.right") }
+                .buttonStyle(.borderless).help("Hide")
+        }
+        // Match the reader toolbar / search header height so all the dividers align.
+        .padding(.horizontal, 14).frame(height: Theme.toolbarHeight)
+    }
+
+    // Control footer: the mode and model selection as small text chips. The mode
+    // chip carries the stoplight color of its mode (green Preview → yellow Confirm
+    // → red Full auto), echoing the verdict gradient.
+    private var footer: some View {
+        HStack(spacing: 10) {
+            ChipMenu(options: AssistantMode.allCases, selection: modeBinding,
+                     title: { $0.title }, icon: { $0.icon },
+                     tint: Self.modeColor(state.llm.mode), filled: true)
+            Spacer()
+            ChipMenu(options: modelOptions, selection: modelBinding,
+                     title: { $0 }, showChevron: false)
+        }
+        .padding(.horizontal, 16).padding(.vertical, 14)
+    }
+
+    /// Stoplight color for a mode — matches how active the assistant is.
+    static func modeColor(_ mode: AssistantMode) -> Color {
+        switch mode {
+        case .previewOnly:  return .green    // safe — never touches mail
+        case .confirmFirst: return .yellow   // queues for approval
+        case .fullAuto:     return .red       // acts on its own
+        }
+    }
+}
+
+/// Small text chip used as a menu label (matches the action pills' text size), with
+/// a hover background and the hand cursor. `filled` tints the background in `tint`;
+/// otherwise it's a neutral chip.
+private struct ChipLabel: View {
+    let text: String
+    var icon: String? = nil
+    var showChevron: Bool = true
+    var tint: Color = .secondary
+    var filled: Bool = false
+
+    @State private var hovering = false
+    @State private var pushedCursor = false
+
+    var body: some View {
+        HStack(spacing: 4) {
+            if let icon { Image(systemName: icon) }
+            Text(text)
+            if showChevron {
+                Image(systemName: "chevron.down").font(.system(size: 8, weight: .semibold)).opacity(0.7)
+            }
+        }
+        .font(.caption.weight(.medium))
+        .foregroundStyle(tint)
+        .padding(.horizontal, 8).padding(.vertical, 2)
+        .background(Capsule().fill(background))
+        .contentShape(Capsule())
+        .onHover { inside in
+            hovering = inside
+            if inside { if !pushedCursor { NSCursor.pointingHand.push(); pushedCursor = true } }
+            else if pushedCursor { NSCursor.pop(); pushedCursor = false }
+        }
+        .onDisappear { if pushedCursor { NSCursor.pop(); pushedCursor = false } }
+    }
+
+    private var background: Color {
+        if filled { return tint.opacity(hovering ? 0.34 : 0.22) }   // yellow is light → needs a touch more
+        return tint.opacity(hovering ? 0.20 : 0.12)
+    }
+}
+
+/// A `ChipLabel` that opens a small selection popover *above* itself (these live in
+/// the panel footer, at the window bottom, so the list must grow upward). Built on a
+/// plain Button + popover rather than `Menu` — the borderless menu style overrides
+/// the chip's background/font and only ever drops downward.
+private struct ChipMenu<T: Hashable>: View {
+    let options: [T]
+    @Binding var selection: T
+    let title: (T) -> String
+    var icon: ((T) -> String?)? = nil
+    var showChevron: Bool = true
+    var tint: Color = .secondary
+    var filled: Bool = false
+
+    @State private var open = false
+
+    var body: some View {
+        Button { open.toggle() } label: {
+            ChipLabel(text: title(selection), icon: icon?(selection) ?? nil,
+                      showChevron: showChevron, tint: tint, filled: filled)
+        }
+        .buttonStyle(.plain)
+        .popover(isPresented: $open, arrowEdge: .top) {   // arrow on the source's TOP edge → popover opens UP, above the footer
+            ScrollView {
+                VStack(alignment: .leading, spacing: 1) {
+                    ForEach(options, id: \.self) { opt in
+                        MenuRow(label: title(opt),
+                                systemImage: opt == selection ? "checkmark" : (icon?(opt) ?? nil)) {
+                            selection = opt; open = false
+                        }
+                    }
+                }
+                .padding(6)
+            }
+            .frame(minWidth: 200, maxHeight: 320)
+        }
+    }
+}
+
+/// One row in a `ChipMenu` popover — checkmark/icon gutter, hover highlight.
+private struct MenuRow: View {
+    let label: String
+    var systemImage: String? = nil
+    let action: () -> Void
+    @State private var hovering = false
+
+    var body: some View {
+        Button(action: action) {
+            HStack(spacing: 6) {
+                Group {
+                    if let systemImage { Image(systemName: systemImage) } else { Color.clear }
+                }
+                .frame(width: 14)
+                Text(label).lineLimit(1)
+                Spacer(minLength: 12)
+            }
+            .font(.caption)
+            .padding(.horizontal, 8).padding(.vertical, 4)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .contentShape(Rectangle())
+            .background(RoundedRectangle(cornerRadius: 5)
+                .fill(hovering ? Color.secondary.opacity(0.15) : .clear))
+        }
+        .buttonStyle(.plain)
+        .onHover { inside in
+            hovering = inside
+            if inside { NSCursor.pointingHand.set() } else { NSCursor.arrow.set() }
+        }
+    }
+}
+
+/// Small search field at the top of the Activity / Subscriptions lists, styled like the
+/// message-list search bar.
+private struct AssistantSearchBar: View {
+    @Binding var text: String
+    var prompt: String
+    var body: some View {
+        HStack(spacing: 6) {
+            Image(systemName: "magnifyingglass").font(.caption).foregroundStyle(.secondary)
+            TextField(prompt, text: $text).textFieldStyle(.plain).font(.callout)
+            if !text.isEmpty {
+                Button { text = "" } label: { Image(systemName: "xmark.circle.fill") }
+                    .buttonStyle(.plain).foregroundStyle(.tertiary).help("Clear")
+            }
+        }
+        .padding(.horizontal, 8).padding(.vertical, 6)
+        .background(RoundedRectangle(cornerRadius: Theme.controlRadius).fill(.quaternary.opacity(0.5)))
+        .padding(.horizontal, 12).padding(.top, 10).padding(.bottom, 4)
+    }
+}
+
+/// The auditable record of what the assistant did — newest first, with the model's
+/// reason. Click a row to open the message; flagged rows offer Move-to-Spam /
+/// Not-spam (with a reason), and "looks fine" rows can be flagged as spam.
+struct AssistantActivityView: View {
+    @ObservedObject var log: LLMActivityLog
+    /// Trusted-sender allowlist — a row whose sender is trusted shows "Trusted", never a
+    /// stale pre-trust verdict (ham/spam/error/Retry).
+    @ObservedObject var trustedSenders: TrustedSenderStore
+    /// Message-IDs currently being retried — those rows show a spinner instead of Retry.
+    var retrying: Set<String> = []
+    var onReveal: (LLMActivity) -> Void = { _ in }
+    var onApprove: (LLMActivity) -> Void = { _ in }
+    var onReject: (LLMActivity, String) -> Void = { _, _ in }
+    var onUnspam: (LLMActivity) -> Void = { _ in }
+    var onRetry: (LLMActivity) -> Void = { _ in }
+    var onReclassifySpam: (LLMActivity) -> Void = { _ in }
+    @State private var search = ""          // what's typed — updates instantly
+    @State private var query = ""           // debounced — what we actually filter on
+    @State private var haystack: [UUID: String] = [:]   // entry id → decoded, lowercased text
+    @State private var haystackRevision = -1
+    /// Debounced mirror of `log.revision`. The assistant classifies in bursts (a sync or a
+    /// "Summarize recent" pass records many entries back-to-back); reloading the table — which
+    /// re-measures every row's SwiftUI height — on EACH one storms the main thread and makes
+    /// the whole app jump. Settle once per quiet window instead. (The message list debounces
+    /// the same signal; the panel didn't.)
+    @State private var displayRevision = 0
+
+    /// One decoded+lowercased searchable string per entry, rebuilt once per log
+    /// revision — NOT per keystroke. Re-decoding subject/from for up to 1000 rows on
+    /// every character was what made the search stutter.
+    private func rebuildHaystackIfNeeded() {
+        guard haystackRevision != log.revision else { return }
+        var out: [UUID: String] = [:]
+        out.reserveCapacity(log.recent.count)
+        for e in log.recent {
+            out[e.id] = (MIMEHeader.decode(e.subject) + "\u{1}" + MIMEHeader.decode(e.from)
+                + "\u{1}" + (e.reason ?? "") + "\u{1}" + e.verdict + "\u{1}" + e.model).lowercased()
+        }
+        haystack = out
+        haystackRevision = log.revision
+    }
+
+    /// Filter by subject / sender / reason / verdict / model — a cheap substring test
+    /// against the prebuilt index.
+    private var filtered: [LLMActivity] {
+        let q = query.trimmingCharacters(in: .whitespaces).lowercased()
+        guard !q.isEmpty else { return log.recent }
+        return log.recent.filter { haystack[$0.id]?.contains(q) ?? false }
+    }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            if !log.recent.isEmpty { AssistantSearchBar(text: $search, prompt: "Search activity") }
+            listContent.frame(maxWidth: .infinity, maxHeight: .infinity)
+        }
+        .onAppear { displayRevision = log.revision; rebuildHaystackIfNeeded() }
+        // Coalesce a burst of new verdicts into ONE table reload + haystack rebuild.
+        .task(id: log.revision) {
+            try? await Task.sleep(for: .milliseconds(300))
+            guard !Task.isCancelled else { return }
+            rebuildHaystackIfNeeded()
+            displayRevision = log.revision
+        }
+        // Debounce: filter (and reload the table) only once typing settles, so a fast
+        // typist doesn't trigger a filter pass per character.
+        .task(id: search) {
+            try? await Task.sleep(for: .milliseconds(180))
+            guard !Task.isCancelled else { return }
+            query = search
+        }
+    }
+
+    @ViewBuilder private var listContent: some View {
+        if log.recent.isEmpty {
+            ContentUnavailableView("No assistant activity yet", systemImage: "sparkles",
+                description: Text("When the AI assistant reviews incoming mail, every decision it makes shows up here."))
+        } else if filtered.isEmpty {
+            ContentUnavailableView("No matches", systemImage: "magnifyingglass",
+                description: Text("No activity matches “\(query)”."))
+        } else {
+            // Same NSTableView engine as the message list (edge-to-edge rows). The version
+            // folds in the debounced query so the list rebuilds only when the filter settles.
+            NativeList(items: filtered,
+                       version: displayRevision &+ query.hashValue &+ retrying.hashValue
+                           &+ trustedSenders.trusted.count &+ trustedSenders.blocked.count) { entry in
+                ActivityRow(entry: entry,
+                            isRetrying: entry.messageID.map(retrying.contains) ?? false,
+                            isTrusted: MailSender.extractAddress(entry.from).map(trustedSenders.contains) ?? false,
+                            onReveal: { onReveal(entry) },
+                            onApprove: { onApprove(entry) },
+                            onReject: { onReject(entry, $0) },
+                            onUnspam: { onUnspam(entry) },
+                            onRetry: { onRetry(entry) },
+                            onReclassifySpam: { onReclassifySpam(entry) })
+            }
+        }
+    }
+}
+
+private struct ActivityRow: View {
+    let entry: LLMActivity
+    var isRetrying = false
+    var isTrusted = false                           // sender is on the allowlist
+    var onReveal: () -> Void = {}
+    var onApprove: () -> Void = {}
+    var onReject: (String) -> Void = { _ in }     // not spam, with reason
+    var onUnspam: () -> Void = {}                  // undo a move-to-spam
+    var onRetry: () -> Void = {}                   // re-run the assistant on an errored message
+    var onReclassifySpam: () -> Void = {}          // model said OK but it's spam
+    @State private var rejecting = false
+    @State private var reason = ""
+    @State private var hovering = false
+    @State private var pushedCursor = false
+    @State private var showingRaw = false
+
+    var body: some View {
+        // Badge in its own column; the tappable content AND the actions share the
+        // right column, so the actions left-align with the subject/body.
+        HStack(alignment: .top, spacing: 10) {
+            badge
+            VStack(alignment: .leading, spacing: 6) {
+                Button(action: onReveal) {
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text(entry.subject.isEmpty ? "(no subject)" : MIMEHeader.decode(entry.subject))
+                            .font(.subheadline).lineLimit(1)
+                            .strikethrough(entry.outcome != nil, color: .secondary)
+                        Text(MIMEHeader.decode(entry.from)).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                        if let reason = entry.reason, !reason.isEmpty {
+                            Text(reason).font(.caption).foregroundStyle(.secondary)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                        HStack(spacing: 6) {
+                            Text(entry.model)
+                            if let c = entry.confidence { Text("· \(Int((c * 100).rounded()))%") }
+                            Text("· \(entry.date.formatted(date: .abbreviated, time: .shortened))")
+                        }
+                        .font(.caption2).foregroundStyle(.tertiary)
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .opacity(entry.outcome != nil ? 0.55 : 1)   // dim once handled elsewhere
+
+                actions
+            }
+        }
+        // Content padding sits inside a FULL-WIDTH highlight (side to side).
+        .padding(.vertical, 7).padding(.horizontal, 12)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .contentShape(Rectangle())
+        .background(hovering ? Color.secondary.opacity(0.10) : Color.clear)
+        .onHover { inside in
+            hovering = inside
+            if inside { if !pushedCursor { NSCursor.pointingHand.push(); pushedCursor = true } }
+            else if pushedCursor { NSCursor.pop(); pushedCursor = false }
+        }
+        .onDisappear { if pushedCursor { NSCursor.pop(); pushedCursor = false } }
+        .popover(isPresented: $rejecting) { reasonForm }
+        .popover(isPresented: $showingRaw) { rawResponseView }
+    }
+
+    /// The model's raw JSON response (pretty-printed) — so you can see exactly how it
+    /// judged a message, e.g. why an obvious spam came back as "ham". Entries logged
+    /// before raw-capture shipped show the parsed summary instead.
+    private var rawResponseView: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text("Model response").font(.subheadline.weight(.semibold))
+            Text("\(entry.model) · \(entry.verdict)\(entry.confidence.map { " · \(Int(($0 * 100).rounded()))% confident" } ?? "")")
+                .font(.caption).foregroundStyle(.secondary)
+            ScrollView {
+                Text(displayBody)
+                    .font(.system(.caption, design: .monospaced))
+                    .textSelection(.enabled)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            .frame(width: 340, height: 180)
+        }
+        .padding(12)
+    }
+
+    private var displayBody: String {
+        if let raw = entry.raw, !raw.isEmpty { return Self.prettyJSON(raw) }
+        // Older entries (pre raw-capture): synthesize from the parsed fields.
+        var obj: [String: Any] = ["spam": entry.verdict == "spam"]
+        if let c = entry.confidence { obj["confidence"] = c }
+        if let cat = entry.category { obj["category"] = cat }
+        if let r = entry.reason { obj["reason"] = r }
+        let data = (try? JSONSerialization.data(withJSONObject: obj, options: [.prettyPrinted, .sortedKeys])) ?? Data()
+        return (String(data: data, encoding: .utf8) ?? "{}") + "\n\n(no raw response stored — re-scan to capture)"
+    }
+
+    /// Pretty-print JSON if it parses; otherwise show the raw text as-is.
+    private static func prettyJSON(_ s: String) -> String {
+        guard let data = s.data(using: .utf8),
+              let obj = try? JSONSerialization.jsonObject(with: data),
+              let pretty = try? JSONSerialization.data(withJSONObject: obj, options: [.prettyPrinted, .sortedKeys]),
+              let out = String(data: pretty, encoding: .utf8) else { return s }
+        return out
+    }
+
+    /// Bottom action line: the spam chips that make sense for this verdict on the left,
+    /// the "⋯" menu always right-justified. Chip set mirrors the badge:
+    ///   OK → Mark as Spam · Would flag → Mark as Spam + Not Spam · Spam → Not Spam.
+    @ViewBuilder private var actions: some View {
+        HStack(spacing: 8) {
+            if let outcome = entry.outcome {
+                // Handled outside the assistant (deleted/archived/moved) — show what
+                // happened; the row above is struck through and dimmed. No spam chips.
+                Label(outcome, systemImage: Self.outcomeIcon(outcome)).font(.caption2).foregroundStyle(.secondary)
+            } else {
+                switch verdictKind {
+                case .trusted:   EmptyView()   // trusted sender — nothing to act on
+                case .ok:        markSpamChip
+                case .wouldFlag: markSpamChip; notSpamChip
+                case .spam:      notSpamChip
+                case .error:     if isRetrying { retryingIndicator } else { retryChip }
+                }
+            }
+            Spacer(minLength: 8)
+            menuButton
+        }
+    }
+
+    private enum VerdictKind { case ok, trusted, wouldFlag, spam, error }
+    private var verdictKind: VerdictKind {
+        if effectivelyTrusted { return .trusted }
+        switch entry.verdict {
+        case "ham":  return .ok
+        case "spam": return entry.applied == true ? .spam : .wouldFlag
+        default:     return .error
+        }
+    }
+
+    /// File it as spam (the mail-event listeners handle training + correcting the model).
+    private var markSpamChip: some View {
+        TextPillButton(title: "Mark as Spam", tint: .orange, filled: true) { onApprove() }
+    }
+    /// Not spam: for an applied move, undo it; for a flag, offer the teach-the-model form.
+    private var notSpamChip: some View {
+        TextPillButton(title: "Not Spam", tint: .secondary) {
+            if entry.applied == true { onUnspam() } else { reason = ""; rejecting = true }
+        }
+    }
+    /// Re-run the assistant on a message it couldn't classify (e.g. a transient outage).
+    private var retryChip: some View {
+        TextPillButton(title: "Retry", tint: Theme.accent, filled: true) { onRetry() }
+    }
+    /// Shown in place of Retry while the re-run is in flight, so it can't be re-clicked.
+    private var retryingIndicator: some View {
+        HStack(spacing: 6) {
+            ProgressView().controlSize(.small)
+            Text("Retrying…").font(.caption).foregroundStyle(.secondary)
+        }
+    }
+
+    /// "⋯" overflow menu — just the raw model response now (spam actions are chips).
+    /// Always visible (inline), right-justified on the action line.
+    private var menuButton: some View {
+        Menu {
+            Button { showingRaw = true } label: { Label("Show LLM response", systemImage: "curlybraces") }
+        } label: {
+            Image(systemName: "ellipsis")
+                .font(.system(size: 13, weight: .semibold))
+                .foregroundStyle(.secondary)
+                .frame(width: 26, height: 18)
+                .contentShape(Rectangle())
+        }
+        .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
+        .help("More actions")
+    }
+
+    private static func outcomeIcon(_ outcome: String) -> String {
+        switch outcome {
+        case "Deleted":  return "trash"
+        case "Archived": return "archivebox"
+        case "Moved":    return "folder"
+        default:         return "checkmark"
+        }
+    }
+
+    /// "You're wrong, and here's why" — optional reason that teaches the model.
+    private var reasonForm: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text("Why isn’t this spam?").font(.subheadline.weight(.semibold))
+            TextField("Optional — helps the assistant learn", text: $reason, axis: .vertical)
+                .lineLimit(2...4).frame(width: 260)
+            HStack {
+                Spacer()
+                Button("Not spam") { onReject(reason); rejecting = false }
+                    .keyboardShortcut(.defaultAction)
+            }
+        }
+        .padding(12)
+    }
+
+    /// A trusted sender (or an entry the assistant recorded as `trusted`) supersedes any
+    /// stale per-message verdict — trusted mail is never spam/error.
+    private var effectivelyTrusted: Bool { isTrusted || entry.verdict == "trusted" }
+
+    @ViewBuilder private var badge: some View {
+        let (label, color): (String, Color) = {
+            if effectivelyTrusted { return ("Trusted", .blue) }
+            switch entry.verdict {
+            // Severity gradient: yellow "Would flag" → (orange "Move to Spam"
+            // action) → red "Spam" once it's actually moved.
+            case "spam":  return entry.applied == true ? ("Spam", .red) : ("Would flag", .yellow)
+            case "ham":   return ("OK", .green)
+            default:      return ("Error", .gray)
+            }
+        }()
+        Text(label)
+            .font(.caption2.weight(.semibold))
+            .padding(.horizontal, 6).padding(.vertical, 2)
+            .background(Capsule().fill(color.opacity(0.18)))
+            .foregroundStyle(color)
+            .frame(width: 78, alignment: .leading)   // fixed column so subjects align
+    }
+}
+
+/// Pins the inspector's nearest `NSVisualEffectView` to `.inactive`, so macOS keeps
+/// the panel in its calm look and never draws the focus-only highlight border (the
+/// "double border" when focused). The leading divider is then supplied by the panel
+/// itself. The sidebar is a sibling, so its focus behavior is untouched.
+private struct InspectorMaterialPin: NSViewRepresentable {
+    func makeNSView(context: Context) -> NSView { let v = NSView(); pin(from: v); return v }
+    func updateNSView(_ nsView: NSView, context: Context) { pin(from: nsView) }
+
+    private func pin(from view: NSView) {
+        DispatchQueue.main.async {
+            // Pin EVERY effect view up the chain — the focus highlight is drawn by an
+            // outer one, not just the innermost. The sidebar is a sibling (not an
+            // ancestor), so its own vibrancy is left alone.
+            var current: NSView? = view
+            while let v = current {
+                if let effect = v as? NSVisualEffectView { effect.state = .inactive }
+                current = v.superview
+            }
+        }
+    }
+}
+
+/// Subscriptions tab — mailing lists harvested from `List-Unsubscribe`, each with a
+/// one-tap unsubscribe. Mirrors the activity list's styling so the drawer is cohesive.
+private struct SubscriptionsList: View {
+    @ObservedObject var store: SubscriptionStore
+    var onUnsubscribe: (Subscription) -> Void
+    @State private var search = ""
+
+    /// Filter by sender name / email / the last subject seen from them.
+    private var filtered: [Subscription] {
+        let q = search.trimmingCharacters(in: .whitespaces).lowercased()
+        guard !q.isEmpty else { return store.all }
+        return store.all.filter { s in
+            MIMEHeader.decode(s.senderName).lowercased().contains(q)
+                || s.senderEmail.lowercased().contains(q)
+                || MIMEHeader.decode(s.lastSubject).lowercased().contains(q)
+        }
+    }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            if !store.all.isEmpty { AssistantSearchBar(text: $search, prompt: "Search subscriptions") }
+            listContent.frame(maxWidth: .infinity, maxHeight: .infinity)
+        }
+    }
+
+    @ViewBuilder private var listContent: some View {
+        if store.all.isEmpty {
+            ContentUnavailableView("No subscriptions yet", systemImage: "bell.slash",
+                description: Text("Mailing lists show up here as you open mail that includes an unsubscribe link."))
+        } else if filtered.isEmpty {
+            ContentUnavailableView("No matches", systemImage: "magnifyingglass",
+                description: Text("No subscriptions match “\(search)”."))
+        } else {
+            NativeList(items: filtered, version: store.revision &+ search.hashValue) { sub in
+                SubscriptionRow(sub: sub, onUnsubscribe: { onUnsubscribe(sub) }, onForget: { store.remove(sub.id) })
+            }
+        }
+    }
+}
+
+private struct SubscriptionRow: View {
+    let sub: Subscription
+    var onUnsubscribe: () -> Void
+    var onForget: () -> Void
+    @State private var hovering = false
+
+    var body: some View {
+        HStack(spacing: 10) {
+            VStack(alignment: .leading, spacing: 2) {
+                Text(MIMEHeader.decode(sub.senderName)).font(.subheadline).lineLimit(1)
+                Text(sub.senderEmail).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                if !sub.lastSubject.isEmpty {
+                    Text(MIMEHeader.decode(sub.lastSubject)).font(.caption2).foregroundStyle(.tertiary).lineLimit(1)
+                }
+            }
+            Spacer(minLength: 8)
+            if sub.unsubscribed {
+                Label("Unsubscribed", systemImage: "checkmark").font(.caption2).foregroundStyle(.secondary)
+            } else {
+                TextPillButton(title: "Unsubscribe", tint: .orange, filled: true) { onUnsubscribe() }
+            }
+        }
+        // Full-width hover (side to side) — the cell spans the column.
+        .padding(.vertical, 8).padding(.horizontal, 12)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .contentShape(Rectangle())
+        .background(hovering ? Color.secondary.opacity(0.10) : Color.clear)
+        .onHover { hovering = $0 }
+        .contextMenu { Button("Forget this entry") { onForget() } }
+    }
+}
+
+/// Virtualized, read-only log renderer. A SwiftUI `Text` re-measures its whole document on
+/// layout and on every hover; NSTextView (TextKit) lays out lazily and selects natively, so
+/// it stays instant no matter how long the log grows. The text storage is rebuilt only when
+/// `signature` changes, and it sticks to the bottom only when already scrolled there (so a
+/// 2s live-tail refresh never yanks the view away while you're reading older entries).
+private struct LogTextView: NSViewRepresentable {
+    let lines: [String]
+    let isLLM: Bool
+    let prettyCache: [String: String]
+    let nsColor: (String) -> NSColor
+    let signature: String
+
+    func makeNSView(context: Context) -> NSScrollView {
+        let tv = NSTextView()
+        tv.isEditable = false
+        tv.isSelectable = true
+        tv.allowsUndo = false
+        tv.drawsBackground = false
+        tv.textContainerInset = NSSize(width: 12, height: 8)
+        tv.textContainer?.lineFragmentPadding = 0
+        tv.isVerticallyResizable = true
+        tv.isHorizontallyResizable = false
+        tv.maxSize = NSSize(width: CGFloat.greatestFiniteMagnitude, height: CGFloat.greatestFiniteMagnitude)
+        tv.textContainer?.widthTracksTextView = true
+        tv.autoresizingMask = [.width]
+
+        let scroll = NSScrollView()
+        scroll.documentView = tv
+        scroll.hasVerticalScroller = true
+        scroll.drawsBackground = false
+        context.coordinator.textView = tv
+        return scroll
+    }
+
+    func updateNSView(_ scroll: NSScrollView, context: Context) {
+        let c = context.coordinator
+        guard let tv = c.textView, c.signature != signature else { return }   // skip hover/no-op re-renders
+        c.signature = signature
+
+        // Stay pinned to the latest entries only if the user is already at the bottom.
+        let nearBottom: Bool = {
+            guard let doc = scroll.documentView else { return true }
+            return scroll.contentView.bounds.maxY >= doc.bounds.maxY - 24
+        }()
+
+        let font = NSFont.monospacedSystemFont(ofSize: 10.5, weight: .regular)
+        let out = NSMutableAttributedString()
+        let sep = isLLM ? "\n\n" : "\n"
+        for (i, line) in lines.enumerated() {
+            let text = isLLM ? (prettyCache[line] ?? line) : line
+            out.append(NSAttributedString(string: text, attributes: [.font: font, .foregroundColor: nsColor(line)]))
+            if i < lines.count - 1 { out.append(NSAttributedString(string: sep, attributes: [.font: font])) }
+        }
+        tv.textStorage?.setAttributedString(out)
+        if nearBottom { tv.scrollToEndOfDocument(nil) }
+    }
+
+    func makeCoordinator() -> Coordinator { Coordinator() }
+    final class Coordinator { weak var textView: NSTextView?; var signature = "" }
+}
+
+/// Live tail of the app's logs, kept in the Assistant drawer with the other advanced
+/// tools (Debug builds only). A footer switches between the **System log**
+/// (`/tmp/vireo.log` — sync/IMAP/reader/LLM-call diagnostics, level-filterable) and
+/// the **Raw LLM log** (`llm-calls.jsonl` — every request + raw response sent to the model).
+private struct AssistantLogView: View {
+    @State private var lines: [String] = []
+    @State private var search = ""
+    @State private var levelFilter: LevelFilter = .all
+    @State private var source: LogSource = .system
+    @State private var note: String?          // transient "Copied" / "Cleared" feedback
+    @State private var prettyCache: [String: String] = [:]   // raw JSONL line → pretty-printed (LLM source)
+    /// Live tail on/off. The pane has always re-read the file every 2s — this
+    /// makes that state VISIBLE and pausable (frozen scrollback while digging
+    /// through a burst; flip back and it catches up immediately).
+    @State private var live = true
+
+    private static let tailLimit = 600       // system log lines
+    private static let llmTailLimit = 200    // LLM calls — each renders as a multi-line JSON block
+
+    /// Which log the pane shows — chosen in the footer.
+    private enum LogSource: String, CaseIterable, Identifiable {
+        case system = "System log", llm = "Raw LLM log"
+        var id: String { rawValue }
+        var title: String { rawValue }
+        var icon: String { self == .system ? "doc.text" : "curlybraces" }
+        var path: String { self == .system ? "/tmp/vireo.log" : LLMCallLog.url.path }
+    }
+
+    /// The level chips. `.all` passes everything (including legacy un-tagged lines).
+    private enum LevelFilter: String, CaseIterable, Identifiable {
+        case all = "All", info = "Info", warn = "Warn", error = "Error"
+        var id: String { rawValue }
+        var level: DebugLog.Level? {
+            switch self { case .all: return nil; case .info: return .info
+                          case .warn: return .warn; case .error: return .error }
+        }
+    }
+
+    /// A line's level, parsed from its `[INFO|WARN|ERROR]` tag (nil for legacy lines).
+    private static func level(of line: String) -> DebugLog.Level? {
+        if line.contains("[ERROR]") { return .error }
+        if line.contains("[WARN]")  { return .warn }
+        if line.contains("[INFO]")  { return .info }
+        return nil
+    }
+
+    private var filtered: [String] {
+        let q = search.trimmingCharacters(in: .whitespaces).lowercased()
+        let want = source == .system ? levelFilter.level : nil   // levels only exist in the system log
+        return lines.filter { line in
+            (q.isEmpty || line.lowercased().contains(q)) && (want == nil || Self.level(of: line) == want)
+        }
+    }
+
+    /// Per-line color for the NSTextView log: by level for the system log; by the call's
+    /// verdict for the LLM log. So warnings/errors (or spam/error verdicts) jump out.
+    private func nsColor(for line: String) -> NSColor {
+        switch source {
+        case .system:
+            switch Self.level(of: line) { case .error: return .systemRed; case .warn: return .systemOrange
+                                          default: return .secondaryLabelColor }
+        case .llm:
+            if line.contains("\"verdict\":\"error\"") { return .systemRed }
+            if line.contains("\"verdict\":\"spam\"")  { return .systemOrange }
+            return .secondaryLabelColor
+        }
+    }
+
+    /// Pretty-print one JSONL call entry. The model's `response` (itself a JSON string)
+    /// is parsed and inlined so it nests as an object instead of an escaped one-liner.
+    /// Falls back to the raw line if it doesn't parse.
+    private static func prettyEntry(_ line: String) -> String {
+        guard let data = line.data(using: .utf8),
+              let parsed = try? JSONSerialization.jsonObject(with: data),
+              var obj = parsed as? [String: Any] else { return line }
+        if let resp = obj["response"] as? String, let rdata = resp.data(using: .utf8),
+           let robj = try? JSONSerialization.jsonObject(with: rdata) {
+            obj["response"] = robj
+        }
+        guard let pretty = try? JSONSerialization.data(withJSONObject: obj,
+                                                       options: [.prettyPrinted, .sortedKeys]),
+              let string = String(data: pretty, encoding: .utf8) else { return line }
+        return string
+    }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            AssistantSearchBar(text: $search, prompt: source == .system ? "Search logs" : "Search LLM calls")
+            HStack(spacing: 8) {
+                if source == .system {
+                    Picker("", selection: $levelFilter) {
+                        ForEach(LevelFilter.allCases) { Text($0.rawValue).tag($0) }
+                    }
+                    .pickerStyle(.segmented).labelsHidden().controlSize(.small).fixedSize()
+                }
+                Spacer()
+                if let note { Text(note).font(.caption2).foregroundStyle(.secondary) }
+                // Tail state — green "Live" while following, grey "Paused" when not.
+                TextPillButton(title: live ? "\u{25CF} Live" : "\u{25CF} Paused",
+                               tint: live ? .green : .secondary, filled: true) {
+                    live.toggle()
+                    if live { load() }   // catch up NOW, not at the next tick
+                }
+                .help(live ? "Following the log — click to pause" : "Paused — click to follow")
+                Text("\(filtered.count)").font(.caption2).foregroundStyle(.tertiary)
+                logIcon("doc.on.doc", "Copy visible log") { copyLog() }
+                logIcon("doc.on.clipboard", "Copy log file path") { copyPath() }
+                logIcon("trash", source == .system ? "Clear the log" : "Clear the LLM log") { clearLog() }
+            }
+            .padding(.horizontal, 12).padding(.bottom, 6)
+            Divider()
+            content
+            Divider()
+            footer
+        }
+        .task {   // tail while the tab is open; cancelled when it closes
+            while !Task.isCancelled {
+                if live { load() }
+                try? await Task.sleep(for: .seconds(2))
+            }
+        }
+        .onChange(of: source) { load() }   // switch source without waiting for the next tick
+    }
+
+    @ViewBuilder private var content: some View {
+        if filtered.isEmpty {
+            ContentUnavailableView(lines.isEmpty ? "No entries" : "No matches",
+                systemImage: source.icon,
+                description: Text(emptyDescription))
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+        } else {
+            // Native NSTextView (TextKit) rather than one SwiftUI `Text`: the log is up to
+            // hundreds of multi-line JSON blocks, and `Text` isn't virtualized — it
+            // re-measured the WHOLE document on layout AND on every hover (the relayout
+            // storm that made this pane crawl on open). NSTextView lays out lazily, selects
+            // natively, and rebuilds its storage only when `contentSignature` changes.
+            LogTextView(lines: filtered, isLLM: source == .llm, prettyCache: prettyCache,
+                        nsColor: { nsColor(for: $0) }, signature: contentSignature)
+                .id(source)   // fresh view (re-scrolls to bottom) when the source switches
+        }
+    }
+
+    /// Cheap change-token so the text view rebuilds only when the visible content really
+    /// changes — unrelated re-renders (hover, the transient "Copied"/"Cleared" note) skip it.
+    private var contentSignature: String {
+        "\(source.rawValue)|\(search)|\(levelFilter.rawValue)|\(filtered.count)|\(filtered.last ?? "")"
+    }
+
+    private var emptyDescription: String {
+        if !lines.isEmpty { return "Nothing matches the current filter." }
+        return source == .system
+            ? "Diagnostics (sync, IMAP, reader, LLM calls) stream in here as you use the app."
+            : "Every request the assistant sends to the model — and the raw response — is recorded here, one JSON object per call."
+    }
+
+    /// Footer source switcher — the same chip control as the mode/model footer on the
+    /// Activity tab, so the drawer stays cohesive.
+    private var footer: some View {
+        HStack(spacing: 10) {
+            Spacer()
+            ChipMenu(options: LogSource.allCases, selection: $source,
+                     title: { $0.title }, icon: { $0.icon })
+        }
+        .padding(.horizontal, 16).padding(.vertical, 12)
+    }
+
+    /// A polished toolbar icon — full hit area, hand cursor + hover bg (Rule #0), tooltip.
+    private func logIcon(_ symbol: String, _ tip: String, _ action: @escaping () -> Void) -> some View {
+        HoverIconButton(size: CGSize(width: 28, height: 24), action: action) {
+            Image(systemName: symbol).font(.system(size: 12)).foregroundStyle(.secondary)
+        }
+        .help(tip)
+    }
+
+    private func load() {
+        let raw = (try? String(contentsOfFile: source.path, encoding: .utf8)) ?? ""
+        // Blank lines (both files end with a trailing newline) would float to the
+        // top once reversed — drop them for both sources.
+        let all = raw.split(separator: "\n", omittingEmptySubsequences: false)
+            .map(String.init).filter { !$0.isEmpty }
+        let limit = source == .llm ? Self.llmTailLimit : Self.tailLimit
+        // Newest first: both files append chronologically, so display the tail
+        // reversed — the latest entry is what you opened the log to see.
+        let tail = Array((all.count > limit ? Array(all.suffix(limit)) : all).reversed())
+        guard tail != lines else { return }
+        lines = tail
+        // Pretty-print new LLM entries once (here), not per render/keystroke — keeps the
+        // viewer snappy as the log grows.
+        if source == .llm {
+            let keep = Set(tail)
+            var cache = prettyCache.filter { keep.contains($0.key) }
+            for line in tail where cache[line] == nil { cache[line] = Self.prettyEntry(line) }
+            prettyCache = cache
+        }
+    }
+    private func copyLog() {
+        // Copy what's shown: pretty blocks for the LLM log, raw lines for the system log.
+        // (The raw JSONL file is still one click away via Copy path.)
+        let text = source == .llm
+            ? filtered.map { prettyCache[$0] ?? Self.prettyEntry($0) }.joined(separator: "\n\n")
+            : filtered.joined(separator: "\n")
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(text, forType: .string)
+        flash("Copied")
+    }
+    private func copyPath() {
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(source.path, forType: .string)
+        flash("Path copied")
+    }
+    private func clearLog() {
+        try? "".write(toFile: source.path, atomically: true, encoding: .utf8)
+        lines = []
+        flash("Cleared")
+    }
+
+    /// Show a short confirmation next to the count, then fade it.
+    private func flash(_ message: String) {
+        note = message
+        Task {
+            try? await Task.sleep(for: .seconds(1.4))
+            if note == message { note = nil }
+        }
+    }
+}

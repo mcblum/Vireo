@@ -1,0 +1,317 @@
+# Vireo Design Standards
+
+Conventions every contributor (human or AI) follows so the app feels consistent.
+
+> **Building UI? Start with [STYLEGUIDE.md](./STYLEGUIDE.md)** — the canonical
+> component catalog (every reusable button/pill/row/input, with specs). Reuse a
+> component, stay consistent, and if you need something new, **spec it there
+> first**. This file covers the broader conventions below.
+
+## State & data flow (REQUIRED)
+
+`AppState` is the **single source of truth** — one `@MainActor ObservableObject`
+store. Data flows one way:
+
+1. **Views read** state via `@EnvironmentObject` and **dispatch intents** — they
+   never mutate the store's arrays. `state.servers.append(…)` in a view is a bug;
+   call `state.upsertServer(…)` instead.
+2. **The store owns every mutation.** All writes to `servers` / `accounts` /
+   `groups` go through `AppState` methods (`upsert…`, `remove…`, `save…`), which
+   update the `@Published` state and persist to `config.json` in one place.
+   Because the store is `@MainActor`, mutations are guaranteed on the main actor,
+   so every screen observing it updates immediately (this is what makes "add a
+   server in Settings" reflect everywhere at once).
+3. **Side effects live in the store, not the view.** A save that needs a
+   connectivity/auth check (`saveServer`, `saveAccount`) runs the check, then
+   commits on success and returns a `SaveResult`. The view just dispatches and
+   reacts to the result (show status, or offer "Save Anyway" on `.unverified`).
+
+If a view needs to change persisted state, add/extend an `AppState` intent — do
+not reach into the published arrays.
+
+## Mail operations are events (REQUIRED)
+
+Operations that several layers care about — **mark spam / not-spam, trash, archive,
+move** — are an **event stream**, not a chain of direct calls. The operation publishes
+a `MailEvent` on `AppState.mailEvents` (a Combine `PassthroughSubject`); independent
+listeners subscribe in `subscribeToMailEvents()` and each does its own thing:
+
+- The trainable classifiers learn from a user spam decision (`SpamFilter.train` fans
+  it out to every classifier, so bogofilter learns and rules/LLM no-op).
+- The assistant reconciles its activity log + inline verdicts + `llm-*` tags, and
+  teaches the model when it had disagreed.
+- The undo log (`AppState.undoStack` / `UndoableOperation`) records each user op with the
+  inverse needed to reverse it (⌘Z). This is the canonical example of the rule paying off:
+  Undo was added as **one more `sink`**, not by touching any triage verb. The `.outcome`
+  event carries the pre-move `files` (so the source folder resolves) and the destination,
+  which is all a subscriber needs to build the inverse.
+
+**Why:** the same operation fires from many triggers — the message-list context menu,
+the Assistant panel, the auto-filter — and every listener must react identically no
+matter the trigger. So a trigger **publishes**; it must not call the reactions directly.
+Adding a new reacting layer (or, one day, a plugin) is just another `sink` — you never
+touch the call sites. `MailEventSource` (`.user` / `.automatic`) lets a listener ignore
+the app's own automatic decisions (e.g. don't train the filter on the LLM's auto-verdicts
+— that's a feedback loop).
+
+When you add a feature that should respond to one of these operations, subscribe to
+`mailEvents`; do not wedge a call into the operation.
+
+## Component library (REQUIRED)
+
+Every repeated UI element is a **shared component** — the same input/row/button
+looks and behaves identically everywhere. **Never inline a one-off**; if a new
+shape is needed, build a component for it in `UI/` and reuse it.
+
+| Component | Use |
+|-----------|-----|
+| `LabeledField` (`UI/LabeledField.swift`) | The text input. Every form text/secure field. |
+| `LabeledPicker` | The dropdown row, matching `LabeledField`'s layout. |
+| `HoverRow` (`UI/HoverRow.swift`) | Every settings/list row. |
+| `SidebarRow` | Sidebar rows (smart mailboxes, accounts, groups). |
+| `HoverIconButton` (`UI/HoverIconButton.swift`) | Toolbar/icon buttons. |
+| `TriageButton` (`UI/TriageButton.swift`) | Icon-only triage actions (flag/read/archive/trash/spam) in list rows + reader toolbar — faint chip, hover deepen, hand cursor. |
+| `TriageMenu` (`UI/TriageButton.swift`) | A pull-down (e.g. Move to folder) styled identically to `TriageButton`, so menus sit flush in a triage cluster instead of reading as a bare icon. |
+| `TextPillButton` (`UI/TextPillButton.swift`) | Small text chip button (assistant chips, "Load all", "Retry") — pill fill, hover bg, hand cursor. |
+| `VireoBirdMark` (`UI/VireoBird.swift`) | The brand bird (app-icon line art) as animated vector strokes — launch splash, long-running waits. `animated: false` for a static mark; `perch: false` drops the twig/leaf so it can sit on something else. |
+| `BirdOnWireEmptyState` (`UI/BirdOnWire.swift`) | The reader pane's empty state — the bird on a wire with a speech bubble ("No message selected"). Not for setup prompts with action buttons. |
+| `NestEmptyState` (`UI/EmptyNest.swift`) | The message list's empty state — a line-art empty nest with the message below ("No messages"). Keeps the two panes' empty art distinct. |
+| `SearchChipView` (`UI/SearchChipView.swift`) | A structured search token (`field:value`) in the search bar. Click body = flip include↔exclude, ⨯ = remove. Include = accent fill, exclude = red tint + minus. Created via the include/exclude context-menu affordances on senders/domains — anywhere a message property is visible, offer "Mail from / Exclude" items that become chips. |
+
+If you reach for a raw `TextField`, `Toggle`, or hand-rolled row in a view,
+stop — use (or extend) the component instead. A `Menu` with a bare `Image` label
+violates Rule #0 (no hover/cursor) — use `TriageMenu`.
+
+## Interactive rows & clickable things (REQUIRED)
+
+**Any list of things — accounts, servers, groups, messages, suggestions, menu
+items — uses rows where the *entire row* is interactive.** Never make only the
+text or only an icon clickable.
+
+Each interactive row MUST:
+
+1. **Full-row hit target** — the whole row responds to clicks/taps
+   (`.contentShape(Rectangle())` over the full width), not just the label.
+2. **Hover background** — a subtle fill appears on hover (`Color.secondary`
+   ~0.12 opacity), fading in over ~0.12s.
+3. **Pointer cursor** on hover when the row is tappable (`NSCursor.pointingHand`).
+   This is non-negotiable: **anything that does something on click — every list
+   row (Inbox/Unread/accounts/groups/…), button, menu trigger — MUST switch to
+   the pointing-hand cursor on hover.** (Text inputs use the I-beam instead.)
+4. **Selected state** — if the row can be selected, selection shows a **neutral
+   grey fill** (`Color.secondary` ~0.30 opacity), NOT an accent fill: sidebar
+   rows can carry custom icon colors (Nests/accounts/groups) and the accent
+   unread pill, and both must stay legible on the selected row. Selection is
+   reinforced with semibold text; icons keep their own color (custom or the
+   default grey) in every state. (Accent fills are still fine for selection
+   surfaces that never host colored content — e.g. the message list's native
+   selection. Never `Color.accentColor`; see Typography & color.)
+5. **Hover-revealed controls** — secondary actions (delete, ⋯ menu) appear on
+   hover only, and don't shift layout (reserve their space).
+
+**Use the shared components** rather than re-rolling this:
+
+- `HoverRow` (`UI/HoverRow.swift`) — list rows with optional trailing controls.
+- `SidebarRow` (`Features/Sidebar/SidebarView.swift`) — the sidebar's variant.
+- `HoverIconButton` (`UI/HoverIconButton.swift`) — icon buttons (always a faint
+  background so the hit box is clear; hover deepens it; pointer cursor).
+
+If you build a new list, build it from `HoverRow`. If a one-off needs the same
+feel, factor it into a shared component instead of copying the modifiers.
+
+## Tables (REQUIRED)
+
+**Every table behaves like the message list:** a constant row height, full-width
+(side-to-side, edge-to-edge) selection/hover that spans the whole column, and
+instant scrolling regardless of row count.
+
+- **Every scrollable list MUST be backed by `NSTableView`** — never SwiftUI
+  `List` or `LazyVStack`. Two shared implementations, both in
+  `Features/MessageList/MessageListView.swift`:
+  - **`ThreadTableView`** — the message list. Fixed `rowHeight` (no per-row
+    measurement), a flat row model rebuilt *only* when data changes (never on
+    selection/scroll), native selection + keyboard. Built for 50k+ rows.
+  - **`NativeList<Item, Row>`** — the generic component for every other list
+    (assistant activity log, subscriptions). Self-sizes rows to their hosted
+    SwiftUI content (fine for small lists), reuses row views, renders full-width.
+    Rows aren't table-selectable — each row owns its clicks/hover, so buttons
+    inside work. Bump the `version` arg whenever item data changes so it reloads.
+  Row **content** is a SwiftUI view hosted in each reused cell, so the look
+  matches the rest of the app.
+- **Why, so nobody "fixes" it back:** SwiftUI `List` runs automatic diffs you
+  can't disable and doesn't reuse cells; `LazyVStack` never frees off-screen
+  rows. Both peg the CPU and stutter at scale. `NSTableView` is what Mail/Postbox
+  use and what scrolls 50k+ rows in real time. (See
+  <https://kean.blog/post/not-list> — same diagnosis and fix.)
+- **Selection/hover is full-width** — the highlight runs the entire width of the
+  column. The hosted row fills the cell (`.frame(maxWidth: .infinity)`) and draws
+  its highlight edge-to-edge; content is padded *inside* it. No inset gutters.
+- `Form`-based screens (Settings) and the navigation sidebar are not data tables
+  and stay as they are.
+
+## Optimistic UI (REQUIRED)
+
+The app must feel **instant**. Decouple a control's feedback from the work it
+triggers — the control responds on the very next frame; the work happens after.
+
+- **Immediate control state.** Toggling a filter, selecting a row, flagging a
+  message — the button/row reflects the new state synchronously (drive it from
+  `@Published`/`@State`, never gate it on an async result).
+- **Do work locally when you can.** If a result is derivable from data already in
+  memory, compute it in-memory rather than re-querying (e.g. the filter chips
+  narrow the loaded list and the message count sums it — no notmuch round-trip,
+  so it's instant).
+- **Loading state for genuinely-async work only.** When work *does* take time
+  (a folder switch / search hitting notmuch), show a skeleton or spinner in the
+  affected area — never freeze the UI or block other interaction. Don't show a
+  loading state for work that's effectively instant (it just flashes).
+
+## Context menus (REQUIRED)
+
+A right-click triggers the **most specific** context menu for whatever is under
+the cursor. If an item has its own menu — an account, a group, a message row —
+right-clicking it shows *that item's* menu, never the broader container's. Attach
+`.contextMenu` to the item itself; a container's context menu is only for its
+empty space (e.g. the sidebar's "New Account / New Group" menu shows only when
+you right-click blank sidebar area, not on an account row).
+
+Share the menu items between the right-click `.contextMenu` and any hover ⋯
+button so both surfaces stay identical (factor them into a `@ViewBuilder`).
+
+## Destructive actions (REQUIRED)
+
+- **Never delete without a confirmation.** Every delete (account, server, group,
+  message, …) goes through a confirmation alert — a trash button or menu item
+  opens the confirm, it never deletes on the first click.
+- **Don't allow deleting a resource that something else depends on.** E.g. a
+  `MailServer` referenced by any account can't be deleted (the trash button is
+  disabled with a reason); remove/repoint the dependents first.
+
+## Form inputs (REQUIRED)
+
+Form rows are **label-left, input-right**, never placeholder-as-label:
+
+1. The **label** sits on the left with no background.
+2. The **input is right-justified inside a rounded background box** (the box,
+   not the label, has the fill).
+3. **Clicking anywhere in the box focuses** the input (full-box hit target).
+4. The box **highlights when focused** (deeper fill + accent border).
+5. The cursor becomes an **I-beam on hover** over the input box.
+
+Use `LabeledField` / `LabeledPicker` (`UI/LabeledField.swift`). Never use a bare
+`TextField("Label", …)` whose placeholder doubles as the label.
+
+## Buttons
+
+Icon buttons always show a faint background (so the hit area is visible) and
+deepen on hover. Use `HoverIconButton`.
+
+## Typography & color
+
+Tokens live in `App/Theme.swift`. The reader's HTML typography lives in
+`Resources/reader.css`. Don't hard-code colors/sizes in views — reference Theme.
+
+**Text Size (user setting).** Settings ▸ Advanced ▸ Text size (Small / Default /
+Large, `TextSize` in `App/TextSize.swift`, `@AppStorage("textSize")`) scales the
+**message-list row typography** (via `Theme.listBody/listSubject/listDetail/
+listSummary/listCaption(_:)` — row *height* scales in step via
+`Theme.listRowHeight`) and the **reader body** (reader.css `--body-size`,
+injected by `Theme.cssVariables(for:textSize:)`; the open message re-typesets
+when the setting changes). Compose and the sidebar are deliberately out of
+scope. It is a UserDefaults-backed setting on purpose: views re-render off
+`@AppStorage` — never route it through an AppState `@Published`.
+
+**Brand accent — use `Theme.accent`, never `Color.accentColor` (REQUIRED).** The
+brand accent is **violet `#7C4585` on light, raspberry `#C95792` on dark**, defined
+self-contained in `Theme.accent` (and `Theme.accentNSColor` for AppKit code). macOS
+overrides the system `Color.accentColor` with whatever accent the user picks in
+System Settings, so referencing it lets the brand vanish — every selection fill,
+button tint, sidebar highlight, and message link must read `Theme.accent`. The root
+view also sets `.tint(Theme.accent)` so standard controls follow. For NSTableView
+selection (the message list), a custom `BrandSelectionRowView` paints the highlight
+in `Theme.accentNSColor` — the native `.regular` highlight would otherwise use the
+system accent.
+
+**Flag/star accent is amber (`Theme.flag`)** — the one warm pop against the cool
+accents; the only intentional color in the otherwise-grey triage icon row.
+
+**Dark mode.** The whole app follows the system appearance. **Reader mode** goes
+dark with it — `reader.css` restyles inbound HTML into our `--ink`/`--surface`
+tokens (`Theme.cssVariables(for:)`), so it's safe to darken regardless of the
+sender's markup. **Original mode always stays on a white canvas** (sender HTML is
+designed for white; darkening it gives dark-on-dark). `MailWebView`'s `prefersDark`
+drives the web view appearance + `color-scheme`; only Reader mode passes it true.
+
+## Compose
+
+Constrained, Notion/Obsidian-style: a small format vocabulary
+(`Features/Compose/Editor/RichText.swift`). If it's not in `InlineStyle` /
+`BlockStyle`, we don't offer it. Output is minimal semantic HTML.
+
+**Input methods, all routed through the same `BlockStyle`/`InlineStyle` commands:**
+- **Slash menu** — `/` at a line start opens a caret-anchored palette
+  (`Editor/SlashCommands.swift`, `SlashCommandMenu.swift`). Keys handled in the editor's
+  `doCommandBy` (↑↓/Return/Tab/Esc); never bind a slash command to anything but
+  `setBlock`/`toggle`.
+- **⌘K** → link the selection (or insert the URL), `LinkEntryField.swift`. Links use the
+  **brand accent** (`#7c4585` in outbound HTML), never system blue.
+- **Markdown shortcuts** (`# `, `## `, `> `, `- `, `1. `, ``` `code` ```) still fire on input.
+
+**Signatures (Settings ▸ Signatures)** are first-class: a library of named RICH
+bodies written in this same constrained editor — never per-account strings.
+
+- **Model/persistence:** `Signature {id, name, body}`. `config.json` carries only
+  the `{id, name}` metadata (a `signatures` array, like `savedSearches`); bodies
+  are keyed-archive files under `Application Support/Vireo/Signatures/<id>.body`
+  (`SignatureStore`) — the archive is the only format that keeps
+  pmBlock/pmListLevel/pmCode/pmInlineImage (same fidelity rule as `DraftStore`).
+  Accounts reference a signature by `signatureID`; deleting a signature clears
+  every reference (the confirm says so).
+- **Pane layout:** master-detail. Left = a scrollable `HoverRow` list (selection
+  = grey fill + semibold, rule 4) with New Signature (unique-ified name,
+  auto-selected) and a per-row context menu (Rename… / Delete… with the
+  standard confirm). Right = the compose editor stack itself — `FormatBar` +
+  `RichTextView`/`RichTextController` with slash commands, markdown shortcuts,
+  and ⌘K — minus the To/Cc/Subject chrome. Edits live-apply (debounced
+  autosave), no OK/Save.
+- **Insertion** happens ONCE at draft creation from the resolved FROM account
+  (`DraftBody`): new message = caret paragraph, signature below; reply/forward =
+  caret, signature, quote below it (Apple Mail convention). The signature's own
+  attributes ride into the draft verbatim. No signature / visually-empty body →
+  no insertion. Unsubscribe-mailto composes stay signature-free on purpose.
+
+**Line/paragraph model (plain-text-email rhythm):** body `paragraphSpacing = 0`, so a
+single Return is a tight line break and a blank line is a paragraph gap. **Shift+Return**
+inserts a `U+2028` soft line (serialized `<br>`). A heading/quote Return falls back to
+body; lists continue/exit; **Down-arrow** exits a code/list/quote at the message end.
+
+**Code blocks are ONE paragraph** (visual lines joined by `U+2028`), so the block has a
+single chip + one set of outer margins. The full-width code chip and the quote left-bar
+are drawn by **`Editor/EditorLayoutManager.swift`** (a TextKit-1 `NSLayoutManager`
+subclass) from line-fragment *used* rects — not character backgrounds, and not
+`boundingRect` (which bleeds onto the trailing newline's line).
+
+**What's New** (`Features/WhatsNew/`): `ReleaseNotes.swift` is the single source of truth
+— one entry per shipped version. Bumping the version = add an entry; the window
+auto-shows once per version (gated by `@AppStorage "lastSeenWhatsNewVersion"`).
+
+## The interactive lane (REQUIRED)
+
+The notmuch database and its subprocess queue are ONE shared, scarce resource. Every
+sluggish-UI regression in Vireo's history traces to background work (retag passes,
+screening, classifier tags, reconciles, splice probes) contending with a read the user
+is actively waiting on. Ordering fixes do not survive new features — so priority is
+enforced at the resource, not by call-site discipline:
+
+- `NotmuchClient` calls carry a **lane**: `.interactive` (a user is waiting — reader
+  show, list reload, triage reconcile, user tag writes) or `.background` (anything
+  driven by a timer, a sync completion, screening, or a probe). Background calls PARK
+  until no interactive call is in flight (`InteractiveGate`).
+- **New feature rule:** if your code runs without a user gesture in the same breath,
+  it passes `lane: .background`. No exceptions for "it's just one quick query" — that
+  is exactly how every prior regression started.
+- Background `tag` writes park BEFORE the write gate and never while holding it
+  (priority inversion otherwise: user writes queue behind a parked background write).
+- **Tripwire:** an interactive call slower than 300ms logs
+  `notmuch: interactive <cmd> took Nms` to /tmp/vireo.log. If users report sluggish
+  nav, that line names the contention — check it before theorizing.

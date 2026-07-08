@@ -1,0 +1,180 @@
+# Testing
+
+Four layers: two unit/integration suites in `VireoTests/`, the XCUITest suite in
+`VireoUITests/`, and the in-app `--smoke` self-test:
+
+1. **Unit tests** (default) — 300+ pure input→answer tests. No network, no
+   subprocesses, no setup. They run on every `xcodebuild … test`.
+2. **IMAP integration tests** (`VireoTests/Integration/`) — the sync seam the
+   unit tests can't see: a real IMAP server, real `mbsync`, real `notmuch`.
+   Skipped (not failed) unless the fixture is running, so the default suite
+   stays green with no Docker installed.
+3. **UI smoke tests** (`VireoUITests/`, own scheme) — XCUITest launches the
+   REAL app and asserts the render layer the other suites can't see: menu
+   items exist (the Save As… `CommandGroup(replacing: .saveItem)` regression
+   shipped twice), the composer opens, every settings tab renders, signatures
+   autosave, window floors hold, quit→relaunch survives. Deliberately not on
+   the default scheme — real app launches are slow (~1–2 min for the suite).
+4. **In-app `--smoke` self-test** (`SmokeTest.swift`) — launch the app with
+   `--smoke` and it introspects its own menu bar / windows / Settings panes,
+   prints `[smoke] PASS/FAIL` lines, and exits (~2s). Same "did the render layer
+   silently break" class as the XCUITest suite, but with NO UI automation, NO TCC
+   prompts, NO focus theft — so it's the **CI-safe everyday layer**. XCUITest stays
+   for deep interaction flows on a VM/spare Mac.
+
+## Running
+
+```bash
+# in-app self-smoke — CI-safe, builds + launches with --smoke, ~2s
+scripts/self-smoke.sh
+```
+
+
+```bash
+# default suite (unit tests only; integration tests skip)
+xcodegen generate
+xcodebuild -project Vireo.xcodeproj -scheme Vireo -configuration Debug \
+  -derivedDataPath build/dd -clonedSourcePackagesDirPath build/spm \
+  -destination 'platform=macOS' test
+
+# full suite including IMAP integration (starts/stops the fixture itself)
+scripts/integration-test.sh
+
+# UI smoke suite — ⚠️ EXPLICIT-RUN-ONLY: drives synthesized UI on the CURRENT
+# desktop (steals focus, moves windows). Run only when away from the machine.
+scripts/ui-smoke.sh
+# equivalently:
+#   xcodebuild -project Vireo.xcodeproj -scheme VireoUITests -configuration Debug \
+#     -derivedDataPath build/dd -clonedSourcePackagesDirPath build/spm \
+#     -destination 'platform=macOS' test
+
+# fixture only, left running — for iterating on individual tests from Xcode
+# (add VIREO_IMAP_FIXTURE=1 to the scheme's test environment)
+scripts/integration-test.sh --server
+# … later: docker rm -f vireo-imap-fixture
+```
+
+### Prerequisites (integration suite)
+
+- **Docker** (Docker Desktop or OrbStack) — runs the fixture IMAP server.
+- **python3** — the seeding/assertion helper (`scripts/imap-fixture/imapctl.py`,
+  stdlib only).
+- **mbsync + notmuch** (`brew install isync notmuch`) — the sync-loop tests run
+  the app's real sync pipeline; when the test host isn't a packaged bundle,
+  `BundledTools` falls back to the Homebrew binaries (same as dev builds of the
+  app). isync ≥ 1.5 (`TLSType` config syntax).
+- **Full Xcode + xcodegen** — same as building the app.
+
+## What the fixture is
+
+`scripts/imap-fixture/` — a Dovecot 2.3 container (`dovecot/dovecot:2.3-latest`)
+with one test user (`vireo` / `vireopass`), plaintext IMAP on `127.0.0.1:10143`
+(mbsync `TLSType None`, `IMAPClient(useTLS: false)`) and self-signed IMAPS on
+`:10993`. `imapctl.py seed` creates Sent/Drafts/Trash/Archive/Lists plus a
+deterministic corpus (`fixture-inbox-1…3`, `fixture-archive-1`,
+`fixture-lists-1` — stable Message-IDs, flags, one attachment).
+
+Override the port with `VIREO_FIXTURE_PORT` if 10143 is taken (the entrypoint
+forwards it to the tests).
+
+## What the integration suite covers
+
+`IMAPClientIntegrationTests` — the app's IMAP write client against a real
+server: LOGIN verify (good + bad credentials), APPEND to Sent/Drafts, the
+stable-Message-ID **draft re-save replaces instead of duplicating**, UID MOVE
+to folder and to auto-detected Trash, folder RENAME/empty(EXPUNGE)/DELETE, and
+SUBSCRIBE/LSUB round-trips.
+
+`SyncLoopIntegrationTests` — the full production loop (`MbsyncConfig`-generated
+mbsyncrc → `MbsyncRunner` → `notmuch new` → `NotmuchClient`), hermetic per test
+via temp maildir + notmuch DB roots:
+
+- **Full sync**: seeded mail lands in the right maildirs, server flags arrive
+  as tags (`\Seen` → read, `\Flagged` → flagged), and the inbox-hygiene strip
+  removes `inbox` from non-INBOX folders (regression: inbox tag drift).
+- **The 0.0.15 stale-draft ghost**: APPEND draft → re-save (delete + APPEND,
+  same Message-ID) → sync must leave exactly ONE live local file (`Expunge
+  Near`) and notmuch must serve the NEW body.
+- **Flag round-trip**: mark-read locally → pushed to the server → pulled down
+  into a second fresh client profile.
+- **Server-side move/trash**: `IMAPClient` moves on the server, the next sync
+  relocates the local maildir file with no lingering source copy.
+
+Each test owns its server state via unique Message-IDs/folder names — the
+fixture container is shared across a run, hermeticity comes from namespacing
+(plus per-test local roots).
+
+## UI smoke suite (`VireoUITests/`)
+
+> **⚠️ EXPLICIT-RUN-ONLY. Runs synthesized UI on the CURRENT desktop — steals
+> focus, moves windows, quits any running Vireo. Run only when you are not
+> using the machine, or on a CI runner.** It never rides the default suite,
+> and the CI job is manual-trigger only.
+
+**Isolation (the whole point):** every test launches the app with
+`VIREO_DATA_DIR` pointing at a fresh per-test path under `/tmp` — zero
+accounts, zero mail, and the developer's real store (`~/Library/Application
+Support/Vireo`, `~/Mail`) is never read or written. Auto-sync / draft-restore /
+reminder timers are off via the `startAutoSync` test-host guard (the harness
+sets `XCTestConfigurationFilePath` in the app's environment). The first test
+(`LaunchSmokeTests`) proves the isolation: the no-accounts empty state can only
+render from the fresh data dir. The search test seeds one non-syncing dummy
+account through the app's own Settings ▸ Advanced JSON editor (invalid
+localhost server) because the search bar only exists with accounts.
+
+**The sandbox/TCC layout (do not "improve" this without reading it):** the
+generated XCTRunner is app-sandboxed — it can't write anywhere but its own
+container, `/tmp` included, though it holds a read-only exception for `/`. And
+if the (non-sandboxed) app under test writes inside the RUNNER's container,
+macOS raises a TCC "access data from other apps" prompt on EVERY launch — a
+prompt storm. Hence the split: the runner only composes the `/tmp` path and
+reads files under it for asserts; the app creates the directory itself on
+launch (`BundledTools.supportDirectory` mkdirs the override) and does all the
+writing. Never point `VIREO_DATA_DIR` inside any app's container.
+
+**What still touches the real user session** (unavoidable, by design of macOS):
+
+- **UserDefaults** — window frame, column widths, the what's-new gate.
+  `VIREO_DATA_DIR` can't relocate the defaults domain. The harness overrides
+  the read that matters via launch arguments (`-onboardingCompleted YES`,
+  never persisted), and the window-resize test restores the frame it perturbs.
+- **A running Vireo is quit** — XCUITest terminates any instance of the target
+  bundle id before launching. Don't run the suite mid-email.
+- **The pasteboard** — the account-seeding helper pastes the config JSON
+  (typing JSON is smart-quote hazardous); it saves and restores the
+  pasteboard's plain-text contents.
+- The app takes focus while the suite runs; keep hands off keyboard/mouse.
+- `/tmp/vireo-ui-smoke-*` leftovers: the sandboxed runner usually can't delete
+  them (cleanup is best-effort). They're a few KB each; macOS purges /tmp.
+
+**Prerequisites:** full Xcode + xcodegen, and — first run per machine — macOS
+**Automation Mode** (the UI-testing permission). Either approve the
+authentication dialog the first run pops, or grant it ahead of time:
+
+```bash
+xcrun automationmodetool enable-automationmode-without-authentication
+```
+
+Without it the run fails after ~60s with "Timed out while enabling automation
+mode". On a CI runner the session must be a logged-in GUI session (not SSH-only)
+for UI automation to work at all.
+
+**Conventions:** deterministic-or-absent. Poll conditions (`poll(timeout:)` in
+`VireoUITestCase`), never sleep-guess; query by stable user-visible labels, or
+by an `.accessibilityIdentifier` added sparingly where labels are fragile (the
+search field/clear button — see `search.field` / `search.clear`). If a test
+can't be made deterministic, drop it and note why here rather than shipping
+flake.
+
+## Test seams (kept deliberately tiny)
+
+- `IMAPClient(host:port:useTLS:)` — `useTLS: false` only for the plaintext
+  localhost fixture.
+- `MailServer.imapTLSType` — rendered as mbsync `TLSType` (nil → `IMAPS`);
+  `"None"` only for the fixture.
+- `MbsyncConfig.maildirRootOverride` / `BundledTools.supportDirectoryOverride`
+  — per-test temp roots for the maildir and all app-managed config (mbsyncrc,
+  notmuch config/DB, token files). Process-global statics: the scheme runs
+  tests serially, and both are reset in tearDown.
+- `AppState.startAutoSync` no-ops under XCTest (the hosted app must not sync
+  the developer's real accounts underneath a test run).

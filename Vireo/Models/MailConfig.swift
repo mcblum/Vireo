@@ -1,0 +1,87 @@
+import Foundation
+
+/// The whole account/server configuration — the single source of truth shared
+/// by the GUI settings and the power-user JSON editor. Serialized to
+/// `config.json`; secrets live in Keychain, never in this file.
+struct MailConfig: Codable {
+    var servers: [MailServer]
+    var accounts: [Account]
+    var groups: [MailGroup]
+    var savedSearches: [SavedSearch]
+    var signatures: [Signature]   // {id, name} metadata only — bodies are keyed-archive files (SignatureStore)
+    var pipelines: [NotificationPipeline]   // notification rules on search semantics
+    var defaultAccount: String?   // address of the account new messages send from
+    var llm: LLMConfig?           // local-LLM assistant settings (nil = defaults/off)
+    var mcp: MCPConfig?           // MCP server settings (nil = defaults/off)
+    var diagnostics: DiagnosticsConfig?   // crash/error reporting opt-in (nil = off)
+
+    init(servers: [MailServer], accounts: [Account], groups: [MailGroup] = [],
+         savedSearches: [SavedSearch] = [], signatures: [Signature] = [],
+         pipelines: [NotificationPipeline] = [],
+         defaultAccount: String? = nil, llm: LLMConfig? = nil,
+         mcp: MCPConfig? = nil, diagnostics: DiagnosticsConfig? = nil) {
+        self.servers = servers
+        self.accounts = accounts
+        self.groups = groups
+        self.savedSearches = savedSearches
+        self.signatures = signatures
+        self.pipelines = pipelines
+        self.defaultAccount = defaultAccount
+        self.llm = llm
+        self.mcp = mcp
+        self.diagnostics = diagnostics
+    }
+
+    // Decode tolerantly so older config.json (no "groups"/"llm"/… key) still loads.
+    enum CodingKeys: String, CodingKey { case servers, accounts, groups, savedSearches, signatures, pipelines, defaultAccount, llm, mcp, diagnostics }
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        servers = try c.decodeIfPresent([MailServer].self, forKey: .servers) ?? []
+        accounts = try c.decodeIfPresent([Account].self, forKey: .accounts) ?? []
+        groups = try c.decodeIfPresent([MailGroup].self, forKey: .groups) ?? []
+        savedSearches = try c.decodeIfPresent([SavedSearch].self, forKey: .savedSearches) ?? []
+        signatures = try c.decodeIfPresent([Signature].self, forKey: .signatures) ?? []
+        pipelines = try c.decodeIfPresent([NotificationPipeline].self, forKey: .pipelines) ?? []
+        defaultAccount = try c.decodeIfPresent(String.self, forKey: .defaultAccount)
+        llm = try c.decodeIfPresent(LLMConfig.self, forKey: .llm)
+        mcp = try c.decodeIfPresent(MCPConfig.self, forKey: .mcp)
+        diagnostics = try c.decodeIfPresent(DiagnosticsConfig.self, forKey: .diagnostics)
+    }
+
+    /// First-run seed: EMPTY. A fresh install has no accounts, so the app shows the
+    /// "Add an account to get started" empty state. (Gmail is an implicit built-in
+    /// server; user accounts are added through Settings.)
+    static let seed = MailConfig(servers: [], accounts: [])
+}
+
+/// Load/save/serialize the config to `~/Library/Application Support/Vireo/config.json`.
+enum ConfigFile {
+    static var url: URL { BundledTools.supportDirectory.appendingPathComponent("config.json") }
+
+    private static var encoder: JSONEncoder {
+        let e = JSONEncoder()
+        e.outputFormatting = [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]
+        return e
+    }
+
+    static func load() -> MailConfig {
+        guard let data = try? Data(contentsOf: url),
+              let cfg = try? JSONDecoder().decode(MailConfig.self, from: data) else {
+            return .seed
+        }
+        return cfg
+    }
+
+    static func save(_ cfg: MailConfig) {
+        try? encoder.encode(cfg).write(to: url)
+    }
+
+    static func jsonString(_ cfg: MailConfig) -> String {
+        (try? encoder.encode(cfg)).flatMap { String(data: $0, encoding: .utf8) } ?? "{}"
+    }
+
+    static func parse(_ s: String) throws -> MailConfig {
+        guard let data = s.data(using: .utf8) else { throw CocoaError(.coderInvalidValue) }
+        return try JSONDecoder().decode(MailConfig.self, from: data)
+    }
+}

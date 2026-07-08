@@ -1,0 +1,494 @@
+import Foundation
+import Network
+
+/// Minimal IMAP-over-TLS client used only to VERIFY credentials (LOGIN or
+/// AUTHENTICATE XOAUTH2, then LOGOUT). It never reads or modifies mail.
+actor IMAPClient {
+    enum IMAPError: LocalizedError {
+        case connectionClosed
+        case auth(String)
+        case connectTimeout(String)
+        var errorDescription: String? {
+            switch self {
+            case .connectionClosed: return "The IMAP server closed the connection."
+            case .auth(let s): return s.isEmpty ? "IMAP authentication failed." : "IMAP: \(s.trimmingCharacters(in: .whitespacesAndNewlines))"
+            case .connectTimeout(let host): return "Couldn't reach \(host) — the connection timed out."
+            }
+        }
+    }
+
+    private let host: String
+    private let port: UInt16
+    /// TLS is the only mode real servers ever get. `useTLS: false` exists solely
+    /// for the localhost integration-test fixture (scripts/integration-test.sh),
+    /// whose Dovecot listens in plaintext on 127.0.0.1.
+    private let useTLS: Bool
+    private var conn: NWConnection?
+    private var buffer = Data()
+
+    /// `connectTimeout` is injectable for tests (unroutable-host tests would
+    /// otherwise take the full production deadline).
+    private let timeout: TimeInterval
+    init(host: String, port: UInt16, useTLS: Bool = true,
+         connectTimeout: TimeInterval = IMAPClient.connectTimeout) {
+        self.host = host; self.port = port; self.useTLS = useTLS; self.timeout = connectTimeout
+    }
+
+    private var connectionParameters: NWParameters { useTLS ? .tls : .tcp }
+
+    func verify(username: String, auth: SMTPClient.Auth) async throws {
+        guard let nwPort = NWEndpoint.Port(rawValue: port) else { throw IMAPError.connectionClosed }
+        let connection = NWConnection(host: NWEndpoint.Host(host), port: nwPort, using: connectionParameters)
+        conn = connection
+        defer { connection.cancel() }
+
+        try await start(connection)
+        _ = try await readResponse(tag: nil)            // greeting "* OK …"
+
+        switch auth {
+        case .login(let password):
+            try await send("a1 LOGIN \(quote(username)) \(quote(password))")
+            try requireOK(try await readResponse(tag: "a1"))
+        case .xoauth2(let token):
+            let sasl = OAuthService.xoauth2(user: username, accessToken: token)
+            try await send("a1 AUTHENTICATE XOAUTH2 \(sasl)")
+            var reply = try await readResponse(tag: "a1", continuationOK: true)
+            if reply.hasPrefix("+") {                   // error challenge → flush to get tagged status
+                try await send("")
+                reply = try await readResponse(tag: "a1")
+            }
+            try requireOK(reply)
+        }
+        try await send("a2 LOGOUT")
+    }
+
+    // MARK: - Session operations (save sent, move to trash, …)
+
+    private var tagSeq = 0
+    private func nextTag() -> String { tagSeq += 1; return "t\(tagSeq)" }
+
+    /// Save a copy of a sent message to the account's Sent folder (IMAP APPEND).
+    /// Best-effort: callers send first, then save, so a save failure doesn't lose
+    /// the sent mail.
+    /// `folder` overrides the auto-detected Sent folder (per-account setting).
+    func saveToSent(rfc822: String, folder: String?, username: String, auth: SMTPClient.Auth) async throws {
+        let connection = try await openSession(username: username, auth: auth)
+        defer { connection.cancel(); conn = nil; buffer.removeAll(); tagSeq = 0 }
+        let target: String
+        if let folder, !folder.isEmpty { target = folder } else { target = await sentFolder() }
+        try await append(folder: target, rfc822: rfc822, flags: "(\\Seen)")
+    }
+
+    /// Move messages to the account's Trash folder (real delete, like Postbox).
+    /// `locations` are (source folder, Message-ID) pairs; `trashFolder` overrides
+    /// the auto-detected Trash. Uses UID MOVE, falling back to COPY + mark-deleted.
+    /// Returns the Trash folder the mail actually landed in, so undo knows where to
+    /// move it back FROM (re-deriving it independently can pick a different folder).
+    @discardableResult
+    func moveToTrash(locations: [(folder: String, messageID: String)],
+                     trashFolder: String?, username: String, auth: SMTPClient.Auth) async throws -> String {
+        guard !locations.isEmpty else { return trashFolder ?? "" }
+        let connection = try await openSession(username: username, auth: auth)
+        defer { connection.cancel(); conn = nil; buffer.removeAll(); tagSeq = 0 }
+        let trash: String
+        if let trashFolder, !trashFolder.isEmpty { trash = trashFolder } else { trash = await trashMailbox() }
+        try await moveLocations(locations, to: trash)
+        return trash
+    }
+
+    /// The account's Trash folder name — explicit override when configured, else
+    /// the same LIST-based auto-detection `moveToTrash` uses. The restore path
+    /// (undo of a queued trash) moves mail back OUT of whatever this resolves.
+    func trashFolderName(trashFolder: String?, username: String, auth: SMTPClient.Auth) async throws -> String {
+        if let trashFolder, !trashFolder.isEmpty { return trashFolder }
+        let connection = try await openSession(username: username, auth: auth)
+        defer { connection.cancel(); conn = nil; buffer.removeAll(); tagSeq = 0 }
+        return await trashMailbox()
+    }
+
+    /// Move messages to an arbitrary destination mailbox (right-click → "Move to
+    /// Folder"). `locations` are (source folder, Message-ID) pairs; `destination`
+    /// is the server mailbox name (== the folder's maildir relativePath, since
+    /// mbsync mirrors folders Verbatim). Same UID MOVE + COPY/\Deleted fallback.
+    ///
+    /// Returns the locations the server DEFINITIVELY didn't have — SELECT and
+    /// SEARCH succeeded but no message with that Message-ID exists in the source
+    /// folder (already moved/expunged elsewhere). Connection/transient failures
+    /// throw instead, so a returned location is a fact about server state, not a
+    /// guess — the spam reconcile uses it to purge stale local orphans.
+    @discardableResult
+    func move(locations: [(folder: String, messageID: String)],
+              toMailbox destination: String, username: String,
+              auth: SMTPClient.Auth) async throws -> [(folder: String, messageID: String)] {
+        guard !locations.isEmpty, !destination.isEmpty else { return [] }
+        let connection = try await openSession(username: username, auth: auth)
+        defer { connection.cancel(); conn = nil; buffer.removeAll(); tagSeq = 0 }
+        return try await moveLocations(locations, to: destination)
+    }
+
+    /// The mailboxes the account is SUBSCRIBED to (IMAP LSUB), so the sidebar can hide
+    /// folders the user unsubscribed from on the server. Empty → couldn't determine.
+    func subscribedMailboxes(username: String, auth: SMTPClient.Auth) async throws -> [String] {
+        let connection = try await openSession(username: username, auth: auth)
+        defer { connection.cancel(); conn = nil; buffer.removeAll(); tagSeq = 0 }
+        let lines = (try? await run("LSUB \"\" \"*\"")) ?? []
+        return lines.compactMap { Self.mailbox(fromListLine: $0) }
+    }
+
+    /// Server-side subscribe/unsubscribe (RFC 3501). Hide/Show on a custom
+    /// folder pushes this, so Vireo's folder list and every other client
+    /// (Postbox…) converge on the same subscription state.
+    func setSubscribed(_ mailbox: String, _ subscribed: Bool,
+                       username: String, auth: SMTPClient.Auth) async throws {
+        let connection = try await openSession(username: username, auth: auth)
+        defer { connection.cancel(); conn = nil; buffer.removeAll(); tagSeq = 0 }
+        try await run("\(subscribed ? "SUBSCRIBE" : "UNSUBSCRIBE") \(quote(mailbox))")
+    }
+
+    /// Save (or replace) a draft on the server Drafts folder via IMAP APPEND with the
+    /// `\Draft` flag. `messageID` is a stable id per draft, so re-saving replaces the
+    /// previous copy instead of piling up duplicates. `folder` overrides auto-detection.
+    func saveToDrafts(rfc822: String, messageID: String, folder: String?,
+                      username: String, auth: SMTPClient.Auth) async throws {
+        let connection = try await openSession(username: username, auth: auth)
+        defer { connection.cancel(); conn = nil; buffer.removeAll(); tagSeq = 0 }
+        let drafts = (folder?.isEmpty == false) ? folder! : await draftsMailbox()
+        try await deleteByMessageID(messageID, in: drafts)   // replace the previous version
+        try await append(folder: drafts, rfc822: rfc822, flags: "(\\Draft \\Seen)")
+    }
+
+    /// Remove a draft from the server Drafts folder (it was sent or discarded). No-op if
+    /// it was never saved there.
+    func deleteDraft(messageID: String, folder: String?, username: String, auth: SMTPClient.Auth) async throws {
+        let connection = try await openSession(username: username, auth: auth)
+        defer { connection.cancel(); conn = nil; buffer.removeAll(); tagSeq = 0 }
+        let drafts = (folder?.isEmpty == false) ? folder! : await draftsMailbox()
+        try await deleteByMessageID(messageID, in: drafts)
+    }
+
+    /// SELECT `mailbox`, find the message with `messageID`, mark it `\Deleted` + expunge it.
+    private func deleteByMessageID(_ messageID: String, in mailbox: String) async throws {
+        try await run("SELECT \(quote(mailbox))")
+        guard let uid = try await uid(forMessageID: messageID) else { return }
+        try? await run("UID STORE \(uid) +FLAGS (\\Deleted)")
+        try? await run("UID EXPUNGE \(uid)")
+    }
+
+    /// Pick the Drafts folder — exact "Drafts", then `\Drafts` special-use, then common names.
+    private func draftsMailbox() async -> String {
+        let lines = (try? await run("LIST \"\" \"*\"")) ?? []
+        let names = lines.compactMap { Self.mailbox(fromListLine: $0) }
+        if let exact = names.first(where: { $0.caseInsensitiveCompare("Drafts") == .orderedSame }) { return exact }
+        for line in lines where line.lowercased().contains("\\drafts") {
+            if let name = Self.mailbox(fromListLine: line) { return name }
+        }
+        for candidate in ["Draft", "[Gmail]/Drafts"] where names.contains(candidate) { return candidate }
+        return "Drafts"
+    }
+
+    /// Shared mover: group by source folder, SELECT each, resolve the live server
+    /// UID for each message (by Message-ID — mbsync's maildir `,U=` is the LOCAL
+    /// near-side UID, NOT the server UID), then `UID MOVE` the batch to
+    /// `destination` (COPY + mark-deleted fallback for servers without RFC 6851
+    /// MOVE). Skips locations already in `destination`. Returns the locations
+    /// whose Message-ID resolved to no UID in their source folder (see `move`).
+    @discardableResult
+    private func moveLocations(_ locations: [(folder: String, messageID: String)],
+                               to destination: String) async throws -> [(folder: String, messageID: String)] {
+        var unresolved: [(folder: String, messageID: String)] = []
+        let byFolder = Dictionary(grouping: locations, by: { $0.folder })
+        for (folder, locs) in byFolder where folder.caseInsensitiveCompare(destination) != .orderedSame {
+            try await run("SELECT \(quote(folder))")
+            var uids: [String] = []
+            for loc in locs {
+                if let uid = try await uid(forMessageID: loc.messageID) { uids.append(uid) }
+                else { unresolved.append(loc) }
+            }
+            guard !uids.isEmpty else { continue }
+            let set = uids.joined(separator: ",")
+            do {
+                try await run("UID MOVE \(set) \(quote(destination))")     // RFC 6851
+            } catch {
+                // Fallback for servers without MOVE: copy + flag deleted, then a
+                // UID-targeted expunge so the source copy actually leaves (plain
+                // EXPUNGE would also drop unrelated \Deleted mail). UIDPLUS only —
+                // if unsupported, mbsync reconciles on the next sync.
+                try await run("UID COPY \(set) \(quote(destination))")
+                try await run("UID STORE \(set) +FLAGS (\\Deleted)")
+                try? await run("UID EXPUNGE \(set)")
+            }
+        }
+        return unresolved
+    }
+
+    /// Resolve a message's live server UID in the selected mailbox via
+    /// `UID SEARCH HEADER Message-ID`. Returns the first match, or nil if the
+    /// header isn't found (e.g. already moved). `messageID` is the bare id (no <>).
+    private func uid(forMessageID messageID: String) async throws -> String? {
+        let lines = try await run("UID SEARCH HEADER Message-ID \(quote("<\(messageID)>"))")
+        for line in lines {
+            let parts = line.split(separator: " ")
+            guard parts.count >= 2, parts[0] == "*", parts[1].uppercased() == "SEARCH" else { continue }
+            if let uid = parts.dropFirst(2).first { return String(uid) }
+        }
+        return nil
+    }
+
+    // MARK: - Folder management (rename / empty / delete)
+
+    /// Rename a mailbox server-side (RFC 3501 RENAME). Caller renames the matching
+    /// local maildir in lockstep so mbsync doesn't recreate the old name.
+    func renameMailbox(_ name: String, to newName: String,
+                       username: String, auth: SMTPClient.Auth) async throws {
+        let connection = try await openSession(username: username, auth: auth)
+        defer { connection.cancel(); conn = nil; buffer.removeAll(); tagSeq = 0 }
+        try await run("RENAME \(quote(name)) \(quote(newName))")
+    }
+
+    /// Empty a mailbox: SELECT, flag every message `\Deleted`, EXPUNGE. No-op on
+    /// an already-empty mailbox. mbsync's `Gone` propagation removes the local
+    /// copies on the next sync (same model as trashing a message).
+    func emptyMailbox(_ name: String, username: String, auth: SMTPClient.Auth) async throws {
+        let connection = try await openSession(username: username, auth: auth)
+        defer { connection.cancel(); conn = nil; buffer.removeAll(); tagSeq = 0 }
+        let selected = try await run("SELECT \(quote(name))")
+        guard Self.existsCount(in: selected) > 0 else { return }
+        try await run("STORE 1:* +FLAGS.SILENT (\\Deleted)")
+        try await run("EXPUNGE")
+    }
+
+    /// Delete a mailbox server-side (RFC 3501 DELETE) — removes it and its
+    /// messages. Caller removes the matching local maildir in lockstep so
+    /// mbsync's `Create Both` doesn't resurrect an empty folder on the server.
+    func deleteMailbox(_ name: String, username: String, auth: SMTPClient.Auth) async throws {
+        let connection = try await openSession(username: username, auth: auth)
+        defer { connection.cancel(); conn = nil; buffer.removeAll(); tagSeq = 0 }
+        try await run("DELETE \(quote(name))")
+    }
+
+    /// Message count from a SELECT response's `* <n> EXISTS` line. Tolerates
+    /// extra whitespace by locating the EXISTS token and reading the count before
+    /// it (a flaky parse here would silently skip emptying a non-empty mailbox).
+    private static func existsCount(in lines: [String]) -> Int {
+        for line in lines {
+            let parts = line.split(separator: " ", omittingEmptySubsequences: true)
+            if let i = parts.firstIndex(where: { $0.uppercased() == "EXISTS" }), i >= 1 {
+                return Int(parts[i - 1]) ?? 0
+            }
+        }
+        return 0
+    }
+
+    /// Pick the Trash folder — exact "Trash", then `\Trash` special-use, then
+    /// common names (mirrors `sentFolder`).
+    private func trashMailbox() async -> String {
+        let lines = (try? await run("LIST \"\" \"*\"")) ?? []
+        let names = lines.compactMap { Self.mailbox(fromListLine: $0) }
+        if let exact = names.first(where: { $0.caseInsensitiveCompare("Trash") == .orderedSame }) {
+            return exact
+        }
+        for line in lines where line.lowercased().contains("\\trash") {
+            if let name = Self.mailbox(fromListLine: line) { return name }
+        }
+        for candidate in ["Deleted Messages", "Deleted Items", "Bin"] where names.contains(candidate) {
+            return candidate
+        }
+        return "Trash"
+    }
+
+    /// Connect + authenticate, leaving the connection open for commands.
+    private func openSession(username: String, auth: SMTPClient.Auth) async throws -> NWConnection {
+        guard let nwPort = NWEndpoint.Port(rawValue: port) else { throw IMAPError.connectionClosed }
+        let connection = NWConnection(host: NWEndpoint.Host(host), port: nwPort, using: connectionParameters)
+        conn = connection
+        try await start(connection)
+        _ = try await readLine()                              // greeting
+        switch auth {
+        case .login(let password):
+            try await run("LOGIN \(quote(username)) \(quote(password))")
+        case .xoauth2(let token):
+            let sasl = OAuthService.xoauth2(user: username, accessToken: token)
+            let tag = nextTag()
+            try await send("\(tag) AUTHENTICATE XOAUTH2 \(sasl)")
+            while true {
+                let line = try await readLine()
+                if line.hasPrefix("+") { try await send(""); continue }   // error challenge → flush
+                if line.hasPrefix("\(tag) ") { try requireOK(line); break }
+            }
+        }
+        return connection
+    }
+
+    /// Pick the Sent folder. A folder named exactly "Sent" is the strong
+    /// convention (and what clients like Postbox use), so prefer it over the
+    /// `\Sent` special-use flag — which on some servers points at a legacy
+    /// "Sent Messages". Fall back to special-use (e.g. Gmail's "[Gmail]/Sent
+    /// Mail", where there's no plain "Sent") and then common names.
+    private func sentFolder() async -> String {
+        let lines = (try? await run("LIST \"\" \"*\"")) ?? []
+        let names = lines.compactMap { Self.mailbox(fromListLine: $0) }
+        if let exact = names.first(where: { $0.caseInsensitiveCompare("Sent") == .orderedSame }) {
+            return exact
+        }
+        for line in lines where line.lowercased().contains("\\sent") {
+            if let name = Self.mailbox(fromListLine: line) { return name }
+        }
+        for candidate in ["Sent Mail", "Sent Items", "Sent Messages"] where names.contains(candidate) {
+            return candidate
+        }
+        return "Sent"
+    }
+
+    /// IMAP APPEND with a literal — send `{n}`, await the `+`, stream n bytes.
+    private func append(folder: String, rfc822: String, flags: String) async throws {
+        let crlf = rfc822.replacingOccurrences(of: "\r\n", with: "\n")
+            .replacingOccurrences(of: "\n", with: "\r\n")
+        let bytes = Data(crlf.utf8)
+        let tag = nextTag()
+        try await send("\(tag) APPEND \(quote(folder)) \(flags) {\(bytes.count)}")
+        let cont = try await readLine()
+        guard cont.hasPrefix("+") else { throw IMAPError.auth(cont) }   // server ready for literal
+        try await sendData(bytes)
+        try await send("")                                              // CRLF ends the command
+        while true {
+            let line = try await readLine()
+            if line.hasPrefix("\(tag) ") { try requireOK(line); return }
+        }
+    }
+
+    /// Run a tagged command, collecting untagged (`* …`) lines, asserting OK.
+    @discardableResult
+    private func run(_ command: String) async throws -> [String] {
+        let tag = nextTag()
+        try await send("\(tag) \(command)")
+        var untagged: [String] = []
+        while true {
+            let line = try await readLine()
+            if line.hasPrefix("\(tag) ") { try requireOK(line); return untagged }
+            untagged.append(line)
+        }
+    }
+
+    /// Mailbox name (last field) from a `* LIST (flags) "sep" name` line.
+    static func mailbox(fromListLine line: String) -> String? {
+        let t = line.trimmingCharacters(in: .whitespaces)
+        if t.hasSuffix("\""), let open = t.dropLast().lastIndex(of: "\"") {
+            return String(t[t.index(after: open)..<t.index(before: t.endIndex)])
+        }
+        return t.split(separator: " ").last.map(String.init)
+    }
+
+    private func sendData(_ data: Data) async throws {
+        guard let conn else { throw IMAPError.connectionClosed }
+        try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
+            conn.send(content: data, completion: .contentProcessed { error in
+                if let error { cont.resume(throwing: error) } else { cont.resume() }
+            })
+        }
+    }
+
+    /// Read one CRLF-terminated line (proper buffer management, multi-line safe).
+    private func readLine() async throws -> String {
+        while true {
+            if let r = buffer.firstRange(of: Data("\r\n".utf8)) {
+                let line = String(decoding: buffer[buffer.startIndex..<r.lowerBound], as: UTF8.self)
+                buffer.removeSubrange(buffer.startIndex..<r.upperBound)
+                return line
+            }
+            buffer.append(try await receiveChunk())
+        }
+    }
+
+    // MARK: - Plumbing
+
+    private func quote(_ s: String) -> String {
+        "\"" + s.replacingOccurrences(of: "\\", with: "\\\\").replacingOccurrences(of: "\"", with: "\\\"") + "\""
+    }
+
+    private func requireOK(_ line: String) throws {
+        let parts = line.split(separator: " ", maxSplits: 2)
+        guard parts.count >= 2, parts[1].uppercased() == "OK" else { throw IMAPError.auth(line) }
+    }
+
+    private func send(_ line: String) async throws {
+        guard let conn else { throw IMAPError.connectionClosed }
+        try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
+            conn.send(content: (line + "\r\n").data(using: .utf8), completion: .contentProcessed { error in
+                if let error { cont.resume(throwing: error) } else { cont.resume() }
+            })
+        }
+    }
+
+    /// Read until a complete line tagged `tag` (or, for greeting, the first
+    /// complete line; or a "+" continuation when allowed).
+    private func readResponse(tag: String?, continuationOK: Bool = false) async throws -> String {
+        while true {
+            if let s = String(data: buffer, encoding: .utf8) {
+                let parts = s.components(separatedBy: "\r\n")
+                for line in parts.dropLast() where !line.isEmpty {
+                    if let tag {
+                        if line.hasPrefix("\(tag) ") { buffer.removeAll(); return line }
+                        if continuationOK && line.hasPrefix("+") { buffer.removeAll(); return line }
+                    } else {
+                        buffer.removeAll(); return line
+                    }
+                }
+            }
+            buffer.append(try await receiveChunk())
+        }
+    }
+
+    private func receiveChunk() async throws -> Data {
+        guard let conn else { throw IMAPError.connectionClosed }
+        return try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Data, Error>) in
+            conn.receive(minimumIncompleteLength: 1, maximumLength: 65536) { data, _, isComplete, error in
+                if let error { cont.resume(throwing: error); return }
+                if let data, !data.isEmpty { cont.resume(returning: data); return }
+                if isComplete { cont.resume(throwing: IMAPError.connectionClosed); return }
+                cont.resume(returning: Data())
+            }
+        }
+    }
+
+    /// Connect timeout. An unreachable host parks NWConnection in `.waiting`
+    /// (NOT `.failed`) and it retries forever — with only ready/failed handled,
+    /// a triage op's server move hung silently and the mail never left INBOX
+    /// on the server (found live 2026-07-06: spam filed during a network flap
+    /// stayed in every other client's inbox). The deadline turns that into a
+    /// thrown error the caller can log and the reconcile pass can retry.
+    static let connectTimeout: TimeInterval = 15
+
+    private func start(_ connection: NWConnection) async throws {
+        let host = self.host, timeout = self.timeout
+        try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
+            // One serial queue for state callbacks AND the deadline so the
+            // resume-once guard needs no lock.
+            let queue = DispatchQueue(label: "imap.connect")
+            var resumed = false
+            func finish(_ result: Result<Void, Error>) {
+                guard !resumed else { return }
+                resumed = true
+                connection.stateUpdateHandler = nil
+                cont.resume(with: result)
+            }
+            connection.stateUpdateHandler = { state in
+                queue.async {
+                    switch state {
+                    case .ready: finish(.success(()))
+                    case .failed(let error): finish(.failure(error))
+                    case .cancelled: finish(.failure(IMAPError.connectionClosed))
+                    // .waiting = "can't connect right now, will keep retrying".
+                    // Give it until the deadline (transient blips recover), then fail.
+                    default: break
+                    }
+                }
+            }
+            queue.asyncAfter(deadline: .now() + timeout) {
+                guard !resumed else { return }
+                connection.cancel()
+                finish(.failure(IMAPError.connectTimeout(host)))
+            }
+            connection.start(queue: queue)
+        }
+    }
+}

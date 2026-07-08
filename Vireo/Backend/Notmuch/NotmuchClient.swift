@@ -1,0 +1,654 @@
+import Foundation
+
+/// Bridge to the `notmuch` CLI. Runs queries with `--format=json` and decodes
+/// the results. All calls are async and run off the main thread (this is an
+/// actor) — the UI never blocks on the index.
+///
+/// (Later we may link libnotmuch directly; the CLI is fine and fast for now.)
+actor NotmuchClient {
+    /// Resolved from the app bundle (Homebrew fallback in dev). See BundledTools.
+    private var binary: String { BundledTools.path(for: "notmuch") }
+
+    /// Which lane a call runs in. `.interactive` = a user is waiting on the
+    /// result (reader show, list reload, triage reconcile) — takes right-of-way.
+    /// `.background` = timers/sync/screening/probes — PARKS while any
+    /// interactive call is in flight, so no background feature can ever sit in
+    /// front of the UI. See DESIGN.md → "Interactive lane" (binding).
+    enum Lane { case interactive, background }
+    private let gate = InteractiveGate()
+
+    /// `notmuch search` → thread summaries for the message list. Trashed mail
+    /// (`tag:deleted`) is excluded everywhere, so a trashed thread disappears
+    /// from every view without us touching the files on disk.
+    /// Sort order for paged search — applied at the notmuch level so pages are
+    /// globally ordered (client-side sorting can't order rows it hasn't loaded).
+    enum SearchSort { case newestFirst, oldestFirst
+        var flag: String { self == .newestFirst ? "newest-first" : "oldest-first" } }
+
+    func search(_ query: NotmuchQuery, limit: Int? = nil, offset: Int? = nil,
+                sort: SearchSort = .newestFirst,
+                includeSnoozed: Bool = false,
+                lane: Lane = .interactive) async throws -> [ThreadSummary] {
+        var args = ["search", "--format=json", "--sort=\(sort.flag)"]
+        if let offset, offset > 0 { args.append("--offset=\(offset)") }
+        if let limit { args.append("--limit=\(limit)") }   // nil = no cap (whole mailbox)
+        args.append(Self.excluding(query, includeSnoozed: includeSnoozed))
+        let data = try await run(args, lane: lane)
+        return try decodeSearch(data)
+    }
+
+    /// Wrap a query with the standard exclusions: trashed mail is never shown;
+    /// spam and snoozed mail are hidden EXCEPT when the query explicitly names
+    /// their tag (the Spam / Snoozed views), so `tag:spam` / `tag:snoozed`
+    /// still work there.
+    ///
+    /// `includeSnoozed` lifts the snoozed exclusion regardless of the query text —
+    /// the Gmail model: snoozed mail is out of sight while BROWSING (inbox,
+    /// folders, nests, badges), but a DELIBERATE search finds it. The caller is
+    /// the one who knows the user's intent, so it's a flag, not query sniffing.
+    nonisolated static func excluding(_ query: NotmuchQuery, includeSnoozed: Bool = false) -> String {
+        let base = query.string
+        var q = "(\(base)) and not tag:deleted"
+        // Only treat an EXACT `tag:spam` (not `tag:spam-checked`) as the Spam view
+        // opting into spam; otherwise hide it.
+        let mentionsSpam = base.range(of: "tag:spam(?![\\w-])", options: .regularExpression) != nil
+        if !mentionsSpam { q += " and not tag:spam" }
+        // Snoozed mail is out of sight everywhere but the Snoozed mailbox until
+        // its wake restores it.
+        let mentionsSnoozed = base.range(of: "tag:snoozed(?![\\w-])", options: .regularExpression) != nil
+        if !mentionsSnoozed && !includeSnoozed { q += " and not tag:snoozed" }
+        return q
+    }
+
+    /// A safe `id:` query term for a BARE message-id. notmuch/Xapian needs ids
+    /// with special characters (embedded quotes, etc.) wrapped in double quotes
+    /// with any internal quote doubled — e.g. `a."b"@c` → `id:"a.""b""@c"`.
+    /// Quoting a plain id is harmless, so we always quote. This is the inverse of
+    /// what `decodeSearch` unwraps, and the ONE place an id becomes a query — so a
+    /// bare message-id (from `show`'s JSON, a maildir header, a verdict key) always
+    /// round-trips correctly regardless of its characters.
+    nonisolated static func idTerm(_ messageID: String) -> String {
+        "id:\"\(messageID.replacingOccurrences(of: "\"", with: "\"\""))\""
+    }
+
+    /// Apply tag changes to every message matching `query` (a `thread:…` or
+    /// `id:…` selector). This is Vireo's one write path into the index —
+    /// read/unread, flag, archive, and trash are all just tag edits:
+    /// `notmuch tag +flagged -unread -- <query>`.
+    ///
+    /// Serialized through the write gate (so it queues behind the sync's
+    /// `notmuch new` instead of instantly failing on the single-writer lock) and
+    /// retried on residual lock errors from writers outside the app. A silently
+    /// dropped tag write IS a lost user action — this must not fail quietly.
+    func tag(add: [String] = [], remove: [String] = [], matching query: String,
+             lane: Lane = .interactive) async throws {
+        guard !add.isEmpty || !remove.isEmpty else { return }
+        let ops = add.map { "+\($0)" } + remove.map { "-\($0)" }
+        // Background writes park BEFORE taking the write gate, so a screening /
+        // retag tag-storm yields to a user mid-triage. Once the gate is HELD the
+        // run must not park again (hence .interactive below): parking while
+        // holding the mutex would make the user's own tag writes queue behind a
+        // background one for as long as interactive reads keep arriving.
+        if case .background = lane { await gate.waitUntilInteractiveIdle() }
+        try await NotmuchWriteGate.shared.withLock {
+            var attempt = 0
+            while true {
+                do {
+                    _ = try await self.run(["tag"] + ops + ["--", query], lane: .interactive)
+                    return
+                } catch let error as NotmuchError where Self.isLockError(error) && attempt < 6 {
+                    attempt += 1
+                    DebugLog.log("notmuch tag: write lock busy, retry \(attempt)")
+                    try? await Task.sleep(nanoseconds: UInt64(attempt) * 300_000_000)   // 0.3s…1.8s, ~6s total
+                }
+            }
+        }
+    }
+
+    /// notmuch's single-writer lock error ("Unable to acquire database write
+    /// lock" / "database is locked", wording varies by version).
+    private static func isLockError(_ error: NotmuchError) -> Bool {
+        guard case .nonZeroExit(_, let stderr) = error else { return false }
+        return stderr.lowercased().contains("lock")
+    }
+
+    /// Clear `unread` across the WHOLE thread containing `messageID` (opening a thread
+    /// marks all of it read). One tag write via the `thread:{…}` subquery — no separate
+    /// search/count pass (the reader already cleared the dot optimistically, so there's
+    /// nothing to gate on). Idempotent: re-marking an already-read thread is a no-op.
+    func markThreadRead(messageID: String) async throws {
+        try await tag(remove: ["unread"], matching: "thread:{\(Self.idTerm(messageID))}")
+    }
+
+    /// What `count` tallies: individual messages, or THREADS containing a
+    /// match. Unread badges count threads — the list shows conversations, so a
+    /// badge saying 49 over 12 visible rows (one sender's 5 unread receipts =
+    /// 5) read as a bug.
+    enum CountOutput: String { case messages, threads }
+
+    /// `notmuch count` → number of (non-trashed) matches for a query. Fast
+    /// (just a number), used for the list footer's total and every unread badge.
+    func count(_ query: NotmuchQuery, output: CountOutput = .messages,
+               includeSnoozed: Bool = false, lane: Lane = .interactive) async throws -> Int {
+        // Cancellable: counts back live UI (suggestion rows, badges) whose tasks
+        // are cancelled on every keystroke — without terminate-on-cancel, each
+        // abandoned pass left a notmuch process churning the index to compute a
+        // number nobody would read (typing after `from:` stacked dozens).
+        let data = try await run(["count", "--output=\(output.rawValue)",
+                                  Self.excluding(query, includeSnoozed: includeSnoozed)],
+                                 cancellable: true, lane: lane)
+        return Int(String(decoding: data, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)) ?? 0
+    }
+
+    /// `notmuch address` → deduped correspondents for the contacts index.
+    func addresses(_ query: NotmuchQuery = .anyOf([])) async throws -> [EmailAddress] {
+        let q = query.string.isEmpty ? "*" : query.string
+        let data = try await run(["address", "--format=json",
+                                  "--output=sender", "--output=recipients", q])
+        return try decodeAddresses(data)
+    }
+
+    /// Every tag in the database — feeds the search autocomplete's tag suggestions.
+    /// Milliseconds even on a big index (Xapian keeps the tag list directly).
+    func allTags() async throws -> [String] {
+        let data = try await run(["search", "--output=tags", "--format=json", "*"])
+        return try JSONDecoder().decode([String].self, from: data)
+    }
+
+    /// The recipients of mail matching `query` — scoped to mail *you* sent, this is the
+    /// set of people you actually correspond with, used to rank To: autocomplete.
+    func recipients(of query: NotmuchQuery) async throws -> [EmailAddress] {
+        let q = query.string.isEmpty ? "*" : query.string
+        let data = try await run(["address", "--format=json", "--output=recipients", q])
+        return try decodeAddresses(data)
+    }
+
+    /// Raw RFC822 for a single message (used by the "Original" reader path).
+    func raw(messageID: String) async throws -> Data {
+        try await run(["show", "--format=raw", Self.idTerm(messageID)])
+    }
+
+    /// The database's lastmod state (`notmuch count --lastmod`): `uuid` names this
+    /// incarnation of the index (revisions only compare within one), `revision` is
+    /// the last committed change. Powers the list's incremental new-mail splice.
+    struct DatabaseRevision: Equatable {
+        let uuid: String
+        let revision: Int
+    }
+
+    /// nil when the output doesn't parse (ancient notmuch, empty DB error).
+    /// Always background: this is a splice probe, never user-awaited.
+    func databaseRevision() async throws -> DatabaseRevision? {
+        Self.parseLastmod(String(decoding: try await run(["count", "--lastmod"], lane: .background), as: UTF8.self))
+    }
+
+    /// "<count>\t<uuid>\t<lastmod>" → the DB revision. Pure for tests.
+    static func parseLastmod(_ output: String) -> DatabaseRevision? {
+        let parts = output.split(whereSeparator: { $0 == "\t" || $0 == " " || $0.isNewline })
+        guard parts.count >= 3, let rev = Int(parts[2]) else { return nil }
+        return DatabaseRevision(uuid: String(parts[1]), revision: rev)
+    }
+
+    /// Thread ids with a message change inside the revision window — INCLUDING
+    /// excluded (spam/deleted) messages, so a thread that just left a view is
+    /// still reported and the splice can remove its row. Ask for limit+1 and
+    /// treat a full result as "window too big → do a full re-query instead".
+    func changedThreadIDs(from: Int, to: Int, limit: Int) async throws -> [String] {
+        let data = try await run(["search", "--output=threads", "--format=text",
+                                  "--exclude=false", "--limit=\(limit)",
+                                  "lastmod:\(from)..\(to)"], lane: .background)
+        return Self.parseThreadIDs(String(decoding: data, as: UTF8.self))
+    }
+
+    /// "thread:<id>" lines → bare ids. Pure for tests.
+    static func parseThreadIDs(_ output: String) -> [String] {
+        output.split(whereSeparator: \.isNewline).compactMap { line in
+            let s = String(line)
+            guard s.hasPrefix("thread:") else { return nil }
+            return String(s.dropFirst("thread:".count))
+        }
+    }
+
+    /// Maildir file paths for messages matching a selector — used to find each
+    /// message's IMAP folder + UID (encoded in the filename) for IMAP moves.
+    func files(matching selector: String, limit: Int? = nil,
+               lane: Lane = .interactive) async throws -> [String] {
+        var args = ["search", "--output=files", "--format=text"]
+        if let limit { args += ["--sort=newest-first", "--limit=\(limit)"] }
+        args.append(selector)
+        let data = try await run(args, lane: lane)
+        return String(decoding: data, as: UTF8.self)
+            .split(whereSeparator: \.isNewline)
+            .map(String.init)
+            .filter { !$0.isEmpty }
+    }
+
+    /// Canonical notmuch message-ids matching a selector, newest first. These are
+    /// the ids the index actually keys on — when a file's Message-ID header is
+    /// missing or malformed, notmuch substitutes its own (synthetic) id, so an id
+    /// parsed from the raw header can silently no-op in `tag`. Ids from here
+    /// always round-trip.
+    func messageIDs(matching selector: String, limit: Int? = nil,
+                    lane: Lane = .interactive) async throws -> [String] {
+        var args = ["search", "--output=messages", "--format=json", "--sort=newest-first"]
+        if let limit { args.append("--limit=\(limit)") }
+        args.append(selector)
+        let data = try await run(args, lane: lane)
+        return try JSONDecoder().decode([String].self, from: data)
+    }
+
+    /// One backing maildir file per message, keyed by the CANONICAL id — the
+    /// pairing `--output=files` can't provide (it emits paths with no ids).
+    /// `--body=false` keeps this cheap: headers only, no body parse.
+    func firstFiles(forMessageIDs ids: [String],
+                    lane: Lane = .interactive) async throws -> [(id: String, file: String)] {
+        var pairs: [(id: String, file: String)] = []
+        for start in stride(from: 0, to: ids.count, by: 200) {
+            let batch = ids[start..<min(start + 200, ids.count)]
+            let sel = "(" + batch.map { Self.idTerm($0) }.joined(separator: " or ") + ")"
+            let data = try await run(["show", "--format=json", "--body=false",
+                                      "--entire-thread=false", sel], lane: lane)
+            let forest = try JSONSerialization.jsonObject(with: data)
+            for msg in Self.allMessages(forest) {
+                guard let id = msg["id"] as? String,
+                      let file = Self.filenames(msg["filename"]).first else { continue }
+                pairs.append((id: id, file: file))
+            }
+        }
+        return pairs
+    }
+
+    /// Decoded bytes of one attachment part (`--part=N --format=raw` yields the
+    /// part already base64/qp-decoded).
+    func attachmentData(messageID id: String, partID: Int) async throws -> Data {
+        try await run(["show", "--format=raw", "--part=\(partID)", Self.idTerm(id)])
+    }
+
+    /// `notmuch show` → one fully-parsed message (structured headers + best body)
+    /// for the reader. `--include-html` inlines the HTML part's content.
+    func show(messageID: String) async throws -> ParsedMessage {
+        let data = try await run(["show", "--format=json", "--include-html",
+                                  "--entire-thread=false", Self.idTerm(messageID)])
+        let parsed = try parseShow(data, fallbackID: messageID)
+        return await enrich(parsed)
+    }
+
+    // MARK: - Header enrichment (Cc backfill + List-Unsubscribe)
+
+    /// notmuch's JSON `show` omits `Cc` and the `List-Unsubscribe` headers. One raw
+    /// header fetch per message (cached) backfills Cc (for reply-all / the metadata
+    /// bar) AND parses the unsubscribe headers (for the Unsubscribe button).
+    private var headerCache: [String: [String: String]] = [:]
+
+    private func enrich(_ m: ParsedMessage) async -> ParsedMessage {
+        guard let headers = await rawHeaders(messageID: m.id) else { return m }
+        var out = m
+        if out.cc.isEmpty {
+            let cc = EmailAddress.parseList(headers["cc"])
+            if !cc.isEmpty { out = out.with(cc: cc) }
+        }
+        out.unsubscribe = UnsubscribeInfo(listUnsubscribe: headers["list-unsubscribe"],
+                                          post: headers["list-unsubscribe-post"])
+        return out
+    }
+
+    private func rawHeaders(messageID: String) async -> [String: String]? {
+        if let cached = headerCache[messageID] { return cached }
+        guard let data = try? await run(["show", "--format=raw", "--part=0", Self.idTerm(messageID)]) else { return nil }
+        let headers = Self.headerBlock(data)
+        headerCache[messageID] = headers
+        return headers
+    }
+
+    /// Parse a raw RFC822 header block (up to the first blank line) into a
+    /// lowercased-key map, unfolding continuation lines. First value wins.
+    static func headerBlock(_ data: Data) -> [String: String] {
+        let text = String(decoding: data, as: UTF8.self)
+        let head: Substring
+        if let r = text.range(of: "\r\n\r\n") { head = text[..<r.lowerBound] }
+        else if let r = text.range(of: "\n\n") { head = text[..<r.lowerBound] }
+        else { head = Substring(text) }
+
+        var lines: [String] = []
+        for rawLine in head.split(separator: "\n", omittingEmptySubsequences: false) {
+            let line = rawLine.hasSuffix("\r") ? String(rawLine.dropLast()) : String(rawLine)
+            if let f = line.first, (f == " " || f == "\t"), !lines.isEmpty {
+                lines[lines.count - 1] += " " + line.trimmingCharacters(in: .whitespaces)
+            } else {
+                lines.append(line)
+            }
+        }
+        var headers: [String: String] = [:]
+        for line in lines {
+            guard let colon = line.firstIndex(of: ":") else { continue }
+            let key = line[..<colon].trimmingCharacters(in: .whitespaces).lowercased()
+            let value = line[line.index(after: colon)...].trimmingCharacters(in: .whitespaces)
+            if headers[key] == nil { headers[key] = value }
+        }
+        return headers
+    }
+
+    /// In-memory cache of parsed threads, keyed by the message id used to open
+    /// them. Bodies are immutable, so a thread only goes stale when sync brings
+    /// new mail — `clearThreadCache()` wipes it on every refresh. This is what
+    /// makes re-opening (and prefetched) messages render instantly.
+    private var threadCache: [String: [ParsedMessage]] = [:]
+
+    /// Every message in the thread containing `messageID`, oldest → newest, for
+    /// the conversation view. `--entire-thread=true` pulls the whole reply chain.
+    /// Served from `threadCache` on a hit (no child process at all).
+    func showThread(messageID: String) async throws -> [ParsedMessage] {
+        if let cached = threadCache[messageID] { return cached }
+        let data = try await run(["show", "--format=json", "--include-html",
+                                  "--entire-thread=true", Self.idTerm(messageID)])
+        let forest = try JSONSerialization.jsonObject(with: data)
+        let all = Self.allMessages(forest).map { Self.parse(messageDict: $0, fallbackID: messageID) }
+            .sorted { $0.date < $1.date }
+        // Expunge-pending ghosts (every file T-flagged, e.g. a superseded draft
+        // copy) must not render as thread messages — notmuch dedup would show the
+        // STALE file's content as if it were live mail. Keep them only if they're
+        // all the thread has (a directly-opened trashed message still needs a body).
+        let live = all.filter { !$0.isTrashed }
+        let parsed = live.isEmpty ? all : live
+        var messages: [ParsedMessage] = []
+        for m in parsed { messages.append(await enrich(m)) }   // backfill Cc + unsubscribe per message
+        threadCache[messageID] = messages
+        return messages
+    }
+
+    /// Warm the cache for a message without surfacing errors — used to prefetch
+    /// the top of the list so the first click is instant. No-op on a cache hit.
+    func prefetchThread(messageID: String) async {
+        guard threadCache[messageID] == nil else { return }
+        _ = try? await showThread(messageID: messageID)
+    }
+
+    /// Drop all cached threads. Called after a sync, since new mail can add
+    /// messages to an existing thread.
+    func clearThreadCache() { threadCache.removeAll() }
+
+    // MARK: - Decoding (shapes verified against notmuch 0.40 output)
+
+    private struct RawThread: Decodable {
+        let thread: String
+        let timestamp: TimeInterval
+        let date_relative: String
+        let matched: Int
+        let total: Int
+        let authors: String
+        let subject: String
+        let query: [String?]    // ["id:<msgid>", null] — first is the matched message
+        let tags: [String]
+    }
+
+    private func decodeSearch(_ data: Data) throws -> [ThreadSummary] {
+        try JSONDecoder().decode([RawThread].self, from: data).compactMap { t in
+            // query[0] is the matched-messages query — a SPACE-separated list of
+            // "id:…" when several messages in the thread match. Take just the
+            // first token, else the id is malformed (breaks open + mark-read).
+            guard let matched = t.query.compactMap({ $0 }).first,
+                  let firstToken = matched.split(separator: " ").first else { return nil }
+            let token = firstToken.hasPrefix("id:") ? firstToken.dropFirst(3) : firstToken
+            // notmuch query-quotes ids with special chars: `id:"a.""b""@c"` (wrapped
+            // in quotes, internal quotes doubled). Unwrap to the BARE message-id so it
+            // equals what `show` reports (msg["id"]) and what verdicts/tags are keyed
+            // by — otherwise the inline badge and every id-keyed lookup silently miss.
+            // `idTerm(_:)` re-quotes it on the way back into a query.
+            let bareID: String
+            if token.hasPrefix("\"") && token.hasSuffix("\"") && token.count >= 2 {
+                bareID = token.dropFirst().dropLast().replacingOccurrences(of: "\"\"", with: "\"")
+            } else {
+                bareID = String(token)
+            }
+            return ThreadSummary(
+                threadID: t.thread,
+                topMessageID: bareID,
+                authors: t.authors,
+                subject: t.subject,
+                date: Date(timeIntervalSince1970: t.timestamp),
+                dateRelative: t.date_relative,
+                tags: t.tags,
+                matched: t.matched,
+                total: t.total
+            )
+        }
+    }
+
+    private struct RawAddress: Decodable {
+        let name: String?
+        let address: String
+    }
+
+    private func decodeAddresses(_ data: Data) throws -> [EmailAddress] {
+        try JSONDecoder().decode([RawAddress].self, from: data).map {
+            EmailAddress(name: ($0.name?.isEmpty ?? true) ? nil : $0.name, address: $0.address)
+        }
+    }
+
+    enum ShowError: Error { case noMessage }
+
+    /// `notmuch show --format=json` is a nested forest of `[message, [replies]]`
+    /// tuples mixing dicts and arrays — irregular enough that a manual walk is
+    /// clearer and sturdier than Codable.
+    private func parseShow(_ data: Data, fallbackID: String) throws -> ParsedMessage {
+        let forest = try JSONSerialization.jsonObject(with: data)
+        guard let msg = Self.firstMessage(forest) else { throw ShowError.noMessage }
+        return Self.parse(messageDict: msg, fallbackID: fallbackID)
+    }
+
+    /// Build a `ParsedMessage` from one notmuch message dict.
+    private static func parse(messageDict msg: [String: Any], fallbackID: String) -> ParsedMessage {
+        let headers = msg["headers"] as? [String: Any] ?? [:]
+        let (body, isHTML) = bestBody(msg["body"] as? [Any] ?? []) ?? ("", false)
+        let ts = msg["timestamp"] as? TimeInterval ?? 0
+        return ParsedMessage(
+            id: msg["id"] as? String ?? fallbackID,
+            from: EmailAddress.parse(headers["From"] as? String ?? ""),
+            to: EmailAddress.parseList(headers["To"] as? String),
+            cc: EmailAddress.parseList(headers["Cc"] as? String),
+            subject: headers["Subject"] as? String ?? "",
+            date: Date(timeIntervalSince1970: ts),
+            tags: msg["tags"] as? [String] ?? [],
+            body: body,
+            isHTML: isHTML,
+            attachments: attachments(from: msg["body"] as? [Any] ?? []),
+            filenames: filenames(msg["filename"])
+        )
+    }
+
+    /// A message's backing maildir path(s). notmuch emits a list (one per file of
+    /// a deduped Message-ID); older formats emitted a bare string — accept both.
+    private static func filenames(_ raw: Any?) -> [String] {
+        if let list = raw as? [String] { return list }
+        if let one = raw as? String { return [one] }
+        return []
+    }
+
+    /// Collect downloadable attachments: leaf parts that carry a `filename`.
+    /// Inline parts (rendered in the body via `cid:`) are skipped.
+    private static func attachments(from parts: [Any]) -> [Attachment] {
+        var result: [Attachment] = []
+        func walk(_ ps: [Any]) {
+            for case let p as [String: Any] in ps {
+                if let sub = p["content"] as? [Any] {
+                    walk(sub)                                    // multipart container
+                } else if let filename = p["filename"] as? String, !filename.isEmpty,
+                          let partID = p["id"] as? Int,
+                          (p["content-disposition"] as? String ?? "").lowercased() != "inline" {
+                    result.append(Attachment(
+                        partID: partID,
+                        filename: filename,
+                        mimeType: (p["content-type"] as? String) ?? "application/octet-stream",
+                        byteSize: p["content-length"] as? Int))
+                }
+            }
+        }
+        walk(parts)
+        return result
+    }
+
+    /// Depth-first find of the first message dict (the one carrying `headers`).
+    private static func firstMessage(_ node: Any) -> [String: Any]? {
+        if let d = node as? [String: Any], d["headers"] != nil { return d }
+        if let arr = node as? [Any] {
+            for el in arr { if let m = firstMessage(el) { return m } }
+        }
+        return nil
+    }
+
+    /// All message dicts in the show forest. A message dict carries `headers`;
+    /// its `body` parts don't, so we never descend into a message we've matched.
+    private static func allMessages(_ node: Any) -> [[String: Any]] {
+        if let d = node as? [String: Any] {
+            return d["headers"] != nil ? [d] : []
+        }
+        if let arr = node as? [Any] {
+            return arr.flatMap { allMessages($0) }
+        }
+        return []
+    }
+
+    /// Choose the display body: prefer text/html, fall back to the first
+    /// text/plain. Walks nested multipart containers.
+    private static func bestBody(_ parts: [Any]) -> (String, Bool)? {
+        var plain: String?
+        func walk(_ ps: [Any]) -> String? {
+            for case let p as [String: Any] in ps {
+                let ct = (p["content-type"] as? String ?? "").lowercased()
+                if let content = p["content"] as? String {
+                    if ct == "text/html" { return content }
+                    if ct == "text/plain", plain == nil { plain = content }
+                } else if let sub = p["content"] as? [Any] {
+                    if let html = walk(sub) { return html }
+                }
+            }
+            return nil
+        }
+        if let html = walk(parts) { return (html, true) }
+        if let plain { return (plain, false) }
+        return nil
+    }
+
+    // MARK: - Process plumbing
+
+    enum NotmuchError: Error { case nonZeroExit(code: Int32, stderr: String) }
+
+    /// Thread-safe Data holder so the two concurrent pipe readers can hand their
+    /// result to the termination handler without an unsafe shared `var` capture.
+    private final class DataBox: @unchecked Sendable {
+        private let lock = NSLock()
+        private var data = Data()
+        func set(_ d: Data) { lock.lock(); data = d; lock.unlock() }
+        var value: Data { lock.lock(); defer { lock.unlock() }; return data }
+    }
+
+    /// Thread-safe Process holder so a Task cancellation can terminate the
+    /// child. Handles the launch/cancel race both ways: cancel-then-launch
+    /// terminates on `set`, launch-then-cancel terminates on `cancel`.
+    private final class ProcBox: @unchecked Sendable {
+        private let lock = NSLock()
+        private var proc: Process?
+        private var cancelled = false
+        func set(_ p: Process) {   // called only after a successful run()
+            lock.lock(); proc = p; let c = cancelled; lock.unlock()
+            if c { p.terminate() }
+        }
+        func cancel() {
+            lock.lock(); let p = proc; cancelled = true; lock.unlock()
+            if let p, p.isRunning { p.terminate() }
+        }
+    }
+
+    private func run(_ args: [String], cancellable: Bool = false,
+                     lane: Lane = .interactive) async throws -> Data {
+        switch lane {
+        case .background:
+            await gate.waitUntilInteractiveIdle()
+            return try await Self.exec(binary, args, env: BundledTools.childEnvironment, cancellable: cancellable)
+        case .interactive:
+            await gate.beginInteractive()
+            let t0 = Date()
+            defer {
+                // Field tripwire: an interactive call this slow means something is
+                // contending with the UI — the log names the subcommand so the next
+                // regression identifies its culprit instead of "it feels sluggish".
+                let ms = Int(Date().timeIntervalSince(t0) * 1000)
+                if ms > 300 { DebugLog.warn("notmuch: interactive \(args.first ?? "?") took \(ms)ms") }
+            }
+            do {
+                let out = try await Self.exec(binary, args, env: BundledTools.childEnvironment, cancellable: cancellable)
+                await gate.endInteractive()
+                return out
+            } catch {
+                await gate.endInteractive()
+                throw error
+            }
+        }
+    }
+
+    /// Run a child process, reading stdout/stderr concurrently so a full pipe
+    /// buffer can never deadlock the child (notmuch output can be large).
+    ///
+    /// `cancellable` opts in to terminate-on-Task-cancellation — ONLY for
+    /// idempotent reads (count): a cancelled Swift task otherwise just detaches
+    /// and the child runs to completion, so keystroke-cancelled UI work piles
+    /// up notmuch processes behind the user. Writes must never opt in.
+    private static func exec(_ launchPath: String, _ args: [String],
+                             env: [String: String], cancellable: Bool = false) async throws -> Data {
+        if cancellable {
+            try Task.checkCancellation()
+            let box = ProcBox()
+            return try await withTaskCancellationHandler {
+                try await exec(launchPath, args, env: env, procBox: box)
+            } onCancel: {
+                box.cancel()
+            }
+        }
+        return try await exec(launchPath, args, env: env, procBox: nil)
+    }
+
+    private static func exec(_ launchPath: String, _ args: [String],
+                             env: [String: String], procBox: ProcBox?) async throws -> Data {
+        try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Data, Error>) in
+            // Spawn off the main thread. A `nonisolated async` func runs its
+            // synchronous prefix on the *caller's* executor, and the caller here
+            // is the main actor — so `proc.run()` (a fork/exec) would block the
+            // main thread and stall UI updates (e.g. the reader's loading veil)
+            // until the spawn returns. Hop to a background queue first.
+            DispatchQueue.global(qos: .userInitiated).async {
+                let proc = Process()
+                proc.executableURL = URL(fileURLWithPath: launchPath)
+                proc.arguments = args
+                proc.environment = env
+
+                let outPipe = Pipe(), errPipe = Pipe()
+                proc.standardOutput = outPipe
+                proc.standardError = errPipe
+
+                let outBox = DataBox(), errBox = DataBox()
+                let group = DispatchGroup()
+                let q = DispatchQueue(label: "notmuch.pipe", attributes: .concurrent)
+                group.enter(); q.async { outBox.set(outPipe.fileHandleForReading.readDataToEndOfFile()); group.leave() }
+                group.enter(); q.async { errBox.set(errPipe.fileHandleForReading.readDataToEndOfFile()); group.leave() }
+
+                proc.terminationHandler = { p in
+                    group.wait()
+                    if p.terminationStatus != 0 {
+                        cont.resume(throwing: NotmuchError.nonZeroExit(
+                            code: p.terminationStatus,
+                            stderr: String(decoding: errBox.value, as: UTF8.self)))
+                    } else {
+                        cont.resume(returning: outBox.value)
+                    }
+                }
+
+                do {
+                    try proc.run()
+                    procBox?.set(proc)   // now terminable by a Task cancellation
+                } catch {
+                    cont.resume(throwing: error)
+                }
+            }
+        }
+    }
+}

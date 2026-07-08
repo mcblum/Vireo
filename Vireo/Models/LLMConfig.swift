@@ -1,0 +1,134 @@
+import Foundation
+
+/// How aggressively the assistant acts on its verdicts — modeled on Claude's
+/// tool-permission modes.
+enum AssistantMode: String, Codable, CaseIterable, Identifiable {
+    case fullAuto       // move flagged mail to Spam automatically
+    case confirmFirst   // flag suspected spam in the panel for the user to approve
+    case previewOnly    // scan + log only; never change mail
+
+    var id: String { rawValue }
+    var title: String {
+        switch self {
+        case .fullAuto:     return "Full auto"
+        case .confirmFirst: return "Confirm first"
+        case .previewOnly:  return "Preview only"
+        }
+    }
+    var icon: String {
+        switch self {
+        case .fullAuto:     return "bolt.fill"
+        case .confirmFirst: return "checkmark.circle"
+        case .previewOnly:  return "eye"
+        }
+    }
+    var caption: String {
+        switch self {
+        case .fullAuto:     return "Flagged mail is moved to Spam automatically."
+        case .confirmFirst: return "Suspected spam is flagged here for you to approve — nothing moves until you say so."
+        case .previewOnly:  return "Scans and logs only — your mail is never changed."
+        }
+    }
+    /// Whether the assistant acts on its own (only Full auto does).
+    var actsAutomatically: Bool { self == .fullAuto }
+}
+
+/// Local-LLM assistant settings, persisted in config.json. Strictly opt-in
+/// (`enabled` defaults false) — the spam baseline (bogofilter) works without it.
+/// No secrets here: Ollama needs no auth; if a token is ever required it goes in
+/// the Keychain, not this file.
+struct LLMConfig: Codable, Equatable {
+    var enabled: Bool = false
+    /// Ollama base URL (OpenAI-style host). Empty by default — the user points this at
+    /// their own Ollama server when they enable the assistant.
+    var baseURL: String = ""
+    var model: String = "qwen2.5:7b-instruct"
+    /// Use the LLM to catch phishing/sextortion/scams the Bayesian filter misses.
+    var spamDetection: Bool = true
+    /// How the assistant acts on its verdicts. Defaults to Confirm first — safe
+    /// (nothing moves without approval) but actionable.
+    var mode: AssistantMode = .confirmFirst
+    /// User corrections fed back into the system prompt so the model adapts
+    /// (prompt-based "learning" for now). Newest last; capped when injected.
+    var corrections: [String] = []
+    /// Generate a one-line, notification-style summary of each message (Apple-style).
+    /// For scanned mail it rides along in the spam-classification call (no extra cost);
+    /// for trusted senders (spam scan skipped) it's a separate summary-only call.
+    var summaries: Bool = false
+    /// Model to use for summaries. Empty = use the same model as spam detection (`model`),
+    /// which keeps summaries free (one combined call). Set a different — e.g. cheaper —
+    /// model to summarize with it instead; scanned mail then costs a second call.
+    var summaryModel: String = ""
+
+    static let `default` = LLMConfig()
+
+    /// The single dormancy gate (BETA.md Gate B): AI surfaces render and model
+    /// calls fire only when the assistant is switched on AND pointed at an
+    /// endpoint. Everything else must work with zero AI setup.
+    var isConfigured: Bool {
+        enabled && !baseURL.trimmingCharacters(in: .whitespaces).isEmpty
+    }
+
+    /// The effective summary model — falls back to the detection model when unset.
+    var effectiveSummaryModel: String { summaryModel.isEmpty ? model : summaryModel }
+    /// Whether summaries need their own model call (a distinct model was chosen).
+    var summariesUseSeparateModel: Bool { !summaryModel.isEmpty && summaryModel != model }
+
+    enum CodingKeys: String, CodingKey {
+        case enabled, baseURL, model, spamDetection, mode, corrections, summaries, summaryModel
+    }
+    private enum LegacyKeys: String, CodingKey { case observeOnly }   // migrate the old bool
+    init() {}
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        enabled = try c.decodeIfPresent(Bool.self, forKey: .enabled) ?? false
+        baseURL = try c.decodeIfPresent(String.self, forKey: .baseURL) ?? LLMConfig.default.baseURL
+        model = try c.decodeIfPresent(String.self, forKey: .model) ?? LLMConfig.default.model
+        spamDetection = try c.decodeIfPresent(Bool.self, forKey: .spamDetection) ?? true
+        corrections = try c.decodeIfPresent([String].self, forKey: .corrections) ?? []
+        summaries = try c.decodeIfPresent(Bool.self, forKey: .summaries) ?? false
+        summaryModel = try c.decodeIfPresent(String.self, forKey: .summaryModel) ?? ""
+        if let m = try c.decodeIfPresent(AssistantMode.self, forKey: .mode) {
+            mode = m
+        } else if let observe = try? decoder.container(keyedBy: LegacyKeys.self)
+                    .decodeIfPresent(Bool.self, forKey: .observeOnly) {
+            mode = observe ? .previewOnly : .fullAuto   // migrate old observeOnly
+        } else {
+            mode = .confirmFirst
+        }
+    }
+}
+
+/// One recorded LLM decision, shown in the Assistant Activity view so the user can
+/// always see exactly what the model did and why (and that it's optional/auditable).
+struct LLMActivity: Codable, Identifiable {
+    var id: UUID = UUID()
+    let date: Date
+    let from: String
+    let subject: String
+    /// The reviewed message's Message-ID, so verdicts can be shown inline in the
+    /// message list. Optional for back-compat / errors.
+    var messageID: String? = nil
+    let model: String
+    var verdict: String          // "spam" | "ham" | "trusted" | "error" (mutable: a user spam/not-spam decision overrides the model)
+    let confidence: Double?
+    let category: String?
+    let reason: String?
+    let latencyMs: Int?
+    /// Whether this verdict actually changed the mail (false in preview/confirm —
+    /// logged but not acted on). Optional for back-compat.
+    var applied: Bool? = nil
+    /// In Confirm-first mode, whether the user has handled this flag (approved or
+    /// dismissed). nil/false + spam verdict = still awaiting review.
+    var resolved: Bool? = nil
+    /// What became of the message *outside* the assistant (trashed, archived, moved,
+    /// filed as spam from the list). When set, the row reads as struck-through with
+    /// this label, so the log reflects reality. nil = still where the assistant left it.
+    var outcome: String? = nil
+    /// The raw response the model returned (the JSON, or the unparseable text on an
+    /// error). Surfaced via the row's {} button so you can see exactly what it said.
+    var raw: String? = nil
+    /// One-line, notification-style summary of the message (Apple-style), when the
+    /// summaries option is on. nil = not generated.
+    var summary: String? = nil
+}

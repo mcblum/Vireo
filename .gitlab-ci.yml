@@ -1,0 +1,81 @@
+# Vireo CI — unit tests + the clean-install smoke test (Packaging/smoke-test.sh).
+#
+# REQUIRES A macOS RUNNER. Building a SwiftUI/Xcode app and bundling the mbsync/notmuch
+# helpers needs macOS + Xcode + XcodeGen; the smoke/release jobs also need Homebrew
+# (isync, notmuch, dylibbundler). Register a runner on a Mac and tag it `macos`:
+#
+#   brew install gitlab-runner xcodegen dylibbundler isync notmuch
+#   gitlab-runner register --url https://starfish.nationalmachine.io \
+#       --token <project runner token> --executor shell --tag-list macos
+#
+# Until a `macos` runner exists these jobs stay pending — that's expected. Meanwhile run
+# Packaging/smoke-test.sh locally after each Release build (see CLEAN-INSTALL-CHECKLIST.md).
+
+stages: [test, verify, release]
+
+default:
+  tags: [macos]                 # only run where the Xcode/Homebrew toolchain lives
+  interruptible: true
+
+# Fail fast and let a broken pipe (e.g. xcodebuild → tee) fail the job.
+before_script:
+  - set -o pipefail
+
+# ── Unit tests ───────────────────────────────────────────────────────────────
+unit-tests:
+  stage: test
+  script:
+    - xcodegen generate
+    - xcodebuild -project Vireo.xcodeproj -scheme Vireo -configuration Debug
+      -destination 'platform=macOS' -derivedDataPath build/dd-ci test
+
+# ── Clean-install smoke test ─────────────────────────────────────────────────
+# Build Release, stage the bundled helpers, then assert the app is self-contained and
+# indexes mail in a Homebrew-free environment. Catches the whole "works only on the
+# dev's Mac" bug class (mbsync not found, unbundled dylibs, no notmuch config, …).
+clean-install-smoke:
+  stage: verify
+  needs: [unit-tests]
+  script:
+    - xcodegen generate
+    - xcodebuild -project Vireo.xcodeproj -scheme Vireo -configuration Release
+      -derivedDataPath build/dd-release -clonedSourcePackagesDirPath build/spm build
+    - bash Packaging/build-helpers.sh build/dd-release/Build/Products/Release/Vireo.app
+    - bash Packaging/smoke-test.sh build/dd-release/Build/Products/Release/Vireo.app
+
+# ── UI smoke tests (MANUAL trigger only) ─────────────────────────────────────
+# XCUITest launches the REAL app (isolated via a fresh /tmp VIREO_DATA_DIR — the
+# runner user's mail/config is never touched) and asserts the render layer unit
+# tests can't see: menu items exist (the Save As… CommandGroup regression),
+# composer opens, settings tabs render, window floors hold. See TESTING.md.
+#
+# ⚠️ `when: manual` is deliberate and load-bearing: the runner is a Mac someone
+# may be USING — the suite drives synthesized UI on the current desktop (steals
+# focus, moves windows, quits any running Vireo). It must never fire on push.
+# allow_failure while the new suite earns trust. Also needs a logged-in GUI
+# session on the runner + macOS Automation Mode enabled once:
+#   xcrun automationmodetool enable-automationmode-without-authentication
+ui-smoke:
+  stage: verify
+  needs: [unit-tests]
+  when: manual
+  allow_failure: true
+  script:
+    - bash scripts/ui-smoke.sh
+
+# ── Release (manual, tag-only) ───────────────────────────────────────────────
+# Full notarized DMG + publish. Needs signing secrets available to the runner:
+#   VIREO_SIGN_ID       — e.g. "Developer ID Application: Matthew Blum (NLJAPE8842)"
+#   VIREO_NOTARY_PROFILE — notarytool keychain profile name ("Apple Developer")
+# plus the Developer ID cert in the keychain, the Sparkle EdDSA key, and the `vireo`
+# gitlab-token in the keychain. Until those are provisioned on the runner, keep cutting
+# releases locally (see Packaging/README.md). Tag a release commit `vX.Y.Z` to enable.
+release:
+  stage: release
+  rules:
+    - if: '$CI_COMMIT_TAG =~ /^v[0-9]/'
+      when: manual
+    - when: never
+  script:
+    - SIGN_ID="$VIREO_SIGN_ID" NOTARY_PROFILE="$VIREO_NOTARY_PROFILE" bash Packaging/make-release.sh
+    - bash Packaging/gitlab-release.sh "Vireo-${CI_COMMIT_TAG#v}.dmg"

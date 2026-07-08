@@ -1,0 +1,48 @@
+import AppKit
+
+/// Two Vireo processes on one mail store corrupt state in ways no single
+/// instance can: racing mbsync runs on the same channels, and two notmuch
+/// writers interleaving tag/flag sync. Field case 2026-07-07: the installed
+/// release and a dev build ran side by side for hours — messages ended up
+/// tagged `deleted` AND `unread` simultaneously, invisible locally while
+/// unread on the phone, plus all-day index contention.
+///
+/// macOS's own double-launch protection only covers the SAME bundle; release
+/// and dev builds are different bundles. So this guards the DATA instead: an
+/// exclusive flock on a file in the support directory. Per data dir, so a
+/// `--smoke` run against a temp VIREO_DATA_DIR never collides with the real app.
+enum SingleInstanceLock {
+    private static var fd: Int32 = -1
+    private(set) static var acquired = true
+
+    /// Try to own the mail store. Call FIRST in VireoApp.init, before anything
+    /// touches the maildir or index. The lock releases automatically when the
+    /// process exits (flock semantics) — no cleanup, no stale-lock problem.
+    @discardableResult
+    static func acquire() -> Bool {
+        let url = BundledTools.supportDirectory.appendingPathComponent(".vireo-instance.lock")
+        fd = open(url.path, O_CREAT | O_RDWR, 0o644)
+        guard fd >= 0 else { return true }   // can't even open → don't brick the app
+        acquired = flock(fd, LOCK_EX | LOCK_NB) == 0
+        if !acquired { DebugLog.warn("launch: another Vireo owns this mail store — refusing to run") }
+        return acquired
+    }
+
+    /// Explain and quit — called from applicationDidFinishLaunching (an alert
+    /// needs a live NSApp; VireoApp.init is too early to present one).
+    @MainActor
+    static func abortDuplicateLaunch() {
+        let alert = NSAlert()
+        alert.alertStyle = .critical
+        alert.messageText = "Vireo is already running"
+        alert.informativeText = """
+        Another copy of Vireo — for example the installed app alongside a \
+        development build — is already syncing this mail store. Running two at \
+        once corrupts sync state, so this copy will quit. Close the other copy \
+        first if you meant to use this one.
+        """
+        alert.addButton(withTitle: "Quit")
+        alert.runModal()
+        NSApp.terminate(nil)
+    }
+}

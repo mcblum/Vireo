@@ -1,0 +1,108 @@
+import Foundation
+import Contacts
+import AppKit
+
+/// What we surface from the macOS address book for a contact card.
+struct SystemContact {
+    let identifier: String
+    let fullName: String?
+    let organization: String?
+    let phones: [(label: String, number: String)]
+    let emails: [String]
+    let imageData: Data?
+}
+
+/// Thin wrapper over `CNContactStore` for contact-card enrichment. Looks up a
+/// person by email address and returns the few fields the card shows. Access is
+/// requested lazily the first time a card needs it.
+actor SystemContacts {
+    private let store = CNContactStore()
+    private var cache: [String: SystemContact?] = [:]   // address → result (nil = not found)
+
+    private static let keys: [CNKeyDescriptor] = [
+        CNContactGivenNameKey, CNContactFamilyNameKey, CNContactOrganizationNameKey,
+        CNContactEmailAddressesKey, CNContactPhoneNumbersKey,
+        CNContactImageDataKey, CNContactThumbnailImageDataKey,
+    ].map { $0 as CNKeyDescriptor }
+
+    /// Current authorization, without prompting.
+    nonisolated var authorization: CNAuthorizationStatus {
+        CNContactStore.authorizationStatus(for: .contacts)
+    }
+
+    /// Ask for Contacts access if we haven't decided yet. Returns whether we can read.
+    func ensureAccess() async -> Bool {
+        switch CNContactStore.authorizationStatus(for: .contacts) {
+        case .authorized: return true
+        case .notDetermined:
+            return (try? await store.requestAccess(for: .contacts)) ?? false
+        default:
+            return false   // denied / restricted — card falls back to harvested data
+        }
+    }
+
+    /// The system contact matching `address`, or nil if none / no access. Cached.
+    func contact(for address: String) async -> SystemContact? {
+        let key = address.lowercased()
+        if let hit = cache[key] { return hit }
+        guard await ensureAccess() else { cache[key] = .some(nil); return nil }
+
+        let predicate = CNContact.predicateForContacts(matchingEmailAddress: address)
+        let found = try? store.unifiedContacts(matching: predicate, keysToFetch: Self.keys)
+        let result = found?.first.map(Self.map)
+        cache[key] = .some(result)
+        return result
+    }
+
+    /// Every email address in the macOS address book, lowercased — used to seed the
+    /// trusted-sender allowlist. Enumerates ONLY when access is already granted, so
+    /// building the allowlist at launch never triggers a permission prompt on its own.
+    func allEmails() async -> Set<String> {
+        guard CNContactStore.authorizationStatus(for: .contacts) == .authorized else { return [] }
+        let request = CNContactFetchRequest(keysToFetch: [CNContactEmailAddressesKey as CNKeyDescriptor])
+        var out: Set<String> = []
+        try? store.enumerateContacts(with: request) { contact, _ in
+            for e in contact.emailAddresses {
+                let a = (e.value as String).lowercased().trimmingCharacters(in: .whitespaces)
+                if !a.isEmpty { out.insert(a) }
+            }
+        }
+        return out
+    }
+
+    /// Create a new address-book contact (card "Add to Contacts" action).
+    /// Returns the new identifier, or nil if access/save failed.
+    func add(name: String?, email: String) async -> String? {
+        guard await ensureAccess() else { return nil }
+        let c = CNMutableContact()
+        if let name, !name.isEmpty {
+            let parts = name.split(separator: " ", maxSplits: 1).map(String.init)
+            c.givenName = parts.first ?? ""
+            if parts.count > 1 { c.familyName = parts[1] }
+        }
+        c.emailAddresses = [CNLabeledValue(label: CNLabelHome, value: email as NSString)]
+        let request = CNSaveRequest()
+        request.add(c, toContainerWithIdentifier: nil)
+        do {
+            try store.execute(request)
+            cache[email.lowercased()] = nil   // invalidate so the next lookup finds it
+            return c.identifier
+        } catch {
+            return nil
+        }
+    }
+
+    private static func map(_ c: CNContact) -> SystemContact {
+        let name = [c.givenName, c.familyName].filter { !$0.isEmpty }.joined(separator: " ")
+        return SystemContact(
+            identifier: c.identifier,
+            fullName: name.isEmpty ? nil : name,
+            organization: c.organizationName.isEmpty ? nil : c.organizationName,
+            phones: c.phoneNumbers.map {
+                (label: $0.label.map { CNLabeledValue<NSString>.localizedString(forLabel: $0) } ?? "",
+                 number: $0.value.stringValue)
+            },
+            emails: c.emailAddresses.map { $0.value as String },
+            imageData: c.imageData ?? c.thumbnailImageData)
+    }
+}

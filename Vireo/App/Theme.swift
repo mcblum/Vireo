@@ -1,0 +1,102 @@
+import SwiftUI
+import AppKit
+
+/// Design tokens — typography, spacing, and the color ramp that also feeds
+/// the Reader view's CSS variables. Single source of truth for "the look".
+enum Theme {
+    // Spacing scale (keep it small and consistent).
+    static let gutter: CGFloat = 16
+
+    // Corner radii — reference these, never a literal (see STYLEGUIDE.md).
+    static let controlRadius: CGFloat = 6   // buttons, rows, inputs, small chips
+    static let radius: CGFloat = 8          // larger container surfaces
+
+    /// Height of the top toolbars (list search bar, reader action bar) so their
+    /// bottom dividers line up across columns.
+    static let toolbarHeight: CGFloat = 48
+
+    /// Height of the bottom bars (sidebar Settings row, list sync/count footer)
+    /// so their top dividers line up across columns.
+    static let bottomBarHeight: CGFloat = 40
+
+    /// The macOS 26 (Tahoe) sidebar floats with a small bottom inset, so the list
+    /// footer (anchored to the window edge) must be this much taller for its top
+    /// divider to meet the sidebar's bottom row. Tune here if the OS changes it.
+    static let sidebarBottomInset: CGFloat = 8
+
+    // Type scale.
+    static let body = Font.system(size: 14)
+    static let subject = Font.system(size: 14, weight: .semibold)
+    static let title = Font.system(size: 20, weight: .semibold)
+
+    // Message-list row typography, scaled by the user's Text Size setting
+    // (Settings ▸ Advanced). Rows read the setting via @AppStorage and pass it
+    // here — same tokens, one knob. Bases: body/subject 14, detail 11,
+    // summary 12, caption (dates) 10.
+    static func listBody(_ ts: TextSize) -> Font { .system(size: ts.scaled(14)) }
+    static func listSubject(_ ts: TextSize) -> Font { .system(size: ts.scaled(14), weight: .semibold) }
+    static func listDetail(_ ts: TextSize) -> Font { .system(size: ts.scaled(11)) }
+    static func listSummary(_ ts: TextSize) -> Font { .system(size: ts.scaled(12)) }
+    static func listCaption(_ ts: TextSize) -> Font { .system(size: ts.scaled(10)) }
+
+    /// Uniform list row height for a Text Size (base 56, or 86 with the
+    /// AI-summary line) — the fixed-height NSTableView path needs the height to
+    /// scale WITH the type or Large clips the second line.
+    static func listRowHeight(withSummary: Bool, textSize ts: TextSize) -> CGFloat {
+        ts.scaled(withSummary ? 86 : 56)
+    }
+
+    /// Colors exported to `reader.css` as `--ink`, `--muted`, etc.
+    /// Resolve against the active color scheme before injecting.
+    /// `--accent` (message links) is the brand violet on light, brand raspberry
+    /// on dark — raspberry has the contrast violet lacks on the dark surface.
+    /// `--body-size` scales the reader body type with the Text Size setting.
+    static func cssVariables(for scheme: ColorScheme,
+                             textSize: TextSize = .standard) -> [String: String] {
+        var vars = scheme == .dark
+            ? ["--ink": "#ececf1", "--muted": "#9b9ba4", "--surface": "#1e1e22",
+               "--surface2": "#27272c", "--line": "#3a3a42", "--accent": "#c95792"]
+            : ["--ink": "#1c1c1e", "--muted": "#6b6b70", "--surface": "#ffffff",
+               "--surface2": "#f4f4f5", "--line": "#d4d4da", "--accent": "#7c4585"]
+        vars["--body-size"] = "\(textSize.readerBodyPx)px"
+        return vars
+    }
+
+    /// The Reader's page surface as a native SwiftUI color, so the conversation's
+    /// SwiftUI chrome (headers, timeline rail) sits on the exact same color as the
+    /// web-rendered message bodies (`--surface`) and the thread reads as one sheet.
+    /// Dark mirrors `--surface` #1e1e22; light is plain white.
+    static func readerSurfaceColor(for scheme: ColorScheme) -> Color {
+        scheme == .dark
+            ? Color(red: 0x1e / 255, green: 0x1e / 255, blue: 0x22 / 255)
+            : .white
+    }
+
+    /// Brand accent — violet on light, raspberry on dark. Self-contained on purpose:
+    /// the system `Color.accentColor` is overridden by whatever accent the user picks
+    /// in System Settings (macOS honors an app's AccentColor asset only when the system
+    /// accent is "Multicolor"), so Vireo's brand would vanish. This always shows.
+    /// AppKit form of the brand accent (dynamic light/dark) — for NSView code that can't
+    /// read the SwiftUI `accent`, e.g. the message list's native selection fill.
+    static let accentNSColor = NSColor(name: nil) { appearance in
+        appearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua
+            ? NSColor(srgbRed: 0xC9 / 255, green: 0x57 / 255, blue: 0x92 / 255, alpha: 1)
+            : NSColor(srgbRed: 0x7C / 255, green: 0x45 / 255, blue: 0x85 / 255, alpha: 1)
+    }
+    static let accent = Color(nsColor: accentNSColor)
+
+    /// The app icon's background gradient (Packaging/make-icon.swift) — the launch
+    /// overlay uses it so the splash reads as the icon come to life. Same in both
+    /// appearances on purpose: it's the icon, not a surface.
+    static let iconGradientTop = Color(.sRGB, red: 0.66, green: 0.58, blue: 0.88)
+    static let iconGradientBottom = Color(.sRGB, red: 0.47, green: 0.38, blue: 0.74)
+
+    /// Brand amber, used for the flag/star accent — the warm pop against the cool
+    /// violet/raspberry accents. Deepened in light mode so a small filled star stays
+    /// legible on white; full brand amber on dark where it sings.
+    static let flag = Color(nsColor: NSColor(name: nil) { appearance in
+        appearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua
+            ? NSColor(srgbRed: 0xF8 / 255, green: 0xB5 / 255, blue: 0x5F / 255, alpha: 1)
+            : NSColor(srgbRed: 0xD9 / 255, green: 0x91 / 255, blue: 0x2F / 255, alpha: 1)
+    })
+}

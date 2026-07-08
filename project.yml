@@ -1,0 +1,197 @@
+# XcodeGen spec — run `xcodegen generate` to produce Vireo.xcodeproj
+# Keeps the project declarative and diffable instead of a binary .pbxproj.
+name: Vireo
+options:
+  bundleIdPrefix: io.nationalmachine
+  deploymentTarget:
+    macOS: "14.0"
+  createIntermediateGroups: true
+
+packages:
+  SwiftSoup:
+    url: https://github.com/scinfu/SwiftSoup.git
+    from: "2.6.0"
+  Sparkle:
+    url: https://github.com/sparkle-project/Sparkle.git
+    from: "2.9.0"
+  # Crash/error reporting for the self-hosted GlitchTip instance (Sentry-API
+  # compatible → the official sentry-cocoa SDK). Use the `Sentry` product (NOT
+  # `Sentry-Dynamic`, a separate variant). NOTE: in 8.x `Sentry` ships as a
+  # PREBUILT xcframework — same situation as Sparkle, not source-built — so it
+  # arrives signed by upstream's Team ID. That's fine here because our two build
+  # modes already handle prebuilt frameworks: Debug runs hardened-runtime OFF
+  # (no library validation), and the Release pipeline re-signs everything in
+  # Contents/Frameworks with our Developer ID (see Packaging/sign-and-notarize.sh,
+  # which now re-signs Sentry.framework alongside Sparkle.framework).
+  Sentry:
+    url: https://github.com/getsentry/sentry-cocoa.git
+    from: "8.0.0"
+
+targets:
+  Vireo:
+    type: application
+    platform: macOS
+    sources:
+      - path: Vireo
+    dependencies:
+      - package: SwiftSoup
+      - package: Sparkle
+      - package: Sentry
+        product: Sentry          # source-built product — NOT Sentry-Dynamic (see packages: note)
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: io.nationalmachine.vireo
+        SWIFT_VERSION: "5.10"
+        MARKETING_VERSION: "0.0.33"
+        CURRENT_PROJECT_VERSION: "33"   # CFBundleVersion — bump every release; Sparkle compares it
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        # Brand accent (violet on light, raspberry on dark) for every `Color.accentColor`
+        # usage app-wide — selection, buttons, sidebar, links. See AccentColor.colorset.
+        ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME: AccentColor
+        # Stable self-signed identity (created in Keychain Access) so the binary's
+        # signature — and thus the keychain ACL it's granted — stays identical across
+        # rebuilds. That's what stops the per-rebuild "allow keychain access" prompts.
+        # Ad-hoc signing ("-") changes every build, which is why it used to re-prompt.
+        CODE_SIGN_STYLE: Manual
+        CODE_SIGN_IDENTITY: "Vireo Dev"
+        # Ship a single binary instead of Xcode's split-out Vireo.debug.dylib: with a
+        # self-signed (no-Team-ID) identity, dyld rejects the dylib at launch for a
+        # "different Team IDs" mismatch. One binary = one consistent signature.
+        ENABLE_DEBUG_DYLIB: NO
+      configs:
+        # Hardened runtime is a distribution requirement → keep it ON for Release. For Debug
+        # it's OFF: the locally self-signed app ("Vireo Dev", no Team ID) otherwise can't
+        # load the SPM-provided Sparkle.framework — dyld's Team-ID library validation rejects
+        # it and the app crashes at launch. (Release is signed all-Developer-ID, so it's fine.)
+        Debug:
+          ENABLE_HARDENED_RUNTIME: NO
+        Release:
+          ENABLE_HARDENED_RUNTIME: YES
+    # A managed Info.plist (not GENERATE_INFOPLIST_FILE) so Sparkle's custom keys land —
+    # Xcode's INFOPLIST_KEY_* only injects its own known keys. XcodeGen fills the standard
+    # CFBundle* keys; we add versions, the contacts usage string, and the Sparkle feed/key.
+    info:
+      path: Vireo/Info.plist
+      properties:
+        CFBundleShortVersionString: "$(MARKETING_VERSION)"
+        CFBundleVersion: "$(CURRENT_PROJECT_VERSION)"
+        CFBundleIconName: "AppIcon"
+        LSMinimumSystemVersion: "$(MACOSX_DEPLOYMENT_TARGET)"
+        NSContactsUsageDescription: "Vireo shows photos, phone numbers, and other details on contact cards by matching senders to your address book."
+        # Declare mailto: so LaunchServices can offer/set Vireo as the default email
+        # client (System Settings ▸ Desktop & Dock, and onboarding's "Set as Default").
+        # Opens land in RootView's .onOpenURL → AppState.openMailto.
+        CFBundleURLTypes:
+          - CFBundleURLName: "io.nationalmachine.vireo.mailto"
+            CFBundleURLSchemes: ["mailto"]
+            CFBundleTypeRole: "Viewer"
+        SUFeedURL: "https://starfish.nationalmachine.io/vireo/releases/-/raw/main/appcast.xml"
+        SUPublicEDKey: "bnoJrbG4jWnUr0AuUP8f50qxjMm+b/XwwCCdWe/RwSU="
+        # Check for updates in the background without waiting for the user to invoke the
+        # menu item. Without SUEnableAutomaticChecks, Sparkle only checks on demand.
+        SUEnableAutomaticChecks: true
+        SUScheduledCheckInterval: 3600   # seconds (hourly) — fast propagation during the beta
+        # Crash/error reporting endpoint (self-hosted GlitchTip, Sentry-compatible).
+        # A client DSN is NOT a secret — it ships in every distributed app and only
+        # permits *sending* events. PASTE the DSN from the GlitchTip project (Settings
+        # ▸ Client Keys) here, e.g. "https://<pubkey>@whoops.dearvireo.com/<projectId>".
+        # Empty = telemetry stays a no-op even when a user opts in (dev builds, forks).
+        # Reporting is ALSO gated on the user's opt-in — see Settings ▸ Diagnostics.
+        SentryDSN: "https://54e9f7db3dc049609138f0d3484fadaf@whoops.dearvireo.com/1"
+    entitlements:
+      path: Vireo/Vireo.entitlements
+      properties:
+        com.apple.security.app-sandbox: false   # spike: shells out to mbsync/notmuch
+        com.apple.security.network.client: true
+        com.apple.security.personal-information.addressbook: true   # contact cards (hardened runtime)
+    # Compile the vendored SASL XOAUTH2 plugin next to the app so dev builds get
+    # Gmail-OAuth mbsync too (BundledTools.childEnvironment points SASL_PATH here;
+    # Release bundles it inside the app via Packaging/build-helpers.sh instead).
+    postBuildScripts:
+      - name: Build SASL XOAUTH2 plugin
+        script: bash "$SRCROOT/Packaging/sasl-xoauth2/build-plugin.sh" "$BUILT_PRODUCTS_DIR/sasl2"
+        inputFiles:
+          - $(SRCROOT)/Packaging/sasl-xoauth2/xoauth2_client.c
+          - $(SRCROOT)/Packaging/sasl-xoauth2/xoauth2_init.c
+          - $(SRCROOT)/Packaging/sasl-xoauth2/xoauth2_str.c
+          - $(SRCROOT)/Packaging/sasl-xoauth2/xoauth2_server.c
+          - $(SRCROOT)/Packaging/sasl-xoauth2/xoauth2_plugin.h
+        outputFiles:
+          - $(BUILT_PRODUCTS_DIR)/sasl2/libxoauth2.2.so
+
+  # Focused logic tests: the pure input→answer functions where a silent wrong
+  # answer causes real bugs (message identity, MIME decoding, lenient LLM parsing,
+  # verdict→badge mapping). UI / subprocess / network paths are verified by running
+  # the app, not here. Hosted on the app target so `@testable import Vireo` works.
+  VireoTests:
+    type: bundle.unit-test
+    platform: macOS
+    sources:
+      - path: VireoTests
+        excludes: [Fixtures]
+      # Real .eml messages that regressed in the wild, bundled so tests replay them.
+      - path: VireoTests/Fixtures
+        buildPhase: resources
+    dependencies:
+      - target: Vireo
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: io.nationalmachine.vireo.tests
+        SWIFT_VERSION: "5.10"
+        GENERATE_INFOPLIST_FILE: YES
+        CODE_SIGN_STYLE: Manual
+        CODE_SIGN_IDENTITY: "Vireo Dev"
+
+  # UI smoke suite (XCUITest): launches the REAL app against a fresh temp
+  # VIREO_DATA_DIR — never the developer's live mail/config — and asserts the
+  # "feature is invisible" regression class unit tests can't see (menu items
+  # that silently fail to render, the composer, settings tabs, window floors).
+  # Deliberately its own scheme (VireoUITests) so the default `-scheme Vireo
+  # test` suite stays fast; run via scripts/ui-smoke.sh. See TESTING.md.
+  VireoUITests:
+    type: bundle.ui-testing
+    platform: macOS
+    sources:
+      - path: VireoUITests
+    dependencies:
+      - target: Vireo
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: io.nationalmachine.vireo.uitests
+        SWIFT_VERSION: "5.10"
+        GENERATE_INFOPLIST_FILE: YES
+        TEST_TARGET_NAME: Vireo
+        CODE_SIGN_STYLE: Manual
+        CODE_SIGN_IDENTITY: "Vireo Dev"
+        # NOTE: the generated XCTRunner is APP-SANDBOXED on current Xcode
+        # (ENABLE_APP_SANDBOX: NO does not change the runner template), so the
+        # harness keeps each test's VIREO_DATA_DIR inside the runner's own
+        # container temp dir — see VireoUITestCase.dataDir.
+
+# Shared scheme so `xcodebuild test -scheme Vireo` runs the test bundle.
+schemes:
+  Vireo:
+    build:
+      targets:
+        Vireo: all
+        VireoTests: [test]
+    run:
+      config: Debug
+    test:
+      config: Debug
+      targets:
+        - VireoTests
+
+  # UI smoke tests only — slow (real app launches), so they don't ride the
+  # default scheme. `xcodebuild -scheme VireoUITests test` or scripts/ui-smoke.sh.
+  VireoUITests:
+    build:
+      targets:
+        Vireo: all
+        VireoUITests: [test]
+    run:
+      config: Debug
+    test:
+      config: Debug
+      targets:
+        - VireoUITests

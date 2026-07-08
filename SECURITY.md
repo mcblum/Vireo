@@ -1,0 +1,254 @@
+# Vireo Security & Privacy
+
+Vireo is a macOS email client built as a thin SwiftUI shell over bundled
+`mbsync` (IMAP → local Maildir) and `notmuch` (local index and tags). There is
+no Vireo-operated server in the mail path: your mail moves between your Mac and
+the mail providers you configure, and everything else — search, tags, drafts,
+spam filtering — happens locally.
+
+This document is the receipts. Every claim below names the source file that
+implements it, so you can check it against the code instead of taking our word
+for it. Where behavior depends on a setting, the exact Settings pane is named.
+Where the current code weakens the story, that is stated plainly in
+[Known gaps](#known-gaps--roadmap) rather than papered over.
+
+The one-sentence posture: **by default, the app talks to your mail servers and
+its update feed, and nothing else; every other destination is opt-in, listed
+exhaustively below.**
+
+---
+
+## 1. Threat model
+
+### What Vireo defends against
+
+- **Network observers.** All mail-protocol connections are TLS. The bundled
+  `mbsync` is configured `TLSType IMAPS` (implicit TLS) with certificate
+  verification against the system trust store — Vireo exports the macOS
+  root store (including admin-installed private CAs) to a CA bundle for the
+  bundled OpenSSL (`Backend/BundledTools.swift`, `ensureCABundle`). The app's
+  own SMTP/IMAP connections use Network.framework's default TLS with system
+  certificate validation; no code disables verification (grep
+  `Backend/Send/SMTPClient.swift`, `Backend/Net/IMAPClient.swift` — there is
+  no `sec_protocol_options_set_verify_block`). Plaintext IMAP/SMTP is not
+  supported. (STARTTLS is also not supported yet — implicit TLS only.)
+- **Tracking via HTML mail.** The message renderer (`Features/Reader/MailWebView.swift`)
+  loads mail with a WebKit content rule list that **blocks every network
+  request** (`[{"trigger":{"url-filter":".*"},"action":{"type":"block"}}]`)
+  until you click "Load images" — and that choice resets when you move to
+  another message (`ReaderView.swift`, `loadRemote` is per-message `@State`,
+  reset on selection change). Tracking pixels, remote CSS, and remote fonts
+  are all covered because the block is at the network layer, not an `<img>`
+  filter.
+- **Active HTML content.** JavaScript is disabled in the message web view
+  (`allowsContentJavaScript = false`, `MailWebView.swift`). Documents are
+  loaded with `baseURL: nil`, so relative references resolve nowhere. Clicking
+  a link never navigates inside the mail view — `http`/`https`/`mailto` links
+  are handed to your default browser and the in-view navigation is cancelled
+  (`MailWebView.Coordinator.decidePolicyFor`). In Reader view, sender HTML is
+  additionally rewritten to an allowlisted semantic skeleton by SwiftSoup
+  (`Features/Reader/HTMLSanitizer.swift`). In "Original" view the sender's raw
+  markup is rendered — see Known gaps.
+- **A malicious or compromised update feed.** Updates come via Sparkle with a
+  pinned EdDSA public key (`SUPublicEDKey` in `project.yml`); release DMGs are
+  Developer ID-signed, notarized, and stapled (`Packaging/sign-and-notarize.sh`).
+  An attacker who controls the feed host still cannot ship an update that
+  isn't signed with the private EdDSA key.
+- **Vireo's own developer.** There is no account system, no analytics SDK, and
+  no always-on telemetry. Crash reporting exists but is opt-in, default-off,
+  and never initializes for users who haven't enabled it
+  (`App/Telemetry.swift` — the SDK is not even started unless
+  `diagnostics.enabled` is true in config).
+
+### What Vireo explicitly does NOT defend against
+
+- **Your mail provider.** Vireo is an IMAP client. Your provider stores and
+  can read your mail by definition; Vireo trusts the servers you configure.
+- **Other software running as your macOS user.** The app is **not sandboxed**
+  (`Vireo.entitlements`: `com.apple.security.app-sandbox: false` — it shells
+  out to bundled `mbsync`/`notmuch`, which the sandbox forbids). Your mail
+  lives as plain files in `~/Mail`, and credential files under
+  `~/Library/Application Support/Vireo/tokens/` are protected only by POSIX
+  permissions (0600, dir 0700). Any process running as you can read them, the
+  same way it can read your Maildir, your browser profile, or your Documents.
+  Vireo does not attempt to defeat same-user malware; no unsandboxed app can.
+- **Physical access without FileVault.** Nothing Vireo writes is encrypted at
+  rest beyond what FileVault provides (see §3). Turn FileVault on.
+- **The LLM endpoint you configure.** If you enable the optional assistant and
+  point it at a server, message content is sent to that server (§2). Vireo
+  cannot vouch for a server you chose.
+- **Google, if you use Gmail OAuth.** The OAuth flow talks to
+  `accounts.google.com` / `oauth2.googleapis.com` (`Backend/Auth/OAuthService.swift`).
+  The embedded OAuth "client secret" ships in the app bundle — this is normal
+  and expected for desktop apps (PKCE provides the actual security; see
+  `OAUTH.md`).
+
+---
+
+## 2. Data egress receipts
+
+Complete list of every network connection this app can initiate. "Default"
+means the state on a fresh install with one mail account configured.
+
+| # | Destination | Trigger | What is sent | Default | Where to turn it off |
+|---|-------------|---------|--------------|---------|----------------------|
+| 1 | **Your IMAP server(s)** (hosts you configure) | Auto-sync every 5 min (`AppState.autoSyncInterval`), the ↻ button, and queued mail ops (trash/move/spam routing via `UID MOVE`, sent-copy `APPEND`) | IMAP protocol: credentials (or XOAUTH2 token), full mailbox sync, flag changes, moves, appended sent messages | **On** (it's a mail client) | Remove the account (Settings ▸ Accounts) |
+| 2 | **Your SMTP server(s)** | Clicking Send; "verify" when saving an account | Credentials/token + the message you wrote, to your own submission server | On | Don't send mail |
+| 3 | **Your IMAP/SMTP host, TLS probe** | Saving/testing a server in Settings ▸ Servers | TLS handshake to host:port only — no credentials, no data (`Backend/Net/Connectivity.swift`) | On save only | — |
+| 4 | **accounts.google.com** (in your browser) + **oauth2.googleapis.com** (in-app POST) | Clicking "Sign in with Google…" on an OAuth account; then a token refresh before each sync/send | OAuth authorization (browser); client ID/secret + PKCE verifier + refresh token → access token (`Backend/Auth/OAuthService.swift`) | Off until you choose OAuth auth | Use password auth instead (Settings ▸ Accounts) |
+| 5 | **starfish.nationalmachine.io** (Sparkle update feed) | ~4 s after launch, then roughly every 30 min (`App/Updater.swift` registers `SUScheduledCheckInterval: 1800`); DMG download when an update is found | HTTP GET of `appcast.xml`. The request exposes your IP and a User-Agent carrying the app name/version and Sparkle version. Sparkle's system-profile reporting (`SUEnableSystemProfiling`) is **not** enabled — no hardware/locale profile is sent | **On** | No in-app toggle yet (Known gap #5). `defaults write io.nationalmachine.vireo SUEnableAutomaticChecks -bool NO` disables scheduled checks |
+| 6 | **whoops.dearvireo.com** (self-hosted GlitchTip; no third-party service) — crash & stall reports | A crash on a previous run, or a main-thread stall ≥ 700 ms (rate-limited to one per 5 min), **only when opted in** | Stack trace, app version/build, macOS "production/development" tag, stall duration. Scrub list (`App/Telemetry.swift`): `sendDefaultPii = false`, `beforeSend` sets `event.user = nil` and `event.request = nil`; tracing and session tracking disabled. No mail content, addresses, or subjects — unless "Invasive diagnostics" is also on, which adds the last ~25 activity-log lines and current-view context that **can contain subject lines and sender names** (stated in that toggle's own caption) | **Off** (SDK never initializes) | Settings ▸ Diagnostics (main toggle); Settings ▸ Advanced ("Invasive diagnostics", separately default-off) |
+| 7 | **whoops.dearvireo.com** — Help ▸ Report an Issue… | You clicking **Send** on the form (works even with diagnostics off — the click is the consent for that one payload) | Your typed description; optionally your reply email; optionally app version, macOS version, and Mac model (e.g. "Mac15,6" — which hardware, not whose), attached only if the form's consent switch is on. The form shows the exact values before sending (`App/IssueReporter.swift`; payload shape pinned by `IssueReporterTests.testPayloadNeverGrowsUnauditedKeys`) | Nothing sent until you click Send | Don't use the form (an email fallback is offered) |
+| 8 | **Your LLM endpoint** (a URL you enter; e.g. your own Ollama server) | New-mail spam/phishing scan and optional summaries, once the assistant is enabled **and** a Base URL is set (`LLMConfig.isConfigured` — both required; the app is LLM-dormant otherwise) | **Message content goes to this server — say it plainly:** sender, subject, and up to ~2,000 characters of the cleaned message body per scanned message, plus brief thread-context snippets and your correction notes (`Backend/LLM/LLMClassifier.swift`, `Backend/LLM/LLMClient.swift`). Every call is recorded in the Assistant activity view so you can audit exactly what it saw and decided | **Off** — no endpoint is preconfigured; empty Base URL = zero LLM traffic | Settings ▸ Assistant (disable, or clear the Base URL) |
+| 9 | **A sender's unsubscribe URL** | You clicking Unsubscribe on a subscription (RFC 8058 one-click lists only) | One POST (`List-Unsubscribe=One-Click`) to the URL the sender put in their own header — this reveals your IP to the sender (`AppState.unsubscribe`). Non-one-click lists open the page in your browser instead | Only on click | Don't use the button |
+| 10 | **Sender-controlled image hosts** | You clicking **Load images** on a message | Whatever remote resources that message references — including tracking pixels; that is inherent to loading remote images. Blocked by default at the network layer; the choice resets per message | **Blocked** | It's already off; the button is the opt-in |
+| 11 | **Your default browser / OS handlers** | Clicking a link in a message, a `mailto:`, "Open System Settings", the Gmail app-passwords help link | Nothing is fetched by Vireo — the URL is handed to macOS (`NSWorkspace.open`) | On click | — |
+
+**Inbound, for completeness:** Settings ▸ MCP can start an in-app MCP server so
+local AI agents can drive Vireo. It is **off by default** and binds
+`127.0.0.1` only (`requiredLocalEndpoint` pins loopback,
+`Backend/MCP/MCPServer.swift`) — never reachable off-box. It has no
+authentication; see Known gap #4.
+
+**Not in the app at all:** no analytics, no ad SDKs, no favicon or avatar
+fetching (contact photos come from your local macOS Contacts, with the
+standard permission prompt), no fonts or resources fetched from CDNs, no
+"phone home" on first launch. The full list of network call sites is
+enumerable: grep the tree for `URLSession`, `NWConnection`, and `Process(` —
+the table above is what you'll find.
+
+---
+
+## 3. Data at rest
+
+Everything lives on your Mac. Locations (all relocatable for testing with
+`VIREO_DATA_DIR` — see `Backend/BundledTools.swift`):
+
+| Data | Location | Protection |
+|------|----------|------------|
+| Mail (full RFC 822 messages, attachments) | `~/Mail/<account>/…` (Maildir) | Plain files. FileVault + POSIX only |
+| Search index + tags | `~/Mail/.notmuch/` (Xapian) | Plain files — the index contains your mail's full text |
+| Account passwords (canonical) | macOS **Keychain**, one item per account (`Backend/Keychain/Keychain.swift`) | Keychain encryption |
+| Gmail OAuth refresh token (canonical) | Keychain (`Vireo-oauth-refresh`) | Keychain encryption |
+| **Working copies of credentials** | `~/Library/Application Support/Vireo/tokens/` — per-account files holding the IMAP **password or OAuth access/refresh token in plaintext**, 0600 in a 0700 dir | POSIX permissions + FileVault **only**. This is deliberate: `mbsync` reads credentials via `PassCmd "cat …"` and can't use the Keychain without per-sync prompts (`Backend/Sync/MbsyncConfig.swift`, `AppState.writeCredentialFile`). The Keychain remains the canonical store that seeds these files. See Known gap #1 |
+| Config (accounts, servers, hostnames, usernames, LLM base URL, folder roles, groups) | `~/Library/Application Support/Vireo/config.json` | Plain JSON. No passwords in it (`Models/MailConfig.swift`) |
+| Drafts (including unsent bodies + inline images) | `…/Vireo/Drafts/*.json` (`Backend/Drafts/DraftStore.swift`) | Plain files; local-only, not yet synced to the server |
+| Assistant activity log (sender, subject, verdict, model's raw response, optional one-line summaries) | `…/Vireo/llm-verdicts.json` | Plain JSON |
+| Spam filter training data | `…/Vireo/bogofilter/wordlist.db` | Plain file (token statistics derived from your mail) |
+| Subscriptions list, contacts cache | `…/Vireo/subscriptions.json`, `contacts-cache.json` | Plain JSON (sender names/addresses) |
+| Diagnostics log | **`/tmp/vireo.log`** — written in Release builds too, capped ~2 MB (`App/DebugLog.swift`) | Default `/tmp` file permissions; can contain subject lines and sender names. See Known gap #2 |
+| UI state (onboarding flag, appearance, Sparkle scheduling) | `UserDefaults` (`~/Library/Preferences/io.nationalmachine.vireo.plist`) | No secrets stored there |
+
+**Nothing Vireo writes is encrypted at rest beyond FileVault**, except the two
+canonical Keychain items. If your disk isn't FileVault-encrypted, your mail —
+like Apple Mail's, Thunderbird's, or any local client's — is readable by
+anyone with the disk.
+
+---
+
+## 4. Reporting a vulnerability
+
+Vireo is a one-person project, so this section is short and honest:
+
+- **Contact:** matt@mattblum.com
+- **Acknowledgment:** target within 48 hours.
+- **No bug bounty.** There is no budget for one. Credit in the release notes
+  is gladly given if you want it.
+- **Coordinated disclosure requested:** please give a reasonable window to
+  ship a fix before publishing details. For anything touching credentials,
+  the token files, or the sanitizer/renderer, please use email rather than a
+  public issue.
+
+---
+
+## 5. Supply chain
+
+What's inside the app you download, and how it gets there:
+
+- **Bundled helper binaries** — `mbsync` (isync) and `notmuch`, staged into
+  `Vireo.app/Contents/Helpers/` with their dependency dylibs (Xapian, GMime,
+  GLib, OpenSSL, Cyrus SASL, talloc, zlib, …) vendored into `Contents/libs/`
+  and relinked `@executable_path`-relative via `dylibbundler`
+  (`Packaging/build-helpers.sh`). **Honest caveat:** these are currently
+  copied from Homebrew's arm64 builds, not reproducibly built from source in
+  this repo (Known gap #6). They are GPL; their source and these build scripts
+  are published per the license (`Packaging/README.md`).
+- **SASL XOAUTH2 plugin** — built from source vendored in
+  `Packaging/sasl-xoauth2/` (not copied from anywhere), loaded by the system
+  libsasl2 via `SASL_PATH` for Gmail OAuth sync.
+- **Swift package dependencies** (`project.yml`): **SwiftSoup** (HTML
+  sanitizing, source-built by SPM), **Sparkle** ≥ 2.9 (updates, prebuilt
+  framework), **sentry-cocoa** ≥ 8.0 (crash reporting, prebuilt framework —
+  present in every build, but never initialized unless the user opts in;
+  `App/Telemetry.swift`). Both prebuilt frameworks are re-signed with the
+  Developer ID identity during release packaging
+  (`Packaging/sign-and-notarize.sh`).
+- **Signing & notarization** — Release builds are signed inside-out (dylibs
+  and helpers first, app last) with a Developer ID Application certificate,
+  **hardened runtime enabled** (`ENABLE_HARDENED_RUNTIME: YES` for Release in
+  `project.yml`; Debug builds have it off for local-framework loading, and
+  Debug builds are never distributed), then notarized by Apple and stapled
+  (`Packaging/make-release.sh`, `sign-and-notarize.sh`). Entitlements on the
+  shipped app (`Vireo/Vireo.entitlements`): sandbox **off**, network client,
+  and Contacts access — nothing else.
+- **Updates** — Sparkle appcast with a pinned EdDSA public key baked into the
+  app (`SUPublicEDKey`, `project.yml`); the appcast and DMGs are published to
+  a GitLab releases project (`Packaging/gitlab-release.sh`).
+- **Crash symbolication** — release dSYMs are uploaded from the build machine
+  to the self-hosted GlitchTip (`Packaging/make-release.sh`). This is a
+  build-time upload of debug symbols, not anything from users' machines.
+- **Embedded Google OAuth client** — `Vireo/Resources/oauth-client.json`
+  ships in official builds. The "client secret" in it is not a real secret
+  for a native app (Google's own position; PKCE carries the security — see
+  `OAUTH.md`). Forks can omit it or supply their own per server in
+  Settings ▸ Servers.
+
+---
+
+## Known gaps / roadmap
+
+Stated because finding these yourself and wondering why we didn't mention them
+would be worse.
+
+1. **Credentials sit in plaintext 0600 files, not only the Keychain.**
+   `…/Vireo/tokens/` holds each account's IMAP password or OAuth token so the
+   bundled `mbsync` can read it without a Keychain prompt on every sync. The
+   Keychain is canonical and seeds the files, but on disk they're protected by
+   POSIX permissions + FileVault only. A same-user process can read them —
+   though such a process could also just read your Maildir. Roadmap: explore
+   an agent/XPC broker so mbsync never needs an on-disk credential.
+2. **`/tmp/vireo.log` is written in Release builds and can contain subject
+   lines and sender names**, outside your protected home container and with
+   default `/tmp` permissions on a multi-user Mac. Roadmap: move it into
+   `~/Library/Logs`/the app container and tighten its mode.
+3. **"Original" view renders the sender's unsanitized HTML.** Defense there is
+   the WebKit configuration (JavaScript disabled, all network loads blocked
+   until "Load images", `baseURL: nil`, links exit to the browser) — not the
+   SwiftSoup allowlist, which only applies in Reader view. WebKit's HTML/CSS
+   parser is the remaining attack surface, unsandboxed app included.
+4. **The opt-in MCP server has no authentication.** When enabled
+   (Settings ▸ MCP) it binds 127.0.0.1 only, but any process on your Mac can
+   then read and act on your mail through it. Acceptable under the same-user
+   threat model (§1), but a token check is on the roadmap.
+5. **No in-app toggle for update checks.** Sparkle auto-checks (~every 30 min)
+   are on by default with no Settings switch; each check reveals your IP and
+   app version to the release host. `defaults write io.nationalmachine.vireo
+   SUEnableAutomaticChecks -bool NO` works today; a proper toggle is planned.
+6. **Bundled binaries are not reproducible builds.** `mbsync`/`notmuch` and
+   their dylibs are copied from Homebrew (arm64-only) rather than built from
+   pinned source in CI. Source and scripts are published; a from-source,
+   pinned-version pipeline is the plan of record.
+7. **`bogofilter` is referenced but not currently staged by the packaging
+   scripts** (`Packaging/build-helpers.sh` bundles only `mbsync` and
+   `notmuch`), so in shipped builds the Bayesian spam layer only runs if
+   bogofilter happens to be installed on your system. Being fixed; noted here
+   because "bundled" would otherwise be an inaccurate claim.
+8. **Drafts are local-only and unencrypted**, like everything else at rest —
+   worth flagging separately because people forget drafts contain unsent,
+   sometimes sensitive text.
+
+---
+
+*This document describes the code as of version 0.0.33. If you find any claim
+here that the code contradicts, that's a bug in one of the two — report it
+either way: matt@mattblum.com.*

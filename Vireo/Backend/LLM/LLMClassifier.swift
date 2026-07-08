@@ -1,0 +1,679 @@
+import Foundation
+
+/// LLM-backed spam/phishing classifier — the optional "next level" hook that
+/// conforms to `SpamClassifier`, so it slots into the same pipeline as bogofilter.
+/// It exists to catch what a Bayesian filter misses (phishing, sextortion, novel
+/// scams) by reading the message's intent. Every call is recorded to the activity
+/// log. "Learning" is prompt-based: user corrections are injected as guidance.
+struct LLMClassifier: SpamClassifier {
+    let name = "llm"
+    let client: LLMClient
+    let log: LLMActivityLog
+    /// How the assistant acts. Only `.fullAuto` returns a verdict to the pipeline
+    /// (and thus changes mail); the others log/flag without acting.
+    var mode: AssistantMode = .previewOnly
+    /// User corrections, injected into the system prompt so the model adapts.
+    var corrections: [String] = []
+    /// When true, messages also get a one-line summary. With no `summaryClient` it
+    /// rides along in the spam-classification call (free); with one it's a separate call.
+    var summaries: Bool = false
+    /// A distinct, usually cheaper, model for summaries. nil = summarize with `client`
+    /// in the same call as the spam check (the free path). Set it to summarize with a
+    /// different model — scanned mail then costs a second call.
+    var summaryClient: LLMClient? = nil
+    /// Called with (messageID, isSpam) whenever a verdict is produced, so the
+    /// caller can persist it as notmuch tags (the durable DB record).
+    var onVerdict: (@Sendable (String, Bool) async -> Void)? = nil
+
+    /// Summary comes back in the spam call only when summaries are on AND no separate
+    /// summary model was chosen. Otherwise the spam call stays summary-free.
+    private var inlineSummary: Bool { summaries && summaryClient == nil }
+
+    private static let baseSystem = """
+    You are a STRICT email spam, phishing, and scam detector. Reply with ONE JSON \
+    object and NOTHING ELSE — no prose, no markdown, no code fences. Use EXACTLY \
+    these keys and types:
+    {"spam": true|false, "confidence": 0.0-1.0, "category": "short label", "reason": "under 15 words"}
+    "spam" MUST be a JSON boolean (true/false), never a string. \
+    "confidence" is how sure you are of the "spam" value. Always answer; never \
+    refuse or return {}.
+
+    Decide in this order:
+
+    STEP 1 — Read the sender DOMAIN: the part after "@" in the From ADDRESS, \
+    ignoring the display name. "Free provider" means the address itself ends in \
+    gmail.com, outlook.com, hotmail.com, yahoo.com, icloud.com, proton.me, aol.com \
+    or similar public webmail. A company's own domain — including subdomains like \
+    notify.cloudflare.com or email.stripe.com — is NEVER a "free provider". Do not \
+    call a sender a free provider unless its address literally ends in one.
+
+    STEP 2 — If the message is transactional (invoice, receipt, purchase or order \
+    confirmation, renewal, registration, shipping, account notice) and claims to be \
+    from a company: does the sender domain belong to that company? A MATCH means \
+    the address ends in the company's real domain (e.g. "Cloudflare" from \
+    notify.cloudflare.com, ending in cloudflare.com) → spam=false. Companies \
+    routinely send invoices, receipts, renewal and registration notices; an \
+    unexpected purchase is NOT evidence of spam when the domain matches. A \
+    MISMATCH means anything else → spam=true. Free-provider senders (claims \
+    "PayPal", sent from gmail.com) are mismatches, and so are LOOK-ALIKE domains \
+    that merely contain the brand name: cloudflare-billing-center.com, \
+    paypal-secure.net, amazon-refunds.org are all mismatches → spam=true.
+
+    STEP 3 — Regardless of sender, mark SPAM for: phishing, sextortion/blackmail, \
+    advance-fee and crypto scams, credential-harvesting, unsolicited bulk/marketing, \
+    pressure to call a phone number or pay by gift card/crypto/wire, obfuscated \
+    words (e.g. "in_voice", "inv0ice", "pay ment"), or a display name impersonating \
+    the recipient or a brand the address doesn't match.
+
+    NOT spam: newsletters the user clearly subscribed to, and transactional mail \
+    that passes STEP 2. For money/invoice/purchase messages: domain MISMATCH or \
+    free-provider sender → lean SPAM; domain MATCH → lean NOT spam. Your "reason" \
+    must cite only facts visible in the message, never a guess.
+    """
+
+    /// Appended to the system prompt when summaries ride along in the spam call.
+    private static let summaryInstruction = """
+
+
+    ALSO include a "summary": an Apple-style one-line preview (~12-20 words; two short clauses \
+    joined by a semicolon are fine). Lead with the SPECIFIC detail from the BODY — amounts, \
+    dates, order items, names, deadlines, the action needed — NOT a paraphrase of the subject. \
+    Also capture any important instruction or constraint ("replies go to an unmonitored mailbox", \
+    "action needed by Friday"). If the body truly adds nothing beyond the subject, give the single \
+    most useful fact instead. Never just restate the subject, never include URLs, and use ONLY \
+    facts present in the text — never invent or guess a date, amount, name, or number.
+    """
+
+    /// JSON Schema handed to Ollama (structured outputs) so the model is constrained
+    /// to exactly this shape — the most reliable way to stop unparseable responses.
+    /// `summary` is included only when summaries are enabled.
+    private var responseSchema: [String: Any] {
+        var props: [String: Any] = [
+            "spam":       ["type": "boolean"],
+            "confidence": ["type": "number"],
+            "category":   ["type": "string"],
+            "reason":     ["type": "string"],
+        ]
+        var required = ["spam", "confidence", "category", "reason"]
+        if inlineSummary {
+            props["summary"] = ["type": "string"]
+            required.append("summary")
+        }
+        return ["type": "object", "properties": props, "required": required]
+    }
+
+    /// System prompt with the most recent user corrections appended as guidance,
+    /// plus the summary instruction when summaries are on.
+    private var systemPrompt: String {
+        var prompt = Self.baseSystem
+        if !corrections.isEmpty {
+            let recent = corrections.suffix(20).map { "- \($0)" }.joined(separator: "\n")
+            prompt += "\n\nThe user has corrected you before. Apply this guidance:\n" + recent
+        }
+        if inlineSummary { prompt += Self.summaryInstruction }
+        return prompt
+    }
+
+    /// SpamClassifier witness — the pipeline path has no thread context.
+    func classify(file: String) async -> SpamVerdict? {
+        await classify(file: file, threadContext: nil)
+    }
+
+    func classify(file: String, threadContext: String?) async -> SpamVerdict? {
+        guard let msg = Self.extract(file) else { return nil }
+        let mid = AppState.messageID(fromFile: file)
+        let user = Self.userPrompt(msg, threadContext: threadContext)
+        let started = Date()
+        // Audit EVERY call (request + raw response) to the persistent JSONL log, and a
+        // one-liner to the diagnostic log so repeat-calls on one message are obvious.
+        func audit(_ verdict: String, _ response: String) -> Int {
+            let latency = Int(Date().timeIntervalSince(started) * 1000)
+            LLMCallLog.record(.init(date: Date(), model: client.model, messageID: mid,
+                                    from: msg.from, subject: msg.subject, latencyMs: latency,
+                                    verdict: verdict, request: user, response: response))
+            DebugLog.info("llm: \(client.model) \(latency)ms → \(verdict) · \(msg.from) · \(msg.subject)")
+            return latency
+        }
+        do {
+            let content = try await client.chat(system: systemPrompt, user: user, schema: responseSchema)
+            guard let parsed = Self.parse(content) else {
+                let latency = audit("error", content)
+                await log.record(.init(date: Date(), from: msg.from, subject: msg.subject,
+                                       messageID: mid, model: client.model, verdict: "error",
+                                       confidence: nil, category: nil, reason: "unparseable model output",
+                                       latencyMs: latency, applied: false, raw: content))
+                return nil
+            }
+            // "applied" = this verdict actually changed the mail: only a spam vote
+            // in Full auto. (Confirm-first/Preview record the decision but don't act.)
+            let applied = parsed.spam && mode == .fullAuto
+            let latency = audit(parsed.spam ? "spam" : "ham", content)
+            // Summary: inline from the spam call, or a separate call on the summary model.
+            var summary = parsed.summary
+            // Per-MESSAGE summary: no thread context. Even quote-stripped, context
+            // bleeds attribution on a small model ("Margaret's cell" on Corey's
+            // number, seen live) — a row summary describes ONE message; only the
+            // reader's conversation-level summary passes the thread.
+            if let sc = summaryClient { summary = await generateSummary(msg, messageID: mid, using: sc, threadContext: nil) }
+            await log.record(.init(date: Date(), from: msg.from, subject: msg.subject,
+                                   messageID: mid, model: client.model,
+                                   verdict: parsed.spam ? "spam" : "ham", confidence: parsed.confidence,
+                                   category: parsed.category, reason: parsed.reason, latencyMs: latency,
+                                   applied: applied, raw: content, summary: summary))
+            // Persist the decision to the DB (notmuch tags) regardless of mode —
+            // the decision is always recorded; only the *action* depends on mode.
+            if let mid { await onVerdict?(mid, parsed.spam) }
+            // Only Full auto feeds a verdict back to the pipeline (i.e. acts).
+            guard mode == .fullAuto else { return nil }
+            return SpamVerdict(label: parsed.spam ? .spam : .ham, score: parsed.confidence,
+                               source: "llm:\(client.model)", reason: parsed.reason)
+        } catch {
+            let latency = audit("error", error.localizedDescription)
+            await log.record(.init(date: Date(), from: msg.from, subject: msg.subject,
+                                   messageID: mid, model: client.model, verdict: "error",
+                                   confidence: nil, category: nil, reason: error.localizedDescription,
+                                   latencyMs: latency, applied: false))
+            return nil   // never block mail on an LLM failure
+        }
+    }
+
+    func train(files: [String], asSpam: Bool) async {}   // prompt-based; nothing to train
+
+    // MARK: - Trusted-sender review (spam scan bypassed)
+
+    private static let summarySystem = """
+    You write a one-line preview of an email — like the on-device summaries Apple shows on \
+    a phone, so the reader knows what it is without opening it. Reply with ONE JSON object \
+    and NOTHING else: {"summary": "..."}.
+    Rules:
+    - ~12-20 words, plain and factual. You may join two short clauses with a semicolon.
+    - Lead with the SPECIFIC detail from the BODY: amounts, dates, order items, names, \
+    deadlines, what action is needed. Do NOT just paraphrase the subject line.
+    - Also capture any important instruction or constraint the reader should know — e.g. \
+    "replies go to an unmonitored mailbox", "action needed by Friday", "link expires in 24h".
+    - If the body genuinely adds nothing beyond the subject, give the single most useful \
+    fact instead (a due date, an amount, who it's from) — never simply repeat the subject.
+    - Summarize ONLY what THIS message's sender wrote. Anything under "EARLIER IN THIS \
+    THREAD" (and any quoted earlier text inside the body) is background: use it to resolve \
+    what a reply refers to, NEVER as this message's content.
+    - Attribute facts to the right person: a number, date, or offer stated in an earlier \
+    message belongs to THAT sender — do not report it as something this sender said.
+    - Use ONLY facts present in the text. NEVER invent or guess a date, amount, name, or number.
+    - No URLs, no marketing fluff, no "this email is about…".
+    Example: "New secure message from your care team in MyChart; replies go to an unmonitored mailbox."
+    """
+    private static let summarySchema: [String: Any] = [
+        "type": "object",
+        "properties": ["summary": ["type": "string"]],
+        "required": ["summary"],
+    ]
+
+    /// Metadata prompt for mail that skips the spam SCAN (trusted senders): the
+    /// model still categorizes — and summarizes, when summaries are on — so every
+    /// message carries the same enrichment whoever sent it.
+    private static let metadataSystem = """
+    You label an email for a mail client. Reply with ONE JSON object and NOTHING \
+    else: {"category": "short label", "summary": "..."}.
+    "category" is a 1-3 word label for what kind of email this is — e.g. \
+    "personal", "scheduling", "school", "work", "receipt", "travel", "medical", \
+    "finance", "newsletter". Pick the most specific label the text supports.
+    """ + summaryRules
+
+    /// The summary rules, shared verbatim by every prompt that produces one.
+    private static let summaryRules = """
+
+    "summary" is an Apple-style one-line preview (~12-20 words; two short clauses \
+    joined by a semicolon are fine). Lead with the SPECIFIC detail from the BODY — \
+    amounts, dates, order items, names, deadlines, the action needed — NOT a \
+    paraphrase of the subject. Capture any important instruction or constraint \
+    ("replies go to an unmonitored mailbox", "action needed by Friday"). Summarize \
+    ONLY what THIS message's sender wrote: anything under "EARLIER IN THIS THREAD" \
+    (and any quoted earlier text in the body) is background — use it to resolve what \
+    a reply refers to, never as this message's content, and attribute facts to the \
+    person who actually stated them. Never just restate the subject, never include \
+    URLs, and use ONLY facts present in the text — never invent or guess a date, \
+    amount, name, or number.
+    """
+
+    private var metadataSchema: [String: Any] {
+        var props: [String: Any] = ["category": ["type": "string"]]
+        var required = ["category"]
+        if summaries {
+            props["summary"] = ["type": "string"]
+            required.append("summary")
+        }
+        return ["type": "object", "properties": props, "required": required]
+    }
+
+    /// Review an allowlisted sender's message: the spam scan is skipped, but the
+    /// METADATA pass still runs (category + summary) — Matt: "do the metadata step
+    /// no matter what; only untrusted mail also gets the spam check". Failures
+    /// degrade to a metadata-less trusted entry; trusted mail is never blocked.
+    func reviewTrusted(file: String, threadContext: String? = nil) async {
+        guard let msg = Self.extract(file) else { return }
+        let mid = AppState.messageID(fromFile: file)
+        let started = Date()
+        var category: String?
+        var summary: String?
+        // Metadata on the summary model when one is set (it's the cheap one), else
+        // the main model — one call either way. Audited to the raw call log like
+        // every other call. NO thread context: this produces a per-message row
+        // summary, and context bleeds attribution on a small model.
+        let user = Self.userPrompt(msg, threadContext: nil)
+        let mdClient = summaryClient ?? client
+        do {
+            let content = try await mdClient.chat(system: Self.metadataSystem,
+                                                  user: user, schema: metadataSchema)
+            LLMCallLog.record(.init(date: Date(), model: mdClient.model, messageID: mid,
+                                    from: msg.from, subject: msg.subject,
+                                    latencyMs: Int(Date().timeIntervalSince(started) * 1000),
+                                    verdict: "metadata", request: user, response: content))
+            if let obj = Self.jsonObject(content) {
+                category = (obj["category"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+                summary = summaries ? Self.cleanSummary(obj["summary"] as? String) : nil
+            }
+        } catch {
+            LLMCallLog.record(.init(date: Date(), model: mdClient.model, messageID: mid,
+                                    from: msg.from, subject: msg.subject,
+                                    latencyMs: Int(Date().timeIntervalSince(started) * 1000),
+                                    verdict: "error", request: user, response: error.localizedDescription))
+        }
+        let latency = category == nil ? nil : Int(Date().timeIntervalSince(started) * 1000)
+        await log.record(.init(date: Date(), from: msg.from, subject: msg.subject,
+                               messageID: mid, model: (summaryClient ?? client).model, verdict: "trusted",
+                               confidence: nil, category: category, reason: "trusted sender",
+                               latencyMs: latency, applied: false, summary: summary))
+    }
+
+    /// Summary-only call for a file (no spam scan, no logging) — the on-demand
+    /// paths: "Summarize recent" and the reader's Re-summarize.
+    func summary(file: String, threadContext: String? = nil) async -> String? {
+        guard let msg = Self.extract(file) else { return nil }
+        return await generateSummary(msg, messageID: AppState.messageID(fromFile: file),
+                                     using: summaryClient ?? client, threadContext: threadContext)
+    }
+
+    /// One summary-only model call. Best-effort — returns nil on any failure so a
+    /// missing summary never blocks or errors a message. Audited to the raw call
+    /// log like every other call (summaries were invisible there — "how many
+    /// calls did this message cost?" needs ALL of them).
+    private func generateSummary(_ msg: Extracted, messageID mid: String?, using client: LLMClient,
+                                 threadContext: String? = nil) async -> String? {
+        let user = Self.userPrompt(msg, threadContext: threadContext)
+        let started = Date()
+        func audit(_ verdict: String, _ response: String) {
+            LLMCallLog.record(.init(date: Date(), model: client.model, messageID: mid,
+                                    from: msg.from, subject: msg.subject,
+                                    latencyMs: Int(Date().timeIntervalSince(started) * 1000),
+                                    verdict: verdict, request: user, response: response))
+        }
+        do {
+            let content = try await client.chat(system: Self.summarySystem, user: user, schema: Self.summarySchema)
+            audit("summary", content)
+            guard let obj = Self.jsonObject(content) else { return nil }
+            return Self.cleanSummary(obj["summary"] as? String)
+        } catch {
+            audit("error", error.localizedDescription)
+            return nil
+        }
+    }
+
+    /// The user message every call shares: headers + cleaned body, plus earlier
+    /// thread messages when the mail is a reply — "Re: Re: dinner" summarizes to
+    /// nothing without knowing what dinner.
+    static func userPrompt(_ msg: Extracted, threadContext: String?) -> String {
+        var user = "From: \(msg.from)\nSubject: \(msg.subject)\n\n\(msg.snippet)"
+        if let threadContext, !threadContext.isEmpty {
+            user += "\n\nEARLIER IN THIS THREAD (context only — do not summarize these):\n\(threadContext)"
+        }
+        return user
+    }
+
+    /// Compact rendering of earlier thread messages for the prompts — newest
+    /// first, capped per message and in count so a long thread can't blow the
+    /// prompt budget.
+    static func threadContext(files: [String], cap: Int = 2, charsEach: Int = 500) -> String? {
+        let parts: [String] = files.prefix(cap).compactMap { path in
+            guard let m = extract(path) else { return nil }
+            return "From: \(m.from)\n\(String(m.snippet.prefix(charsEach)))"
+        }
+        return parts.isEmpty ? nil : parts.joined(separator: "\n---\n")
+    }
+
+    // MARK: - Message extraction (lightweight; avoids a notmuch round-trip)
+
+    struct Extracted { let from: String; let subject: String; let snippet: String }   // internal: userPrompt/tests
+
+    private static func extract(_ path: String) -> Extracted? {
+        guard let data = FileManager.default.contents(atPath: path) else { return nil }
+        let head = data.prefix(48 * 1024)
+        guard let text = String(data: head, encoding: .utf8) ?? String(data: head, encoding: .isoLatin1) else { return nil }
+        let unfolded = text.replacingOccurrences(of: "\r\n", with: "\n")
+        let split = unfolded.range(of: "\n\n")
+        let headerBlock = split.map { String(unfolded[..<$0.lowerBound]) } ?? unfolded
+        let body = split.map { String(unfolded[$0.upperBound...]) } ?? ""
+        // Headers can be RFC 2047 encoded-words (=?utf-8?Q?…?=); decode so the
+        // assistant log shows real text, not gibberish.
+        let from = MIMEHeader.decode(header("from", in: headerBlock) ?? "(unknown)")
+        let subject = MIMEHeader.decode(header("subject", in: headerBlock) ?? "(no subject)")
+        return Extracted(from: from, subject: subject, snippet: cleanBody(body))
+    }
+
+    /// Turn a raw MIME body into clean, human-readable text the model can summarize.
+    /// Three stages: pick the most useful MIME part (`bestPart`), drop quoted reply
+    /// history (`stripQuotedHistory`), then strip markup (`cleanText`). The old
+    /// approach concatenated every part and tag-stripped, which (a) fed the model CSS
+    /// some senders dump into the text/plain part and (b) buried real content past
+    /// the cap — so the model saw chrome and echoed (or hallucinated around) the
+    /// subject. Internal so the unit tests can exercise it directly.
+    static func cleanBody(_ raw: String) -> String {
+        let part = bestPart(raw)
+        let stripped = cleanText(stripQuotedHistory(part))
+        // A pure forward is nothing BUT quotes — summarizing the quoted content
+        // beats summarizing nothing. Only near-EMPTY results fall back, though:
+        // a terse "Thanks!" or "See you at 6pm" over quoted history IS the
+        // message, and falling back would reintroduce the misattribution bug.
+        return stripped.count >= 3 ? stripped : cleanText(part)
+    }
+
+    /// Remove quoted reply history so the model summarizes what THE SENDER wrote:
+    /// html <blockquote> blocks, plain-text "> " lines, and the "On … wrote:"
+    /// attribution line. Without this, a quoted phone number or date leaks into
+    /// the reply's summary attributed to the wrong person (seen live: Corey's
+    /// summary reporting Kimberly's number from the message he was answering) —
+    /// tag-stripping had even erased the quote markers, so the model couldn't
+    /// tell quoted text from new text.
+    static func stripQuotedHistory(_ s: String) -> String {
+        var out = s.replacingOccurrences(of: "(?is)<blockquote\\b[^>]*>.*?</blockquote>",
+                                         with: " ", options: .regularExpression)
+        out = out.replacingOccurrences(of: "(?m)^[ \\t]*>.*$",
+                                       with: " ", options: .regularExpression)
+        out = out.replacingOccurrences(of: "(?mi)^[ \\t]*On .{0,100}wrote:[ \\t]*$",
+                                       with: " ", options: .regularExpression)
+        return out
+    }
+
+    /// Decoded content of the most useful MIME part. Prefers text/html — marketing mail
+    /// puts the real content there and leaves text/plain sparse or (seen in the wild) full
+    /// of raw CSS — then falls back to text/plain, then the whole body. Per-part transfer
+    /// encoding (quoted-printable / base64) is decoded.
+    static func bestPart(_ raw: String) -> String {
+        // Segment on MIME boundary lines ("--<token>", space-free). Non-multipart mail
+        // has none → a single segment, which we just QP-decode and return.
+        var segments: [[String]] = [[]]
+        for line in raw.components(separatedBy: "\n") {
+            let trimmed = line.hasSuffix("\r") ? String(line.dropLast()) : line
+            if trimmed.hasPrefix("--"), trimmed.count >= 4, !trimmed.contains(" ") {
+                segments.append([])
+            } else {
+                segments[segments.count - 1].append(trimmed)
+            }
+        }
+        guard segments.count > 1 else { return decodeQuotedPrintable(raw) }
+
+        var html: String?, plain: String?
+        for seg in segments {
+            guard let blank = seg.firstIndex(of: "") else { continue }   // part headers ⏐ content
+            let headers = seg[..<blank].map { $0.lowercased() }
+            let ctype = headers.first { $0.hasPrefix("content-type:") } ?? ""
+            guard ctype.contains("text/html") || ctype.contains("text/plain") else { continue }
+            let cte = headers.first { $0.hasPrefix("content-transfer-encoding:") } ?? ""
+            var content = seg[(blank + 1)...].joined(separator: "\n")
+            if cte.contains("quoted-printable") { content = decodeQuotedPrintable(content) }
+            else if cte.contains("base64") {
+                // A part that won't decode is useless to the model — skip it so a
+                // readable sibling can win. (Undecoded base64 used to be kept, and
+                // an html blob of it beat the correctly-decoded text/plain part —
+                // the model then classified on From/Subject alone.)
+                guard let decoded = decodedBase64(content) else { continue }
+                content = decoded
+            }
+            if ctype.contains("text/html"), html == nil { html = content }
+            else if ctype.contains("text/plain"), plain == nil { plain = content }
+        }
+        if let html, html.count > 20 { return html }
+        if let plain, plain.count > 20 { return plain }
+        return decodeQuotedPrintable(raw)
+    }
+
+    /// Strip markup → readable text. Order matters.
+    static func cleanText(_ raw: String) -> String {
+        var s = raw
+        // Drop <style>/<script>/<head> blocks ENTIRELY — inner CSS/JS is text, not tags.
+        for tag in ["style", "script", "head", "title"] {
+            s = s.replacingOccurrences(of: "(?is)<\(tag)\\b[^>]*>.*?</\(tag)>", with: " ", options: .regularExpression)
+        }
+        // Any MIME chrome that slipped through (nested parts, etc.).
+        s = s.replacingOccurrences(of: "(?m)^--[-=_A-Za-z0-9.]+-{0,2}\\s*$", with: " ", options: .regularExpression)
+        s = s.replacingOccurrences(of: "(?mi)^(content-(type|transfer-encoding|disposition|id)|mime-version)\\b.*$", with: " ", options: .regularExpression)
+        // Remaining tags → spaces; decode HTML entities (named + numeric).
+        s = s.replacingOccurrences(of: "<[^>]+>", with: " ", options: .regularExpression)
+        s = decodeEntities(s)
+        // Kill invisible spacer chars (zero-width, soft-hyphen, BOM) that marketing mail
+        // pads the preheader with — they otherwise ate the snippet budget.
+        s = s.replacingOccurrences(of: "[\\u200B-\\u200F\\u2028\\u2029\\u202A-\\u202E\\u2060\\u034F\\u00AD\\uFEFF]",
+                                   with: "", options: .regularExpression)
+        // Drop very long whitespace-free tokens — leftover base64, data: URIs, CSS, tracking links.
+        s = s.replacingOccurrences(of: "\\S{80,}", with: " ", options: .regularExpression)
+        s = s.replacingOccurrences(of: "\\s+", with: " ", options: .regularExpression)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        return String(s.prefix(2000))
+    }
+
+    /// Base64 → text, or nil when the input genuinely isn't base64. Tolerates a part
+    /// cut off mid-stream — `extract()` reads only the first 48KB of a message, so a
+    /// large html part arrives truncated and its length is no longer a multiple of 4,
+    /// which strict `Data(base64Encoded:)` rejects wholesale. Trimming to the last
+    /// complete 4-char quantum decodes everything up to the cut instead.
+    static func decodedBase64(_ s: String) -> String? {
+        var compact = s.replacingOccurrences(of: "\\s", with: "", options: .regularExpression)
+        guard !compact.isEmpty else { return nil }
+        compact = String(compact.prefix(compact.count - compact.count % 4))
+        guard let data = Data(base64Encoded: compact) else { return nil }
+        return String(decoding: data, as: UTF8.self)
+    }
+
+    /// Decode quoted-printable text: `=\n` soft breaks vanish, `=XX` → that byte; the
+    /// assembled bytes are read back as UTF-8 (so multi-byte `=C3=A9` → "é"). Applied
+    /// broadly — a stray literal "=AB" mis-decoding only affects model input, never the user.
+    static func decodeQuotedPrintable(_ s: String) -> String {
+        guard s.contains("=") else { return s }
+        let chars = Array(s.utf8)
+        var out = [UInt8](); out.reserveCapacity(chars.count)
+        var i = 0
+        while i < chars.count {
+            let c = chars[i]
+            if c == UInt8(ascii: "=") {
+                if i + 1 < chars.count, chars[i + 1] == 0x0A { i += 2; continue }                 // =\n
+                if i + 2 < chars.count, chars[i + 1] == 0x0D, chars[i + 2] == 0x0A { i += 3; continue } // =\r\n
+                if i + 2 < chars.count, let hi = hexNibble(chars[i + 1]), let lo = hexNibble(chars[i + 2]) {
+                    out.append(hi << 4 | lo); i += 3; continue
+                }
+            }
+            out.append(c); i += 1
+        }
+        return String(decoding: out, as: UTF8.self)
+    }
+
+    private static func hexNibble(_ c: UInt8) -> UInt8? {
+        switch c {
+        case UInt8(ascii: "0")...UInt8(ascii: "9"): return c - UInt8(ascii: "0")
+        case UInt8(ascii: "A")...UInt8(ascii: "F"): return c - UInt8(ascii: "A") + 10
+        case UInt8(ascii: "a")...UInt8(ascii: "f"): return c - UInt8(ascii: "a") + 10
+        default: return nil
+        }
+    }
+
+    /// Decode HTML entities common in mail bodies: the frequent named ones, plus ALL
+    /// numeric entities (`&#8482;` → ™, `&#x2022;` → •) so they don't litter summaries.
+    static func decodeEntities(_ s: String) -> String {
+        guard s.contains("&") else { return s }
+        var out = s
+        let map = ["&nbsp;": " ", "&amp;": "&", "&lt;": "<", "&gt;": ">", "&quot;": "\"",
+                   "&apos;": "'", "&mdash;": "—", "&ndash;": "–", "&hellip;": "…"]
+        for (k, v) in map { out = out.replacingOccurrences(of: k, with: v) }
+        return decodeNumericEntities(out)
+    }
+
+    /// Replace every `&#123;` / `&#xAB;` with its Unicode character.
+    private static func decodeNumericEntities(_ s: String) -> String {
+        guard s.contains("&#"), let re = try? NSRegularExpression(pattern: "&#(x?)([0-9A-Fa-f]+);") else { return s }
+        let ns = s as NSString
+        var out = ""
+        var cursor = 0
+        re.enumerateMatches(in: s, range: NSRange(location: 0, length: ns.length)) { m, _, _ in
+            guard let m else { return }
+            out += ns.substring(with: NSRange(location: cursor, length: m.range.location - cursor))
+            let isHex = ns.substring(with: m.range(at: 1)) == "x"
+            let digits = ns.substring(with: m.range(at: 2))
+            if let code = UInt32(digits, radix: isHex ? 16 : 10), let scalar = Unicode.Scalar(code) {
+                out.append(Character(scalar))
+            } else {
+                out += ns.substring(with: m.range)   // leave undecodable as-is
+            }
+            cursor = m.range.location + m.range.length
+        }
+        out += ns.substring(from: cursor)
+        return out
+    }
+
+    /// First value of an unfolded header (case-insensitive).
+    private static func header(_ name: String, in block: String) -> String? {
+        for line in block.components(separatedBy: "\n") where line.lowercased().hasPrefix(name + ":") {
+            return String(line.dropFirst(name.count + 1)).trimmingCharacters(in: .whitespaces)
+        }
+        return nil
+    }
+
+    struct Parsed { let spam: Bool; let confidence: Double; let category: String?; let reason: String?; let summary: String? }
+
+    // internal (not private) so the unit tests can exercise the lenient parsing directly.
+    static func parse(_ content: String) -> Parsed? {
+        guard let obj = jsonObject(content) else { return nil }
+        // Be lenient about the spam value: a well-behaved model returns a bool, but
+        // smaller models sometimes emit "true"/"yes"/1 or a sibling key. Coerce all
+        // of those rather than erroring (an error = the message loops in catch-up).
+        let raw = obj["spam"] ?? obj["is_spam"] ?? obj["isSpam"] ?? obj["spam?"]
+        guard let spam = Self.coerceBool(raw) else { return nil }
+        let confidence = (obj["confidence"] as? NSNumber)?.doubleValue ?? (spam ? 0.8 : 0.2)
+        return Parsed(spam: spam, confidence: confidence,
+                      category: obj["category"] as? String, reason: obj["reason"] as? String,
+                      summary: cleanSummary(obj["summary"] as? String))
+    }
+
+    /// Pull the first `{…}` JSON object out of a (possibly prose/fence-wrapped) reply.
+    static func jsonObject(_ content: String) -> [String: Any]? {
+        guard let start = content.firstIndex(of: "{"), let end = content.lastIndex(of: "}"), start < end,
+              let data = String(content[start...end]).data(using: .utf8) else { return nil }
+        return (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
+    }
+
+    /// Trim a model summary; treat empty/whitespace as nil so the UI shows nothing.
+    static func cleanSummary(_ s: String?) -> String? {
+        let t = s?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        return t.isEmpty ? nil : t
+    }
+
+    /// Coerce a JSON value into a Bool — accepts true bools, numbers, and common
+    /// string spellings ("true"/"yes"/"spam"/"1"). Returns nil if genuinely absent.
+    static func coerceBool(_ value: Any?) -> Bool? {
+        switch value {
+        case let b as Bool:     return b
+        case let n as NSNumber: return n.boolValue
+        case let s as String:
+            switch s.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+            case "true", "yes", "y", "spam", "1":          return true
+            case "false", "no", "n", "ham", "not spam", "0": return false
+            default:                                        return nil
+            }
+        default: return nil
+        }
+    }
+}
+
+/// Decoder for RFC 2047 "encoded-words" — the `=?charset?B/Q?text?=` form non-ASCII
+/// Subject/From headers use (e.g. `=?utf-8?Q?Caf=C3=A9?=`). notmuch decodes these
+/// for the main list, but code that reads raw `.eml` headers (this classifier) must
+/// decode them itself so they don't show as gibberish in the assistant log.
+enum MIMEHeader {
+    /// Decode every encoded-word in a header value, leaving plain text untouched.
+    static func decode(_ raw: String) -> String {
+        guard raw.contains("=?"), let regex = encodedWord else { return raw }
+        let ns = raw as NSString
+        var out = ""
+        var cursor = 0
+        var prevWasEncodedWord = false
+        regex.enumerateMatches(in: raw, range: NSRange(location: 0, length: ns.length)) { match, _, _ in
+            guard let match else { return }
+            let gap = ns.substring(with: NSRange(location: cursor, length: match.range.location - cursor))
+            // RFC 2047 §6.2: whitespace separating two adjacent encoded-words is dropped.
+            if !(prevWasEncodedWord && gap.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty) {
+                out += gap
+            }
+            out += decodeWord(charset: ns.substring(with: match.range(at: 1)),
+                              encoding: ns.substring(with: match.range(at: 2)).uppercased(),
+                              text: ns.substring(with: match.range(at: 3)))
+                ?? ns.substring(with: match.range)   // undecodable → keep the raw token
+            cursor = match.range.location + match.range.length
+            prevWasEncodedWord = true
+        }
+        out += ns.substring(from: cursor)
+        return out
+    }
+
+    private static let encodedWord = try? NSRegularExpression(
+        pattern: "=\\?([^?]+)\\?([BbQq])\\?([^?]*)\\?=")
+
+    private static func decodeWord(charset: String, encoding: String, text: String) -> String? {
+        let bytes: Data?
+        switch encoding {
+        case "B": bytes = Data(base64Encoded: text)
+        case "Q": bytes = qDecode(text)
+        default:  bytes = nil
+        }
+        guard let data = bytes else { return nil }
+        return String(data: data, encoding: stringEncoding(for: charset))
+    }
+
+    /// "Q" encoding: like quoted-printable, but `_` stands for space.
+    private static func qDecode(_ s: String) -> Data {
+        var out = [UInt8]()
+        let chars = Array(s.utf8)
+        var i = 0
+        while i < chars.count {
+            let c = chars[i]
+            if c == UInt8(ascii: "_") {
+                out.append(0x20); i += 1
+            } else if c == UInt8(ascii: "="), i + 2 < chars.count,
+                      let hi = hex(chars[i + 1]), let lo = hex(chars[i + 2]) {
+                out.append(hi << 4 | lo); i += 3
+            } else {
+                out.append(c); i += 1
+            }
+        }
+        return Data(out)
+    }
+
+    private static func hex(_ c: UInt8) -> UInt8? {
+        switch c {
+        case UInt8(ascii: "0")...UInt8(ascii: "9"): return c - UInt8(ascii: "0")
+        case UInt8(ascii: "A")...UInt8(ascii: "F"): return c - UInt8(ascii: "A") + 10
+        case UInt8(ascii: "a")...UInt8(ascii: "f"): return c - UInt8(ascii: "a") + 10
+        default: return nil
+        }
+    }
+
+    private static func stringEncoding(for charset: String) -> String.Encoding {
+        switch charset.lowercased() {
+        case "utf-8", "utf8":                     return .utf8
+        case "iso-8859-1", "latin1", "iso8859-1": return .isoLatin1
+        case "windows-1252", "cp1252":            return .windowsCP1252
+        case "us-ascii", "ascii":                 return .ascii
+        case "utf-16":                            return .utf16
+        default:
+            let cf = CFStringConvertIANACharSetNameToEncoding(charset as CFString)
+            guard cf != kCFStringEncodingInvalidId else { return .utf8 }
+            return String.Encoding(rawValue: CFStringConvertEncodingToNSStringEncoding(cf))
+        }
+    }
+}

@@ -1,0 +1,1024 @@
+import SwiftUI
+import AppKit
+
+/// Claude-Desktop-style source list: accounts and expandable groups on top,
+/// then the Folders section (smart mailboxes). Account rows have a hover ⋯ menu
+/// (Move to Group / New Group / Top Level) and are drag-and-droppable into
+/// groups or back to top.
+struct SidebarView: View {
+    @EnvironmentObject var state: AppState
+    @EnvironmentObject var appUpdater: AppUpdater
+    @Environment(\.openWindow) private var openWindow
+    @State private var expanded: Set<String> = []
+    /// Collapsed section ids ("accounts"/"folders"/"nests"), persisted across
+    /// relaunches as a comma-joined string.
+    @AppStorage("collapsedSidebarSections") private var collapsedSectionsCSV = ""
+    /// The sections' display order (drag a header to rearrange), persisted.
+    @AppStorage("sidebarSectionOrder") private var sectionOrderCSV = ""
+    /// Smart-mailbox row order (drag to rearrange), persisted.
+    @AppStorage("smartMailboxOrder") private var smartOrderCSV = ""
+
+    private static let canonicalSections = ["accounts", "folders", "nests"]
+
+    /// Stored order, tolerant of junk: unknown ids drop, missing ones append
+    /// in canonical order (so a future section slots in without migration).
+    private var sectionOrder: [String] {
+        let stored = sectionOrderCSV.split(separator: ",").map(String.init)
+            .filter { Self.canonicalSections.contains($0) }
+        return stored + Self.canonicalSections.filter { !stored.contains($0) }
+    }
+
+    private func moveSection(id: String, toIndex index: Int) {
+        var order = sectionOrder
+        guard let from = order.firstIndex(of: id) else { return }
+        let moved = order.remove(at: from)
+        let dest = min(max(from < index ? index - 1 : index, 0), order.count)
+        order.insert(moved, at: dest)
+        sectionOrderCSV = order.joined(separator: ",")
+    }
+
+    /// Smart mailboxes in the user's order (same tolerant-merge pattern).
+    private var orderedSmartMailboxes: [SmartMailbox] {
+        let byID = Dictionary(uniqueKeysWithValues: SmartMailbox.all.map { ($0.id, $0) })
+        var out = smartOrderCSV.split(separator: ",").compactMap { byID[String($0)] }
+        out += SmartMailbox.all.filter { box in !out.contains(where: { $0.id == box.id }) }
+        return out
+    }
+
+    private func moveSmartMailbox(id: String, toIndex index: Int) {
+        var order = orderedSmartMailboxes.map(\.id)
+        guard let from = order.firstIndex(of: id) else { return }
+        let moved = order.remove(at: from)
+        let dest = min(max(from < index ? index - 1 : index, 0), order.count)
+        order.insert(moved, at: dest)
+        smartOrderCSV = order.joined(separator: ",")
+    }
+
+    @State private var newFolderAccount: Account?            // account awaiting a new-folder name
+    @State private var newFolderName = ""
+    @State private var pendingNewGroupAccount: String?   // account awaiting a new group name
+    @State private var newGroupName = ""
+    @State private var showNewGroupPrompt = false        // standalone (context menu)
+    @State private var renamingAccount: String?          // account being renamed
+    @State private var renameText = ""
+    @State private var renamingGroup: String?            // group being renamed
+    @State private var renameGroupText = ""
+    @State private var renamingSearch: String?
+    @State private var searchRenameText = ""
+    @State private var deletingSearch: String?
+    @State private var iconPickingSearch: String?   // nest whose icon popover is up
+    @State private var iconPickingAccount: String?  // account id, same pattern
+    @State private var iconPickingGroup: String?    // group name, same pattern
+    @State private var deleteStep1: String?              // account: first confirm
+    @State private var deleteStep2: String?              // account: final confirm
+    @State private var deletingGroup: String?            // group: confirm
+    /// The one live drag (accounts, folders, or nests) — rows observe it to
+    /// open their placeholder gap / dim themselves. See SidebarDnD.
+    @StateObject private var dragState = SidebarDragState()
+    @State private var dropContainerActive: DropContainer?   // group/header move-into highlight
+    @State private var renamingFolder: MailFolder?       // folder being renamed
+    @State private var folderRenameText = ""
+    @State private var emptyTarget: FolderConfirm?       // folder awaiting empty confirm (+count)
+    @State private var deleteTarget: FolderConfirm?      // folder awaiting delete confirm (+count)
+
+    var body: some View {
+        VStack(spacing: 0) {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 1) {
+                // Sections render in the user's order — drag a header to
+                // rearrange the strip itself.
+                ForEach(Array(sectionOrder.enumerated()), id: \.element) { si, section in
+                    switch section {
+                    case "accounts": accountsSection(index: si)
+                    case "folders":  foldersSection(index: si)
+                    default:         searchesSection(index: si)
+                    }
+                }
+                ReorderTail(container: .sections, count: sectionOrder.count, drag: dragState,
+                            accepts: { $0.hasPrefix("section:") },
+                            onMove: { id, _, idx in
+                                moveSection(id: String(id.dropFirst("section:".count)), toIndex: idx)
+                            })
+            }
+            .padding(.vertical, 6)
+            .frame(maxWidth: .infinity, minHeight: 400, alignment: .top)
+            .contentShape(Rectangle())
+            .contextMenu {
+                Button("New Group") { newGroupName = ""; showNewGroupPrompt = true }
+                Button("New Account") { state.presentAddAccount = true }
+                Divider()
+                Button("Settings…") { openWindow(id: "settings") }
+            }
+        }
+            // Pinned to the bottom of the sidebar — always reachable. Fixed height
+            // so its top divider lines up with the message list's footer.
+            Divider()
+            // When Sparkle has downloaded an update, a pill sits directly above
+            // Settings (Claude-Desktop style). It PERSISTS until relaunch/dismiss —
+            // it replaced the old bottom-center UpdateToast, whose bug was that it
+            // cleared on app activation so it was never seen (see App/Updater.swift).
+            if let version = appUpdater.updateReady {
+                UpdatePill(version: version,
+                           install: appUpdater.installNow,
+                           dismiss: appUpdater.dismiss)
+                    .transition(.move(edge: .bottom).combined(with: .opacity))
+            }
+            // The Assistant toggle now lives as a sparkles icon in the reader's
+            // top-right toolbar (it pops the right-side drawer).
+            SidebarRow(title: "Settings", icon: "gearshape", selected: false) {
+                openWindow(id: "settings")
+            }
+            .frame(height: Theme.bottomBarHeight)
+        }
+        .frame(minWidth: 210)
+        .onAppear { ensureContextFoldersLoaded(); state.refreshUnreadCounts() }   // restore selection on launch → load its folders
+        .onChange(of: state.sidebarSelection) { ensureContextFoldersLoaded() }
+        .onChange(of: state.inboxVersion) { state.refreshLoadedFolders(); state.refreshUnreadCounts() }   // sync may add folders + change unread
+        .alert("New Folder", isPresented: Binding(
+            get: { newFolderAccount != nil },
+            set: { if !$0 { newFolderAccount = nil; newFolderName = "" } }
+        )) {
+            TextField("Folder name", text: $newFolderName)
+            Button("Create") {
+                if let account = newFolderAccount { state.createFolder(in: account, named: newFolderName) }
+                newFolderAccount = nil; newFolderName = ""
+            }
+            Button("Cancel", role: .cancel) { newFolderAccount = nil; newFolderName = "" }
+        } message: {
+            Text("Create a folder in “\(newFolderAccount?.displayName ?? "")”. It syncs to the server on the next sync.")
+        }
+        .alert("New Group", isPresented: $showNewGroupPrompt) {
+            TextField("Group name", text: $newGroupName)
+            Button("Create") {
+                if state.createGroup(named: newGroupName) {
+                    expanded.insert(newGroupName.trimmingCharacters(in: .whitespaces))
+                }
+                newGroupName = ""
+            }
+            Button("Cancel", role: .cancel) { newGroupName = "" }
+        }
+        .alert("New Group", isPresented: Binding(
+            get: { pendingNewGroupAccount != nil },
+            set: { if !$0 { pendingNewGroupAccount = nil; newGroupName = "" } }
+        )) {
+            TextField("Group name", text: $newGroupName)
+            Button("Create") {
+                if let acct = pendingNewGroupAccount, state.createGroup(named: newGroupName) {
+                    state.moveAccount(acct, toGroup: newGroupName.trimmingCharacters(in: .whitespaces))
+                    expanded.insert(newGroupName.trimmingCharacters(in: .whitespaces))
+                }
+                pendingNewGroupAccount = nil; newGroupName = ""
+            }
+            Button("Cancel", role: .cancel) { pendingNewGroupAccount = nil; newGroupName = "" }
+        } message: { Text("Name a new group for this account.") }
+        .alert("Rename Account", isPresented: Binding(
+            get: { renamingAccount != nil },
+            set: { if !$0 { renamingAccount = nil; renameText = "" } }
+        )) {
+            TextField("Name", text: $renameText)
+            Button("Rename") {
+                if let acct = renamingAccount { state.renameAccount(acct, to: renameText) }
+                renamingAccount = nil; renameText = ""
+            }
+            Button("Cancel", role: .cancel) { renamingAccount = nil; renameText = "" }
+        }
+        .alert("Rename Group", isPresented: Binding(
+            get: { renamingGroup != nil },
+            set: { if !$0 { renamingGroup = nil; renameGroupText = "" } }
+        )) {
+            TextField("Name", text: $renameGroupText)
+            Button("Rename") {
+                if let g = renamingGroup { state.renameGroup(g, to: renameGroupText) }
+                renamingGroup = nil; renameGroupText = ""
+            }
+            Button("Cancel", role: .cancel) { renamingGroup = nil; renameGroupText = "" }
+        }
+        .alert("Delete “\(state.accountName(deleteStep1))”?", isPresented: Binding(
+            get: { deleteStep1 != nil },
+            set: { if !$0 { deleteStep1 = nil } }
+        )) {
+            Button("Continue", role: .destructive) {
+                let acct = deleteStep1; deleteStep1 = nil; deleteStep2 = acct
+            }
+            Button("Cancel", role: .cancel) { deleteStep1 = nil }
+        } message: { Text("Remove this account from Vireo?") }
+        .alert("Are you sure?", isPresented: Binding(
+            get: { deleteStep2 != nil },
+            set: { if !$0 { deleteStep2 = nil } }
+        )) {
+            Button("Delete Account", role: .destructive) {
+                if let acct = deleteStep2 { state.deleteAccount(acct) }
+                deleteStep2 = nil
+            }
+            Button("Cancel", role: .cancel) { deleteStep2 = nil }
+        } message: {
+            Text("This removes the account, its saved password, and its downloaded mail. This can't be undone.")
+        }
+        .alert("Delete group “\(deletingGroup ?? "")”?", isPresented: Binding(
+            get: { deletingGroup != nil },
+            set: { if !$0 { deletingGroup = nil } }
+        )) {
+            Button("Delete", role: .destructive) {
+                if let g = deletingGroup { state.deleteGroup(g) }
+                deletingGroup = nil
+            }
+            Button("Cancel", role: .cancel) { deletingGroup = nil }
+        } message: { Text("Member accounts move back to the top level; the mail isn't affected.") }
+        // Folder rename/empty/delete confirmations — bundled in one modifier so the
+        // body's modifier chain stays short enough for the SwiftUI type-checker.
+        .modifier(FolderActionAlerts(
+            state: state,
+            renamingFolder: $renamingFolder, folderRenameText: $folderRenameText,
+            emptyTarget: $emptyTarget, deleteTarget: $deleteTarget))
+    }
+
+    // MARK: - Sections (each = draggable header + dimmable content)
+
+    /// ACCOUNTS: header doubles as the "drop an account back to top level"
+    /// target (ring) AND the section drag handle; content dims while the
+    /// section itself is being dragged.
+    @ViewBuilder private func accountsSection(index: Int) -> some View {
+        let ungrouped = state.ungroupedAccounts
+        collapsibleHeader("ACCOUNTS", section: "accounts")
+            .overlay { containerRing(.topLevel) }
+            .modifier(ReorderGapVisuals(id: "section:accounts", container: .sections,
+                                        index: index, drag: dragState))
+            .onDrop(of: [.text], delegate: SectionHeaderDropDelegate(
+                index: index, drag: dragState, accountDropContainer: .topLevel,
+                containerActive: $dropContainerActive,
+                onMoveAccountIn: handleMoveInto,
+                onMoveSection: { id, _, idx in
+                    moveSection(id: String(id.dropFirst("section:".count)), toIndex: idx)
+                }))
+
+        if !sectionCollapsed("accounts") {
+            Group {
+                if state.accounts.count > 1 { allAccountsRow() }   // pinned unified view, not reorderable
+
+                ForEach(Array(ungrouped.enumerated()), id: \.element.id) { i, account in
+                    accountRow(account, indent: 0, container: .topLevel, index: i)
+                }
+                tailZone(.topLevel, index: ungrouped.count)
+
+                ForEach(Array(state.groups.enumerated()), id: \.element.id) { gi, group in
+                    groupRow(group, index: gi)
+                    if expanded.contains(group.name) {
+                        let members = state.accounts(in: group)
+                        ForEach(Array(members.enumerated()), id: \.element.id) { i, account in
+                            accountRow(account, indent: 18, container: .group(group.name), index: i)
+                        }
+                        tailZone(.group(group.name), index: members.count)
+                    }
+                }
+                if !state.groups.isEmpty {
+                    ReorderTail(container: .groups, count: state.groups.count, drag: dragState,
+                                accepts: { $0.hasPrefix("group:") },
+                                onMove: { id, _, idx in
+                                    state.moveGroup(named: String(id.dropFirst("group:".count)), toIndex: idx)
+                                })
+                }
+            }
+            .opacity(dragState.draggedID == "section:accounts" ? 0.35 : 1)
+        }
+    }
+
+    // MARK: - Rows
+
+    private func accountRow(_ account: Account, indent: CGFloat,
+                            container: DropContainer, index: Int) -> some View {
+        SidebarRow(title: account.displayName,
+                   icon: account.icon ?? "person.crop.circle",
+                   iconColor: NestStyle.color(forKey: account.color),
+                   selected: state.sidebarSelection == account.id,
+                   badge: state.accountUnread[account.id], indent: indent,
+                   menu: AnyView(accountMenu(account))) {
+            state.sidebarSelection = account.id      // show all the account's mail
+            state.loadFolders(for: account)          // populate the Folders section below
+        }
+        .popover(isPresented: Binding(
+            get: { iconPickingAccount == account.id },
+            set: { if !$0 { iconPickingAccount = nil } }
+        ), arrowEdge: .trailing) {
+            NestIconPicker(icon: account.icon, color: account.color,
+                           defaultIcon: "person.crop.circle") { icon, color in
+                state.setAccountStyle(account.id, icon: icon, color: color)
+            }
+        }
+        // Placeholder-gap reorder: rows part to show where this account lands.
+        .reorderable(id: account.id, container: container, index: index,
+                     drag: dragState,
+                     accepts: { isAccountDragID($0) },
+                     onMove: handleReorder)
+        // Right-click an account → the account menu (most-specific wins over the
+        // sidebar's own context menu).
+        .contextMenu { accountMenuItems(account) }
+    }
+
+    /// Pinned, non-reorderable row spanning every configured account — selecting it
+    /// shows the unified inbox (and the Folders section lists folders common to all).
+    private func allAccountsRow() -> some View {
+        let group = state.allAccountsGroup
+        return SidebarRow(
+            title: AppState.allAccountsName, icon: "tray.2",
+            selected: false,
+            softSelected: isGroupSelected(group),
+            badge: state.groupUnread[AppState.allAccountsName]
+        ) {
+            state.sidebarSelection = "gfolder:\(CommonFolder.inbox.rawValue):\(AppState.allAccountsName)"
+            for account in state.accounts { state.loadFolders(for: account) }
+        }
+    }
+
+    /// The account actions, shared by the hover ⋯ menu and the right-click menu.
+    @ViewBuilder private func accountMenuItems(_ account: Account) -> some View {
+        Button("Mark All as Read") { state.markInboxRead(forAccounts: [account.id]) }
+        Divider()
+        Button("Rename…") { renameText = account.displayName; renamingAccount = account.id }
+        Button("Change Icon…") { iconPickingAccount = account.id }
+        Menu("Move to Group") {
+            ForEach(state.groups) { group in
+                Button(group.name) { state.moveAccount(account.id, toGroup: group.name) }
+            }
+            if !state.groups.isEmpty { Divider() }
+            Button("New Group…") { pendingNewGroupAccount = account.id }
+        }
+        if state.groups.contains(where: { $0.accounts.contains(account.id) }) {
+            Button("Move to Top Level") { state.moveAccount(account.id, toGroup: nil) }
+        }
+        Divider()
+        Button("Delete Account", role: .destructive) { deleteStep1 = account.id }
+    }
+
+    private func accountMenu(_ account: Account) -> some View {
+        Menu { accountMenuItems(account) } label: {
+            Image(systemName: "ellipsis")
+        }
+        .menuStyle(.borderlessButton)
+        .menuIndicator(.hidden)
+        .fixedSize()
+    }
+
+    /// True when the current selection is scoped to `group` (its inbox or any of its
+    /// common folders) — drives the subtle "you're viewing this group" highlight.
+    /// Group rows never take the full accent; the exact folder row inside does.
+    private func isGroupSelected(_ group: MailGroup) -> Bool {
+        guard let sel = state.sidebarSelection else { return false }
+        if sel == group.id { return true }
+        if sel.hasPrefix("gfolder:") {
+            let rest = sel.dropFirst("gfolder:".count)
+            if let colon = rest.firstIndex(of: ":") {
+                return String(rest[rest.index(after: colon)...]) == group.name
+            }
+        }
+        return false
+    }
+
+    private func groupRow(_ group: MailGroup, index: Int) -> some View {
+        let isOpen = expanded.contains(group.name)
+        return SidebarRow(
+            title: group.name, icon: group.icon ?? "rectangle.3.group",
+            iconColor: NestStyle.color(forKey: group.color),
+            selected: false,
+            softSelected: isGroupSelected(group),
+            badge: state.groupUnread[group.name],
+            chevron: isOpen ? "chevron.down" : "chevron.right",
+            menu: AnyView(groupMenu(group))
+        ) {
+            // Default a group to its INBOX (not all of its mail), and highlight that
+            // Inbox row in the Folders section. The group's gfolder selection still
+            // resolves the Folders section to this group (folderContext == .group).
+            state.sidebarSelection = "gfolder:\(CommonFolder.inbox.rawValue):\(group.name)"
+            toggle(group.name)                  // expand/collapse the member list
+            // Load members' folders so the Folders section can show common ones.
+            for account in state.accounts(in: group) { state.loadFolders(for: account) }
+        }
+        .overlay { containerRing(.group(group.name)) }
+        // Two drag roles on one row (one routing delegate — stacked onDrops
+        // shadow each other): drag the GROUP to reorder the strip, or drop an
+        // ACCOUNT into it (ring + append), as before.
+        .modifier(ReorderGapVisuals(id: "group:\(group.name)", container: .groups,
+                                    index: index, drag: dragState))
+        .onDrop(of: [.text], delegate: GroupRowDropDelegate(
+            groupName: group.name, index: index, drag: dragState,
+            containerActive: $dropContainerActive,
+            onMoveAccountIn: handleMoveInto,
+            onMoveGroup: { id, _, idx in
+                state.moveGroup(named: String(id.dropFirst("group:".count)), toIndex: idx)
+            }))
+        .contextMenu { groupMenuItems(group) }   // most-specific menu wins
+        .popover(isPresented: Binding(
+            get: { iconPickingGroup == group.name },
+            set: { if !$0 { iconPickingGroup = nil } }
+        ), arrowEdge: .trailing) {
+            NestIconPicker(icon: group.icon, color: group.color,
+                           defaultIcon: "rectangle.3.group") { icon, color in
+                state.setGroupStyle(group.name, icon: icon, color: color)
+            }
+        }
+    }
+
+    @ViewBuilder private func groupMenuItems(_ group: MailGroup) -> some View {
+        Button("Mark All as Read") { state.markInboxRead(forAccounts: group.accounts) }
+        Divider()
+        Button("Rename…") { renameGroupText = group.name; renamingGroup = group.name }
+        Button("Change Icon…") { iconPickingGroup = group.name }
+        Button(expanded.contains(group.name) ? "Collapse" : "Expand") { toggle(group.name) }
+        Divider()
+        Button("Delete Group", role: .destructive) { deletingGroup = group.name }
+    }
+
+    private func groupMenu(_ group: MailGroup) -> some View {
+        Menu { groupMenuItems(group) } label: {
+            Image(systemName: "ellipsis")
+        }
+        .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
+    }
+
+    /// "NESTS" — saved searches pinned from the search bar (a vireo keeps its
+    /// mail in nests). Hidden until the first one exists; rows badge unread like
+    /// any mailbox. Snoozed lives here too while anything sleeps — this section
+    /// is ALWAYS visible, unlike the smart-mailbox list (which is the contextual
+    /// bottom area and vanishes whenever an account/group is selected).
+    @ViewBuilder private func searchesSection(index: Int) -> some View {
+        if !state.savedSearches.isEmpty || state.snoozedCount > 0 {
+            collapsibleHeader("NESTS", section: "nests")
+                .modifier(SavedSearchAlerts(
+                    state: state, renamingSearch: $renamingSearch,
+                    searchRenameText: $searchRenameText, deletingSearch: $deletingSearch))
+                .modifier(ReorderGapVisuals(id: "section:nests", container: .sections,
+                                            index: index, drag: dragState))
+                .onDrop(of: [.text], delegate: SectionHeaderDropDelegate(
+                    index: index, drag: dragState, accountDropContainer: nil,
+                    containerActive: $dropContainerActive,
+                    onMoveAccountIn: handleMoveInto,
+                    onMoveSection: { id, _, idx in
+                        moveSection(id: String(id.dropFirst("section:".count)), toIndex: idx)
+                    }))
+            if !sectionCollapsed("nests") {
+            Group {
+                if state.snoozedCount > 0 || state.sidebarSelection == "snoozed" {
+                    SidebarRow(title: "Snoozed", icon: "clock",
+                               selected: state.sidebarSelection == "snoozed",
+                               badge: state.snoozedCount) {
+                        state.sidebarSelection = "snoozed"
+                    }
+                }
+                ForEach(Array(state.savedSearches.enumerated()), id: \.element.id) { i, saved in
+                    nestRow(saved)
+                        .reorderable(id: "nest:\(saved.name)", container: .nests, index: i,
+                                     drag: dragState,
+                                     accepts: { $0.hasPrefix("nest:") },
+                                     onMove: { id, _, idx in
+                                         state.moveSavedSearch(named: String(id.dropFirst("nest:".count)), toIndex: idx)
+                                     })
+                }
+                ReorderTail(container: .nests, count: state.savedSearches.count, drag: dragState,
+                            accepts: { $0.hasPrefix("nest:") },
+                            onMove: { id, _, idx in
+                                state.moveSavedSearch(named: String(id.dropFirst("nest:".count)), toIndex: idx)
+                            })
+            }
+            .opacity(dragState.draggedID == "section:nests" ? 0.35 : 1)
+            }
+        }
+    }
+
+    /// One Nest row: custom icon/color (Notion-style), context menu, and the
+    /// icon-picker popover (anchored here so "Change Icon…" opens beside the row).
+    private func nestRow(_ saved: SavedSearch) -> some View {
+        SidebarRow(title: saved.name, icon: saved.icon ?? NestStyle.defaultIcon,
+                   iconColor: NestStyle.color(forKey: saved.color),
+                   selected: state.sidebarSelection == saved.id,
+                   badge: state.savedSearchUnread[saved.name]) {
+            state.sidebarSelection = saved.id
+        }
+        .contextMenu {
+            Button("Rename\u{2026}") { searchRenameText = saved.name; renamingSearch = saved.name }
+            Button("Change Icon\u{2026}") { iconPickingSearch = saved.name }
+            Button("Mark All as Read") { state.markAllRead(sidebarID: saved.id) }
+            Divider()
+            // Nests search all mail by default; Inbox Only narrows the list, the
+            // unread badge, and Mark All as Read to the inbox — so a nest badge
+            // reads like an account badge when that's what you want.
+            Toggle("Inbox Only", isOn: Binding(
+                get: { saved.inboxOnly },
+                set: { state.setSavedSearchInboxOnly(saved.name, $0) }
+            ))
+            // System banner when NEW unread mail starts matching this nest.
+            Toggle("Notifications", isOn: Binding(
+                get: { saved.notify },
+                set: { state.setSavedSearchNotify(saved.name, $0) }
+            ))
+            Divider()
+            Button("Delete", role: .destructive) { deletingSearch = saved.name }
+        }
+        .popover(isPresented: Binding(
+            get: { iconPickingSearch == saved.name },
+            set: { if !$0 { iconPickingSearch = nil } }
+        ), arrowEdge: .trailing) {
+            NestIconPicker(icon: saved.icon, color: saved.color) { icon, color in
+                state.setSavedSearchStyle(saved.name, icon: icon, color: color)
+            }
+        }
+    }
+
+    private func sectionHeader(_ text: String) -> some View {
+        Text(text)
+            .font(.caption2.weight(.semibold))
+            .foregroundStyle(.secondary)
+            .padding(.horizontal, 16).padding(.top, 12).padding(.bottom, 2)
+            .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private func toggle(_ name: String) {
+        if expanded.contains(name) { expanded.remove(name) } else { expanded.insert(name) }
+    }
+
+    private func sectionCollapsed(_ id: String) -> Bool {
+        collapsedSectionsCSV.split(separator: ",").map(String.init).contains(id)
+    }
+
+    private func toggleSection(_ id: String) {
+        var set = Set(collapsedSectionsCSV.split(separator: ",").map(String.init))
+        if !set.insert(id).inserted { set.remove(id) }
+        collapsedSectionsCSV = set.sorted().joined(separator: ",")
+    }
+
+    /// Header text + rotating chevron, one full-width hit target.
+    private func collapsibleHeader(_ title: String, section id: String) -> some View {
+        CollapsibleSectionHeader(title: title, collapsed: sectionCollapsed(id)) {
+            toggleSection(id)
+        }
+    }
+
+    // MARK: - Folders section (contextual to the current selection)
+
+    private enum FolderContext: Equatable { case account(Account), group(MailGroup), none }
+
+    /// What the bottom Folders section shows: a selected account's own folders,
+    /// a selected group's common folders, or (otherwise) the smart mailboxes.
+    private var folderContext: FolderContext {
+        guard let sel = state.sidebarSelection else { return .none }
+        if let account = state.accounts.first(where: { $0.id == sel }) { return .account(account) }
+        if sel.hasPrefix("folder:") {
+            let maildir = String(sel.dropFirst("folder:".count).prefix { $0 != "/" })
+            if let account = state.accounts.first(where: { $0.maildir == maildir }) { return .account(account) }
+        }
+        if sel.hasPrefix("group:"), let g = state.resolvedGroup(named: String(sel.dropFirst("group:".count))) { return .group(g) }
+        if sel.hasPrefix("gfolder:") {
+            let rest = sel.dropFirst("gfolder:".count)
+            if let colon = rest.firstIndex(of: ":"),
+               let g = state.resolvedGroup(named: String(rest[rest.index(after: colon)...])) {
+                return .group(g)
+            }
+        }
+        return .none
+    }
+
+    @ViewBuilder private func foldersSection(index: Int) -> some View {
+        foldersHeader
+            .modifier(ReorderGapVisuals(id: "section:folders", container: .sections,
+                                        index: index, drag: dragState))
+            .onDrop(of: [.text], delegate: SectionHeaderDropDelegate(
+                index: index, drag: dragState, accountDropContainer: nil,
+                containerActive: $dropContainerActive,
+                onMoveAccountIn: handleMoveInto,
+                onMoveSection: { id, _, idx in
+                    moveSection(id: String(id.dropFirst("section:".count)), toIndex: idx)
+                }))
+        if !sectionCollapsed("folders") {
+            folderRows
+                .opacity(dragState.draggedID == "section:folders" ? 0.35 : 1)
+        }
+    }
+
+    @ViewBuilder private var folderRows: some View {
+        switch folderContext {
+        case .account(let account):
+            if let all = state.accountFolders[account.id] {
+                // Enumerate against the FULL list (reorder uses full indices), then
+                // drop hidden rows unless the reveal toggle is on.
+                let rows = Array(all.enumerated()).filter {
+                    state.showHiddenFolders
+                        || !state.isFolderHidden(accountID: account.id, relativePath: $0.element.relativePath)
+                }
+                ForEach(rows, id: \.element.id) { entry in
+                    let folder = entry.element
+                    let hidden = state.isFolderHidden(accountID: account.id, relativePath: folder.relativePath)
+                    SidebarRow(title: folder.display, icon: folder.icon,
+                               selected: state.sidebarSelection == folder.id) {
+                        state.sidebarSelection = folder.id
+                    }
+                    .opacity(hidden ? 0.45 : 1)
+                    .reorderable(id: folder.id, container: .folders(account.id), index: entry.offset,
+                                 drag: dragState,
+                                 accepts: { $0.hasPrefix("folder:") },
+                                 onMove: { id, _, idx in
+                                     state.moveFolder(accountID: account.id, folderID: id, toIndex: idx)
+                                 })
+                    .contextMenu {
+                        Button("Mark All as Read") { state.markFolderRead(folder) }
+                        Divider()
+                        if folder.common == nil {
+                            Button("Rename…") { folderRenameText = folder.display; renamingFolder = folder }
+                        }
+                        Button("Empty Folder…") {
+                            let f = folder
+                            Task { emptyTarget = FolderConfirm(folder: f, count: await state.folderMessageCount(f)) }
+                        }
+                        // Custom folders: hiding IS unsubscribing (pushed to the
+                        // server, so Postbox & co. match). Common folders stay
+                        // local-only hides.
+                        Button(hidden
+                               ? (folder.common == nil ? "Subscribe & Show" : "Show Folder")
+                               : (folder.common == nil ? "Unsubscribe & Hide" : "Hide Folder")) {
+                            state.setFolder(relativePath: folder.relativePath, hidden: !hidden, accountID: account.id)
+                        }
+                        if folder.common == nil {
+                            Divider()
+                            Button("Delete Folder…", role: .destructive) {
+                                let f = folder
+                                Task { deleteTarget = FolderConfirm(folder: f, count: await state.folderMessageCount(f)) }
+                            }
+                        }
+                    }
+                }
+                // Tail drop zone: reorder to the very end.
+                ReorderTail(container: .folders(account.id), count: all.count, drag: dragState,
+                            accepts: { $0.hasPrefix("folder:") },
+                            onMove: { id, _, idx in
+                                state.moveFolder(accountID: account.id, folderID: id, toIndex: idx)
+                            })
+                // Reveal/hide the hidden folders.
+                if let hiddenCount = state.hiddenFolders[account.id]?.count, hiddenCount > 0 {
+                    SidebarRow(title: state.showHiddenFolders ? "Hide hidden folders" : "Show \(hiddenCount) hidden",
+                               icon: state.showHiddenFolders ? "eye.slash" : "eye", selected: false) {
+                        state.showHiddenFolders.toggle()
+                    }
+                }
+            } else {
+                SidebarRow(title: "Loading folders…", icon: "ellipsis", selected: false) {}
+            }
+        case .group(let group):
+            ForEach(state.commonFolders(inGroup: group), id: \.self) { common in
+                let sel = "gfolder:\(common.rawValue):\(group.name)"
+                SidebarRow(title: common.rawValue, icon: common.icon,
+                           selected: state.sidebarSelection == sel) {
+                    state.sidebarSelection = sel
+                }
+            }
+        case .none:
+            let smart = orderedSmartMailboxes
+            ForEach(Array(smart.enumerated()), id: \.element.id) { i, box in
+                SidebarRow(title: box.title, icon: box.icon,
+                           selected: state.sidebarSelection == box.id) {
+                    state.sidebarSelection = box.id
+                }
+                .reorderable(id: "smart:\(box.id)", container: .smart, index: i,
+                             drag: dragState,
+                             accepts: { $0.hasPrefix("smart:") },
+                             onMove: { id, _, idx in
+                                 moveSmartMailbox(id: String(id.dropFirst("smart:".count)), toIndex: idx)
+                             })
+                .contextMenu {
+                    Button("Mark All as Read") { state.markAllRead(sidebarID: box.id) }
+                }
+            }
+            ReorderTail(container: .smart, count: smart.count, drag: dragState,
+                        accepts: { $0.hasPrefix("smart:") },
+                        onMove: { id, _, idx in
+                            moveSmartMailbox(id: String(id.dropFirst("smart:".count)), toIndex: idx)
+                        })
+            // (Snoozed renders in the always-visible NESTS section, not here —
+            // this contextual list disappears whenever an account is selected.)
+        }
+    }
+
+    /// "FOLDERS" header — with a right-justified ＋ to add a folder when a single
+    /// account is in context.
+    private var foldersHeader: some View {
+        HStack(spacing: 4) {
+            SectionHeaderToggle(title: "FOLDERS", collapsed: sectionCollapsed("folders")) {
+                toggleSection("folders")
+            }
+            Spacer()
+            if case .account(let account) = folderContext {
+                HoverIconButton(size: CGSize(width: 22, height: 20),
+                                action: { newFolderName = ""; newFolderAccount = account }) {
+                    Image(systemName: "plus").font(.caption.weight(.semibold)).foregroundStyle(.secondary)
+                }
+                .help("New folder in “\(account.displayName)”")
+            }
+        }
+        .padding(.horizontal, 16).padding(.top, 12).padding(.bottom, 2)
+        .frame(maxWidth: .infinity)
+    }
+
+    /// Load the in-context account's folders if we haven't yet (called off-body).
+    private func ensureContextFoldersLoaded() {
+        if case .account(let account) = folderContext, state.accountFolders[account.id] == nil {
+            state.loadFolders(for: account)
+        }
+    }
+
+    // MARK: - Drag & drop
+
+    /// Move the dragged account into a container at a precise index (reorder).
+    private func handleReorder(_ address: String, _ container: DropContainer, _ index: Int) {
+        switch container {
+        case .topLevel: state.moveAccount(address, toGroup: nil, at: index)
+        case .group(let name):
+            state.moveAccount(address, toGroup: name, at: index)
+            expanded.insert(name)
+        case .folders, .nests, .groups, .sections, .smart:
+            break   // account drops never target these (accepts filter)
+        }
+    }
+
+    /// Move the dragged account into a container (appended) — group/header drops.
+    private func handleMoveInto(_ address: String, _ container: DropContainer) {
+        switch container {
+        case .topLevel: state.moveAccount(address, toGroup: nil)
+        case .group(let name): state.moveAccount(address, toGroup: name); expanded.insert(name)
+        case .folders, .nests, .groups, .sections, .smart:
+            break   // never a move-into target
+        }
+    }
+
+    /// A "drop into this container" ring (group header / ACCOUNTS header).
+    @ViewBuilder private func containerRing(_ container: DropContainer) -> some View {
+        RoundedRectangle(cornerRadius: Theme.controlRadius)
+            .strokeBorder(Theme.accent, lineWidth: 2)
+            .background(RoundedRectangle(cornerRadius: Theme.controlRadius).fill(Theme.accent.opacity(0.12)))
+            .opacity(dropContainerActive == container ? 1 : 0)
+            .allowsHitTesting(false)
+    }
+
+    /// A container's "insert at the end" zone, drawn just below its last account row.
+    private func tailZone(_ container: DropContainer, index: Int) -> some View {
+        ReorderTail(container: container, count: index, drag: dragState,
+                    accepts: { isAccountDragID($0) },
+                    onMove: handleReorder)
+    }
+
+}
+
+/// A folder + its message count, captured when a destructive folder action is
+/// invoked so the confirmation alert can name the folder and the count.
+private struct FolderConfirm: Identifiable {
+    let folder: MailFolder
+    let count: Int
+    var id: String { folder.id }
+}
+
+/// The rename / empty / delete confirmation alerts for a folder, factored out of
+/// `SidebarView.body` to keep that view's modifier chain type-checkable.
+/// The rename / delete confirmations for a saved search, bundled in one modifier
+/// (the sidebar body's alert chain is at the SwiftUI type-checker's limit).
+private struct SavedSearchAlerts: ViewModifier {
+    let state: AppState
+    @Binding var renamingSearch: String?
+    @Binding var searchRenameText: String
+    @Binding var deletingSearch: String?
+
+    func body(content: Content) -> some View {
+        content
+            .alert("Rename Nest", isPresented: Binding(
+                get: { renamingSearch != nil },
+                set: { if !$0 { renamingSearch = nil; searchRenameText = "" } }
+            )) {
+                TextField("Name", text: $searchRenameText)
+                Button("Rename") {
+                    if let name = renamingSearch { state.renameSavedSearch(name, to: searchRenameText) }
+                    renamingSearch = nil; searchRenameText = ""
+                }
+                Button("Cancel", role: .cancel) { renamingSearch = nil; searchRenameText = "" }
+            }
+            .alert("Delete \u{201C}\(deletingSearch ?? "")\u{201D}?", isPresented: Binding(
+                get: { deletingSearch != nil },
+                set: { if !$0 { deletingSearch = nil } }
+            )) {
+                Button("Delete", role: .destructive) {
+                    if let name = deletingSearch { state.deleteSavedSearch(name) }
+                    deletingSearch = nil
+                }
+                Button("Cancel", role: .cancel) { deletingSearch = nil }
+            } message: { Text("Only the nest is removed; the mail isn't affected.") }
+    }
+}
+
+private struct FolderActionAlerts: ViewModifier {
+    let state: AppState
+    @Binding var renamingFolder: MailFolder?
+    @Binding var folderRenameText: String
+    @Binding var emptyTarget: FolderConfirm?
+    @Binding var deleteTarget: FolderConfirm?
+
+    func body(content: Content) -> some View {
+        content
+            .alert("Rename Folder", isPresented: Binding(
+                get: { renamingFolder != nil },
+                set: { if !$0 { renamingFolder = nil; folderRenameText = "" } }
+            )) {
+                TextField("Folder name", text: $folderRenameText)
+                Button("Rename") {
+                    if let f = renamingFolder { state.renameFolder(f, to: folderRenameText) }
+                    renamingFolder = nil; folderRenameText = ""
+                }
+                Button("Cancel", role: .cancel) { renamingFolder = nil; folderRenameText = "" }
+            } message: { Text("Renames the folder on the server and this Mac on the next sync.") }
+            .alert("Empty “\(emptyTarget?.folder.display ?? "")”?", isPresented: Binding(
+                get: { emptyTarget != nil },
+                set: { if !$0 { emptyTarget = nil } }
+            )) {
+                Button("Empty Folder", role: .destructive) {
+                    if let t = emptyTarget { state.emptyFolder(t.folder) }
+                    emptyTarget = nil
+                }
+                Button("Cancel", role: .cancel) { emptyTarget = nil }
+            } message: {
+                Text("This permanently deletes \(emptyTarget?.count ?? 0) message\(emptyTarget?.count == 1 ? "" : "s") in this folder. This can't be undone.")
+            }
+            .alert("Delete “\(deleteTarget?.folder.display ?? "")”?", isPresented: Binding(
+                get: { deleteTarget != nil },
+                set: { if !$0 { deleteTarget = nil } }
+            )) {
+                Button("Delete Folder", role: .destructive) {
+                    if let t = deleteTarget { state.deleteFolder(t.folder) }
+                    deleteTarget = nil
+                }
+                Button("Cancel", role: .cancel) { deleteTarget = nil }
+            } message: {
+                Text("This removes the folder and its \(deleteTarget?.count ?? 0) message\(deleteTarget?.count == 1 ? "" : "s") from the server and this Mac. This can't be undone.")
+            }
+    }
+}
+
+private struct SmartMailbox {
+    let id: String, title: String, icon: String
+    static let all = [
+        SmartMailbox(id: "inbox", title: "Inbox", icon: "tray"),
+        SmartMailbox(id: "unread", title: "Unread", icon: "envelope.badge"),
+        SmartMailbox(id: "flagged", title: "Flagged", icon: "flag"),
+        SmartMailbox(id: "spam", title: "Spam", icon: "xmark.bin"),
+        SmartMailbox(id: "all", title: "All Mail", icon: "archivebox"),
+    ]
+}
+
+/// One sidebar row: selectable, hover-highlighted, optional disclosure chevron
+/// and a trailing ⋯ menu shown on hover.
+/// Sidebar update-ready pill (Claude-Desktop style): two lines — "Relaunch to
+/// update" over "v. X" — with the static brand bird as its mark. The whole pill
+/// is one hit target (HoverRow → hover background + hand cursor, Rule #0); click
+/// installs and relaunches. A hover ✕ dismisses without relaunching. Sits
+/// directly above the pinned Settings row; persists until the user acts.
+private struct UpdatePill: View {
+    let version: String
+    let install: () -> Void
+    let dismiss: () -> Void
+
+    var body: some View {
+        HoverRow(onTap: install) {
+            HStack(spacing: 8) {
+                VireoBirdMark(color: Theme.accent, animated: false, perch: false)
+                    .frame(width: 22, height: 19)
+                VStack(alignment: .leading, spacing: 1) {
+                    Text("Relaunch to update")
+                        .font(.callout.weight(.medium))
+                        .foregroundStyle(Theme.accent)
+                    Text("v. \(version)")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                .lineLimit(1)
+            }
+        } trailing: {
+            Button(action: dismiss) { Image(systemName: "xmark") }
+                .buttonStyle(.plain)
+                .foregroundStyle(.secondary)
+                .help("Dismiss until the next update")
+        }
+        .padding(.horizontal, 8)
+        .padding(.top, 6)
+        // --smoke render probe: an update pill that never appears is THE historical
+        // failure mode of the update UI (see App/Updater.swift + SmokeTest).
+        .onAppear { SmokeTest.updatePillDidRender = true }
+    }
+}
+
+private struct SidebarRow: View {
+    let title: String
+    let icon: String
+    var iconColor: Color? = nil      // custom tint (Nest icons); nil = the default grey
+    let selected: Bool
+    var softSelected: Bool = false   // active context (e.g. the group you're viewing) — subtle, not the full accent
+    var badge: Int? = nil            // unread count → trailing pill
+    var indent: CGFloat = 0
+    var chevron: String? = nil
+    var menu: AnyView? = nil
+    let onTap: () -> Void
+
+    @State private var hovering = false
+    @State private var pushedCursor = false
+
+    var body: some View {
+        HStack(spacing: 6) {
+            if let chevron {
+                Image(systemName: chevron).font(.caption2).frame(width: 12)
+                    .foregroundStyle(.secondary)
+            }
+            Image(systemName: icon)
+                .frame(width: 18)
+                .foregroundStyle(iconColor ?? .secondary)
+            Text(title).lineLimit(1)
+                .fontWeight(selected ? .semibold : .regular)
+                .foregroundStyle(.primary)
+            Spacer(minLength: 4)
+            // ⋯ sits to the LEFT of the count so hovering never shifts the pill.
+            if hovering, let menu {
+                menu.foregroundStyle(.secondary)
+            }
+            if let badge, badge > 0 { unreadPill(badge) }
+        }
+        .padding(.leading, 16 + indent).padding(.trailing, 10).padding(.vertical, 5)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        // Full-bleed selection/hover fill — no margin to the window edge (matches
+        // the list/reader). Content leads at 16 to line up with the headers.
+        .background(rowBackground)
+        .contentShape(Rectangle())
+        .onTapGesture(perform: onTap)
+        .onHover { inside in
+            hovering = inside
+            if inside { if !pushedCursor { NSCursor.pointingHand.push(); pushedCursor = true } }
+            else if pushedCursor { NSCursor.pop(); pushedCursor = false }
+        }
+        .onDisappear { if pushedCursor { NSCursor.pop(); pushedCursor = false } }
+    }
+
+    /// Selection is a light grey (NOT the accent fill it used to be) so custom
+    /// icon colors — and the accent unread pill — still read on the selected row;
+    /// semibold text + the accent-tinted icon carry the "you are here". The
+    /// active-context (softSelected) grey sits a step lighter.
+    private var rowBackground: Color {
+        if selected { return Color.secondary.opacity(hovering ? 0.36 : 0.30) }
+        if softSelected { return Color.secondary.opacity(hovering ? 0.26 : 0.18) }
+        return hovering ? Color.secondary.opacity(0.14) : .clear
+    }
+
+    /// Unread-count pill — always accent-on-white; legible on every row fill now
+    /// that selection is grey.
+    private func unreadPill(_ count: Int) -> some View {
+        Text("\(count)").font(.caption2.weight(.semibold)).monospacedDigit()
+            .foregroundStyle(Color.white)
+            .padding(.horizontal, 6).padding(.vertical, 1)
+            .background(Capsule().fill(Theme.accent))
+    }
+}
+
+
+/// Full-width collapsible section header (ACCOUNTS/NESTS): caption caps + a
+/// rotating chevron, hover background + hand cursor (DESIGN Rule 0). Collapsed
+/// state persists via the view's @AppStorage.
+private struct CollapsibleSectionHeader: View {
+    let title: String
+    let collapsed: Bool
+    let toggle: () -> Void
+
+    var body: some View {
+        SectionHeaderToggle(title: title, collapsed: collapsed, toggle: toggle)
+            .padding(.horizontal, 16).padding(.top, 12).padding(.bottom, 2)
+            .frame(maxWidth: .infinity, alignment: .leading)
+    }
+}
+
+/// The bare title+chevron toggle — embeddable in composite headers (FOLDERS
+/// keeps its ＋ button beside it).
+private struct SectionHeaderToggle: View {
+    let title: String
+    let collapsed: Bool
+    let toggle: () -> Void
+
+    @State private var hovering = false
+    @State private var pushedCursor = false
+
+    var body: some View {
+        Button(action: toggle) {
+            HStack(spacing: 4) {
+                Text(title).font(.caption2.weight(.semibold))
+                    .foregroundStyle(hovering ? .primary : .secondary)
+                Image(systemName: "chevron.right")
+                    .font(.system(size: 7, weight: .bold))
+                    .rotationEffect(.degrees(collapsed ? 0 : 90))
+                    .foregroundStyle(.tertiary)
+            }
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .onHover { inside in
+            hovering = inside
+            if inside { if !pushedCursor { NSCursor.pointingHand.push(); pushedCursor = true } }
+            else if pushedCursor { NSCursor.pop(); pushedCursor = false }
+        }
+        .onDisappear { if pushedCursor { NSCursor.pop(); pushedCursor = false } }
+    }
+}

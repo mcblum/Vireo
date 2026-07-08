@@ -1,0 +1,113 @@
+import WebKit
+import AppKit
+
+/// Reply/triage actions for the message a `MailWebView` is showing. Injected into the
+/// web view's right-click menu so the reader pane offers the same actions as a list row.
+struct MailContextActions {
+    let reply: () -> Void
+    let replyAll: () -> Void
+    let forward: () -> Void
+    let toggleFlag: () -> Void
+    let toggleUnread: () -> Void
+    let archive: () -> Void
+    let trash: () -> Void
+    let spam: () -> Void
+    let isFlagged: Bool
+    let isUnread: Bool
+    let inSpam: Bool   // in the Spam view the spam action rescues (Not Spam) instead of filing
+}
+
+/// An NSMenuItem backed by a closure (AppKit menu items otherwise need a target + selector).
+final class ClosureMenuItem: NSMenuItem {
+    private let handler: () -> Void
+    init(_ title: String, symbol: String, handler: @escaping () -> Void) {
+        self.handler = handler
+        super.init(title: title, action: #selector(fire), keyEquivalent: "")
+        target = self
+        image = NSImage(systemSymbolName: symbol, accessibilityDescription: nil)
+    }
+    @available(*, unavailable) required init(coder: NSCoder) { fatalError() }
+    @objc private func fire() { handler() }
+}
+
+/// A WKWebView that can hand scroll-wheel events up to its enclosing scroll view. A
+/// self-sized message block in a conversation is laid out at its full content height, so
+/// it has nothing to scroll itself — without this, hovering over a message body would
+/// trap the wheel and the whole-thread ScrollView wouldn't move.
+final class PMWebView: WKWebView {
+    var passesScrollToParent = false
+    /// Reply/triage actions for the open message — set per-render by `MailWebView`,
+    /// cleared when the view returns to the pool.
+    var contextActions: MailContextActions?
+
+    override func scrollWheel(with event: NSEvent) {
+        if passesScrollToParent { nextResponder?.scrollWheel(with: event) }
+        else { super.scrollWheel(with: event) }
+    }
+
+    /// When a page finishes loading WebKit makes this view first responder, and AppKit
+    /// then calls `scrollToVisible` to "reveal" it — which scrolls our SwiftUI ancestors
+    /// and shoves the WHOLE window up the moment the reader loads. The view already fills
+    /// its pane, so it never needs an ancestor scrolled to be visible: swallow it. (Page-
+    /// internal scrolling is WebKit's own machinery, not this NSView method, so it's
+    /// unaffected — as is wheel scroll and text selection.)
+    override func scrollToVisible(_ rect: NSRect) -> Bool { false }
+
+    /// Prepend the message's reply/triage actions to WebKit's context menu, so a
+    /// right-click on the message body offers the same actions as a right-click in the
+    /// list (WebKit's own Copy / Look Up items follow, after a separator).
+    override func willOpenMenu(_ menu: NSMenu, with event: NSEvent) {
+        super.willOpenMenu(menu, with: event)
+        guard let a = contextActions else { return }
+        var items: [NSMenuItem] = [
+            ClosureMenuItem("Reply", symbol: "arrowshape.turn.up.left", handler: a.reply),
+            ClosureMenuItem("Reply All", symbol: "arrowshape.turn.up.left.2", handler: a.replyAll),
+            ClosureMenuItem("Forward", symbol: "arrowshape.turn.up.right", handler: a.forward),
+            .separator(),
+            ClosureMenuItem(a.isFlagged ? "Unflag" : "Flag",
+                            symbol: a.isFlagged ? "star.slash" : "star", handler: a.toggleFlag),
+            ClosureMenuItem(a.isUnread ? "Mark as Read" : "Mark as Unread",
+                            symbol: a.isUnread ? "envelope.open" : "envelope.badge", handler: a.toggleUnread),
+            .separator(),
+            ClosureMenuItem("Archive", symbol: "archivebox", handler: a.archive),
+            ClosureMenuItem(a.inSpam ? "Not Spam" : "Mark as Spam",
+                            symbol: a.inSpam ? "checkmark.shield" : "xmark.bin", handler: a.spam),
+            ClosureMenuItem("Trash", symbol: "trash", handler: a.trash),
+        ]
+        if menu.numberOfItems > 0 { items.append(.separator()) }   // divide ours from WebKit's Copy / Look Up
+        for (i, item) in items.enumerated() { menu.insertItem(item, at: i) }
+    }
+}
+
+/// Pre-warmed pool of WKWebViews. Cold-starting a web view per message is the
+/// single biggest source of perceived jank in slow mail clients — so we keep a
+/// few warm and recycle them for the "Original" render path.
+@MainActor
+final class WebViewPool {
+    static let shared = WebViewPool()
+
+    private var available: [WKWebView] = []
+    private let warmCount = 3
+
+    private init() {
+        for _ in 0..<warmCount { available.append(makeView()) }
+    }
+
+    func acquire() -> WKWebView { available.popLast() ?? makeView() }
+
+    func release(_ view: WKWebView) {
+        view.loadHTMLString("", baseURL: nil)                       // clear content
+        view.configuration.userContentController.removeAllContentRuleLists()  // drop blocking rules
+        (view as? PMWebView)?.passesScrollToParent = false          // back to normal internal scroll
+        (view as? PMWebView)?.contextActions = nil                  // drop the prior message's menu actions
+        if available.count < warmCount { available.append(view) }
+    }
+
+    private func makeView() -> WKWebView {
+        let config = WKWebViewConfiguration()
+        config.defaultWebpagePreferences.allowsContentJavaScript = false
+        let view = PMWebView(frame: .zero, configuration: config)
+        view.setValue(false, forKey: "drawsBackground")  // transparent → themed
+        return view
+    }
+}

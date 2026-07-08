@@ -1,0 +1,85 @@
+#!/usr/bin/env bash
+# One-shot release: build Release → bundle helpers → sign + notarize the app → build,
+# sign, notarize, staple the DMG. Output: Vireo-<version>.dmg at the repo root, ready
+# for publish-appcast.sh. Run in bash (not zsh: $status is read-only there). See README.
+#
+# Usage: SIGN_ID="Developer ID Application: … (TEAMID)" NOTARY_PROFILE="Apple Developer" \
+#        Packaging/make-release.sh
+set -euo pipefail
+: "${SIGN_ID:?set SIGN_ID to your Developer ID Application identity}"
+: "${NOTARY_PROFILE:?set NOTARY_PROFILE (notarytool --keychain-profile)}"
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"; cd "$ROOT"
+DDIR="build/dd-release"
+APP="$DDIR/Build/Products/Release/Vireo.app"
+
+# Fail fast on credentials BEFORE the ~15-minute build: a missing keychain profile
+# used to surface only at the notarize step, after build+sign were already done
+# (2026-07-06: the profile silently vanished — likely an iCloud Local Items sync
+# casualty; store it pinned to the login keychain so sync can't eat it).
+echo "==> [0/5] Preflight: notary profile + signing identity"
+xcrun notarytool history --keychain-profile "$NOTARY_PROFILE" >/dev/null 2>&1 || {
+  echo "ERROR: notarytool profile '$NOTARY_PROFILE' not found/usable." >&2
+  echo "Recreate it (pinned to the login keychain):" >&2
+  echo "  xcrun notarytool store-credentials \"$NOTARY_PROFILE\" --apple-id <email> \\" >&2
+  echo "    --team-id NLJAPE8842 --keychain ~/Library/Keychains/login.keychain-db" >&2
+  exit 1
+}
+security find-identity -v -p codesigning | grep -qF "$SIGN_ID" || {
+  echo "ERROR: signing identity not found in keychain: $SIGN_ID" >&2
+  exit 1
+}
+
+echo "==> [1/5] Regenerate project + build Release"
+command -v xcodegen >/dev/null && xcodegen generate >/dev/null
+# Remove the prior run's signed/hardened .app first: Xcode's lipo can't overwrite the
+# hardened Mach-O in place ("lipo: … Operation not permitted") on an incremental rebuild.
+rm -rf "$APP"
+xcodebuild -project Vireo.xcodeproj -scheme Vireo -configuration Release \
+  -derivedDataPath "$DDIR" -clonedSourcePackagesDirPath build/spm build \
+  2>&1 | grep -iE "error:|BUILD SUCCEEDED|BUILD FAILED" | tail -5
+[ -d "$APP" ] || { echo "!! Release build failed"; exit 1; }
+
+echo "==> [2/5] Stage bundled helpers (mbsync, notmuch + libs)"
+bash Packaging/build-helpers.sh "$APP" >/dev/null
+
+echo "==> [3/5] Sign + notarize + staple the app (incl. Sparkle's nested helpers)"
+bash Packaging/sign-and-notarize.sh "$APP"
+
+VERSION="$(defaults read "$ROOT/$APP/Contents/Info.plist" CFBundleShortVersionString)"
+DMG="Vireo-$VERSION.dmg"
+
+# Optional: upload dSYMs to GlitchTip so notarized-Release crashes symbolicate.
+# Without this, macOS crash stacks arrive as raw addresses. Non-fatal — skipped
+# unless sentry-cli + GLITCHTIP_AUTH_TOKEN are present, so a normal release never
+# blocks on it. Store the token the way the release flow handles secrets (keychain
+# / env), never in the repo. Org/project slugs default to "vireo"; override via env.
+# Token: env var wins; otherwise the keychain item created 2026-07-07
+# (`security add-generic-password -a vireo -s glitchtip-token`), so a normal
+# release symbolicates with no environment setup at all.
+GLITCHTIP_AUTH_TOKEN="${GLITCHTIP_AUTH_TOKEN:-$(security find-generic-password -a vireo -s glitchtip-token -w 2>/dev/null || true)}"
+if command -v sentry-cli >/dev/null && [ -n "${GLITCHTIP_AUTH_TOKEN:-}" ]; then
+  echo "==> [dSYMs] Upload debug symbols to GlitchTip (symbolication)"
+  sentry-cli --url "${GLITCHTIP_URL:-https://whoops.dearvireo.com/}" \
+    --auth-token "$GLITCHTIP_AUTH_TOKEN" \
+    upload-dif --org "${GLITCHTIP_ORG:-vireo}" --project "${GLITCHTIP_PROJECT:-macos-app}" \
+    "$DDIR/Build/Products/Release" || echo "  (dSYM upload failed — non-fatal, crashes will be unsymbolicated)"
+else
+  echo "==> [dSYMs] Skipped (set GLITCHTIP_AUTH_TOKEN + install sentry-cli to symbolicate crashes)"
+fi
+
+echo "==> [4/5] Build + sign the DMG ($DMG)"
+WORK="$(mktemp -d)"; mkdir -p "$WORK/Vireo"
+cp -R "$APP" "$WORK/Vireo/"
+ln -s /Applications "$WORK/Vireo/Applications"   # drag target
+rm -f "$DMG"
+hdiutil create -volname "Vireo" -srcfolder "$WORK/Vireo" -ov -format UDZO "$DMG" >/dev/null
+rm -rf "$WORK"
+codesign --force --sign "$SIGN_ID" --timestamp "$DMG"
+
+echo "==> [5/5] Notarize + staple the DMG"
+out="$(xcrun notarytool submit "$DMG" --keychain-profile "$NOTARY_PROFILE" --wait 2>&1)"
+echo "$out" | grep -iE "^  (status|id):" | tail -2
+echo "$out" | grep -q "status: Accepted" || { echo "!! DMG notarization failed:"; echo "$out" | tail -8; exit 1; }
+xcrun stapler staple "$DMG"
+spctl --assess --type open --context context:primary-signature "$DMG" && echo "  DMG: Notarized Developer ID ✓"
+echo "==> Release ready: $ROOT/$DMG  (version $VERSION) — next: Packaging/publish-appcast.sh"

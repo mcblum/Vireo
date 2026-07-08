@@ -1,0 +1,650 @@
+import SwiftUI
+
+/// Anchor module 1. Shows the selected message. **Reader** mode restyles the
+/// body into our typography (reader.css) with remote content blocked; **Original**
+/// mode shows the sender's own markup. Images stay blocked until "Load images".
+struct ReaderView: View {
+    @EnvironmentObject var state: AppState
+    @EnvironmentObject var activity: LLMActivityLog   // assistant verdict banner
+    @Environment(\.openWindow) private var openWindow
+    /// The system appearance. Reader mode follows it (so a plain-text or restyled
+    /// message goes dark with the rest of the app); Original mode stays on white.
+    @Environment(\.colorScheme) private var colorScheme
+    /// Text Size setting — changes re-render this view, which rebuilds the web
+    /// document with the new `--body-size`, so the OPEN message re-typesets live.
+    @AppStorage(TextSize.storageKey) private var textSizeRaw = TextSize.standard.rawValue
+    private var textSize: TextSize { TextSize.from(textSizeRaw) }
+
+    /// When set, this reader is a standalone window showing THIS thread, instead of
+    /// following the main window's selection. Such windows show the conversation
+    /// (they don't follow the global single-message focus).
+    var overrideMessageID: String? = nil
+    private var sourceID: Message.ID? { overrideMessageID ?? state.selectedMessageID }
+    private var isWindow: Bool { overrideMessageID != nil }
+
+    @State private var messages: [ParsedMessage] = []   // the whole thread, oldest → newest
+    @State private var mode: Mode = .reader
+    @State private var loadRemote = false
+    // Local mirrors of the open message's tags, for responsive toolbar icons
+    // (the index update is async; we don't reload the message to see it).
+    @State private var flagged = false
+    @State private var unread = false
+
+    enum Mode: String, CaseIterable { case reader = "Reader", original = "Original" }
+
+    /// A message clicked *within the conversation* — highlighted in place (the thread
+    /// stays visible) and made the target of the toolbar actions. Distinct from
+    /// `focusedMessageID`, which collapses to a single message (that's the index-view
+    /// behavior). Reset when the open thread changes.
+    @State private var selectedInThread: String? = nil
+
+    /// The message the user has singled out within the thread (nil = whole thread).
+    private var focusedSingle: ParsedMessage? {
+        guard !isWindow, let fid = state.focusedMessageID else { return nil }
+        return messages.first { $0.id == fid }
+    }
+    /// The in-conversation selection, if it's still part of the open thread.
+    private var selectedMessage: ParsedMessage? {
+        guard let sid = selectedInThread else { return nil }
+        return messages.first { $0.id == sid }
+    }
+    /// Whether the toolbar should act on ONE message (a collapsed focus or an in-thread
+    /// selection) rather than the whole conversation.
+    private var actsOnSingleMessage: Bool { focusedSingle != nil || selectedMessage != nil }
+
+    /// The message the toolbar/metadata act on: the collapsed-focused one, else the
+    /// in-conversation selection, else the latest.
+    private var activeMessage: ParsedMessage? { focusedSingle ?? selectedMessage ?? messages.last }
+
+    /// What Reply/Forward quote: the focused/selected message if there is one, else the
+    /// most recent message NOT sent by us — so a thread reply quotes the latest inbound
+    /// reply, not our own last send and not the thread's root.
+    private var replyTarget: ParsedMessage? { focusedSingle ?? selectedMessage ?? state.replyTarget(in: messages) }
+
+    /// Attachments to surface: the focused message's, else every attachment in the
+    /// thread (paired with its owning message id, needed to fetch the bytes).
+    private var displayedAttachments: [(att: Attachment, messageID: String)] {
+        if let f = focusedSingle { return f.attachments.map { (att: $0, messageID: f.id) } }
+        return messages.flatMap { m in m.attachments.map { (att: $0, messageID: m.id) } }
+    }
+
+    var body: some View {
+        // The toolbar stays mounted in every state — so the Assistant toggle on its
+        // right is always reachable, and its bottom divider lines up with the message
+        // list's search header and the assistant panel's header (all toolbarHeight).
+        VStack(spacing: 0) {
+            toolbar(activeMessage)
+            Divider()
+            if sourceID == nil {
+                BirdOnWireEmptyState(
+                    message: state.selectedMessageIDs.count > 1 ? "\(state.selectedMessageIDs.count) messages selected" : "No message selected")
+            } else {
+                // Fixed chrome — the subject/metadata bar stays mounted across switches;
+                // only its text/state updates, so it never re-flows. The body is mounted
+                // ONLY once there's a message: on a switch `messages` stays non-empty (the
+                // old thread holds until the new one loads), so the web view persists; on
+                // FIRST open `messages` is briefly empty, and mounting the body then showed
+                // an empty ConversationView — the collapsed-pane / stray-scrollbar flash.
+                if let active = activeMessage {
+                    metadataBox(active, count: messages.count)
+                    summaryStrip()
+                    assistantBanner(active)
+                    if !displayedAttachments.isEmpty { attachmentBar }
+                    Divider()
+                    messageBody()
+                } else {
+                    // Selected, but the thread hasn't loaded yet — hold a stable, full-size
+                    // blank rather than rendering an empty conversation.
+                    Color.clear.frame(maxWidth: .infinity, maxHeight: .infinity)
+                }
+            }
+        }
+        .task(id: sourceID) {
+            await load()
+            // Summarize-on-view: a conversation you actually settle on gets a
+            // summary if it has none. The 2s dwell + task cancellation (keyed on
+            // sourceID) make arrowing through the list free — only the thread
+            // you stay on costs a model call.
+            guard state.llm.isConfigured, state.llm.summaries, let id = sourceID,
+                  activity.byMessage[id]?.summary == nil else { return }
+            try? await Task.sleep(for: .seconds(2))
+            guard !Task.isCancelled else { return }
+            resummarize(id)
+        }
+        // When new mail is indexed, silently refresh the open thread so a reply
+        // that just arrived shows up without re-opening it (no veil, no re-mark).
+        .onChange(of: state.inboxVersion) { Task { await refreshOpenThread() } }
+        // Selecting a message in the conversation retargets the toolbar — keep the flag /
+        // unread button state in sync with the now-active message.
+        .onChange(of: selectedInThread) {
+            flagged = activeMessage?.isFlagged ?? false
+            unread = activeMessage?.isUnread ?? false
+        }
+    }
+
+    /// Re-fetch the currently-open thread in place — used when a sync indexes new
+    /// mail, so an in-progress conversation picks up replies live.
+    private func refreshOpenThread() async {
+        guard let id = sourceID, !messages.isEmpty else { return }
+        guard let thread = try? await state.notmuch.showThread(messageID: id),
+              !thread.isEmpty else { return }
+        messages = thread
+    }
+
+    @ViewBuilder
+    private func messageBody() -> some View {
+        #if DEV_NO_WEBKIT
+        if let m = activeMessage { NativeMessageBody(message: m) }   // dev harness: no WebKit
+        #else
+        if let single = singleMessage {
+            // One message (a 1-message thread, or a sub-message singled out from the
+            // index): the full-page render. Reader mode follows the app appearance
+            // (dark-capable, since reader.css restyles everything); Original stays white.
+            let doc = body(of: single, stripQuotes: mode == .reader)
+            switch mode {
+            case .reader:
+                MailWebView(html: doc, readerCSS: Self.readerCSS,
+                            themeVars: Theme.cssVariables(for: colorScheme, textSize: textSize),
+                            prefersDark: colorScheme == .dark, allowRemote: loadRemote,
+                            contextActions: contextActions(for: single),
+                            printTarget: true)
+            case .original:
+                MailWebView(html: doc, allowRemote: loadRemote,
+                            contextActions: contextActions(for: single),
+                            printTarget: true)
+            }
+        } else {
+            // A multi-message thread → per-message blocks on a shared timeline, each
+            // selectable in place (highlight + toolbar target, no web-view reload).
+            ConversationView(messages: messages, selected: $selectedInThread,
+                             mode: mode, loadRemote: loadRemote, readerCSS: Self.readerCSS,
+                             htmlFor: { body(of: $0, stripQuotes: true) },
+                             actionsFor: { contextActions(for: $0) })
+                .environmentObject(state)
+        }
+        #endif
+    }
+
+    /// The single message to render full-page (a collapsed sub-message focus, or a
+    /// one-message thread); nil → render the multi-message conversation as blocks.
+    private var singleMessage: ParsedMessage? {
+        if let f = focusedSingle { return f }
+        return messages.count == 1 ? messages.first : nil
+    }
+
+    /// One message's body for the current mode — a memoized lookup (see
+    /// ReaderHTML). The build itself (two SwiftSoup parses on big HTML mail)
+    /// costs 100s of ms and MUST NOT run on the main thread per render; load()
+    /// pre-warms the cache off-main, so this is a dictionary hit in the common
+    /// path (a mode/images toggle rebuilds once, synchronously, acceptably).
+    private func body(of m: ParsedMessage?, stripQuotes: Bool) -> String {
+        guard let m else { return "" }
+        return ReaderHTML.built(m, reader: mode == .reader, stripQuotes: stripQuotes, loadRemote: loadRemote)
+    }
+
+    /// Reply/triage actions for one message — shared by the reader body's right-click menu
+    /// (single view and each conversation block). Mirrors the toolbar, scoped to `m`.
+    private func contextActions(for m: ParsedMessage) -> MailContextActions {
+        let inSpam = state.sidebarSelection == "spam"
+        let leaveView = advancePastCurrent   // triage removes it from view → flow to the next
+        return MailContextActions(
+            reply:        { state.reply(to: m, all: false) },
+            replyAll:     { state.reply(to: m, all: true) },
+            forward:      { state.forward(m) },
+            toggleFlag:   { state.setFlag(!m.isFlagged, messageID: m.id) },
+            toggleUnread: { state.setUnread(!m.isUnread, messageID: m.id) },
+            archive:      { state.archive(messageID: m.id); leaveView() },
+            trash:        { state.trash(messageID: m.id); leaveView() },
+            spam:         { inSpam ? state.markNotSpam(messageID: m.id) : state.markSpam(messageID: m.id); leaveView() },
+            isFlagged: m.isFlagged,
+            isUnread: m.isUnread,
+            inSpam: inSpam)
+    }
+
+    /// After triaging the open message, advance to the next one (updates both the list
+    /// and this reader) instead of clearing the selection — so triage keeps flowing.
+    /// A standalone message window has no list to advance, so it just clears.
+    private func advancePastCurrent() {
+        guard !isWindow else { return }
+        if let id = state.selectedMessageID { state.advanceSelection(pastThreadID: id) }
+        else { state.selectedMessageID = nil }
+    }
+
+    static func dateString(_ d: Date) -> String { d.formatted(date: .abbreviated, time: .shortened) }
+
+    /// Fixed action toolbar: reply / reply-all / forward on the left, triage on
+    /// the right. Stays mounted across message switches (it sits above the veil),
+    /// so its layout never re-flows — only the button state updates. Takes an
+    /// optional message so it can render (disabled) before the first load lands.
+    private func toolbar(_ m: ParsedMessage?) -> some View {
+        HStack(spacing: 14) {
+            Group {
+                Button { if let m = replyTarget { state.reply(to: m, all: false) } } label: { Label("Reply", systemImage: "arrowshape.turn.up.left") }
+                Button { if let m = replyTarget { state.reply(to: m, all: true) } } label: { Label("Reply All", systemImage: "arrowshape.turn.up.left.2") }
+                Button { if let m = replyTarget { state.forward(m) } } label: { Label("Forward", systemImage: "arrowshape.turn.up.right") }
+            }
+            .buttonStyle(.borderless)
+            .font(.callout)
+            // Borderless buttons render their label in the tint; the brand accent made
+            // these low-contrast. Force the primary label color so they stay readable.
+            .tint(.primary)
+            .disabled(m == nil)   // action buttons need a message; the Assistant toggle below doesn't
+            Spacer()
+            if !isWindow, let m {
+                TriageButton(systemName: "macwindow.on.rectangle", help: "Open in New Window") {
+                    openWindow(id: "message", value: m.id)
+                }
+            }
+            if let m { triageBar(m) }
+            // Unsubscribe — shown only when the message advertises a List-Unsubscribe.
+            if let m, let info = m.unsubscribe {
+                TriageButton(systemName: "bell.slash", help: "Unsubscribe from this list") {
+                    state.unsubscribe(info, from: m.from)
+                }
+                .padding(.leading, 4)
+            }
+            if m != nil, !loadRemote {
+                Button { loadRemote = true } label: {
+                    Label("Load Images", systemImage: "photo")
+                }
+                .buttonStyle(.borderedProminent)
+                .controlSize(.small)
+                .tint(Theme.accent)
+                .font(.callout)
+                .padding(.leading, 10)   // a little separation from the triage icons
+            }
+            // Assistant/inspector toggle — pops the right-side drawer. Shown regardless of
+            // whether the AI assistant is enabled, because the drawer also hosts Logs and
+            // the assistant setup (the AI tabs prompt you to enable it). Hidden only in the
+            // standalone message window (which has no inspector).
+            if !isWindow {
+                TriageButton(systemName: "sidebar.right", help: "Inspector",
+                             active: state.showAssistantDrawer) {
+                    state.showAssistantDrawer.toggle()
+                }
+                .padding(.leading, 4)
+            }
+        }
+        .padding(.horizontal, Theme.gutter)
+        .frame(height: Theme.toolbarHeight)
+    }
+
+    /// Message metadata box — subject + mode toggle on top; then a bar with
+    /// From/To/Cc as chips on the left and the date + "account | folder" on the
+    /// right. Lives *under* the veil, so it re-renders freely while masked.
+    private func metadataBox(_ m: ParsedMessage, count: Int) -> some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack(alignment: .top, spacing: 10) {
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(m.subject.isEmpty ? "(no subject)" : m.subject)
+                        .font(Theme.title).lineLimit(2)
+                    if let fid = state.focusedMessageID,
+                       let idx = messages.firstIndex(where: { $0.id == fid }) {
+                        // Single-message view: offer a way back to the full thread.
+                        HStack(spacing: 8) {
+                            Button { state.focusedMessageID = nil } label: {
+                                Label("Conversation", systemImage: "chevron.left").font(.caption)
+                            }
+                            .buttonStyle(.borderless).foregroundStyle(.tint)
+                            Text("Message \(idx + 1) of \(count)")
+                                .font(.caption).foregroundStyle(.secondary)
+                        }
+                    } else if count > 1 {
+                        Text("\(count) messages").font(.caption).foregroundStyle(.secondary)
+                    }
+                }
+                Spacer()
+                Picker("", selection: $mode) {
+                    ForEach(Mode.allCases, id: \.self) { Text($0.rawValue).tag($0) }
+                }
+                .pickerStyle(.segmented).fixedSize()
+            }
+            HStack(alignment: .top, spacing: 12) {
+                VStack(alignment: .leading, spacing: 5) {
+                    RecipientRow(label: "From", people: [m.from])
+                    if !m.to.isEmpty { RecipientRow(label: "To", people: m.to) }
+                    if !m.cc.isEmpty { RecipientRow(label: "Cc", people: m.cc) }
+                }
+                Spacer(minLength: 12)
+                VStack(alignment: .trailing, spacing: 3) {
+                    Text(Self.fullDateString(m.date))
+                        .font(.caption).foregroundStyle(.secondary)
+                    Text("\(receivingAccount(m))  |  \(m.folderLabel)")
+                        .font(.caption).foregroundStyle(.tertiary)
+                }
+                .fixedSize()
+            }
+        }
+        .padding(Theme.gutter)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Color.secondary.opacity(0.07))
+    }
+
+    /// The account of ours this message was addressed to (for the metadata bar).
+    private func receivingAccount(_ m: ParsedMessage) -> String {
+        let recip = Set((m.to + m.cc).map { $0.address.lowercased() })
+        if let acct = state.accounts.first(where: { recip.contains($0.address.lowercased()) }) {
+            return acct.address
+        }
+        // Sent by us → show our sending address; otherwise the first recipient.
+        if state.accounts.contains(where: { $0.address.lowercased() == m.from.address.lowercased() }) {
+            return m.from.address
+        }
+        return m.to.first?.address ?? m.from.address
+    }
+
+    private static let fullDateFormatter: DateFormatter = {
+        let f = DateFormatter(); f.dateFormat = "MM/dd/yy, h:mm a"; return f
+    }()
+    static func fullDateString(_ d: Date) -> String { fullDateFormatter.string(from: d) }
+
+    /// Attachment chips under the header — wraps to multiple rows when needed.
+    private var attachmentBar: some View {
+        FlowLayout(spacing: 8) {
+            ForEach(Array(displayedAttachments.enumerated()), id: \.offset) { _, item in
+                AttachmentChip(attachment: item.att,
+                               onOpen: { state.openAttachment(item.att, of: item.messageID) },
+                               onOpenWith: { state.openAttachmentWith(item.att, of: item.messageID) },
+                               onSave: { state.saveAttachment(item.att, of: item.messageID) })
+            }
+        }
+        .padding(.horizontal, Theme.gutter).padding(.vertical, 10)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Color.secondary.opacity(0.04))
+    }
+
+    /// Triage actions for the open message, mirroring the list-row cluster.
+    /// Archive/trash clear the selection (the message leaves the current view).
+    private func triageBar(_ m: ParsedMessage) -> some View {
+        let focused = actsOnSingleMessage   // one message (collapsed focus or in-thread selection) vs whole thread
+        return HStack(spacing: 2) {
+            TriageButton(systemName: flagged ? "star.fill" : "star",
+                         help: flagged ? "Unflag" : "Flag", active: flagged, activeTint: Theme.flag) {
+                flagged.toggle(); state.setFlag(flagged, messageID: m.id)
+            }
+            // Icon + label preview the resulting state: read shows a closed envelope
+            // ("Mark as Unread"); unread shows an open one ("Mark as Read").
+            TriageButton(systemName: unread ? "envelope.open" : "envelope",
+                         help: unread ? "Mark as Read" : "Mark as Unread") {
+                unread.toggle(); state.setUnread(unread, messageID: m.id)
+            }
+            // Snooze / Remind Me — always thread-level (a return ticket for the
+            // conversation); the system banner brings it back.
+            TriageMenu(systemName: "clock", help: "Snooze or remind") {
+                Section("Snooze") {
+                    SnoozeMenuItems { date in
+                        state.snoozeThread(messageID: m.id, until: date,
+                                           subject: m.subject, sender: m.from.display)
+                        advancePastCurrent()
+                    } custom: {
+                        state.customSnoozeRequest = CustomSnoozeRequest(kind: .snooze) { [weak state] date in
+                            state?.snoozeThread(messageID: m.id, until: date,
+                                                subject: m.subject, sender: m.from.display)
+                        }
+                    }
+                }
+                Section("Remind Me") {
+                    SnoozeMenuItems { date in
+                        state.remindThread(messageID: m.id, at: date,
+                                           subject: m.subject, sender: m.from.display)
+                    } custom: {
+                        state.customSnoozeRequest = CustomSnoozeRequest(kind: .reminder) { [weak state] date in
+                            state?.remindThread(messageID: m.id, at: date,
+                                                subject: m.subject, sender: m.from.display)
+                        }
+                    }
+                }
+            }
+            // Move to a folder — whole thread (conversation) or just the focused
+            // message, mirroring archive/trash. Leaves the current view afterward.
+            TriageMenu(systemName: "folder",
+                       help: focused ? "Move message to folder" : "Move thread to folder") {
+                MoveToFolderItems(state: state) { folder in
+                    if focused { state.move(messageID: m.id, to: folder) }
+                    else { state.moveThread(messageID: m.id, to: folder) }
+                    advancePastCurrent()
+                }
+            }
+            // Conversation view → act on the whole thread; a focused sub-message →
+            // act on just that message.
+            TriageButton(systemName: "archivebox", help: focused ? "Archive message" : "Archive thread (e)") {
+                if focused { state.archive(messageID: m.id) } else { state.archiveThread(messageID: m.id) }
+                advancePastCurrent()
+            }
+            TriageButton(systemName: "trash", help: focused ? "Trash message" : "Trash thread (#)") {
+                if focused { state.trash(messageID: m.id) } else { state.trashThread(messageID: m.id) }
+                advancePastCurrent()
+            }
+            // Spam: in the Spam view this rescues (Not Spam); elsewhere it files to spam.
+            let inSpam = state.sidebarSelection == "spam"
+            TriageButton(systemName: inSpam ? "checkmark.shield" : "xmark.bin",
+                         help: inSpam ? "Not spam" : "Mark as spam") {
+                if inSpam { state.markNotSpam(messageID: m.id) } else { state.markSpam(messageID: m.id) }
+                advancePastCurrent()
+            }
+        }
+    }
+
+    /// When the assistant flagged the open message as spam but hasn't acted on it
+    /// (Confirm-first / Preview), show its reason + let the user confirm or reject
+    /// right here in the reader.
+    /// The AI summary of the open conversation (keyed to the thread's top message,
+    /// same as the list row), with Summarize / Re-summarize on demand. Only when
+    /// summaries are on; the spinner rides the same slot while a call runs.
+    /// Keyed to the LOADED thread (`loadedID`), not the live selection — held
+    /// arrow keys move the selection many times per second, and a strip bound to
+    /// it flickered through stale summaries while the body (debounced) held still.
+    @State private var loadedID: String?
+    @ViewBuilder private func summaryStrip() -> some View {
+        if state.llm.isConfigured, state.llm.summaries, let id = loadedID {
+            let summary = activity.byMessage[id]?.summary
+            let working = activity.summarizing.contains(id)
+            // CONSTANT height, whatever the content: a wrapping summary made the
+            // strip taller than "No summary yet", so every selection change
+            // shoved the message body up/down in sync with the click. One line,
+            // truncated, full text on hover.
+            HStack(spacing: 8) {
+                Image(systemName: "sparkles")
+                    .font(.caption)
+                    .foregroundStyle(Theme.accent)
+                if let summary, !summary.isEmpty {
+                    Text(summary)
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                        .textSelection(.enabled)
+                        .help(summary)
+                } else {
+                    Text(working ? "Summarizing…" : "No summary yet")
+                        .font(.callout).foregroundStyle(.tertiary)
+                }
+                Spacer(minLength: 8)
+                if working {
+                    ProgressView().controlSize(.small)
+                } else {
+                    HoverIconButton(size: CGSize(width: 22, height: 22), action: { resummarize(id) }) {
+                        Image(systemName: "arrow.clockwise")
+                            .font(.caption2)
+                            .foregroundStyle(Color.secondary)
+                    }
+                    .help(summary == nil ? "Summarize this conversation" : "Re-summarize")
+                }
+            }
+            .frame(height: 24)
+            .padding(.horizontal, Theme.gutter).padding(.vertical, 4)
+            .background(Theme.accent.opacity(0.05))
+        }
+    }
+
+    private func resummarize(_ id: String) {
+        let top = messages.first { $0.id == id } ?? activeMessage
+        state.resummarize(messageID: id, from: top?.from.display ?? "",
+                          subject: top?.subject ?? "")
+    }
+
+    @ViewBuilder private func assistantBanner(_ m: ParsedMessage) -> some View {
+        if let v = activity.byMessage[m.id], v.verdict == "spam", v.applied != true, v.resolved != true {
+            HStack(spacing: 10) {
+                Image(systemName: "sparkles").foregroundStyle(.yellow)
+                VStack(alignment: .leading, spacing: 1) {
+                    Text("Assistant flagged this as spam").font(.callout.weight(.medium))
+                    if let reason = v.reason, !reason.isEmpty {
+                        Text(reason).font(.caption).foregroundStyle(.secondary).lineLimit(2)
+                    }
+                }
+                Spacer(minLength: 8)
+                TextPillButton(title: "Move to Spam", tint: .orange, filled: true) {
+                    state.approveFlagged(v)
+                    advancePastCurrent()   // filed to spam → flow to the next message
+                }
+                // "Not spam" rescues it — the message stays in the inbox, so don't advance.
+                TextPillButton(title: "Not spam", tint: .secondary) { state.rejectFlagged(v, reason: "") }
+            }
+            .padding(.horizontal, Theme.gutter).padding(.vertical, 8)
+            .background(Color.yellow.opacity(0.10))
+        }
+    }
+
+    private func load() async {
+        loadRemote = false
+        selectedInThread = nil   // a different thread is opening — drop the in-thread selection
+        guard let id = sourceID else {
+            DebugLog.log("reader: selection cleared (nil)")
+            messages = []
+            loadedID = nil
+            return
+        }
+        // Debounce: while the selection is still moving (held arrow keys, fast
+        // triage), `.task(id:)` cancels this task as the selection changes — so the
+        // sleep throws and we bail before doing any heavy work. The row highlight
+        // updates instantly; only a *settled* selection actually loads. (Standalone
+        // windows have a fixed message, so they skip the wait.)
+        if !isWindow {
+            do { try await Task.sleep(nanoseconds: 180_000_000) } catch { return }
+            guard sourceID == id else { return }
+        }
+        DebugLog.log("reader: load thread for id=\(id)")
+        do {
+            let thread = try await state.notmuch.showThread(messageID: id)
+            guard let newest = thread.last else { return }
+            DebugLog.log("reader: thread OK \(thread.count) message(s), subject=\(newest.subject)")
+            // Pre-build every message's HTML OFF the main actor before publishing
+            // the thread: sanitize+linkify on a heavy marketing email blocks for
+            // 100s of ms, and doing it during render made held-arrow navigation
+            // stutter (2026-07-07). After this, the render path is cache hits.
+            let reader = mode == .reader, remote = loadRemote
+            let strip = thread.count == 1 ? reader : true
+            let t0 = Date()
+            await Task.detached(priority: .userInitiated) {
+                for m in thread { _ = ReaderHTML.built(m, reader: reader, stripQuotes: strip, loadRemote: remote) }
+            }.value
+            let buildMS = Int(Date().timeIntervalSince(t0) * 1000)
+            if buildMS > 100 { DebugLog.info("reader: html build \(thread.count) message(s) took \(buildMS)ms (off-main)") }
+            messages = thread
+            loadedID = id   // the summary strip keys off the LOADED thread (see summaryStrip)
+            if let active = activeMessage { state.noteSubscription(active) }   // harvest List-Unsubscribe
+            // Drop a focus that belongs to a different thread (e.g. after switching).
+            // Only the main reader owns the global focus; windows leave it alone.
+            if !isWindow, let f = state.focusedMessageID, !thread.contains(where: { $0.id == f }) {
+                state.focusedMessageID = nil
+            }
+            flagged = activeMessage?.isFlagged ?? false
+            unread = false                       // opening it marks the thread read
+            state.optimisticallyRead.insert(id)  // clear the list dot NOW; notmuch commits below
+            state.markThreadRead(messageID: newest.id)
+        } catch {
+            DebugLog.log("reader: thread load FAILED: \(error)")
+        }
+    }
+
+    /// reader.css loaded once from the bundle.
+    // (ReaderHTML — the memoized body builder — lives at file scope below.)
+
+    static let readerCSS: String = {
+        guard let url = Bundle.main.url(forResource: "reader", withExtension: "css"),
+              let css = try? String(contentsOf: url, encoding: .utf8) else { return "" }
+        return css
+    }()
+
+    static func escaped(_ s: String) -> String {
+        s.replacingOccurrences(of: "&", with: "&amp;")
+         .replacingOccurrences(of: "<", with: "&lt;")
+         .replacingOccurrences(of: ">", with: "&gt;")
+    }
+}
+
+/// One labelled line of recipient chips (From / To / Cc). Caps at 10 with an
+/// "and N more" chip that expands the rest in place.
+private struct RecipientRow: View {
+    let label: String
+    let people: [EmailAddress]
+    @State private var expanded = false
+    private let cap = 10
+
+    var body: some View {
+        let shown = expanded ? people : Array(people.prefix(cap))
+        let overflow = people.count - shown.count
+        HStack(alignment: .top, spacing: 6) {
+            Text(label)
+                .font(.caption).foregroundStyle(.secondary)
+                .frame(width: 34, alignment: .leading).padding(.top, 3)
+            FlowLayout(spacing: 5) {
+                ForEach(Array(shown.enumerated()), id: \.offset) { _, person in
+                    ContactChip(person: person)
+                }
+                if overflow > 0 {
+                    Button { expanded = true } label: {
+                        Text("and \(overflow) more")
+                            .font(.caption)
+                            .padding(.horizontal, 8).padding(.vertical, 3)
+                            .background(Capsule().fill(Color.secondary.opacity(0.12)))
+                    }
+                    .buttonStyle(.plain).foregroundStyle(.secondary)
+                }
+            }
+        }
+    }
+}
+
+
+
+/// Memoized reader-body builder. Sanitize (SwiftSoup parse #1) + linkify
+/// (parse #2) are pure functions of (message, mode, quotes, remote-images) and
+/// far too slow for the main thread on large HTML mail — so results cache by
+/// key and ReaderView.load() pre-warms each thread off the main actor before
+/// it renders. NSCache: thread-safe, evicts under memory pressure.
+enum ReaderHTML {
+    private static let cache: NSCache<NSString, NSString> = {
+        let c = NSCache<NSString, NSString>()
+        c.countLimit = 300
+        return c
+    }()
+
+    nonisolated static func built(_ m: ParsedMessage, reader: Bool,
+                                  stripQuotes: Bool, loadRemote: Bool) -> String {
+        let key = "\(m.id)|\(reader)|\(stripQuotes)|\(loadRemote)" as NSString
+        if let hit = cache.object(forKey: key) { return hit as String }
+        let html = build(m, reader: reader, stripQuotes: stripQuotes, loadRemote: loadRemote)
+        cache.setObject(html as NSString, forKey: key)
+        return html
+    }
+
+    private nonisolated static func build(_ m: ParsedMessage, reader: Bool,
+                                          stripQuotes: Bool, loadRemote: Bool) -> String {
+        if reader {
+            guard m.isHTML else {
+                let text = stripQuotes ? HTMLSanitizer.stripQuotesPlaintext(m.body) : m.body
+                return "<div style=\"white-space:pre-wrap\">\(Linkify.escapedLinkified(text))</div>"
+            }
+            let sanitized = HTMLSanitizer.sanitize(m.body, allowRemoteImages: loadRemote, stripQuotes: stripQuotes).html
+            return Linkify.linkify(inSanitizedHTML: sanitized)
+        } else {
+            guard m.isHTML else {
+                let text = stripQuotes ? HTMLSanitizer.stripQuotesPlaintext(m.body) : m.body
+                return "<pre>\(Linkify.escapedLinkified(text))</pre>"
+            }
+            return stripQuotes ? HTMLSanitizer.stripQuotesHTML(m.body) : m.body
+        }
+    }
+}

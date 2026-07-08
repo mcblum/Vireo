@@ -1,0 +1,116 @@
+import SwiftUI
+import AppKit
+
+/// Standard form input row (see DESIGN.md): a left-aligned label with no
+/// background, and the input **right-justified inside a rounded background box**.
+/// The whole box is clickable to focus, highlights when focused, and shows an
+/// I-beam cursor on hover.
+struct LabeledField: View {
+    let label: String
+    @Binding var text: String
+    var placeholder: String = ""
+    var secure: Bool = false
+    /// Fixed label column width — pass the same value across a form's rows so the
+    /// input boxes align into one column (nil = natural label width).
+    var labelWidth: CGFloat? = nil
+    /// Plain-English explanation behind a little ⓘ next to the label (click for
+    /// a popover; hover shows it as a tooltip too). For fields whose meaning
+    /// isn't obvious from the label alone — e.g. which name recipients see.
+    var help: String? = nil
+
+    @FocusState private var focused: Bool
+    @State private var pushedCursor = false
+
+    var body: some View {
+        HStack(spacing: 12) {
+            HStack(spacing: 5) {
+                Text(label).foregroundStyle(.secondary)
+                if let help { FieldHelpDot(text: help) }
+            }
+            .frame(width: labelWidth, alignment: .leading)
+            Spacer(minLength: 12)
+            input
+                .textFieldStyle(.plain)
+                .multilineTextAlignment(.trailing)
+                .focused($focused)
+                .padding(.horizontal, 8).padding(.vertical, 5)
+                .frame(minWidth: 150, maxWidth: 280)
+                .background(
+                    RoundedRectangle(cornerRadius: Theme.controlRadius)
+                        .fill(Color.secondary.opacity(focused ? 0.20 : 0.10))
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: Theme.controlRadius)
+                        .strokeBorder(focused ? Theme.accent : .clear, lineWidth: 1)
+                )
+                .contentShape(RoundedRectangle(cornerRadius: Theme.controlRadius))
+                .simultaneousGesture(TapGesture().onEnded { focused = true })
+                .onHover { inside in
+                    if inside { if !pushedCursor { NSCursor.iBeam.push(); pushedCursor = true } }
+                    else if pushedCursor { NSCursor.pop(); pushedCursor = false }
+                }
+                .onDisappear { if pushedCursor { NSCursor.pop(); pushedCursor = false } }
+        }
+    }
+
+    @ViewBuilder private var input: some View {
+        if secure { SecureField(placeholder, text: $text) }
+        else { TextField(placeholder, text: $text) }
+    }
+}
+
+/// The little ⓘ beside a form label: hover for a tooltip, click for a popover
+/// with the same text (tooltips are easy to miss; the popover is deliberate).
+/// Standard hover background + hand cursor via HoverIconButton.
+struct FieldHelpDot: View {
+    let text: String
+    @State private var showing = false
+
+    var body: some View {
+        HoverIconButton(size: CGSize(width: 18, height: 18), action: { showing.toggle() }) {
+            Image(systemName: "questionmark.circle")
+                .font(.system(size: 11))
+                .foregroundStyle(.secondary)
+        }
+        .help(text)
+        .popover(isPresented: $showing, arrowEdge: .bottom) {
+            Text(text)
+                .font(.callout)
+                .fixedSize(horizontal: false, vertical: true)
+                .frame(width: 260, alignment: .leading)
+                .padding(14)
+        }
+    }
+}
+
+/// Matching label-left / control-right row for pickers.
+struct LabeledPicker<S: Hashable, Content: View>: View {
+    let label: String
+    @Binding var selection: S
+    /// Plain-English explanation behind a little ⓘ next to the label (same as
+    /// `LabeledField.help`).
+    var help: String? = nil
+    @ViewBuilder var content: () -> Content
+
+    var body: some View {
+        HStack(spacing: 12) {
+            HStack(spacing: 5) {
+                Text(label).foregroundStyle(.secondary)
+                if let help { FieldHelpDot(text: help) }
+            }
+            Spacer(minLength: 12)
+            Picker("", selection: $selection) { content() }
+                .labelsHidden().fixedSize()
+        }
+    }
+}
+
+extension Binding where Value == Int {
+    /// String proxy so an Int can drive a LabeledField.
+    var asText: Binding<String> {
+        Binding<String>(
+            get: { String(wrappedValue) },
+            set: { wrappedValue = Int($0.filter(\.isNumber)) ?? wrappedValue }
+        )
+    }
+}

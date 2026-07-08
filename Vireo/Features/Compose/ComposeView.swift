@@ -1,0 +1,556 @@
+import SwiftUI
+import AppKit
+import UniformTypeIdentifiers
+
+/// An in-progress message. Reference type so the editor and the window edit it
+/// in place. Body is the rich NSAttributedString the editor mutates.
+final class ComposeDraft: ObservableObject, Identifiable {
+    let id: UUID
+    @Published var to: [EmailAddress]
+    @Published var cc: [EmailAddress]
+    @Published var bcc: [EmailAddress]
+    @Published var showCc: Bool
+    @Published var showBcc: Bool
+    @Published var subject: String
+    @Published var body: NSAttributedString
+    @Published var fromAddress: String?   // sending account (nil = default)
+    @Published var attachments: [ComposeAttachment] = []
+    var inReplyTo: String?
+    var references: [String]
+    /// A send that failed after the composer closed (see `AppState.performSend`) —
+    /// the composer reopens with this in its status line. Cleared on the next Send.
+    @Published var sendError: String?
+
+    // Transient drag-and-drop state, shared by both drop paths (the AppKit text
+    // view in a standalone window, and the app-root SwiftUI target for the
+    // slide-in panel — needed because an embedded NSViewRepresentable breaks
+    // SwiftUI drop hit-testing inside an overlay). The compose overlay renders
+    // from these; the drop targets write them.
+    @Published var dragTargeted = false              // a file is over the editor
+    @Published var dragOverBody = true               // current zone: body (inline) vs attach band
+    @Published var dragIsImage = false               // dragged item is an image (→ offer inline)
+    var dragSuppressed = false                        // ignore stray updates after a drop
+    var editorFrame: CGRect = .zero                  // editor area, in "composeDrop" space
+    var dropHandler: (([URL], CGPoint) -> Void)?     // set by ComposeView, called by the panel target
+
+    /// Nothing worth keeping — used to drop blank drafts on minimize.
+    var isEmpty: Bool {
+        to.isEmpty && cc.isEmpty && bcc.isEmpty && attachments.isEmpty &&
+        subject.trimmingCharacters(in: .whitespaces).isEmpty &&
+        body.string.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    init(id: UUID = UUID(), to: [EmailAddress] = [], cc: [EmailAddress] = [],
+         bcc: [EmailAddress] = [], subject: String = "",
+         body: NSAttributedString = NSAttributedString(string: ""),
+         fromAddress: String? = nil,
+         inReplyTo: String? = nil, references: [String] = []) {
+        self.id = id
+        self.to = to
+        self.cc = cc
+        self.bcc = bcc
+        self.showCc = !cc.isEmpty
+        self.showBcc = !bcc.isEmpty
+        self.subject = subject
+        self.body = body
+        self.fromAddress = fromAddress
+        self.inReplyTo = inReplyTo
+        self.references = references
+    }
+}
+
+/// A file staged on an outgoing message (held in memory until send).
+struct ComposeAttachment: Identifiable, Hashable {
+    let id = UUID()
+    let filename: String
+    let mimeType: String
+    let data: Data
+
+    init(filename: String, mimeType: String, data: Data) {
+        self.filename = filename; self.mimeType = mimeType; self.data = data
+    }
+
+    /// Best-effort MIME type from a file URL.
+    init?(url: URL) {
+        guard let data = try? Data(contentsOf: url) else { return nil }
+        self.filename = url.lastPathComponent
+        self.data = data
+        self.mimeType = (try? url.resourceValues(forKeys: [.contentTypeKey]))?
+            .contentType?.preferredMIMEType ?? "application/octet-stream"
+    }
+}
+
+/// Anchor module 2. The compose surface: recipients, subject, the constrained
+/// editor, and send. Presented as a sheet over the main window.
+struct ComposeView: View {
+    @EnvironmentObject var state: AppState
+    @Environment(\.openWindow) private var openWindow
+    @ObservedObject var draft: ComposeDraft
+    @StateObject private var editor: RichTextController
+    @State private var status: String?
+    // Typed-but-unchipped recipient text, one per field — owned here so Send
+    // can fold a pasted address in without requiring a Return keypress.
+    @State private var toInput = ""
+    @State private var ccInput = ""
+    @State private var bccInput = ""
+    @State private var confirmingDiscard = false
+    @State private var discardHover = false
+    @FocusState private var focusedField: Field?
+
+    /// Height of the bottom "drop to attach" band (and the revealed drawer).
+    static let attachBandHeight: CGFloat = 96
+
+    /// True when shown in its own window (no minimize-to-pill / pop-out controls).
+    var windowed = false
+
+    enum Field: Hashable { case to, cc, bcc, subject }
+
+    init(draft: ComposeDraft, windowed: Bool = false) {
+        self.draft = draft
+        self.windowed = windowed
+        _editor = StateObject(wrappedValue: RichTextController(draft: draft))
+    }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            topBar
+            Divider()
+            headerFields
+            Divider()
+            ZStack(alignment: .trailing) {
+                FormatBar(controller: editor)
+                HoverIconButton(action: pickAttachments) {
+                    Image(systemName: "paperclip").font(.body).foregroundStyle(.secondary)
+                }
+                .help("Attach files")
+                .padding(.trailing, 14)
+            }
+            Divider()
+            editorArea
+            if !draft.attachments.isEmpty {
+                Divider()
+                attachmentDrawer
+            }
+            Divider()
+            footer
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(Color(nsColor: .windowBackgroundColor))
+        .onAppear {
+            // New message → cursor in To. Reply/Forward (To prefilled) → body.
+            DispatchQueue.main.async {
+                if draft.to.isEmpty { focusedField = .to } else { editor.focus() }
+            }
+        }
+    }
+
+    private var title: String {
+        if draft.inReplyTo != nil { return "Reply" }
+        if draft.subject.lowercased().hasPrefix("fwd:") { return "Forward" }
+        return "New Message"
+    }
+
+    private var topBar: some View {
+        HStack(spacing: 14) {
+            Text(title).font(.headline)
+            Spacer()
+            if !windowed {
+                HoverIconButton(action: {
+                    if let id = state.popOutCompose() { openWindow(id: "compose", value: id) }
+                }) {
+                    Image(systemName: "macwindow").font(.body).foregroundStyle(.secondary)
+                }
+                .help("Open in separate window")
+
+                HoverIconButton(action: { state.minimizeCompose() }) {
+                    Image(systemName: "chevron.right").font(.body.weight(.semibold)).foregroundStyle(.secondary)
+                }
+                .help("Minimize — keeps the draft (Esc)")
+                .keyboardShortcut(.cancelAction)
+                // UI-smoke hook (VireoUITests): a bare-symbol button with no
+                // stable label; Esc routing depends on field focus.
+                .accessibilityIdentifier("compose.minimize")
+            }
+        }
+        .padding(.horizontal, 24).padding(.vertical, 16)
+    }
+
+    private var headerFields: some View {
+        VStack(spacing: 0) {
+            if state.accounts.count > 1 {
+                HStack(spacing: 0) {
+                    Text("From").foregroundStyle(.secondary).frame(width: 56, alignment: .leading)
+                    Picker("", selection: Binding(
+                        get: { draft.fromAddress ?? state.sendingAccount?.address ?? "" },
+                        set: { draft.fromAddress = $0 }
+                    )) {
+                        ForEach(state.accounts) { account in
+                            Text("\(account.displayName)  <\(account.address)>").tag(account.address)
+                        }
+                    }
+                    .labelsHidden()
+                    .fixedSize()           // size to content so it stays left, not centered
+                    Spacer(minLength: 0)
+                }
+                .padding(.horizontal, 24).padding(.vertical, 11)
+                Divider()
+            }
+            HStack(alignment: .top) {
+                RecipientTokenField(label: "To", recipients: $draft.to, input: $toInput, focus: $focusedField, field: .to)
+                if !draft.showCc {
+                    Button("Cc") { draft.showCc = true }.buttonStyle(.link).font(.caption).padding(.top, 4)
+                }
+                if !draft.showBcc {
+                    Button("Bcc") { draft.showBcc = true }.buttonStyle(.link).font(.caption).padding(.top, 4)
+                }
+            }
+            .padding(.horizontal, 24).padding(.vertical, 9)
+            .zIndex(3)   // keep the autocomplete dropdown above the rows below
+            if draft.showCc {
+                Divider()
+                RecipientTokenField(label: "Cc", recipients: $draft.cc, input: $ccInput, focus: $focusedField, field: .cc)
+                    .padding(.horizontal, 24).padding(.vertical, 9)
+                    .zIndex(2)
+            }
+            if draft.showBcc {
+                Divider()
+                RecipientTokenField(label: "Bcc", recipients: $draft.bcc, input: $bccInput, focus: $focusedField, field: .bcc)
+                    .padding(.horizontal, 24).padding(.vertical, 9)
+                    .zIndex(1)
+            }
+            Divider()
+            HStack {
+                Text("Subject").foregroundStyle(.secondary).frame(width: 56, alignment: .leading)
+                TextField("", text: $draft.subject).textFieldStyle(.plain).font(Theme.subject)
+                    .focused($focusedField, equals: .subject)
+            }
+            .padding(.horizontal, 24).padding(.vertical, 11)
+        }
+    }
+
+    private var editorArea: some View {
+        ZStack(alignment: .topLeading) {
+            RichTextView(
+                controller: editor,
+                attachBandHeight: Self.attachBandHeight,
+                onDragChange: { active, body, isImage in
+                    draft.dragTargeted = active; draft.dragOverBody = body; draft.dragIsImage = isImage
+                },
+                onInlineImage: { data, mime in editor.insertImage(data: data, mimeType: mime) },
+                onAttach: { att in draft.attachments.append(att) })
+            // Placeholder only in the empty body state — once a block (code, quote,
+            // a list…) is active the caret is styled/indented and the placeholder
+            // would overlap it.
+            if draft.body.length == 0 && editor.activeBlock == .body {
+                Text("Write your message…")
+                    .foregroundStyle(.tertiary).font(Theme.body)
+                    .padding(.horizontal, 25).padding(.vertical, 18)
+                    .allowsHitTesting(false)
+            }
+            if draft.dragTargeted { dropZonesOverlay }
+            // Caret-anchored editor overlays. Origin matches the editor content's
+            // top-leading, which is the coordinate space the controller reports
+            // caret rects in.
+            SlashCommandMenu(controller: editor)
+            LinkEntryField(controller: editor)
+        }
+        // Record the editor area's frame in the panel's coordinate space so the
+        // app-root drop target (the only one that fires inside the overlay) can
+        // tell whether a drop landed on the body (inline) or the attach band.
+        .background(GeometryReader { g in
+            Color.clear
+                .onAppear { draft.editorFrame = g.frame(in: .named("composeDrop")) }
+                .onChange(of: g.frame(in: .named("composeDrop"))) { draft.editorFrame = $0 }
+        })
+        .onAppear { installPanelDropHandler() }
+        .animation(.easeOut(duration: 0.15), value: draft.dragTargeted)
+        .animation(.easeOut(duration: 0.12), value: draft.dragOverBody)
+    }
+
+    /// Routes a drop that the app-root target captured (slide-in panel case) back
+    /// into this draft: images on the body go inline, everything else attaches.
+    private func installPanelDropHandler() {
+        draft.dropHandler = { [weak draft] urls, location in
+            guard let draft else { return }
+            let f = draft.editorFrame
+            // Body = inside the editor area but above the bottom attach band.
+            let toBody = f.contains(location) && location.y < f.maxY - Self.attachBandHeight
+            for url in urls {
+                guard let data = try? Data(contentsOf: url) else { continue }
+                let mime = (try? url.resourceValues(forKeys: [.contentTypeKey]))?
+                    .contentType?.preferredMIMEType ?? "application/octet-stream"
+                if toBody, mime.hasPrefix("image/") {
+                    editor.insertImage(data: data, mimeType: mime)
+                } else {
+                    draft.attachments.append(ComposeAttachment(filename: url.lastPathComponent,
+                                                               mimeType: mime, data: data))
+                }
+            }
+        }
+    }
+
+    /// Drop hint shown while dragging over the editor. Images get two zones
+    /// (inline body / attach band); non-images can't go inline, so the whole
+    /// area is a single "attach" target.
+    private var dropZonesOverlay: some View {
+        VStack(spacing: 8) {
+            if draft.dragIsImage {
+                dropZone(label: "Drop image into the message", icon: "photo", active: draft.dragOverBody)
+                    .frame(maxHeight: .infinity)
+                dropZone(label: "Drop to attach", icon: "paperclip", active: !draft.dragOverBody)
+                    .frame(height: Self.attachBandHeight)
+            } else {
+                dropZone(label: "Drop to attach", icon: "paperclip", active: true)
+                    .frame(maxHeight: .infinity)
+            }
+        }
+        .padding(8)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .allowsHitTesting(false)
+    }
+
+    private func dropZone(label: String, icon: String, active: Bool) -> some View {
+        RoundedRectangle(cornerRadius: Theme.radius)
+            .fill(Theme.accent.opacity(active ? 0.14 : 0.04))
+            .overlay(RoundedRectangle(cornerRadius: Theme.radius)
+                .strokeBorder(Theme.accent.opacity(active ? 1 : 0.35),
+                              style: StrokeStyle(lineWidth: 2, dash: [6])))
+            .overlay(Label(label, systemImage: icon).font(.headline)
+                .foregroundStyle(active ? AnyShapeStyle(Theme.accent) : AnyShapeStyle(.secondary)))
+    }
+
+    /// Staged attachments, each removable. Wraps to multiple rows when full.
+    private var attachmentDrawer: some View {
+        FlowLayout(spacing: 8) {
+            ForEach(draft.attachments) { att in
+                ComposeAttachmentChip(attachment: att) {
+                    draft.attachments.removeAll { $0.id == att.id }
+                }
+            }
+        }
+        .padding(.horizontal, 24).padding(.vertical, 10)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Color.secondary.opacity(0.05))
+    }
+
+    private var footer: some View {
+        HStack {
+            Button(role: .destructive) {
+                if draft.isEmpty { state.discard(draft) } else { confirmingDiscard = true }
+            } label: {
+                Label("Discard", systemImage: "trash")
+                    .foregroundStyle(.red)
+                    .padding(.horizontal, 8).padding(.vertical, 4)
+                    .background(RoundedRectangle(cornerRadius: Theme.controlRadius)
+                        .fill(Color.red.opacity(discardHover ? 0.12 : 0)))
+                    .contentShape(RoundedRectangle(cornerRadius: Theme.controlRadius))
+            }
+            .buttonStyle(.plain)
+            // onContinuousHover (not onHover): the Label's text re-asserts an
+            // I-beam on every mouse move, so we re-set the hand pointer each move.
+            .onContinuousHover { phase in
+                switch phase {
+                case .active:
+                    if !discardHover { withAnimation(.easeInOut(duration: 0.12)) { discardHover = true } }
+                    NSCursor.pointingHand.set()
+                case .ended:
+                    if discardHover { withAnimation(.easeInOut(duration: 0.12)) { discardHover = false } }
+                    NSCursor.arrow.set()
+                }
+            }
+            .confirmationDialog("Discard this draft?", isPresented: $confirmingDiscard, titleVisibility: .visible) {
+                Button("Discard Draft", role: .destructive) { state.discard(draft) }
+                Button("Keep Editing", role: .cancel) {}
+            } message: { Text("The saved draft will be deleted. This can't be undone.") }
+
+            if let status = status ?? draft.sendError {
+                Text(status).font(.caption).foregroundStyle(.secondary)
+            }
+            Spacer()
+            Button("Send") { send() }
+                .keyboardShortcut(.return, modifiers: .command)
+                .buttonStyle(.borderedProminent)
+        }
+        .padding(.horizontal, 24).padding(.vertical, 14)
+    }
+
+    private func pickAttachments() {
+        let panel = NSOpenPanel()
+        panel.allowsMultipleSelection = true
+        panel.canChooseDirectories = false
+        guard panel.runModal() == .OK else { return }
+        draft.attachments.append(contentsOf: panel.urls.compactMap(ComposeAttachment.init(url:)))
+    }
+
+    private func send() {
+        editor.syncToDraft()
+        // Fold any typed-but-unchipped addresses in: pasting into To and hitting
+        // Send without pressing Return must still send to that address.
+        draft.to = Self.foldingPending(draft.to, pending: toInput); toInput = ""
+        draft.cc = Self.foldingPending(draft.cc, pending: ccInput); ccInput = ""
+        draft.bcc = Self.foldingPending(draft.bcc, pending: bccInput); bccInput = ""
+        // Validate NOW, while the composer is open — never after the 10s undo
+        // hold (a post-hold "no recipients" is a lost message and a worse insult).
+        let everyone = draft.to + draft.cc + draft.bcc
+        guard !everyone.isEmpty else {
+            status = "Add at least one recipient."
+            focusedField = .to
+            return
+        }
+        if let bad = Self.firstInvalidRecipient(everyone) {
+            status = "\u{201C}\(bad.address)\u{201D} doesn\u{2019}t look like an email address."
+            focusedField = .to
+            return
+        }
+        let account = state.accounts.first { $0.id == draft.fromAddress } ?? state.sendingAccount
+        guard let account, state.mailServer(for: account) != nil else {
+            status = "No account configured — add one in Settings (⌘,)."
+            return
+        }
+        let (html, inline) = RichTextSerializer.htmlWithInline(from: draft.body)
+        let outgoing = Mailer.Outgoing(
+            from: EmailAddress(name: account.outgoingName, address: account.address),
+            to: draft.to,
+            cc: draft.cc,
+            bcc: draft.bcc,
+            subject: draft.subject,
+            html: html,
+            plain: RichTextSerializer.plain(from: draft.body),
+            inReplyTo: draft.inReplyTo,
+            references: draft.references,
+            attachments: draft.attachments.map {
+                Mailer.Outgoing.Attachment(filename: $0.filename, mimeType: $0.mimeType, data: $0.data)
+            },
+            inlineImages: inline.map {
+                Mailer.Outgoing.Inline(cid: $0.cid, mimeType: $0.mimeType, data: $0.data)
+            })
+        // The composer closes immediately; the message rides a ~10s undo hold
+        // (the "Sending — Undo" toast) before SMTP actually fires.
+        state.queueSend(outgoing, account: account, draft: draft)
+    }
+
+    /// Fold typed-but-unchipped text into a recipient list. Whitespace/commas
+    /// trim away; empty pending text is a no-op. Pure for tests.
+    static func foldingPending(_ list: [EmailAddress], pending: String) -> [EmailAddress] {
+        let trimmed = pending.trimmingCharacters(in: CharacterSet(charactersIn: ", \t\n"))
+        guard !trimmed.isEmpty else { return list }
+        return list + [EmailAddress.parse(trimmed)]
+    }
+
+    /// The first recipient that can't be a deliverable address (no "@", or
+    /// nothing around it) — caught before the undo hold, not after.
+    static func firstInvalidRecipient(_ recipients: [EmailAddress]) -> EmailAddress? {
+        recipients.first { r in
+            let parts = r.address.split(separator: "@")
+            return parts.count != 2 || parts[0].isEmpty || parts[1].isEmpty
+        }
+    }
+}
+
+/// A minimized draft, shown as a tab/pill at the bottom of the window. Click to
+/// reopen (content intact); the × discards it.
+struct DraftPill: View {
+    @EnvironmentObject var state: AppState
+    @ObservedObject var draft: ComposeDraft
+
+    var body: some View {
+        HStack(spacing: 8) {
+            Image(systemName: "square.and.pencil").font(.caption)
+            Text(draft.subject.isEmpty ? "New message" : draft.subject)
+                .font(.callout).lineLimit(1)
+            Button { state.discard(draft) } label: {
+                Image(systemName: "xmark").font(.caption2)
+            }
+            .buttonStyle(.plain).foregroundStyle(.secondary)
+        }
+        .padding(.horizontal, 14).padding(.vertical, 9)
+        .background(.regularMaterial, in: Capsule())
+        .overlay(Capsule().strokeBorder(.quaternary))
+        .shadow(color: .black.opacity(0.18), radius: 6, y: 2)
+        .frame(maxWidth: 260)
+        .contentShape(Capsule())
+        .onTapGesture { state.reopen(draft) }
+    }
+}
+
+/// Hosts a popped-out compose draft in its own window. Looks the draft up by id; when it's
+/// sent or discarded (removed from `windowedDrafts`) the window dismisses itself. Closing the
+/// window by hand keeps a non-empty draft as a minimized pill so nothing is lost.
+///
+/// No custom NSWindowDelegate here on purpose: a previous version swizzled the window's
+/// delegate to confirm-on-close, which fought SwiftUI's own window management — discarding a
+/// popped-out draft then wedged the window open and corrupted the app's window/responder state.
+struct ComposeWindowView: View {
+    @EnvironmentObject var state: AppState
+    @Environment(\.dismissWindow) private var dismissWindow
+    let draftID: UUID
+
+    var body: some View {
+        Group {
+            if let draft = state.windowedDrafts[draftID] {
+                ComposeView(draft: draft, windowed: true)
+            } else {
+                // Sent or discarded → the draft is gone; close this window. Deferred so the
+                // dismiss isn't dropped during the state-driven re-render that removed it.
+                Color.clear.onAppear {
+                    DispatchQueue.main.async { dismissWindow(id: "compose", value: draftID) }
+                }
+            }
+        }
+        // Closed by hand (red ✕ / ⌘W): keep a non-empty draft as a pill. After a discard or
+        // send the draft is already gone from windowedDrafts, so this no-ops then.
+        .onDisappear { state.windowClosed(draftID: draftID) }
+    }
+}
+
+/// The slide-in panel's drop target. It lives in the app root (outside the
+/// compose subtree, the only place drops land in an overlay) and drives the
+/// draft's drag state live: continuous location → which zone highlights, and the
+/// dragged item's type → whether the inline zone is offered at all.
+struct ComposePanelDropDelegate: DropDelegate {
+    let draft: ComposeDraft
+
+    func validateDrop(info: DropInfo) -> Bool { info.hasItemsConforming(to: [.fileURL]) }
+    func dropEntered(info: DropInfo) { draft.dragSuppressed = false; update(info) }
+    func dropUpdated(info: DropInfo) -> DropProposal? { update(info); return DropProposal(operation: .copy) }
+    func dropExited(info: DropInfo) { draft.dragTargeted = false }
+
+    private func update(_ info: DropInfo) {
+        // After a drop, SwiftUI can deliver stray updates that would re-show the
+        // hint; ignore them until the next genuine drag begins (dropEntered).
+        if draft.dragSuppressed { return }
+        draft.dragTargeted = true
+        draft.dragIsImage = info.hasItemsConforming(to: [.image])
+        let f = draft.editorFrame
+        let loc = info.location
+        draft.dragOverBody = f.contains(loc) && loc.y < f.maxY - ComposeView.attachBandHeight
+    }
+
+    func performDrop(info: DropInfo) -> Bool {
+        draft.dragSuppressed = true
+        let location = info.location
+        let providers = info.itemProviders(for: [.fileURL])
+        var urls: [URL] = []
+        let lock = NSLock()
+        let group = DispatchGroup()
+        for p in providers {
+            group.enter()
+            p.loadItem(forTypeIdentifier: UTType.fileURL.identifier, options: nil) { item, _ in
+                if let url = (item as? URL)
+                    ?? (item as? Data).flatMap({ URL(dataRepresentation: $0, relativeTo: nil) }) {
+                    lock.lock(); urls.append(url); lock.unlock()
+                }
+                group.leave()
+            }
+        }
+        // Clear the hint AFTER handling — SwiftUI can deliver a trailing
+        // dropUpdated around the drop that would re-show it if cleared too early.
+        group.notify(queue: .main) {
+            draft.dropHandler?(urls, location)
+            draft.dragTargeted = false
+            draft.dragIsImage = false
+            draft.dragOverBody = true
+        }
+        return true
+    }
+}

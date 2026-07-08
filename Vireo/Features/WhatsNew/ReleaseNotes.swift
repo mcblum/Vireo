@@ -1,0 +1,335 @@
+import Foundation
+
+/// One released version's user-facing notes. `version` must match the app's
+/// `CFBundleShortVersionString` (MARKETING_VERSION in project.yml) so the What's
+/// New gate can tell which release the running build corresponds to.
+struct ReleaseNote: Identifiable {
+    let version: String
+    let date: String          // human label, e.g. "June 2026"
+    let headline: String
+    let changes: [String]
+    var id: String { version }
+}
+
+/// The single source of truth for in-app release notes. Newest first.
+///
+/// When cutting a release: bump MARKETING_VERSION in project.yml, then add a new
+/// entry at the top here with the matching `version`. The What's New window shows
+/// the entry whose `version` equals the running build, and surfaces it once per
+/// version on launch (see RootView's What's New gate).
+enum ReleaseNotes {
+    static let all: [ReleaseNote] = [
+        ReleaseNote(
+            version: "0.0.33",
+            date: "July 2026",
+            headline: "Now you\u{2019}ll actually see updates",
+            changes: [
+                "Fixed the reason update notifications never appeared: Vireo was configured to install updates silently when you quit, which skipped the heads-up entirely \u{2014} so new versions just showed up with no notice. Now, when an update is downloaded and ready, the sidebar shows a \u{201C}Relaunch to update\u{201D} pill just above Settings and waits for you to click it. This is the last update that installs silently; from here on, you\u{2019}re in control of when to relaunch.",
+                "Clicking \u{201C}Load all\u{201D} in the list footer now shows \u{201C}Loading all messages\u{2026}\u{201D} with a spinner until the full list is in \u{2014} before, the button just vanished and on a big mailbox it looked like nothing happened.",
+                "The \u{201C}how many emails to load\u{201D} setting moved from Advanced to Appearance, where you can actually find it. Enter 0 to always load the whole mailbox.",
+            ]),
+        ReleaseNote(
+            version: "0.0.32",
+            date: "July 2026",
+            headline: "Deletes that stay deleted",
+            changes: [
+                "Fixed a loop where a deleted message could get stuck: if its move to Trash never reached the server (a network blip, or another device had already trashed it), Vireo kept retrying it every few seconds \u{2014} which showed up as constant re-syncing and a flickering \u{201C}Performing initial sync\u{201D} screen. Vireo now finishes the job \u{2014} completing the move, or clearing the leftover local copy when the server has already trashed the message \u{2014} so it settles instead of spinning. Your mail was never at risk; this just stops the busywork.",
+            ]),
+        ReleaseNote(
+            version: "0.0.31",
+            date: "July 2026",
+            headline: "A fresh set of keys",
+            changes: [
+                "Under the hood: Vireo now ships with an updated Google sign-in configuration. If you use a Gmail account and it stops syncing or asks you to sign in again after this update, that\u{2019}s expected \u{2014} just reconnect it in Settings \u{25B8} Accounts \u{25B8} your account \u{25B8} \u{201C}Sign in with Google.\u{201D} It\u{2019}s a one-time reconnect tied to the new configuration; nothing else changes, and app-password accounts are unaffected.",
+            ]),
+        ReleaseNote(
+            version: "0.0.30",
+            date: "July 2026",
+            headline: "The nest tells you it\u{2019}s time",
+            changes: [
+                "You\u{2019}ll know when there\u{2019}s an update. Vireo has been quietly updating itself for months, but nothing ever told you \u{2014} so a fix could sit downloaded and waiting for days. Now, the moment a new version is ready, a small \u{201C}Relaunch to update\u{201D} pill appears just above Settings in the sidebar. Click it to install and relaunch; it stays put until you do, and a tap of the \u{2715} tucks it away until the next update.",
+            ]),
+        ReleaseNote(
+            version: "0.0.29",
+            date: "July 2026",
+            headline: "One bird, one nest",
+            changes: [
+                "Only one copy of Vireo can use your mail at a time. Running two copies at once (say, the installed app and a test build) silently corrupted sync state \u{2014} messages could vanish here while staying unread on your phone. A second copy now explains itself and quits instead of doing damage.",
+                "Deletes complete everywhere, guaranteed: if the server was unreachable at the exact moment you deleted something, the message could disappear from Vireo but sit unread on every other device forever. Each sync now finishes any delete the server missed \u{2014} the last direction of the self-healing that already covered spam, not-spam, and undo.",
+                "Nests no longer show your own sent mail: your outbound messages matched nest searches constantly (you are, after all, a known human). Sent mail now appears in a nest only when someone replies \u{2014} the conversation surfaces through their message. Name a folder explicitly in the nest\u{2019}s query to override.",
+            ]),
+        ReleaseNote(
+            version: "0.0.28",
+            date: "July 2026",
+            headline: "Quick as a vireo",
+            changes: [
+                "Everything is faster. The whole mail-operation pipeline was rebuilt: clicks never wait on the network, rapid triage batches into a single server conversation and one sync (instead of one per click), background work always yields to what you\u{2019}re doing, and message rendering is pre-built off the main thread. Arrow-key navigation and delete are instant again \u{2014} and a built-in watchdog now catches any future stall before you have to report it.",
+                "Undo is trustworthy now: undoing a delete brings the message back in the exact read state it had (read mail no longer returns as unread), undo works even seconds after a delete while syncs are mid-flight, and a delete\u{2011}then\u{2011}undo that never needed the server never touches it.",
+                "Phantom unread counts are gone: a rescued or restored message could get stranded in a server Trash or Spam folder and haunt a nest\u{2019}s badge forever. Vireo now self-heals every direction of that (spam, not-spam, and undone deletes) \u{2014} and nests exclude Trash and Spam folders entirely unless your query names a folder explicitly.",
+                "Spell check while you write: misspelled words get the red underline with right-click suggestions. Vireo never auto-rewrites what you typed.",
+                "Sending is calmer: the toast simply says your message was sent, with a quiet Undo available for a few seconds \u{2014} no countdown clock.",
+                "Paste an address and hit Send \u{2014} it sends. A typed-but-not-confirmed recipient counts, and \u{201C}no recipients\u{201D} complaints now appear instantly while the composer is still open, never after it closed.",
+                "The assistant no longer summarizes mail you wrote \u{2014} asked to summarize your own outbound question, the model would sometimes answer it with invented details instead.",
+                "For debugging volunteers: Settings \u{25B8} Advanced \u{25B8} Invasive diagnostics adds rich context to stall reports (it can include subject lines, so it\u{2019}s off unless you turn it on \u{2014} and it only matters if crash reporting is on too).",
+            ]),
+        ReleaseNote(
+            version: "0.0.27",
+            date: "July 2026",
+            headline: "Tell us what happened",
+            changes: [
+                "Found a bug? Help \u{25B8} \u{201C}Report an Issue\u{2026}\u{201D} now opens a proper form instead of bouncing you to your email app: describe the problem and send it straight to Vireo\u{2019}s own server \u{2014} never a third party. Add your email if you\u{2019}d like a reply, or send anonymously.",
+                "You choose what rides along: a switch in the form shows the exact diagnostic facts it would attach \u{2014} your Vireo version, macOS version, and Mac model \u{2014} and nothing is sent without your say-so. Your mail is never included, ever.",
+                "If Vireo crashes, the next launch can ask what you were doing right before \u{2014} your note gets attached to that exact crash report, where it\u{2019}s often the missing clue. Only offered if you\u{2019}ve turned crash reporting on, and only your note and optional email are added.",
+                "\u{201C}Not spam\u{201D} sticks now, everywhere: rescuing a message while your mail server was briefly unreachable could leave it stranded in the server\u{2019}s Spam folder \u{2014} gone from your inbox on every device, with no retry. Each sync now finds stranded rescues and finishes the move back to your inbox, completing the fix that 0.0.26 shipped for the spam direction.",
+            ]),
+        ReleaseNote(
+            version: "0.0.26",
+            date: "July 2026",
+            headline: "Every link is a link",
+            changes: [
+                "Web addresses typed as plain text are clickable now: when someone writes out https://example.com \u{2014} or just www.example.com, or an email address \u{2014} without making it a real link, the reader turns it into one. Works in plain-text mail and in HTML mail where the sender typed the address out; real links are left exactly as they were.",
+                "Marking spam sticks now, everywhere: if your mail server was briefly unreachable at the exact moment you filed something as spam, the move could silently never reach the server \u{2014} the message vanished from Vireo but kept showing in your inbox on your phone. Connections now fail fast instead of hanging forever, every failure is logged, and each sync re-checks for any spam filing that didn't make it to the server and completes it.",
+                "AI features are properly dormant until you connect a model server: with nothing configured you'll see no AI buttons, summaries, or badges anywhere \u{2014} and Vireo makes zero network calls to any AI endpoint. Everything else works with no AI setup at all. The Assistant panel explains how to connect one (optional, local, never a third party) and jumps you straight to the right Settings pane.",
+                "Settings has a new Appearance pane: pick Light, Dark, or follow the system \u{2014} and the Text size control moved there from Advanced, where it was hiding.",
+                "The setup wizard tells the truth about a stumble: if your very first sync fails, the final screen now says so \u{2014} with the actual error and where to fix it \u{2014} instead of claiming your inbox is ready.",
+                "A failed sync is easier to deal with: the status line at the bottom of the list shows the full error on hover and grew a one-click Retry.",
+                "Help \u{25B8} \u{201C}Setup Assistant\u{2026}\u{201D} is now \u{201C}Setup Wizard\u{2026}\u{201D} \u{2014} it kept getting mistaken for the AI assistant.",
+            ]),
+        ReleaseNote(
+            version: "0.0.25",
+            date: "July 2026",
+            headline: "Catch the bird when it stumbles",
+            changes: [
+                "Optional crash reporting: the setup assistant now offers it, or turn it on anytime in Settings \u{25B8} Diagnostics. A crash sends Vireo a technical report \u{2014} the stack trace plus your Vireo and macOS versions \u{2014} to Vireo\u{2019}s own self-hosted server, so real-world bugs get found and fixed. It\u{2019}s off by default and no third party is ever involved.",
+                "Your mail is never in a report: no addresses, subjects, message bodies, account names, or passwords \u{2014} nothing that could identify you. Turn it off and nothing more is sent, ever.",
+                "\u{201C}Check for Updates\u{2026}\u{201D} tells the truth now: right after launch, while Vireo is quietly checking on its own, the menu reads \u{201C}Checking for Updates\u{2026}\u{201D} instead of sitting greyed out as if it were broken.",
+                "The What\u{2019}s New window only appears for a genuinely newer release now \u{2014} it no longer re-shows notes you\u{2019}ve already read, and a fresh install starts clean instead of greeting you with them.",
+                "Settings has a proper sidebar: the row of tabs across the top had grown too wide and clipped off the edge when you shrank the window. Now there\u{2019}s a grouped sidebar down the left (Mail, Composing, Filtering, and so on) with a resizable pane beside it \u{2014} it stays tidy at any window size.",
+            ]),
+        ReleaseNote(
+            version: "0.0.24",
+            date: "July 2026",
+            headline: "Sign it, print it, save it, shrink it",
+            changes: [
+                "Signatures, done properly: Settings \u{25B8} Signatures is a signature library \u{2014} named signatures on the left, and the full compose editor on the right (bold, lists, links, code, markdown shortcuts). Assign one per account; it lands below your text on new messages and above the quote on replies and forwards.",
+                "Print is here: \u{2318}P prints the message you're reading, fit to the page \u{2014} including a single message picked out of a longer conversation.",
+                "Save any message as a file: File \u{25B8} Save As\u{2026} (\u{21E7}\u{2318}S, or right-click a message) exports a raw .eml that opens in Apple Mail or archives anywhere. Byte-for-byte the original.",
+                "Forwarding finally carries the attachments \u{2014} they appear in the composer as chips, exactly as if you'd attached them yourself.",
+                "Small screens are first-class now: the search bar compresses instead of clipping off the edge, its extra buttons fold into one menu when the column gets narrow, the filter pills switch to icons on one tidy row, and the window has a sensible minimum size.",
+                "Pick your reading size: Settings \u{25B8} Advanced \u{25B8} Text size (Small / Default / Large) rescales the message list and the reader together.",
+                "Writing a signature no longer lags per keystroke, and a signature edit can't be lost by quitting fast \u{2014} plus assorted under-the-hood test infrastructure so regressions get caught before you ever see them.",
+            ]
+        ),
+        ReleaseNote(
+            version: "0.0.23",
+            date: "July 2026",
+            headline: "The bird stops flapping",
+            changes: [
+                "Typing is typing again: each keystroke used to re-render the entire window before the character even appeared. The live search text now updates only the search bar and its dropdown \u{2014} everything else stays put.",
+                "The list stopped churning under your search: it holds steady while you're mid-word in a from:/to:/before: filter and updates once, when the term completes or you pause \u{2014} instead of re-running the whole query on a half-typed name.",
+                "Suggestion counts wait for a typing pause, and a superseded lookup is now actually cancelled \u{2014} fast typing used to stack dozens of abandoned index queries behind you.",
+                "The big one: Vireo was re-deriving your entire contact list from the whole mail index after EVERY sync \u{2014} about a minute of heavy index churn, every five minutes, forever. It now refreshes contacts incrementally from just the new mail (milliseconds) with a full pass at most once a day. If clicks, triage, or search have ever felt mysteriously heavy, this was most of it.",
+                "Background classification passes are politer (the whole-history re-screen runs at most every few hours) \u{2014} and when a long pass IS running, the list footer now says so (\u{201C}Updating contacts\u{2026}\u{201D}, \u{201C}Screening senders\u{2026}\u{201D}), so crunching reads as temporary, not broken.",
+                "A pile of invisible redraws are gone: the list no longer rebuilds when a refresh returns identical results, unread badges only announce themselves when a number actually changed, and the summary spinner stopped repainting the window per message.",
+            ]),
+        ReleaseNote(
+            version: "0.0.22",
+            date: "July 2026",
+            headline: "Whistle the bird back",
+            changes: [
+                "Undo Send: the composer closes the moment you hit Send, but the mail waits ten seconds before it actually leaves \u{2014} a \u{201C}Sending in 9s \u{2014} Undo\u{201D} capsule counts it down at the bottom of the window. Click Undo (or \u{2318}Z) and the composer reopens with everything exactly as you left it.",
+                "The hold is quit-proof and crash-proof: quitting Vireo mid-countdown sends the mail on the way out, and a crash brings the message back as a draft pill instead of losing it. If a send fails after the composer is gone, it reopens with the error \u{2014} nothing vanishes silently.",
+                "Sign in with Google, for real: Gmail accounts can now authenticate with OAuth end to end \u{2014} including sync. Vireo ships its own SASL XOAUTH2 plugin so the sync engine can speak Google's token auth (the system's plugin directory is sealed by macOS; we bring our own). New Gmail accounts default to it \u{2014} no more app-password scavenger hunt.",
+                "Existing accounts can switch: edit the account, flip Sign-in method to Sign in with Google, approve in your browser, save. Your browser does the consent; Vireo never sees your password.",
+                "Starring a conversation now flags just that conversation's newest message (the Gmail model) instead of every message in the thread \u{2014} unstarring still clears the whole thread.",
+            ]),
+        ReleaseNote(
+            version: "0.0.21",
+            date: "July 2026",
+            headline: "The nest knows your rhythms",
+            changes: [
+                "Notification pipelines: any search can carry a bell now, not just a Nest. Settings \u{203A} Notifications \u{203A} Pipelines takes a query in Vireo's search syntax and posts a banner when new mail matches \u{2014} with per-rule delivery: Time Sensitive breaks through Focus, Quiet files silently into Notification Center. Three one-click starters: banners for People only, and quiet paper trails for Newsletters and Strangers.",
+                "Notifications grew buttons: a snoozed conversation's wake banner offers Snooze 1 Hour and Archive; Nest and pipeline alerts offer Mark as Read. Triage without opening the window.",
+                "Screening takes correction now: right-click any message \u{2192} Treat Sender as Automated / as a Person. Your verdict beats the header heuristics \u{2014} the self-hosted poll tool that reads like a person, the friend whose mail rides a newsletter platform \u{2014} and that sender's history re-screens on the spot. Manage the list in Settings \u{203A} Spam.",
+                "Drag and drop went modern, everywhere: rows spring apart to open a dashed slot where the item will land \u{2014} no more insertion line \u{2014} and now everything rearranges: Nests, account groups, smart mailboxes, and the ACCOUNTS / FOLDERS / NESTS sections themselves. Dropping onto an item's own position does nothing, as it should.",
+                "Your reply appears in the conversation the moment you hit Send \u{2014} no more waiting for a sync to bring it back from the server.",
+                "Two names per account, finally distinct: Display name is what YOU see in the sidebar; the new Send-as name is what recipients see. Little \u{2753} dots on both fields explain which is which.",
+                "Your folder list matches your other mail clients now, continuously: Vireo follows the server's IMAP subscriptions after every sync \u{2014} and hiding a custom folder in Vireo unsubscribes it on the server, so it disappears there too.",
+                "The Unread / Flagged / Attachments filters now search your whole mailbox instead of just the loaded rows \u{2014} an Unread view used to silently drop older unread mail. Badges count conversations (what you actually see), and an empty filtered view says which filter is hiding things, with one-click Clear.",
+                "Summaries got honest: quoted reply history is stripped before summarizing, and a message's one-line summary now describes ONLY that message \u{2014} no more a neighbor's phone number attributed to the wrong person. The reader's conversation summary still reads the whole thread.",
+                "Summaries follow your eyes: expanding a thread quietly fills in its newest unsummarized replies, and the sparkles button above the list summarizes THIS view \u{2014} a Nest, Snoozed, a search \u{2014} not just the inbox.",
+                "Snoozed mail hides from your views, not from you: a deliberate search finds it (like Gmail). Bcc, at last \u{2014} in compose, mailto: links, and agent drafts; delivered blind, as Bcc should be.",
+                "Launch is calmer: the splash sits on the app's own background (no purple jump-cut), the bird draws itself in the brand accent, and the search box can't swallow keystrokes before the app is ready.",
+                "A pile of paper cuts: the phantom \u{201C}Back in your inbox\u{201D} banner at launch is gone for good; expanded threads pick up new replies and clear their unread dots instantly; widening the assistant drawer squeezes the reader, not the sidebar; the logs pane shows (and can pause) its live tail \u{2014} and now records summary calls too; the screener finishes instead of re-reading the same few hundred malformed messages forever.",
+            ]),
+        ReleaseNote(
+            version: "0.0.20",
+            date: "July 2026",
+            headline: "People first, and the nest wakes you",
+            changes: [
+                "is:human \u{2014} search for mail from actual people: no bulk-mail machinery in the headers AND a sender you've actually corresponded with (your sent mail, your Contacts). No AI, nothing leaves your Mac. is:automated finds the machinery; is:stranger finds the human-shaped rest \u{2014} cold outreach and the junk that beat your filters. Your whole mailbox is classified in the background.",
+                "Snooze a conversation from the right-click menu or the reader's clock: it leaves your inbox and comes back at the time you chose \u{2014} 30 minutes, 1 hour, this evening, tomorrow morning, or any date and time you pick \u{2014} with a notification, and only the message you snoozed returns unread. A Snoozed mailbox appears in the sidebar while anything is sleeping, with Wake Now on the right-click.",
+                "Remind Me pings you about a message at the time you pick without moving anything \u{2014} click the notification and Vireo opens the conversation.",
+                "Nests can notify: flip on Notifications in a Nest's right-click menu and new mail matching it posts a system banner. \u{201C}Tell me when the school writes\u{201D} is now a saved search with a bell.",
+                "Settings \u{203A} Notifications is the one place to see everything that can ping you: pending snoozes and reminders (with Wake Now / Cancel), every Nest's notification switch, and your system permission.",
+                "Agents can connect to Vireo: an opt-in MCP server (Settings \u{203A} MCP, local-only) lets Claude and friends search your mail in Vireo's own syntax, read threads, triage \u{2014} undoable, and it trains your filters like hand-filing \u{2014} and open drafts. Sending always stays yours.",
+                "AI summaries grew up: every message gets the metadata pass now \u{2014} including people you trust (they still skip the spam scan). Summaries understand threads (\u{201C}Re: dinner\u{201D} knows what dinner), show on sub-messages in expanded threads, and the reader displays the conversation's summary with one-click re-summarize \u{2014} opening an unsummarized thread quietly fills it in.",
+                "Right-click works the same everywhere now: messages inside a conversation get the full triage menu (reply, flag, snooze, move, spam, trash), and the menu-bar Message menu gained Snooze, Remind Me, Archive, and Trash.",
+                "Settings got a visual pass: every tab now speaks the same grouped-card language \u{2014} Accounts, Servers, Folders, and Groups match the rest instead of looking hand-rolled.",
+                "When a search matches nothing, Vireo now tells you which filter is costing you results \u{2014} \u{201C}remove from:acme \u{2192} 132 matches\u{201D} \u{2014} one click to drop it.",
+                "Backspace in an empty search field selects the last chip, and a second press deletes it \u{2014} the same two-step as compose's recipient pills.",
+                "Nests can be scoped Inbox Only (right-click): the list, the unread badge, and Mark All as Read all follow.",
+            ]),
+        ReleaseNote(
+            version: "0.0.19",
+            date: "July 2026",
+            headline: "Feather your nest",
+            changes: [
+                "Give any Nest, account, or group its own icon and color: right-click \u{2192} Change Icon\u{2026} opens a picker with 170 icons in ten categories and a small brand palette. Search it in plain words \u{2014} \u{201C}puppy\u{201D} finds the dog, \u{201C}money\u{201D} finds the banknote.",
+                "The sidebar's selection highlight is now a quiet grey instead of solid violet, so your icon colors (and the unread badge) stay visible on the row you're reading.",
+                "The Query Workbench: click {} and the reading pane becomes a full-height editor for your search \u{2014} multi-line query text, a live match count, and a syntax cheatsheet. The message list updates beside you as you type; click any message (or press Esc) to slip back to reading.",
+                "The workbench checks your syntax as you type and tells you what the search engine actually objected to \u{2014} no more silently empty results from a missing parenthesis.",
+                "The calendar for before:/after: dates is a full-width month grid now, not a postage stamp \u{2014} with hover highlights and proper month paging.",
+                "Saving changes to a Nest now lives behind the standard save icon, which glows in the brand accent while you have unsaved changes.",
+                "\u{2318}Z works everywhere it should: typing in the Query Workbench undoes text, everywhere else it still undoes your last mailbox action.",
+            ]),
+        ReleaseNote(
+            version: "0.0.18",
+            date: "July 2026",
+            headline: "Search grows up, and builds a Nest",
+            changes: [
+                "Search speaks your language now: bare words match as you type (\u{201C}sunfly\u{201D} finds sunflycargo.cn), from:*domain.com means \u{201C}contains\u{201D}, minus excludes (-from:x), is:unread, has:attachment, before:/after: dates, and from:(a OR b) groups \u{2014} all translated onto the search engine for you.",
+                "The search field completes as you type, with live result counts on every row: your contacts under from:, whole domains rolled up with the people at them beneath (\u{201C}everyone at this domain \u{00B7} 314\u{201D}), tags, and date presets with a real calendar for before:/after:.",
+                "Filters become chips: pick a suggestion or finish typing a term and it turns into a pill. Chips on the same field combine with a click-to-flip or/and, click any chip to invert it into an exclusion, and the {} button flips the whole thing into editable query text and back.",
+                "Nests: save any search to the sidebar and it lives there like a mailbox \u{2014} unread badge, bird icon, and it always searches all your accounts. Select one to see (and edit) exactly what it filters; Save updates it, Save As forks it.",
+                "is:newsletter finds mailing-list mail automatically, learned from the unsubscribe headers of things you actually receive \u{2014} \u{201C}newsletters from the school\u{201D} is now a two-chip query.",
+                "Right-click a message or a sender name to include or exclude that sender \u{2014} or their whole domain \u{2014} from your current search.",
+                "Sidebar sections (Accounts, Folders, Nests) now collapse, and your selected mailbox \u{2014} nest included \u{2014} survives a relaunch.",
+                "The spam assistant now reads large messages correctly instead of judging them by their subject line alone \u{2014} oversized junk no longer slips through.",
+            ]),
+        ReleaseNote(
+            version: "0.0.17",
+            date: "July 2026",
+            headline: "A guided first flight",
+            changes: [
+                "New setup assistant: a fresh install now walks you from launch to a syncing inbox \u{2014} add your account (with step-by-step Gmail app-password guidance), optionally enable the local AI, and start flying. Re-run it anytime from Help \u{203A} Setup Assistant.",
+                "Vireo can be your default email app: the setup assistant offers it, and from then on mailto: links anywhere on your Mac open a pre-filled Vireo message.",
+                "Smarter spam judgment: the assistant now checks whether a sender\u{2019}s address actually belongs to the company the message claims to be from. Real receipts and order confirmations from a company\u{2019}s own domain stop getting flagged \u{2014} while look-alike domains and free-mail impersonators still do.",
+                "Fixed: a sender you marked \u{201C}Not Spam\u{201D} could show \u{201C}OK\u{201D} in the message list but \u{201C}Trusted\u{201D} in the assistant panel. The list now agrees with the panel \u{2014} instantly, everywhere.",
+            ]),
+        ReleaseNote(
+            version: "0.0.16",
+            date: "July 2026",
+            headline: "A proper hello, and a quieter engine",
+            changes: [
+                "Vireo now opens with an animated launch screen \u{2014} the icon\u{2019}s bird draws itself on while your mailbox loads, and the window appears fully ready instead of assembling in front of you.",
+                "Background syncs got dramatically cheaper for the interface: a sync that finds no new mail no longer causes any refresh work at all, and the assistant\u{2019}s reviews no longer reload the message list just to update badges.",
+                "Sync progress updates now repaint only the little status footer instead of nudging every pane of the window \u{2014} scrolling and clicking stay perfectly smooth while a big sync runs.",
+                "The \u{201C}performing initial sync\u{201D} screen now features the same animated bird, so a long first sync has a pulse.",
+            ]),
+        ReleaseNote(
+            version: "0.0.15",
+            date: "July 2026",
+            headline: "Trustworthy sending, real lists, and reply from the keyboard",
+            changes: [
+                "Fixed: a message you sent could show up in Vireo missing paragraphs \u{2014} you were seeing a stale autosaved draft impersonating the sent mail. Drafts now clean up after themselves, and anything that IS a draft wears a Draft badge in the conversation.",
+                "Fixed: drafts saved across a relaunch lost their formatting \u{2014} quotes, code blocks, and lists came back flattened (and could send that way). Drafts now restore exactly as you left them.",
+                "Lists in the composer got a full overhaul: type \u{201C}1. \u{201D} or \u{201C}- \u{201D} to start one, Enter continues it, inserting an item renumbers the rest, Tab makes a sub-list and Shift-Tab (or Backspace) backs out \u{2014} and they send as proper nested lists.",
+                "Replying now bumps the conversation to the top of your inbox, the way Gmail does \u{2014} it no longer sits buried under newer newsletters.",
+                "Fixed: marking several messages as spam while a sync was running could silently lose some of them (they vanished, came back, then vanished again). Mail actions now always land, even mid-sync.",
+                "\u{2318}K\u{2019}s link field now takes the keyboard immediately \u{2014} \u{2318}V pastes your URL into it, not into the search box.",
+                "New Message menu: reply to the selected conversation with \u{2318}R (Reply All: \u{21E7}\u{2318}R). \u{2318}N starts a new message, as always.",
+            ]),
+        ReleaseNote(
+            version: "0.0.14",
+            date: "July 2026",
+            headline: "Triage keeps you moving, and smarter undo",
+            changes: [
+                "After you delete, archive, or move a message to spam, Vireo now advances to the next message automatically \u{2014} both the list and the reader \u{2014} so you can clear your inbox without reaching back for the next one.",
+                "\u{2318}Z now does the right thing while you\u{2019}re writing: it undoes and redoes your edits in the composer, and falls back to undoing mail actions everywhere else.",
+            ]),
+        ReleaseNote(
+            version: "0.0.13",
+            date: "June 2026",
+            headline: "Automatic updates, and quieter syncs",
+            changes: [
+                "Vireo now checks for updates automatically in the background \u{2014} you no longer have to reach for \u{201C}Check for Updates\u{2026}\u{201D} in the menu.",
+                "Quieter syncing: the progress count only shows for a substantial sync (like a first pull). Routine background activity \u{2014} a stray spam or trash message arriving \u{2014} no longer flashes \u{201C}Synced 1/1.\u{201D}",
+            ]),
+        ReleaseNote(
+            version: "0.0.12",
+            date: "June 2026",
+            headline: "Fresh installs index your mail, and logs are always reachable",
+            changes: [
+                "Fixed: on a clean install, downloaded messages were never indexed \u{2014} so the mailbox stayed empty and stuck on \u{201C}Performing initial sync.\u{201D} Vireo now builds its search index on first run, and your mail appears as it syncs.",
+                "The inspector panel \u{2014} Logs, Subscriptions, and AI setup \u{2014} is now always reachable from the reader toolbar, even before you enable the AI assistant.",
+                "The AI assistant no longer comes pointed at a preset server; enable it and enter your own Ollama server under Settings \u{203A} Assistant.",
+            ]),
+        ReleaseNote(
+            version: "0.0.11",
+            date: "June 2026",
+            headline: "TLS certificate fix for custom mail servers",
+            changes: [
+                "Fixed: connecting to some IMAP servers failed with an SSL error (\u{201C}unable to get local issuer certificate\u{201D}). Vireo now verifies server certificates against your Mac\u{2019}s trust store, so custom/self-hosted mail servers connect properly.",
+                "The in-app log viewer now works in released builds, so sync and connection problems are easy to diagnose.",
+            ]),
+        ReleaseNote(
+            version: "0.0.10",
+            date: "June 2026",
+            headline: "Clean-install fixes",
+            changes: [
+                "Fixed: a fresh install could fail to sync with \u{201C}mbsync not found\u{201D} \u{2014} Vireo now finds its bundled sync engine correctly, so mail syncs out of the box with nothing to install.",
+                "A fresh install no longer starts with a pre-configured account \u{2014} you begin by adding your own under Settings.",
+            ]),
+        ReleaseNote(
+            version: "0.0.9",
+            date: "June 2026",
+            headline: "Trusted senders & message summaries",
+            changes: [
+                "Trusted senders: mail from your Contacts, people you\u{2019}ve emailed, and anyone you mark \u{201C}Not Spam\u{201D} is never flagged as spam \u{2014} and never sent to the AI. Manage the list under Settings \u{203A} Spam.",
+                "A blue \u{201C}Trusted\u{201D} badge marks mail from senders you trust, so you can tell at a glance why it was left alone.",
+                "One-line message summaries (optional): an at-a-glance preview under each message in the list, so you can triage without opening. Turn it on under Settings \u{203A} Assistant \u{2014} and you can even use a lighter, faster model just for summaries while a smarter one catches spam.",
+                "\u{201C}Summarize recent\u{201D} fills summaries onto your latest mail on demand.",
+                "Retry now shows a spinner while it works, and the assistant panel is easier to read and can expand much wider for reading logs.",
+                "Fixes: the reader no longer jumps when a message opens, and resizing the assistant panel is smooth again.",
+            ]),
+        ReleaseNote(
+            version: "0.0.8",
+            date: "June 2026",
+            headline: "A richer composer, and a tidier mailbox",
+            changes: [
+                "Slash commands: type \u{201C}/\u{201D} at the start of a line for headings, lists, quotes, and code blocks \u{2014} no reaching for the toolbar.",
+                "Press \u{2318}K to turn selected text into a link (now in Vireo\u{2019}s brand color), or drop one in right where you\u{2019}re typing.",
+                "Real multi-line code blocks and clearer, bar-marked block quotes.",
+                "Natural typing: a single Return is a line break, a blank line separates paragraphs, and \u{21E7}Return adds a soft line inside any block. Headings and quotes fall back to body text.",
+                "Mark All as Read right from the sidebar \u{2014} and bulk mark-read that reliably handles thousands of messages at once.",
+                "The assistant now shows an Error badge when it couldn\u{2019}t reach the model, with a one-click Retry.",
+                "A What\u{2019}s New window (hello!) and a Help menu that actually helps.",
+            ]),
+        ReleaseNote(
+            version: "0.0.7",
+            date: "June 2026",
+            headline: "Dark mode & a fresh coat of paint",
+            changes: [
+                "The Reader now follows your system appearance — a true dark mode that keeps messages legible while respecting each sender's own colors.",
+                "A new Vireo brand palette runs through accents, buttons, selection, and triage controls.",
+                "Quieter, more consistent compose and reading controls throughout.",
+            ]),
+        ReleaseNote(
+            version: "0.0.6",
+            date: "June 2026",
+            headline: "Hello, Vireo",
+            changes: [
+                "PureMail is now Vireo — same minimalist client, new name.",
+                "First public beta, with automatic background updates.",
+            ]),
+    ]
+
+    /// The running build's marketing version (CFBundleShortVersionString).
+    static var appVersion: String {
+        Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? ""
+    }
+
+    /// The note matching the running build, if one exists.
+    static var current: ReleaseNote? { all.first { $0.version == appVersion } }
+}

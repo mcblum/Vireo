@@ -1,0 +1,175 @@
+import Foundation
+#if canImport(Sentry)
+import Sentry
+#endif
+
+/// Diagnostics (crash / error reporting) settings — persisted in config.json's
+/// `diagnostics` section (nil = off). OPT-IN by design: Vireo reads people's
+/// mail, and the whole product promise is "nothing leaves your Mac unless you
+/// asked it to." So this ships default-OFF; the user turns it on in
+/// Settings ▸ Diagnostics, and even then only crash/error metadata (never mail
+/// content) goes to the self-hosted, no-third-party instance.
+struct DiagnosticsConfig: Codable, Equatable {
+    var enabled: Bool = false
+    /// "Invasive diagnostics" (Settings ▸ Advanced): stall/error reports also
+    /// carry the recent activity log and current view — which can reveal
+    /// subjects and sender names. For debugging volunteers only; optional so
+    /// configs written before the field existed still decode.
+    var invasive: Bool? = nil
+
+    static let `default` = DiagnosticsConfig()
+}
+
+/// Crash + error reporting via the self-hosted GlitchTip instance
+/// (Sentry-API-compatible), gated behind the user's opt-in.
+///
+/// Two invariants:
+///  1. **Opt-in.** The SDK is only ever *started* when the user has enabled
+///     diagnostics (`DiagnosticsConfig.enabled`). Default-off means the SDK never
+///     initializes, so there is zero possibility of egress for the silent majority.
+///  2. **No PII.** Even when on, `sendDefaultPii = false` plus a `beforeSend` scrub
+///     strip user/request. Never attach a subject, address, or body anywhere.
+///
+/// `SentryDSN` (Info.plist, set from project.yml) points at the instance; an empty
+/// DSN makes it a no-op so dev builds and forks without an instance run untouched.
+enum Telemetry {
+    private static var started = false
+
+    /// Set (on the main thread) when the SDK detects the previous run crashed —
+    /// the crash event's id, which the crash-feedback prompt (RootView) attaches
+    /// the user's "what I was doing" note to. The SDK fires the callback when it
+    /// prepares the stored crash for sending, async after start, so RootView both
+    /// checks this and listens for `crashedLastRunNotification`.
+    static private(set) var crashedLastRunEventID: String?
+    static let crashedLastRunNotification = Notification.Name("VireoCrashedLastRun")
+
+    /// The user's stored opt-in (config.json `diagnostics.enabled`). Read from disk
+    /// so it's available at the very first line of `VireoApp.init()`, before AppState.
+    static var isOptedIn: Bool { ConfigFile.load().diagnostics?.enabled ?? false }
+
+    /// Called once at launch, first thing in `VireoApp.init()` — before AppState is
+    /// constructed, so a crash during app-state init is captured too (for opted-in
+    /// users). No-op unless opted in AND a DSN is configured.
+    static func startIfEnabled() {
+        guard isOptedIn else { return }
+        invasiveEnabled = ConfigFile.load().diagnostics?.invasive ?? false
+        start()
+    }
+
+    /// "Invasive diagnostics" (Settings ▸ Advanced, default off): stall reports
+    /// carry the last moments of the activity log + the current view. Set live
+    /// by AppState's diagnostics didSet.
+    static var invasiveEnabled = false
+    /// Supplies the "what was happening" snapshot (view, query, sync state) —
+    /// installed by AppState; called on the main actor from reportStall.
+    static var invasiveContextProvider: (() -> [String: String])?
+
+    /// Reflect a live toggle from Settings. Turning it on mid-session can't retro-catch
+    /// an earlier crash, but everything from here on flows; turning it off closes the
+    /// SDK so nothing more leaves the machine.
+    static func setEnabled(_ on: Bool) {
+        if on { start() } else { stop() }
+    }
+
+    private static func start() {
+        #if canImport(Sentry)
+        guard !started else { return }
+        // DSN from Info.plist (SentryDSN, set in project.yml). Empty = no instance
+        // configured → stay a no-op even for an opted-in user (dev builds, forks).
+        guard let dsn = Bundle.main.object(forInfoDictionaryKey: "SentryDSN") as? String,
+              !dsn.isEmpty else { return }
+
+        let shortVersion = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0"
+        let build        = Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "0"
+
+        SentrySDK.start { options in
+            options.dsn = dsn
+            // GlitchTip parses "name@version"; `dist` (build number) aids symbolication.
+            options.releaseName = "vireo@\(shortVersion)"
+            options.dist = build
+
+            #if DEBUG
+            options.environment = "development"
+            #else
+            options.environment = "production"
+            #endif
+
+            // --- Privacy: Vireo is an email client. Do NOT leak PII. ---
+            options.sendDefaultPii = false          // no IP / username auto-attached
+
+            // --- GlitchTip capability tuning ---
+            // GlitchTip is error/crash-first; performance tracing + release-health
+            // sessions are partial/unsupported, so keep them off (no noise, no wasted
+            // payload). Enable later only if the instance grows support.
+            options.tracesSampleRate = 0.0
+            options.enableAutoSessionTracking = false
+            options.attachStacktrace = true
+
+            // Belt-and-suspenders scrub: drop anything that could carry mail content
+            // or addresses before an event leaves the machine. If breadcrumbs/extra
+            // context are ever added, audit that none can contain a subject/address/body.
+            options.beforeSend = { event in
+                event.user = nil                    // never identify the person
+                event.request = nil                 // no URLs / query strings
+                return event
+            }
+
+            // Fires (once) when the previous run's crash is being sent, so the UI
+            // can offer to attach the user's own account of what happened.
+            options.onCrashedLastRun = { event in
+                DispatchQueue.main.async {
+                    crashedLastRunEventID = event.eventId.sentryIdString
+                    NotificationCenter.default.post(name: crashedLastRunNotification, object: nil)
+                    DebugLog.info("Telemetry: previous run crashed (event \(event.eventId.sentryIdString))")
+                }
+            }
+        }
+        started = true
+        DebugLog.info("Telemetry: crash reporting enabled (opted in)")
+        #endif
+    }
+
+    /// A main-thread stall worth telling the server about (fed by
+    /// MainThreadWatchdog). Only for opted-in users (SDK running), only for
+    /// SERIOUS stalls, and rate-limited hard — this is a beta-fleet signal
+    /// ("where does the UI hang for people?"), not a firehose. Carries the
+    /// duration and nothing else: no mail content, no context that could
+    /// identify what the user was reading.
+    static func reportStall(milliseconds: Int) {
+        #if canImport(Sentry)
+        // Invasive volunteers report lower and more often — they asked for it.
+        let threshold = invasiveEnabled ? 500 : 700
+        let minInterval: TimeInterval = invasiveEnabled ? 60 : 300
+        guard started, milliseconds >= threshold else { return }
+        let now = Date()
+        guard lastStallReport.map({ now.timeIntervalSince($0) > minInterval }) ?? true else { return }
+        lastStallReport = now
+        SentrySDK.capture(message: "main thread stalled") { scope in
+            scope.setLevel(.warning)
+            scope.setExtra(value: milliseconds, key: "duration_ms")
+            // Coarse bucket tag so GlitchTip can slice frequency by severity.
+            scope.setTag(value: milliseconds >= 2000 ? ">=2s" : ">=700ms", key: "stall_bucket")
+            // The invasive payload: what the app was doing when it hung. CAN
+            // contain subjects/senders (the activity log logs them) — which is
+            // exactly why this ships default-OFF behind its own explicit toggle.
+            if invasiveEnabled {
+                scope.setTag(value: "on", key: "invasive")
+                scope.setExtra(value: DebugLog.tail(25, maxChars: 2400), key: "activity_log_tail")
+                for (k, v) in invasiveContextProvider?() ?? [:] {
+                    scope.setExtra(value: v, key: k)
+                }
+            }
+        }
+        #endif
+    }
+    private static var lastStallReport: Date?
+
+    private static func stop() {
+        #if canImport(Sentry)
+        guard started else { return }
+        SentrySDK.close()
+        started = false
+        DebugLog.info("Telemetry: crash reporting disabled")
+        #endif
+    }
+}

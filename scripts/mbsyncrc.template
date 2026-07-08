@@ -1,0 +1,27 @@
+# Vireo spike mbsync config — copy to ~/.mbsyncrc and edit USER.
+# Credentials come from the macOS Keychain, never this file.
+# Add the password first:
+#   security add-generic-password -a 'you@gmail.com' -s 'mbsync-gmail' -w
+
+IMAPAccount gmail-spike
+Host imap.gmail.com
+User you@gmail.com
+PassCmd "security find-generic-password -a 'you@gmail.com' -s 'mbsync-gmail' -w"
+TLSType IMAPS
+AuthMechs LOGIN          # avoid macOS's broken SASL PLAIN plugin (SASL(-7) error)
+
+IMAPStore gmail-remote
+Account gmail-spike
+
+MaildirStore gmail-local
+Path ~/Mail/gmail/
+Inbox ~/Mail/gmail/INBOX
+Subfolders Verbatim
+
+Channel gmail
+Far :gmail-remote:
+Near :gmail-local:
+Patterns "INBOX" "[Gmail]/Sent Mail" "[Gmail]/All Mail"
+Create Near
+SyncState *
+Sync Pull          # spike = read-only. Change to "Sync All" once trusted.

@@ -1,0 +1,41 @@
+#!/usr/bin/env bash
+# Stage the bundled CLI helpers (mbsync, notmuch) + their dylibs into an app
+# bundle so the shipped Vireo needs no Homebrew. See Packaging/README.md.
+#
+# Usage: ./build-helpers.sh path/to/Vireo.app
+set -euo pipefail
+
+APP="${1:?usage: build-helpers.sh Vireo.app}"
+HELPERS="$APP/Contents/Helpers"
+LIBS="$APP/Contents/libs"
+mkdir -p "$HELPERS" "$LIBS"
+
+command -v dylibbundler >/dev/null || brew install dylibbundler
+
+# TODO: build universal (arm64+x86_64) binaries from source for Intel support.
+# Fast path for now: copy the arm64 Homebrew builds.
+BREW="$(brew --prefix)"
+for tool in mbsync notmuch; do
+  cp "$BREW/bin/$tool" "$HELPERS/$tool"
+done
+
+# Vendor + relink every non-system dependency to @executable_path/../libs.
+for tool in mbsync notmuch; do
+  dylibbundler -of -cd -b \
+    -x "$HELPERS/$tool" \
+    -d "$LIBS" \
+    -p "@executable_path/../libs/"
+done
+
+# SASL XOAUTH2 plugin for Gmail OAuth sync — loaded by the system libsasl2 via
+# SASL_PATH (see Packaging/sasl-xoauth2/README.md). Built from vendored source,
+# not copied from Homebrew.
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+bash "$SCRIPT_DIR/sasl-xoauth2/build-plugin.sh" "$LIBS/sasl2"
+
+echo "==> Verify no Homebrew paths remain:"
+for tool in mbsync notmuch; do
+  otool -L "$HELPERS/$tool" | grep -E "/opt/homebrew|/usr/local" && {
+    echo "!! $tool still references a system path" >&2; exit 1; } || true
+done
+echo "==> Helpers staged in $HELPERS"

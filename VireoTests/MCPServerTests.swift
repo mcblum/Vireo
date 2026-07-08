@@ -1,0 +1,70 @@
+import XCTest
+@testable import Vireo
+
+/// The MCP server's pure pieces: HTTP request framing and the tool metadata.
+/// End-to-end (listener + JSON-RPC round-trip) is verified live against
+/// `claude mcp` — these pin the parsing rules that would fail silently.
+final class MCPServerTests: XCTestCase {
+
+    // MARK: HTTP framing
+
+    private func request(_ body: String, extraHeaders: String = "") -> Data {
+        Data(("POST /mcp HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\n"
+              + "Content-Length: \(body.utf8.count)\r\n\(extraHeaders)\r\n" + body).utf8)
+    }
+
+    func test_completeRequest_parses() {
+        let parsed = HTTPRequest.parse(request(#"{"jsonrpc":"2.0"}"#))
+        XCTAssertEqual(parsed?.method, "POST")
+        XCTAssertEqual(parsed?.path, "/mcp")
+        XCTAssertEqual(parsed?.headers["content-type"], "application/json")
+        XCTAssertEqual(parsed.map { String(decoding: $0.body, as: UTF8.self) }, #"{"jsonrpc":"2.0"}"#)
+    }
+
+    func test_partialBody_returnsNilUntilComplete() {
+        // Body still streaming in — the reader must keep buffering, not truncate.
+        let full = request(#"{"jsonrpc":"2.0","method":"tools/list"}"#)
+        let partial = full.prefix(full.count - 10)
+        XCTAssertNil(HTTPRequest.parse(Data(partial)))
+        XCTAssertNotNil(HTTPRequest.parse(full))
+    }
+
+    func test_headersOnly_notYetComplete() {
+        XCTAssertNil(HTTPRequest.parse(Data("POST /mcp HTTP/1.1\r\nContent-Le".utf8)))
+    }
+
+    func test_bodyLongerThanContentLength_trimsToDeclared() {
+        // Keep-alive clients may pipeline; only the declared body belongs to
+        // this request.
+        var data = request("12345")
+        data.append(Data("EXTRA".utf8))
+        let parsed = HTTPRequest.parse(data)
+        XCTAssertEqual(parsed.map { String(decoding: $0.body, as: UTF8.self) }, "12345")
+    }
+
+    func test_headerNames_lowercased() {
+        let parsed = HTTPRequest.parse(request("{}", extraHeaders: "X-Custom-THING: v\r\n"))
+        XCTAssertEqual(parsed?.headers["x-custom-thing"], "v")
+    }
+
+    // MARK: tool metadata
+
+    @MainActor
+    func test_toolDefinitions_areWellFormed() throws {
+        XCTAssertFalse(MCPTools.definitions.isEmpty)
+        var seen = Set<String>()
+        for tool in MCPTools.definitions {
+            let name = tool["name"] as? String
+            XCTAssertNotNil(name, "every tool needs a name")
+            XCTAssertTrue(seen.insert(name!).inserted, "duplicate tool name \(name!)")
+            XCTAssertNotNil(tool["description"] as? String)
+            let schema = tool["inputSchema"] as? [String: Any]
+            XCTAssertEqual(schema?["type"] as? String, "object", "\(name!) schema must be an object")
+            // The whole definition must survive JSON encoding (it goes on the wire).
+            XCTAssertTrue(JSONSerialization.isValidJSONObject(tool), "\(name!) not JSON-encodable")
+        }
+        // The committed surface — renaming a tool is a breaking change for agents.
+        XCTAssertEqual(seen, ["search_mail", "read_thread", "triage",
+                              "list_mailboxes", "save_nest", "compose_draft"])
+    }
+}

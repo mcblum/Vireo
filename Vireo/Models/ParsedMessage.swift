@@ -1,0 +1,147 @@
+import Foundation
+
+/// A fully-parsed single message from `notmuch show --format=json` — structured
+/// headers plus the chosen display body. This is what the reader renders.
+struct ParsedMessage: Identifiable, Hashable {
+    let id: String
+    let from: EmailAddress
+    let to: [EmailAddress]
+    var cc: [EmailAddress]
+    let subject: String
+    let date: Date
+    var tags: [String]
+
+    /// The body we display. `isHTML` picks the render path: web view vs. plain.
+    let body: String
+    let isHTML: Bool
+
+    /// File attachments (non-body parts with a filename). Inline images that the
+    /// body already renders are excluded.
+    var attachments: [Attachment] = []
+
+    /// The maildir file(s) backing this message. notmuch dedups by Message-ID, so
+    /// a message can have several files (e.g. a draft re-saved to the server before
+    /// the old copy was expunged) — and `body` comes from only ONE of them.
+    var filenames: [String] = []
+
+    /// Parsed `List-Unsubscribe` headers, when the message advertises a way to
+    /// unsubscribe (newsletters, marketing). Drives the reader's Unsubscribe button.
+    var unsubscribe: UnsubscribeInfo? = nil
+
+    var isUnread: Bool { tags.contains("unread") }
+    var isFlagged: Bool { tags.contains("flagged") }
+    var isInInbox: Bool { tags.contains("inbox") }
+    var isDraft: Bool { tags.contains("draft") || filenames.contains(where: { Self.maildirFlags(of: $0).contains("D") }) }
+
+    /// True when every backing file is expunge-pending (maildir `T` flag) or notmuch
+    /// tagged it deleted — i.e. the message is a ghost awaiting `mbsync` expunge.
+    /// These must not render as live mail: a trashed old draft copy showing stale
+    /// content is how "my sent email lost a paragraph" happens.
+    var isTrashed: Bool {
+        if tags.contains("deleted") { return true }
+        guard !filenames.isEmpty else { return false }
+        return filenames.allSatisfy { Self.maildirFlags(of: $0).contains("T") }
+    }
+
+    /// The maildir info flags of a message file path — the letters after the
+    /// `:2,` marker (e.g. `…,U=17:2,DST` → "DST"). Empty when the path has none.
+    static func maildirFlags(of path: String) -> String {
+        guard let r = path.range(of: ":2,", options: .backwards) else { return "" }
+        return String(path[r.upperBound...])
+    }
+
+    /// Copy with a different Cc list — notmuch's JSON omits Cc, so we backfill it
+    /// from the raw header block after parsing.
+    func with(cc newCc: [EmailAddress]) -> ParsedMessage {
+        var copy = self
+        copy.cc = newCc
+        return copy
+    }
+
+    /// Copy with `unread` cleared — lets cached views (the expanded-thread
+    /// sub-rows) mirror an optimistic read without a notmuch refetch.
+    func markedRead() -> ParsedMessage {
+        var copy = self
+        copy.tags = tags.filter { $0 != "unread" }
+        return copy
+    }
+
+    /// Human folder label derived from notmuch tags, for the metadata bar.
+    var folderLabel: String {
+        let t = Set(tags)
+        if t.contains("inbox") { return "Inbox" }
+        if t.contains("sent") { return "Sent" }
+        if t.contains("draft") || t.contains("drafts") { return "Drafts" }
+        if t.contains("trash") || t.contains("deleted") { return "Trash" }
+        if t.contains("spam") || t.contains("junk") { return "Spam" }
+        if t.contains("archive") || t.contains("archived") { return "Archive" }
+        return "All Mail"
+    }
+}
+
+/// How a message says you can unsubscribe — parsed from the `List-Unsubscribe`
+/// (RFC 2369) and `List-Unsubscribe-Post` (RFC 8058) headers.
+struct UnsubscribeInfo: Hashable, Codable {
+    var httpURL: String?        // an https unsubscribe endpoint
+    var mailto: String?         // a mailto: unsubscribe address (no "mailto:" prefix)
+    var mailtoSubject: String?  // subject the mailto: specified, if any
+    var oneClick: Bool          // RFC 8058: POST to httpURL with List-Unsubscribe=One-Click
+
+    init?(listUnsubscribe raw: String?, post: String?) {
+        guard let raw, !raw.isEmpty else { return nil }
+        var http: String?
+        var mail: String?
+        // Tokens are angle-bracketed URLs separated by commas: <https://…>, <mailto:…>.
+        for token in raw.split(separator: ",") {
+            let t = token.trimmingCharacters(in: .whitespacesAndNewlines)
+                .trimmingCharacters(in: CharacterSet(charactersIn: "<>"))
+            let lower = t.lowercased()
+            if lower.hasPrefix("https://") || lower.hasPrefix("http://") { http = t }
+            else if lower.hasPrefix("mailto:") { mail = String(t.dropFirst("mailto:".count)) }
+        }
+        guard http != nil || mail != nil else { return nil }
+        httpURL = http
+        if let mail {
+            if let q = mail.firstIndex(of: "?") {
+                mailto = String(mail[..<q])
+                mailtoSubject = Self.queryValue("subject", in: String(mail[mail.index(after: q)...]))
+            } else {
+                mailto = mail
+            }
+        }
+        oneClick = (post?.lowercased().contains("one-click") ?? false) && http != nil
+    }
+
+    private static func queryValue(_ key: String, in query: String) -> String? {
+        for pair in query.split(separator: "&") {
+            let kv = pair.split(separator: "=", maxSplits: 1)
+            if kv.count == 2, kv[0].lowercased() == key {
+                return String(kv[1]).replacingOccurrences(of: "+", with: " ").removingPercentEncoding
+            }
+        }
+        return nil
+    }
+}
+
+/// A mailing list the user is on, harvested from messages that carry a
+/// `List-Unsubscribe`. Keyed by sender address so repeats collapse to one entry.
+struct Subscription: Codable, Identifiable {
+    var id: String              // dedup key: sender email, lowercased
+    var senderName: String
+    var senderEmail: String
+    var info: UnsubscribeInfo
+    var lastSubject: String
+    var lastSeen: Date
+    var unsubscribed: Bool = false
+}
+
+/// One downloadable attachment, identified by its notmuch part number (used to
+/// fetch the decoded bytes via `notmuch show --part=N`).
+struct Attachment: Identifiable, Hashable {
+    let partID: Int
+    let filename: String
+    let mimeType: String
+    let byteSize: Int?      // encoded length reported by notmuch, nil if unknown
+
+    var id: Int { partID }
+}

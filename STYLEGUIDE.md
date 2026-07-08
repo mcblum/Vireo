@@ -1,0 +1,226 @@
+# Vireo Style Guide
+
+The **canonical component catalog**. This is the "set list": every reusable UI
+piece, what it looks like, and when to use it. It exists so we stop re-inventing
+buttons, pills, and rows that already exist.
+
+> Broader conventions (state/data flow, optimistic UI, context menus, destructive
+> confirms) live in **[DESIGN.md](./DESIGN.md)**. This file is specifically about
+> **components and their visual contracts**.
+
+---
+
+## 🚨 Rule #0 — every clickable thing has a hover state AND a pointer cursor
+
+This is the single most-repeated mistake. **No exceptions, no excuses:**
+
+- Any control the user can click — icon, pill, chip, text link, row, the `+` in a
+  header — MUST show (a) a visible **hover background/affordance** and (b) the
+  **pointing-hand cursor** on hover.
+- **Never** use a bare `Button { } label: { Image(...) }` or `.buttonStyle(.plain)`
+  for an icon. Use **`HoverIconButton`** (icon) — it bakes in both. For text links
+  use the hover-underline + `NSCursor.pointingHand` pattern (see `ContactCardView`).
+- A plain `Button`/`Text`/`Image` with an `onTapGesture` and no hover+cursor is a
+  bug. If you're typing `NSCursor` by hand in a new place, you probably should have
+  reached for `HoverIconButton` instead.
+- Checklist before finishing ANY clickable UI: hover background ✅  hand cursor ✅.
+
+## The three rules (every component must satisfy all three)
+
+When you add or change any UI, it must be:
+
+1. **Reusing an existing component.** Never inline a one-off button/pill/row/input.
+   If a shape exists below, use it. `grep` this file first.
+2. **Consistent.** The same element looks and behaves identically everywhere — same
+   padding, radius, hover, cursor, colors. Pull values from `Theme`, not literals.
+3. **Looks good.** Follow the visual spec below and the design tokens.
+
+### Need something that doesn't exist yet? Spec it first. ⛔️
+
+If none of the components fit, **do not just build a new one inline.** Instead:
+
+1. **Add its spec to this file first** — name, file (`UI/<Name>.swift`), what it's
+   for, and its visual contract (size, radius, fills, hover, cursor).
+2. Build it as a reusable `View` in `UI/` (or the feature's folder if truly local).
+3. Use it everywhere that shape appears — never a second copy.
+
+A new visual treatment without an entry here is a bug, the same as inlining one.
+
+---
+
+## Design tokens — `App/Theme.swift`
+
+Never hard-code these; reference `Theme`.
+
+| Token | Value | Use |
+|-------|-------|-----|
+| `Theme.gutter` | 16 | Standard content padding (reader metadata, compose fields). |
+| `Theme.controlRadius` | 6 | Corner radius for **buttons, rows, inputs, small chips**. |
+| `Theme.radius` | 8 | Corner radius for **larger container surfaces**. |
+| `Theme.toolbarHeight` | 48 | Top toolbars (list search bar, reader action bar) — keeps cross-column dividers aligned. |
+| `Theme.bottomBarHeight` | 40 | Bottom bars (sidebar Settings row, list footer). |
+| `Theme.sidebarBottomInset` | 8 | Compensates for the Tahoe floating-sidebar inset. |
+| `Theme.body` | system 14 | Body text. |
+| `Theme.subject` | system 14 semibold | Subjects / emphasized row text. |
+| `Theme.title` | system 20 semibold | Reader subject, large titles. |
+| `Theme.listBody/listSubject/listDetail/listSummary/listCaption(ts)` | bases 14/14sb/11/12/10, × Text Size | Message-list row type, scaled by the user's Text Size setting (`TextSize`, 0.85/1.0/1.15). Row height scales in step via `Theme.listRowHeight`. |
+| `Theme.cssVariables(for:textSize:)` | ink/muted/surface/line/accent + `--body-size` | The reader HTML color ramp + body type size (`reader.css`). |
+
+**Color conventions:** accent = **`Theme.accent`** (selection, active, focus) — the
+brand violet/raspberry, **never `Color.accentColor`** (macOS overrides the system
+accent with the user's pick; `Theme.accentNSColor` is the AppKit form). Flag/star =
+`Theme.flag` (amber). Neutrals = `Color.secondary` at low opacity for fills/hover.
+White foreground only on an accent-filled surface. See `DESIGN.md` `## Typography &
+color`.
+
+**Corner radii are fully tokenized** — there are no hardcoded `cornerRadius:`
+literals in the app. Every control uses `Theme.controlRadius` (6); larger
+container boxes use `Theme.radius` (8). Add a new radius value only by adding a
+named token here first.
+
+---
+
+## Component catalog
+
+### Buttons & icons
+
+| Component | File | Use it for |
+|-----------|------|-----------|
+| **`HoverIconButton`** | `UI/HoverIconButton.swift` | Any **icon-only action button** in a toolbar. The default. |
+| **`HoverIconMenu`** | `UI/HoverIconMenu.swift` | A **pull-down with the `HoverIconButton` contract** (faint box, hover deepen, hand cursor) so a menu sits flush in a toolbar cluster (search bar save/overflow menus). Gotchas baked in: `.menuStyle(.button)` + `.buttonStyle(.plain)` render the label verbatim, and an explicit `.tint(Color.secondary)` counters the app root's accent tint. |
+| **`TriageButton`** | `UI/TriageButton.swift` | **Compact icon actions in a tight cluster** (message triage; the reader's right-side icon row). |
+| **`FilterChip`** | `UI/FilterChip.swift` | A **toggleable pill** (icon + label) for filters. |
+
+**`HoverIconButton`** — configurable size (default 34×32), `RoundedRectangle`
+`Theme.controlRadius` fill `secondary` 0.08 idle → 0.20 hover, full-frame hit target,
+pointing-hand cursor. *Examples: list refresh & compose, message-list sort toggle,
+compose minimize / pop-out.*
+
+**`TriageButton`** — 24×24, `RoundedRectangle` `Theme.controlRadius` fill `secondary` 0.06 →
+0.18 hover; `active:` renders the icon in accent; `onAccent:` renders white with a
+translucent-white hover (for use on an accent-filled row). Pointer cursor.
+*Examples: flag / mark-unread / archive / trash, reader "open in new window".*
+
+> **HoverIconButton vs TriageButton:** both are hover-chip icon buttons with a
+> pointer. Use **TriageButton** when it sits in a dense row of sibling icons that
+> should read as one cluster (24px, tighter chip). Use **HoverIconButton**
+> everywhere else (sizable, slightly larger faint box). Don't introduce a third.
+
+**`FilterChip`** — `Capsule`, icon + `.fixedSize()` label (never wraps), padding
+9×4. Off = `secondary` 0.08 (0.16 hover), secondary text. Active = `accentColor`
+fill, white text. Pointer cursor. Below `ListColumnLayout.compactWidth` pass
+`iconOnly: true`: the label drops, the icon steps up to `.caption`, and the
+`.help` tooltip carries the filter name — hover/active/cursor unchanged. The
+pill row stays ONE row at any column width.
+
+### Rows (anything in a list)
+
+| Component | File | Use it for |
+|-----------|------|-----------|
+| **`HoverRow`** | `UI/HoverRow.swift` | Every settings/list row. Full-row hit target, hover bg, hover-revealed trailing controls. |
+| **`SidebarRow`** | `Features/Sidebar/SidebarView.swift` | Sidebar rows (smart mailboxes, accounts, groups). Full-bleed selection, indent, chevron, ⋯ menu. |
+| `ThreadRow` / `ThreadChildRow` | `Features/MessageList/MessageListView.swift` | Message-list rows (and expanded-thread sub-rows). Feature-local; not for reuse elsewhere. |
+
+**`HoverRow`** — `RoundedRectangle` `Theme.controlRadius`; selected = neutral grey
+`secondary` 0.30 + semibold content in the caller (DESIGN.md rule 4 — never an
+accent fill); hover = `secondary` ~0.12; trailing controls fade in on hover only
+(reserve their space); pointer cursor when tappable.
+
+**`SidebarRow`** — full-bleed accent selection (no side margin), hover `secondary`
+0.14, content leads at 16 + indent, optional disclosure chevron and hover ⋯ menu,
+pointer cursor.
+
+### Inputs (forms)
+
+| Component | File | Use it for |
+|-----------|------|-----------|
+| **`LabeledField`** | `UI/LabeledField.swift` | Every form text/secure field. Label-left, input right-justified in a rounded box. |
+| **`LabeledPicker`** | `UI/LabeledField.swift` | The dropdown row, matching `LabeledField`'s layout (optional `help:` ⓘ, like `LabeledField`). |
+| `RecipientTokenField` | `Features/Compose/RecipientTokenField.swift` | Compose To/Cc recipient pills + entry. Compose-local. |
+
+**`LabeledField`** — left label (no bg); input inside `RoundedRectangle` `Theme.controlRadius`
+fill `secondary` 0.10 → 0.20 focused, accent border when focused; whole box focuses
+the field; I-beam cursor on hover. Never use a bare `TextField` whose placeholder
+doubles as the label.
+
+### Layout & affordances
+
+| Component | File | Use it for |
+|-----------|------|-----------|
+| **`AttachmentChip`** | `UI/AttachmentChip.swift` | A file attachment (icon + filename + size). Tap opens; context menu Save As. Hover chip + pointer. Lay out in a `FlowLayout` so they wrap. |
+| **`FlowLayout`** | `UI/FlowLayout.swift` | Pills/tokens that should **wrap as whole items** when space is tight (filter chips, recipient tokens, attachment chips). Children keep natural size; text never wraps inside. |
+| **`VireoBirdMark`** | `UI/VireoBird.swift` | The brand bird — the app icon's line art as vector strokes, traced on as one continuous looping stroke (body → wing → legs → twig → leaf; beak/eye fade in mid-trace; hold, fade, repeat). Core Animation (`strokeEnd` in the render server) on purpose — a main-thread Canvas stutters exactly when this shows (launch). Any size (keep ~458:406 aspect), any color, `weight:` <1 for lighter line work, `animated: false` = static mark. Decorative, non-interactive (Rule #0 n/a). Use for long-running waits, not instant ones. |
+| **`BirdOnWireEmptyState`** | `UI/BirdOnWire.swift` | **The reader pane's empty state** (nothing selected / multi-select). One per window — the list uses `NestEmptyState` so two panes never show the same art side by side. The perchless brand bird (`VireoBirdMark(perch: false)`, `.secondary`, 42pt) on a 1px wire (`secondary.opacity(0.35)`) that sits in the **bottom fifth** of the pane and runs in from the pane's **right border** — the bird perches near the free end, a **third of the pane** out, with a stroked `Theme.radius` speech bubble (tail over the beak) carrying a short factual `message`; optional `detail` line centered below the wire. Easter egg: hover tints the bird `Theme.accent` + a two-bounce hop (skipped under reduced motion). Decorative, non-interactive (Rule #0 n/a — no pointer cursor). NOT for setup prompts with buttons ("No mail accounts", "AI assistant is off") — those stay `ContentUnavailableView` with actions. Keep bubble copy short and plain; the cuteness is the bird, not the writing. |
+| **`NestEmptyState`** | `UI/EmptyNest.swift` | **The message list's empty state** ("No messages", "No matching messages"). A small line-art empty nest (96×60, `NestArt` on a 448×280 grid, 2.4pt round-cap `.secondary` strokes — same vocabulary as the bird), centered in the pane, `message` below it (`Theme.body`, `.secondary`), optional `detail` under that (`.callout`, `.tertiary`). Decorative, non-interactive (Rule #0 n/a). Same carve-out as the bird: setup prompts with buttons stay `ContentUnavailableView` with actions. |
+| `LaunchOverlay` | `Features/Launch/LaunchOverlay.swift` | Full-window branded loading screen: the icon gradient (`Theme.iconGradientTop/Bottom`) + white animated `VireoBirdMark` + wordmark. Shown from launch until the first list load commits (`AppState.showLaunchOverlay` / `dismissLaunchOverlayWhenReady()`); reusable over any full surface that needs a branded wait. |
+| `OnboardingView` | `Features/Onboarding/OnboardingView.swift` | Full-window **setup overlay**: the launch splash's icon gradient (`Theme.iconGradientTop/Bottom`) as backdrop — so the splash fades into it on an unchanging canvas — + one centered `Theme.radius` card (max 560pt, inner `ScrollView`) + footer nav (Back `.link` · step dots · Skip/Continue). Navigation lives in the footer; a step's real action (verify account, enable assistant) is a `.borderedProminent` in the pane body. Steps slide trailing→leading with the compose spring; show/hide is an `.opacity` fade like `LaunchOverlay`. Gate: `AppState.showOnboarding`. |
+| Step dots | `Features/Onboarding/OnboardingView.swift` | Wizard progress: 6pt circles, 8pt spacing, `Theme.accent` current / `secondary.opacity(0.25)` rest. Decorative, non-interactive (Rule #0 n/a, same category as `VireoBirdMark`). |
+| `DraftPill` | `Features/Compose/ComposeView.swift` | A minimized compose draft. |
+| Thread-count pill | `Features/MessageList/MessageListView.swift` | The "› N" expand control on a thread row (feature-local one-off). |
+
+---
+
+## Button taxonomy — which control for which job
+
+| Job | Use |
+|-----|-----|
+| Icon-only action in a toolbar | `HoverIconButton` (or `TriageButton` in a dense triage cluster) |
+| Toggleable filter | `FilterChip` |
+| Primary action in a form/compose | native `Button(...).buttonStyle(.borderedProminent)` (e.g. **Send**, **Save**) |
+| Secondary / inline text action | native `Button(...).buttonStyle(.link)` or `.bordered` |
+| Alert / sheet / confirmation buttons | native `Button(..., role:)` — system styling, **no** custom component |
+| Menu / context-menu items | native `Button` inside `Menu` / `.contextMenu` — system styling |
+| Destructive action | confirm first (see DESIGN.md → Destructive actions) before deleting |
+
+Native system buttons (alerts, menus, form Save/Send/Add) are **correct as-is** —
+don't wrap them in hover components. The hover-chip components are only for
+**icon buttons and pills** that live in our custom chrome.
+
+---
+
+## Cross-component interaction patterns
+
+- **Pointer cursor:** anything that does something on click switches to
+  `NSCursor.pointingHand` on hover. Built into every component above. (Text inputs
+  use the I-beam instead.) A bare `Button`/`Image` you add yourself won't have it —
+  another reason to use a component.
+- **Selection:** accent fill (`accentColor` ~0.18, or full-bleed accent in the
+  sidebar). One selection highlight per list — let `List(selection:)` draw it.
+- **Hover background:** subtle `secondary` fill, fading in ~0.12s.
+- **Narrow list column (compact header):** below `ListColumnLayout.compactWidth`
+  (440pt of *column* width, measured on the column — never the window) the list
+  header folds: the search bar's auxiliary buttons collapse into one
+  `HoverIconMenu` overflow (every action stays reachable; ⇧⌘F keeps working) and
+  the quick-filter pills go icon-only with `.help` carrying the label. The search
+  field compresses with the column but never below
+  `ListColumnLayout.searchFieldMinWidth` (140pt). Nothing in the header may ever
+  render wider than the column — an overflowing HStack clips under the sidebar.
+- **Drag & drop (reorder):** show an **insertion line** (2px accent capsule) at the
+  exact drop slot, plus a **drop-into ring** for whole-container targets. See
+  `Features/Sidebar/SidebarDnD.swift` (`AccountReorderDelegate`,
+  `ContainerDropDelegate`). Reuse this pattern for any future reorderable list —
+  never ship position-less drag with only the system "+" cursor.
+
+---
+
+## Documented exceptions (intentional, not deviations to "fix")
+
+- **Inline search-clear "✕"** in the list search field is a plain `Button`
+  (tertiary, lives *inside* the input box) — adding a hover chip there would look
+  wrong. Inline field affordances may stay native.
+- **Reader reply / reply-all / forward** are borderless **labeled** toolbar buttons
+  (text + icon), a deliberately different treatment from the right-side
+  `TriageButton` icon cluster. Two groups, two styles, on purpose.
+
+If you add a new exception, list it here with the reason — otherwise it reads as an
+accidental inconsistency.
+
+---
+
+## Checklist before adding/merging UI
+
+- [ ] Reused an existing component (didn't inline a button/pill/row/input).
+- [ ] If new, its spec is written in this file **and** it's a reusable `View` in `UI/`.
+- [ ] Sizes/radii/colors come from `Theme` or match the component's cluster.
+- [ ] Clickable → pointer cursor; hover → subtle highlight; selectable → accent.
+- [ ] No new one-off that duplicates an existing shape.

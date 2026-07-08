@@ -1,0 +1,334 @@
+import SwiftUI
+
+/// Reusable account add/edit form (presented from Settings, the sidebar's New
+/// Account, and embedded in the onboarding wizard's account step).
+/// Type-first: Gmail → OAuth/password, no server fields; IMAP → server picker +
+/// host/port (with "New Server…" to define one inline).
+///
+/// Two presentations over the same fields + save pipeline:
+///   • `.sheet` (default) — title header, fixed 480pt width, Cancel/Save footer,
+///     dismisses itself on save. Both pre-existing callers use this unchanged.
+///   • `.embedded` — headerless and width-flexible so a host (the onboarding
+///     wizard) can wrap it in its own card; the footer is a single prominent
+///     "Verify & Continue" and completion is reported via `onSaved` instead of
+///     dismiss. The connectivity check, success beat, and "Save Anyway" fallback
+///     are identical in both modes — they live inside the form on purpose.
+struct AccountForm: View {
+    enum Presentation { case sheet, embedded }
+
+    @EnvironmentObject var state: AppState
+    @Environment(\.dismiss) private var dismiss
+    let original: Account
+    let isNew: Bool
+    let presentation: Presentation
+    /// Fires after a successful save in BOTH modes (no-op by default) — the
+    /// wizard advances here; sheet callers rely on the dismiss instead.
+    let onSaved: (Account) -> Void
+
+    enum AccountType: String, CaseIterable { case gmail = "Gmail", imap = "IMAP" }
+    private static let newServerTag = "__new__"
+
+    @State private var draft: Account
+    @State private var password = ""
+    @State private var authMethod: AuthMethod
+    @State private var oauthStatus: String?
+    @State private var accountType: AccountType
+    @State private var serverChoice: String
+    @State private var newServer = MailServer(name: "", imapHost: "", imapPort: 993,
+                                              smtpHost: "", smtpPort: 465)
+    @State private var checking: StatusInfo?
+    @State private var failConfirm = false
+
+    private var busy: Bool { checking?.kind == .running }
+
+    init(original: Account, isNew: Bool, presentation: Presentation = .sheet,
+         onSaved: @escaping (Account) -> Void = { _ in }) {
+        self.original = original; self.isNew = isNew
+        self.presentation = presentation; self.onSaved = onSaved
+        _draft = State(initialValue: original)
+        let gmail = isNew ? true : (original.server == "Gmail")
+        _accountType = State(initialValue: gmail ? .gmail : .imap)
+        // Gmail defaults to OAuth ("Sign in with Google") — the bundled SASL
+        // xoauth2 plugin lets mbsync sync with it (see Packaging/sasl-xoauth2).
+        // Editing an existing account keeps whatever it already uses.
+        _authMethod = State(initialValue: isNew ? (gmail ? .oauth : .password) : original.auth)
+        _serverChoice = State(initialValue: original.server.isEmpty ? Self.newServerTag : original.server)
+    }
+
+    var body: some View {
+        Group {
+            if presentation == .sheet {
+                form.frame(width: 480)
+            } else {
+                form.frame(maxWidth: 520)
+            }
+        }
+        .alert("Couldn't connect", isPresented: $failConfirm) {
+            Button("Save Anyway") { save(force: true) }
+            Button("Edit", role: .cancel) {}
+        } message: {
+            Text((checking?.message ?? "Connection failed.") + " Save the account anyway?")
+        }
+    }
+
+    private var form: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            if presentation == .sheet {
+                Text(isNew ? "Add Account" : "Edit Account").font(.title3.weight(.semibold)).padding()
+                Divider()
+            }
+            Picker("", selection: $accountType) {
+                ForEach(AccountType.allCases, id: \.self) { Text($0.rawValue).tag($0) }
+            }
+            .pickerStyle(.segmented).labelsHidden()
+            .padding(.horizontal, 20).padding(.vertical, 12)
+            Divider()
+            VStack(spacing: 12) {
+                LabeledField(label: "Display name", text: $draft.displayName,
+                             help: "Only inside Vireo — the sidebar and account pickers. Name it whatever tells your accounts apart (\u{201C}Personal\u{201D}, or the bare address). Recipients never see it.")
+                // Split identity: displayName is the IN-APP label; fromName is
+                // what RECIPIENTS see. Empty = use the display name.
+                LabeledField(label: "Send-as name", text: Binding(
+                    get: { draft.fromName ?? "" },
+                    set: { draft.fromName = $0.isEmpty ? nil : $0 }
+                ), placeholder: "same as display name",
+                   help: "What recipients see as the sender of mail you send \u{2014} e.g. \u{201C}Matt Blum\u{201D}. Leave empty to use the display name.")
+                LabeledPicker(label: "Signature", selection: Binding(
+                    // Normalize a dangling id (signature deleted out from under
+                    // a stale config) to None so the picker always has a match.
+                    get: { state.signatures.contains(where: { $0.id == draft.signatureID }) ? draft.signatureID : nil },
+                    set: { draft.signatureID = $0 }
+                ), help: "Inserted below your text on new messages, replies, and forwards sent from this account. Create and edit signatures on the Signatures tab.") {
+                    Text("None").tag(nil as UUID?)
+                    ForEach(state.signatures) { Text($0.name).tag($0.id as UUID?) }
+                }
+                LabeledField(label: "Email address", text: $draft.address)
+                if accountType == .imap {
+                    LabeledField(label: "Username", text: $draft.username)
+                    imapServerSection
+                }
+                authSection
+            }
+            .padding(20)
+            Divider()
+            footer.padding()
+        }
+    }
+
+    /// Sheet: Cancel + Save. Embedded: one prominent continue button — the wizard
+    /// footer owns Back/Skip, so the form only offers its own primary action.
+    @ViewBuilder private var footer: some View {
+        HStack {
+            StatusIndicator(status: checking)
+            Spacer()
+            if presentation == .sheet {
+                Button("Cancel") { dismiss() }
+                Button("Save") { save() }
+                    .buttonStyle(.borderedProminent).disabled(!canSave || busy)
+            } else {
+                Button("Verify & Continue") { save() }
+                    .buttonStyle(.borderedProminent).disabled(!canSave || busy)
+            }
+        }
+    }
+
+    @ViewBuilder private var imapServerSection: some View {
+        LabeledPicker(label: "Server", selection: $serverChoice) {
+            ForEach(state.servers) { Text($0.name).tag($0.name) }
+            Text("New Server…").tag(Self.newServerTag)
+        }
+        if serverChoice == Self.newServerTag {
+            LabeledField(label: "Server name", text: $newServer.name)
+            LabeledField(label: "IMAP host", text: $newServer.imapHost)
+            LabeledField(label: "IMAP port", text: $newServer.imapPort.asText)
+            LabeledField(label: "SMTP host", text: $newServer.smtpHost)
+            LabeledField(label: "SMTP port", text: $newServer.smtpPort.asText)
+        } else if let s = state.servers.first(where: { $0.name == serverChoice }) {
+            HStack {
+                Spacer()
+                Text("IMAP \(s.imapHost):\(s.imapPort)  ·  SMTP \(s.smtpHost):\(s.smtpPort)")
+                    .font(.caption2).foregroundStyle(.secondary)
+            }
+        }
+    }
+
+    @ViewBuilder private var authSection: some View {
+        if accountType == .gmail {
+            LabeledPicker(label: "Sign-in method", selection: $authMethod) {
+                Text("Sign in with Google").tag(AuthMethod.oauth)
+                Text("App password").tag(AuthMethod.password)
+            }
+            if authMethod == .oauth {
+                googleSignInRow
+            } else {
+                LabeledField(label: "App password", text: $password, secure: true)
+                gmailAppPasswordHelper
+            }
+        } else {
+            LabeledField(label: "Password", text: $password, secure: true)
+        }
+        Text("Credentials are stored in Keychain, never in config.json.")
+            .font(.caption2).foregroundStyle(.secondary)
+            .frame(maxWidth: .infinity, alignment: .trailing)
+    }
+
+    /// OAuth: one button that runs the whole browser consent flow (PKCE +
+    /// loopback — see OAuthService). Save then verifies IMAP/SMTP with a real
+    /// XOAUTH2 token, and mbsync syncs via the bundled SASL plugin.
+    private var googleSignInRow: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack {
+                Button { signIn() } label: {
+                    Label("Sign in with Google", systemImage: "person.badge.key")
+                }
+                .disabled(busy || draft.address.isEmpty)
+                Spacer()
+                if let oauthStatus {
+                    Text(oauthStatus).font(.caption).foregroundStyle(.secondary)
+                }
+            }
+            Text(draft.address.isEmpty
+                 ? "Enter your email address first, then sign in — your browser opens for Google's consent screen."
+                 : "Your browser opens for Google's consent screen; Vireo never sees your password.")
+                .font(.caption2).foregroundStyle(.secondary)
+        }
+    }
+
+    /// In-app guidance for creating a Gmail app password — the only Gmail auth that works
+    /// today. Links straight to Google's app-password page.
+    private var gmailAppPasswordHelper: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Label("Gmail needs an app password — not your normal password.", systemImage: "info.circle")
+                .font(.caption.weight(.medium))
+            Text("""
+            1.  Turn on 2-Step Verification for your Google account.
+            2.  Open the App Passwords page and create one named “Vireo”.
+            3.  Paste the 16-character code into the field above (spaces don't matter).
+            """)
+                .font(.caption).foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+            Link(destination: URL(string: "https://myaccount.google.com/apppasswords")!) {
+                Label("Open Google App Passwords", systemImage: "arrow.up.forward.square")
+                    .font(.caption)
+            }
+        }
+        .padding(10)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(RoundedRectangle(cornerRadius: 8).fill(Color.secondary.opacity(0.08)))
+    }
+
+    private var canSave: Bool {
+        guard !draft.address.isEmpty else { return false }
+        if accountType == .imap && serverChoice == Self.newServerTag {
+            return !newServer.name.isEmpty && !newServer.imapHost.isEmpty
+        }
+        return true
+    }
+
+    /// Dispatch the save to the store, which verifies auth and commits the
+    /// account (plus any inline server + Keychain password) in one place. On
+    /// failure we surface the reason and offer "Save Anyway" (→ `force`).
+    private func save(force: Bool = false) {
+        checking = .running(force ? "Saving…" : "Checking connectivity…")
+        Task {
+            let target: Target
+            do { target = try resolveTarget() }
+            catch { checking = .failure(error.localizedDescription); return }
+
+            let (account, inlineServer) = finalize()
+            let pw = account.authMethod == .password ? password : nil
+            let auth = try? await resolveAuth(server: target.server)
+
+            switch await state.saveAccount(account, newServer: inlineServer, password: pw,
+                                           verifyVia: (target.server, target.username),
+                                           auth: auth, replacingID: isNew ? nil : original.id, force: force) {
+            case .saved:
+                checking = .success("Connected")
+                try? await Task.sleep(nanoseconds: 300_000_000)
+                onSaved(account)
+                if presentation == .sheet { dismiss() }
+            case .unverified(let reason, let localNetwork):
+                checking = .failure(reason)
+                if localNetwork { LocalNetwork.openPrivacySettings() }
+                failConfirm = true
+            }
+        }
+    }
+
+    /// Apply server/maildir/Keychain defaults to produce the account to persist
+    /// (and any inline-defined server). Pure — no state mutation happens here.
+    private func finalize() -> (account: Account, newServer: MailServer?) {
+        var a = draft
+        if a.username.isEmpty { a.username = a.address }
+        var inlineServer: MailServer?
+        switch accountType {
+        case .gmail:
+            a.server = "Gmail"          // implicit built-in server; not stored
+            a.authMethod = authMethod
+        case .imap:
+            if serverChoice == Self.newServerTag {
+                inlineServer = newServer
+                a.server = newServer.name
+            } else {
+                a.server = serverChoice
+            }
+            a.authMethod = .password
+        }
+        if a.maildir.isEmpty { a.maildir = Self.slug(a.address) }
+        if a.keychainService.isEmpty { a.keychainService = "Vireo" }
+        return (a, inlineServer)
+    }
+
+    private struct Target { let server: MailServer; let username: String }
+
+    private func resolveTarget() throws -> Target {
+        let username = draft.username.isEmpty ? draft.address : draft.username
+        switch accountType {
+        case .gmail:
+            return Target(server: .gmail, username: username)
+        case .imap:
+            if serverChoice == Self.newServerTag { return Target(server: newServer, username: username) }
+            guard let s = state.servers.first(where: { $0.name == serverChoice }) else {
+                throw NSError(domain: "Vireo", code: 1, userInfo: [NSLocalizedDescriptionKey: "Pick a server."])
+            }
+            return Target(server: s, username: username)
+        }
+    }
+
+    private func resolveAuth(server: MailServer) async throws -> SMTPClient.Auth {
+        if accountType == .gmail && authMethod == .oauth {
+            guard let creds = state.oauthClient(for: server) else {
+                throw NSError(domain: "Vireo", code: 2, userInfo: [NSLocalizedDescriptionKey: "No OAuth client. Sign in first."])
+            }
+            let token = try await state.oauth.accessToken(email: draft.address, clientID: creds.id, clientSecret: creds.secret)
+            return .xoauth2(accessToken: token)
+        }
+        let pw = password.isEmpty ? ((try? Keychain.get(account: draft.address, service: draft.keychainService)) ?? "") : password
+        guard !pw.isEmpty else {
+            throw NSError(domain: "Vireo", code: 3, userInfo: [NSLocalizedDescriptionKey: "Enter a password."])
+        }
+        return .login(password: pw)
+    }
+
+    private static func slug(_ email: String) -> String {
+        let s = email.lowercased().map { ($0.isLetter || $0.isNumber) ? String($0) : "_" }.joined()
+        return s.isEmpty ? "account" : s
+    }
+
+    private func signIn() {
+        // Gmail OAuth uses the embedded client (oauth-client.json).
+        guard let creds = state.oauthClient(for: .gmail) else {
+            oauthStatus = "No OAuth client — add oauth-client.json (see OAUTH.md)."
+            return
+        }
+        oauthStatus = "Opening browser…"
+        Task {
+            do {
+                _ = try await state.oauth.signIn(email: draft.address, clientID: creds.id, clientSecret: creds.secret)
+                oauthStatus = "Signed in ✓"
+            } catch {
+                oauthStatus = "Sign-in failed: \(error.localizedDescription)"
+            }
+        }
+    }
+}

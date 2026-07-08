@@ -1,0 +1,71 @@
+/* Reader view: re-style inbound HTML into Vireo's typography and FORCE
+ * readability — neutralize the sender's own colors so white-on-white or
+ * dark-on-dark email is impossible. Theme variables (--ink, --surface,
+ * --accent, …) are injected by MailWebView for the current light/dark
+ * appearance. The "Original" reader mode skips this stylesheet entirely. */
+
+:root { color-scheme: light dark; }
+* { box-sizing: border-box; }
+
+html, body { background: var(--surface, #ffffff); }
+html { overflow-x: hidden; }   /* no horizontal scroll on the page itself */
+body {
+  /* Cap the text to a comfortable reading measure, ANCHORED LEFT — the metadata
+   * box and the conversation blocks are left-justified, so the centered column
+   * this used to be (`margin: 0 auto`) read as misaligned in the wide
+   * single-message view. At narrower widths — e.g. when the Assistant inspector
+   * pushes the pane in — max-width yields to the pane and the padding +
+   * wrapping rules below keep the text inset. */
+  max-width: 740px;
+  margin: 0;
+  padding: 24px 30px;
+  /* --body-size is injected by MailWebView (Theme.cssVariables) from the
+   * user's Text Size setting — 13/15/17px for Small/Default/Large. Relative
+   * sizes elsewhere (headings, code) scale off it automatically. */
+  font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", system-ui, sans-serif;
+  font-size: var(--body-size, 15px);
+  line-height: 1.6;
+  color: var(--ink, #1c1c1e);
+  overflow-wrap: break-word;   /* wrap long words / URLs instead of overflowing */
+  word-break: break-word;      /* belt-and-suspenders for very long tokens */
+  overflow-x: hidden;          /* final backstop: nothing escapes horizontally */
+  -webkit-font-smoothing: antialiased;
+}
+
+/* Keep wide content inside the column — senders' fixed pixel widths (e.g.
+ * <table width="640">) are the usual cause of text running off the edge. */
+img, table, pre, video, iframe, figure, blockquote { max-width: 100% !important; }
+table { table-layout: fixed; border-collapse: collapse; }
+td, th { overflow-wrap: break-word; word-break: break-word; }
+
+/* The hammer: every element inherits our ink on a transparent canvas, so the
+ * sender's color/background declarations can never render text invisible. */
+body * {
+  color: var(--ink, #1c1c1e) !important;
+  background-color: transparent !important;
+  background-image: none !important;
+  border-color: var(--line, #d4d4da) !important;
+}
+
+font, [style] { font-family: inherit !important; }
+
+h1, h2, h3 { font-weight: 600; line-height: 1.3; margin: 1.4em 0 0.5em; }
+h1 { font-size: 1.5em; }
+h2 { font-size: 1.25em; }
+h3 { font-size: 1.1em; }
+p { margin: 0 0 1em; }
+
+a, a * { color: var(--accent, #3b6ef6) !important; text-decoration: none; }
+a:hover { text-decoration: underline; }
+
+blockquote {
+  margin: 1em 0;
+  padding: 0.2em 0 0.2em 1em;
+  border-left: 3px solid var(--line, #d4d4da);
+}
+
+img { max-width: 100%; height: auto; border-radius: 6px; }
+
+pre, code { font-family: "SF Mono", ui-monospace, Menlo, monospace; font-size: 0.9em; }
+pre  { background: var(--surface2, #f4f4f5) !important; padding: 12px; border-radius: 8px; overflow-x: auto; }
+code { background: var(--surface2, #f4f4f5) !important; padding: 0.1em 0.3em; border-radius: 4px; }

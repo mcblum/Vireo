@@ -1,0 +1,266 @@
+import SwiftUI
+import WebKit
+import AppKit
+
+/// The single WebKit-based mail renderer, used by both reader modes.
+///
+/// - JavaScript is disabled.
+/// - Remote resources (tracking pixels, remote images/CSS) are **blocked** via a
+///   content rule list until `allowRemote` is true — privacy *and* speed.
+/// - In Reader mode, `readerCSS` (our typographic reset) is injected so the
+///   message inherits Vireo's look instead of the sender's markup.
+///
+/// Web views come from the pre-warmed `WebViewPool` so opening a message never
+/// pays cold-start cost.
+struct MailWebView: NSViewRepresentable {
+    let html: String
+    var readerCSS: String? = nil          // nil = Original mode (sender's own styling)
+    var themeVars: [String: String] = [:] // injected as :root CSS vars (Reader mode)
+    /// Reader mode only: render the page (and its scrollbars/controls) dark. Original
+    /// mode ignores this — sender markup is designed for white and always stays light.
+    var prefersDark: Bool = false
+    var allowRemote: Bool = false
+    /// Called with a message id when the user clicks a message header in the thread
+    /// timeline (a `pmfocus:` link). JS is disabled in the web view, so selection rides
+    /// on link navigation, not a script bridge.
+    var onPick: ((String) -> Void)? = nil
+    /// When set, the view reports its rendered content height (so a per-message block in
+    /// the conversation can size to its message). Measured via host-initiated
+    /// `evaluateJavaScript` — which works even though *content* JS is disabled.
+    var onHeight: ((CGFloat) -> Void)? = nil
+    /// Tight padding + no internal scroll, for rendering one message inside a block (the
+    /// block, not the web view, owns the gutter and the scrolling).
+    var compact: Bool = false
+    /// Reply/triage actions for this message, surfaced in the body's right-click menu.
+    var contextActions: MailContextActions? = nil
+    /// True when this view renders the reader's ACTIVE message — it registers
+    /// itself as what File ▸ Print… (⌘P) prints. See `MessagePrinter`.
+    var printTarget: Bool = false
+
+    func makeCoordinator() -> Coordinator { Coordinator() }
+
+    func makeNSView(context: Context) -> WKWebView {
+        let view = WebViewPool.shared.acquire()
+        if printTarget { MessagePrinter.target = view }
+        view.navigationDelegate = context.coordinator
+        view.configuration.defaultWebpagePreferences.allowsContentJavaScript = false
+        // Original mode: email is designed for a white page, so force a light
+        // appearance — the system's dark mode mustn't darken the canvas and leave
+        // dark email text on a dark background. Reader mode (prefersDark) is fully
+        // restyled by reader.css, so it can follow a dark appearance. Re-applied in
+        // updateNSView because pooled views are reused across modes.
+        view.appearance = NSAppearance(named: prefersDark ? .darkAqua : .aqua)
+        // Hide until the first content paint (revealed in didFinish). A freshly-acquired
+        // pooled view is laid out at 0×0 before SwiftUI sizes it and the content loads;
+        // showing that produced the "blank scrollbar flashes mid-pane on first open" jank.
+        // A safety timer reveals it even if the load never finishes, so the reader pane
+        // can't be left blank.
+        view.alphaValue = 0
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) { [weak view] in
+            if let view, view.alphaValue < 1 { view.alphaValue = 1 }
+        }
+        // Self-sizing blocks re-measure when their width changes (the content reflows).
+        if onHeight != nil {
+            view.postsFrameChangedNotifications = true
+            context.coordinator.frameObserver = NotificationCenter.default.addObserver(
+                forName: NSView.frameDidChangeNotification, object: view, queue: .main
+            ) { [weak view, weak coordinator = context.coordinator] _ in
+                if let view { coordinator?.scheduleMeasure(view) }
+            }
+        }
+        return view
+    }
+
+    func updateNSView(_ view: WKWebView, context: Context) {
+        context.coordinator.onPick = onPick       // keep current even when the document is unchanged
+        context.coordinator.onHeight = onHeight
+        // Keep the ⌘P target tracking the active message (before the document
+        // guard — the flag can flip without the document changing).
+        if printTarget { MessagePrinter.target = view }
+        else if MessagePrinter.target === view { MessagePrinter.target = nil }
+        // Pooled views are reused across modes/messages — set the appearance every
+        // render so a view that last showed a dark Reader message can't carry that
+        // into a light Original render (or vice versa).
+        let wantAppearance: NSAppearance.Name = prefersDark ? .darkAqua : .aqua
+        if view.appearance?.name != wantAppearance { view.appearance = NSAppearance(named: wantAppearance) }
+        (view as? PMWebView)?.passesScrollToParent = compact   // block bodies don't trap conversation scroll
+        (view as? PMWebView)?.contextActions = contextActions  // right-click menu reflects the current message
+        let document = wrap(html)
+        // SwiftUI calls updateNSView on EVERY re-render (selection change, hover,
+        // any observed state). Reloading the web view each time is a heavy,
+        // main-thread reflow for nothing — only reload when what we'd render
+        // actually changed.
+        guard document != context.coordinator.lastDocument
+                || allowRemote != context.coordinator.lastAllowRemote else { return }
+        context.coordinator.lastDocument = document
+        context.coordinator.lastAllowRemote = allowRemote
+        applyRemotePolicy(to: view) {
+            // baseURL nil → relative refs don't resolve; remote refs are governed
+            // by the content rule list applied above.
+            view.loadHTMLString(document, baseURL: nil)
+        }
+    }
+
+    static func dismantleNSView(_ view: WKWebView, coordinator: Coordinator) {
+        if let obs = coordinator.frameObserver { NotificationCenter.default.removeObserver(obs) }
+        coordinator.frameObserver = nil
+        if MessagePrinter.target === view { MessagePrinter.target = nil }
+        WebViewPool.shared.release(view)
+    }
+
+    // MARK: - Document assembly
+
+    /// In a per-message block the block owns the gutter + scrolling, so trim the page
+    /// padding, drop the readable-width cap, and hide overflow (the frame is sized to
+    /// content, so scroll-wheel events chain up to the conversation's ScrollView).
+    private var compactCSS: String {
+        compact ? "html,body{overflow-x:hidden;} body{padding:2px 2px 8px !important; max-width:none !important; margin:0 !important;}" : ""
+    }
+
+    private func wrap(_ body: String) -> String {
+        // Original mode (no CSS, no theme vars): show the sender's own markup, but
+        // on a white, light-scheme page so dark email text stays readable.
+        guard readerCSS != nil || !themeVars.isEmpty else {
+            return """
+            <!DOCTYPE html><html><head><meta charset="utf-8">
+            <meta name="viewport" content="width=device-width, initial-scale=1">
+            <meta name="color-scheme" content="light">
+            <style>:root { color-scheme: light; } html, body { background: #ffffff; margin: 0; } body { padding: 24px 30px; overflow-wrap: break-word; word-break: break-word; } img { max-width: 100%; height: auto; }\(compactCSS)\(Self.scrollbarCSS)</style>
+            </head><body>\(body)</body></html>
+            """
+        }
+        let vars = themeVars.map { "\($0.key): \($0.value);" }.sorted().joined(separator: " ")
+        let root = vars.isEmpty ? "" : ":root { \(vars) }"
+        // Reader mode is fully restyled, so the page can honor a dark color-scheme
+        // (form controls, default scrollbars) when prefersDark is set.
+        let colorScheme = prefersDark ? "dark" : "light"
+        return """
+        <!DOCTYPE html><html><head><meta charset="utf-8">
+        <meta name="viewport" content="width=device-width, initial-scale=1">
+        <meta name="color-scheme" content="\(colorScheme)">
+        <style>\(root)\n\(readerCSS ?? "")\n\(compactCSS)\n\(Self.scrollbarCSS)</style></head><body>\(body)</body></html>
+        """
+    }
+
+    /// Style the WebKit scrollbar so it reads as a thin, light overlay thumb rather
+    /// than the heavy dark slab the default legacy scroller paints on a transparent
+    /// (drawsBackground = false) web view.
+    private static let scrollbarCSS = """
+    ::-webkit-scrollbar { width: 11px; height: 11px; }
+    ::-webkit-scrollbar-track { background: transparent; }
+    ::-webkit-scrollbar-thumb {
+        background: rgba(140,140,148,0.45);
+        border-radius: 6px;
+        border: 3px solid transparent;
+        background-clip: content-box;
+    }
+    ::-webkit-scrollbar-thumb:hover { background: rgba(140,140,148,0.7); }
+    ::-webkit-scrollbar-corner { background: transparent; }
+    """
+
+    // MARK: - Remote-content blocking
+
+    /// Compile-once rule list that blocks every network load.
+    private static let blockAllRules = """
+    [{"trigger":{"url-filter":".*"},"action":{"type":"block"}}]
+    """
+
+    /// Compiled block-all rule list, compiled once and reused. Compiling a
+    /// `WKContentRuleList` is expensive; doing it per message (or per render) was
+    /// a needless cost.
+    private static var cachedRuleList: WKContentRuleList?
+
+    private func applyRemotePolicy(to view: WKWebView, then load: @escaping () -> Void) {
+        let controller = view.configuration.userContentController
+        if allowRemote {
+            controller.removeAllContentRuleLists()
+            load()
+            return
+        }
+        if let cached = Self.cachedRuleList {
+            controller.removeAllContentRuleLists()
+            controller.add(cached)
+            load()
+            return
+        }
+        WKContentRuleListStore.default().compileContentRuleList(
+            forIdentifier: "block-remote", encodedContentRuleList: Self.blockAllRules
+        ) { list, _ in
+            if let list { Self.cachedRuleList = list }
+            controller.removeAllContentRuleLists()
+            if let list { controller.add(list) }
+            load()
+        }
+    }
+
+    final class Coordinator: NSObject, WKNavigationDelegate {
+        var lastDocument: String?
+        var lastAllowRemote: Bool?
+        var onPick: ((String) -> Void)?
+        var onHeight: ((CGFloat) -> Void)?
+        var frameObserver: NSObjectProtocol?
+        private var lastHeight: CGFloat = 0
+        private var measureWork: DispatchWorkItem?
+
+        /// Report the rendered content height (host-initiated JS — allowed even with
+        /// content JS disabled). Fired after load and whenever the view's width changes.
+        func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+            // On load WebKit focuses/reveals content (an autofocus field, the first link,
+            // a :target anchor), scrolling the page — which for a tall email or a thread
+            // block yanks the reader (and, bubbling past a full-height block, the window)
+            // upward. Pin the content to the top after paint. Host-initiated JS is allowed
+            // even with content JS disabled (same channel as `measure`).
+            webView.evaluateJavaScript("window.scrollTo(0,0)", completionHandler: nil)
+            measure(webView)
+            // Reveal now that the content has painted (see makeNSView) — a quick fade so
+            // the first message doesn't pop in.
+            if webView.alphaValue < 1 {
+                NSAnimationContext.runAnimationGroup { $0.duration = 0.1; webView.animator().alphaValue = 1 }
+            }
+        }
+
+        func scheduleMeasure(_ webView: WKWebView) {
+            guard onHeight != nil else { return }
+            measureWork?.cancel()
+            let work = DispatchWorkItem { [weak self, weak webView] in
+                if let webView { self?.measure(webView) }
+            }
+            measureWork = work
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.05, execute: work)
+        }
+
+        private func measure(_ webView: WKWebView) {
+            guard let onHeight else { return }
+            webView.evaluateJavaScript("document.documentElement.scrollHeight") { [weak self] result, _ in
+                guard let self, let n = result as? NSNumber else { return }
+                let h = CGFloat(n.doubleValue)
+                guard h > 0, abs(h - self.lastHeight) > 0.5 else { return }
+                self.lastHeight = h
+                onHeight(h)
+            }
+        }
+
+        /// Intercept `pmfocus:` links (a thread-message header click → select it); let our
+        /// own `loadHTMLString` through; send every other user-clicked link to the default
+        /// browser instead of navigating inside the message view.
+        func webView(_ webView: WKWebView,
+                     decidePolicyFor navigationAction: WKNavigationAction,
+                     decisionHandler: @escaping (WKNavigationActionPolicy) -> Void) {
+            if navigationAction.navigationType == .linkActivated,
+               let url = navigationAction.request.url {
+                if url.scheme == "pmfocus" {
+                    let raw = String(url.absoluteString.dropFirst("pmfocus:".count))
+                    if let id = raw.removingPercentEncoding, !id.isEmpty { onPick?(id) }
+                    decisionHandler(.cancel)
+                    return
+                }
+                if url.scheme == "http" || url.scheme == "https" || url.scheme == "mailto" {
+                    NSWorkspace.shared.open(url)
+                    decisionHandler(.cancel)
+                    return
+                }
+            }
+            decisionHandler(.allow)
+        }
+    }
+}
