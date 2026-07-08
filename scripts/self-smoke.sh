@@ -16,8 +16,13 @@ REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$REPO"
 
 xcodegen generate >/dev/null
+# CI runners don't have the "Vireo Dev" signing identity — VIREO_ADHOC_SIGN=1
+# builds with ad-hoc signing instead (same override CONTRIBUTING.md documents).
+SIGN_ARGS=()
+[ -n "${VIREO_ADHOC_SIGN:-}" ] && SIGN_ARGS=('CODE_SIGN_IDENTITY=-')
 xcodebuild -project Vireo.xcodeproj -scheme Vireo -configuration Debug \
-  -derivedDataPath build/dd -clonedSourcePackagesDirPath build/spm build \
+  -derivedDataPath build/dd -clonedSourcePackagesDirPath build/spm \
+  ${SIGN_ARGS[@]+"${SIGN_ARGS[@]}"} build \
   2>&1 | grep -iE "error:|BUILD SUCCEEDED|BUILD FAILED" | tail -3
 
 BIN="build/dd/Build/Products/Debug/Vireo.app/Contents/MacOS/Vireo"

@@ -1,0 +1,52 @@
+# Vireo CI — GitHub Actions (authoritative once the repo migrates to GitHub;
+# .gitlab-ci.yml is the legacy starfish config and goes away after migration).
+#
+# Two jobs, mirroring the CI-safe local layers (see CONTRIBUTING.md ▸ Testing):
+#   unit-tests  — the full VireoTests suite, ad-hoc signed
+#   self-smoke  — builds + launches the app with --smoke --demo-update-pill and
+#                 asserts menus/windows/Settings panes/update pill render
+#
+# Deliberately NOT here: the Dovecot IMAP integration suite (needs Docker —
+# unavailable on hosted macOS runners; those tests self-skip), the XCUITest
+# ui-smoke suite (needs an interactive desktop), and release signing (secrets
+# never go to hosted runners).
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  unit-tests:
+    runs-on: macos-15   # arm64 — matches the arm64-only helper tooling
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install build tools
+        run: brew install xcodegen isync notmuch
+      - name: Generate project
+        run: xcodegen generate
+      - name: Run unit tests
+        run: |
+          xcodebuild -project Vireo.xcodeproj -scheme Vireo -configuration Debug \
+            -destination 'platform=macOS' \
+            -derivedDataPath build/dd -clonedSourcePackagesDirPath build/spm \
+            CODE_SIGN_IDENTITY="-" \
+            test -only-testing:VireoTests
+
+  self-smoke:
+    runs-on: macos-15
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install build tools
+        run: brew install xcodegen isync notmuch
+      - name: Build + in-app --smoke self-test
+        env:
+          VIREO_ADHOC_SIGN: "1"
+        run: bash scripts/self-smoke.sh
