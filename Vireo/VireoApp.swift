@@ -518,6 +518,15 @@ struct RootView: View {
             }
             // Launch-after-a-crash: offer to attach the user's own account to the
             // crash report that just went out (see CrashFeedbackView).
+            // One-time, after the user's first reminder: banners auto-dismiss in
+            // seconds and only the user can change that (System Settings >
+            // Notifications > Vireo > Alerts) — take them there if they want it.
+            .alert("Want reminders to stay on screen?", isPresented: $state.showAlertStyleTip) {
+                Button("Open System Settings") { AppState.openNotificationSettings() }
+                Button("Not Now", role: .cancel) {}
+            } message: {
+                Text("macOS shows Vireo's notifications as banners, which disappear after a few seconds. Choose the \u{201C}Alerts\u{201D} style in System Settings \u{25B8} Notifications \u{25B8} Vireo and reminders will stay until you dismiss them.")
+            }
             .alert("Vireo crashed last time — sorry", isPresented: $showCrashFeedbackPrompt) {
                 Button("Add a Note…") { openWindow(id: "crash-feedback") }
                 Button("No Thanks", role: .cancel) {}

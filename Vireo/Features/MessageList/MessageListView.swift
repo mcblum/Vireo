@@ -40,6 +40,9 @@ struct MessageListView: View {
     // ObservableObject that this view doesn't observe) — @State so the table's
     // bells re-render when it changes. Seeded onAppear, updated onReceive.
     @State private var reminderIDs: Set<String> = []
+    // Fired-wake times (topMessageID → date), same mirror pattern: bumps woken
+    // threads to the top while unread-since-wake.
+    @State private var wakeDates: [String: Date] = [:]
 
     // Row heights live in Theme.listRowHeight (base 56, 86 with the AI-summary
     // line — uniform, not per-row, to keep the fast fixed-height table path)
@@ -251,8 +254,17 @@ struct MessageListView: View {
         }
         // Reminder set/cancelled → refresh the bell overlay. The Task defers past
         // objectWillChange so we read the post-change items.
-        .onReceive(state.reminders.objectWillChange) { Task { @MainActor in reminderIDs = state.reminders.reminderMessageIDs } }
-        .onAppear { reminderIDs = state.reminders.reminderMessageIDs }
+        .onReceive(state.reminders.objectWillChange) { Task { @MainActor in
+            reminderIDs = state.reminders.reminderMessageIDs
+            if wakeDates != state.reminders.recentWakes {
+                wakeDates = state.reminders.recentWakes
+                threads = prepared(threads); recompute()   // a wake re-sorts the visible list
+            }
+        } }
+        .onAppear {
+            reminderIDs = state.reminders.reminderMessageIDs
+            wakeDates = state.reminders.recentWakes
+        }
         .onChange(of: optimisticallyHidden) { recompute() }                // triage hide/restore
         // Undo lifts the veil for its messages — a FAST undo (before the delete's
         // reconcile settles the row) otherwise leaves the id veiled forever: the
@@ -516,13 +528,19 @@ struct MessageListView: View {
     /// at its newest *received* message — below notifications that arrived after
     /// you replied. Lift such threads to your reply's time, like Gmail does.
     private func bumped(_ t: ThreadSummary) -> ThreadSummary {
-        guard let sent = sentThreadDates[t.threadID], sent > t.date else { return t }
-        return t.withDate(sent)
+        // Two bump sources, same overlay: your own reply lifts a thread by its
+        // sent date; a fired snooze/reminder lifts it by the wake time — but
+        // only while it's still unread-since-wake (reading it lets the thread
+        // settle back to its real chronological spot; dates are never changed).
+        let sent = sentThreadDates[t.threadID]
+        let wake = t.isUnread ? wakeDates[t.topMessageID] : nil
+        guard let lift = [sent, wake].compactMap({ $0 }).max(), lift > t.date else { return t }
+        return t.withDate(lift)
     }
 
-    /// The standard result pipeline: reply-bump each thread, then sort.
+    /// The standard result pipeline: reply/wake-bump each thread, then sort.
     private func prepared(_ list: [ThreadSummary]) -> [ThreadSummary] {
-        sortedByDate(sentThreadDates.isEmpty ? list : list.map(bumped))
+        sortedByDate(sentThreadDates.isEmpty && wakeDates.isEmpty ? list : list.map(bumped))
     }
 
     /// Load the sent-activity map when this view can use it (any query scoped to

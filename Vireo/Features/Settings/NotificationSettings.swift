@@ -9,6 +9,7 @@ import UserNotifications
 struct NotificationSettings: View {
     @EnvironmentObject var state: AppState
     @State private var authorization: UNAuthorizationStatus?
+    @State private var styleIsBanner: Bool?
 
     var body: some View {
         Form {
@@ -93,10 +94,15 @@ struct NotificationSettings: View {
                         .font(.caption).foregroundStyle(.secondary)
                     Spacer()
                     TextPillButton(title: "Open System Settings…", tint: Theme.accent) {
-                        // Deep-link to Vireo's notification pane (style, sound, badges).
-                        let url = "x-apple.systempreferences:com.apple.Notifications-Settings.extension"
-                        NSWorkspace.shared.open(URL(string: url)!)
+                        AppState.openNotificationSettings()
                     }
+                }
+                // Style is a USER setting apps can't change — surface it while
+                // it's Banners so "my reminder vanished in seconds" has a fix.
+                if styleIsBanner == true {
+                    Text("Notifications are set to the \u{201C}Banners\u{201D} style, which disappears after a few seconds. Choose \u{201C}Alerts\u{201D} in System Settings and reminders stay on screen until you dismiss them.")
+                        .font(.caption).foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
                 }
             }
         }
@@ -104,6 +110,7 @@ struct NotificationSettings: View {
         .task {
             authorization = await UNUserNotificationCenter.current()
                 .notificationSettings().authorizationStatus
+            styleIsBanner = await ReminderStore.alertStyleIsBanner()
         }
     }
 

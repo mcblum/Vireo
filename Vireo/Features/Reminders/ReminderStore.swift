@@ -38,14 +38,21 @@ final class ReminderStore: ObservableObject {
     @Published private(set) var items: [MailReminder] = []
 
     private let storeURL: URL
+    private let wakesURL: URL
     nonisolated static var defaultURL: URL {
         BundledTools.supportDirectory.appendingPathComponent("reminders.json")
     }
 
-    /// Injectable URL so tests use a throwaway file.
-    init(url: URL = ReminderStore.defaultURL) {
+    /// Injectable URLs so tests use throwaway files. The wakes map lives in its
+    /// own file — reminders.json's shape ([MailReminder]) predates it and old
+    /// files must keep decoding.
+    init(url: URL = ReminderStore.defaultURL,
+         wakesURL: URL? = nil) {
         storeURL = url
+        self.wakesURL = wakesURL
+            ?? url.deletingLastPathComponent().appendingPathComponent("reminder-wakes.json")
         load()
+        loadWakes()
     }
 
     var snoozedMessageIDs: Set<String> {
@@ -56,6 +63,32 @@ final class ReminderStore: ObservableObject {
     /// Drives the list rows' bell and the Reminders smart mailbox.
     var reminderMessageIDs: Set<String> {
         Set(items.filter { $0.kind == .reminder }.map(\.messageID))
+    }
+
+    /// Recently-FIRED wakes (messageID → fire time): the list bumps these
+    /// threads to the top while they're still unread-since-wake — a reminder's
+    /// whole point is attention, and a woken thread buried at its original date
+    /// defeats it. Sort overlay only; real message dates are never touched, and
+    /// reading the message lets the thread settle back (see MessageListView's
+    /// bump pass). Pruned after `wakeRetention`.
+    @Published private(set) var recentWakes: [String: Date] = [:]
+    static let wakeRetention: TimeInterval = 7 * 24 * 3600
+
+    func recordWake(messageID: String, at date: Date = Date()) {
+        recentWakes[messageID] = date
+        saveWakes()
+    }
+
+    /// Load + prune (entries older than the retention are dead weight — the
+    /// unread-since-wake condition has long stopped applying).
+    private func loadWakes() {
+        guard let data = try? Data(contentsOf: wakesURL),
+              let stored = try? JSONDecoder().decode([String: Date].self, from: data) else { return }
+        recentWakes = stored.filter { Date().timeIntervalSince($0.value) < Self.wakeRetention }
+    }
+
+    private func saveWakes() {
+        try? JSONEncoder().encode(recentWakes).write(to: wakesURL)
     }
 
     func add(_ reminder: MailReminder) {
@@ -88,6 +121,13 @@ final class ReminderStore: ObservableObject {
     }
 
     // MARK: - System notification
+
+    /// True when Vireo's notifications are Banners-style (auto-dismiss).
+    /// The style is a USER setting apps can't change — this only powers the
+    /// "want them to stay on screen?" hint (prompt + Settings ▸ Notifications).
+    static func alertStyleIsBanner() async -> Bool {
+        await UNUserNotificationCenter.current().notificationSettings().alertStyle == .banner
+    }
 
     /// Ask once, lazily — the first snooze/reminder/nest-notify is the moment
     /// the user has expressed intent, not app launch.

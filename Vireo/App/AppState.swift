@@ -2860,11 +2860,33 @@ final class AppState: ObservableObject {
             reminders.add(MailReminder(kind: .reminder, messageID: t.topMessageID,
                                        subject: t.subject, sender: t.authors, fireDate: date))
         }
+        maybeOfferAlertStyleTip()
     }
 
     func remindThread(messageID id: String, at date: Date, subject: String, sender: String) {
         reminders.add(MailReminder(kind: .reminder, messageID: id, subject: subject,
                                    sender: sender, fireDate: date))
+        maybeOfferAlertStyleTip()
+    }
+
+    /// One-time, right after the user's FIRST reminder (the moment they care):
+    /// macOS Banners-style notifications auto-dismiss in seconds and apps can't
+    /// change that — offer the System Settings pane where Alerts-style (stays
+    /// until dismissed) lives. Never repeats, never shows if already Alerts.
+    @Published var showAlertStyleTip = false
+    private func maybeOfferAlertStyleTip() {
+        let key = "offeredAlertStyleTip"
+        guard !UserDefaults.standard.bool(forKey: key) else { return }
+        UserDefaults.standard.set(true, forKey: key)
+        Task { @MainActor in
+            if await ReminderStore.alertStyleIsBanner() { showAlertStyleTip = true }
+        }
+    }
+
+    /// System Settings ▸ Notifications (the app can only take the user there).
+    nonisolated static func openNotificationSettings() {
+        let url = URL(string: "x-apple.systempreferences:com.apple.Notifications-Settings.extension")!
+        NSWorkspace.shared.open(url)
     }
 
     /// Wake everything due: snoozes restore their tags (back to the inbox,
@@ -2908,6 +2930,9 @@ final class AppState: ObservableObject {
     /// sweep path (overdue — the banner already fired or should be dropped).
     private func wake(_ reminder: MailReminder, cancelBanner: Bool) {
         guard reminders.items.contains(where: { $0.id == reminder.id }) else { return }   // already woken
+        // Both kinds: remember the wake so the list bumps the thread to the top
+        // while it's still unread-since-wake (sort overlay — see prepared()).
+        reminders.recordWake(messageID: reminder.messageID)
         if reminder.kind == .reminder {
             // The banner is gone in seconds (macOS controls banner duration) —
             // the FIRED reminder must leave a mark in the app itself. Same move
