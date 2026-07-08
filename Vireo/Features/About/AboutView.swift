@@ -19,6 +19,14 @@ struct AboutView: View {
             VStack(spacing: 4) {
                 Text("Vireo").font(.system(size: 26, weight: .semibold))
                 Text(versionLine).font(.callout).foregroundStyle(.secondary)
+                // Debug builds share the installed release's bundle id and look
+                // identical — this is the one glanceable "which Vireo is this?"
+                // tell when a dev copy and the real install are both running.
+                #if DEBUG
+                Text("Development build")
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(Theme.accent)
+                #endif
             }
 
             Text("A minimalist macOS email client.")
