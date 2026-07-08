@@ -2489,6 +2489,19 @@ final class AppState: ObservableObject {
         return try? await notmuch.count(selectedQuery.and(.freeText(terms)), includeSnoozed: isExplicitSearch)
     }
 
+    /// Suggestion count against an ARBITRARY definition (the workflow condition
+    /// editor's staged chips+text), not the live search — same shape as
+    /// `count(accepting:)` but the caller owns the context.
+    func count(accepting chip: SearchChip, chips: [SearchChip], text: String,
+               groupOps: [String: String]) async -> Int? {
+        let head = SearchSuggestionEngine.head(of: text)
+        let terms = SearchSuggestionEngine.compile(chips: chips + [chip], typedText: head,
+                                                   newsletterSenders: newsletterSenders,
+                                                   groupOperators: groupOps)
+        guard !terms.isEmpty else { return nil }
+        return try? await notmuch.count(.freeText(terms), lane: .background)
+    }
+
     /// The message count the current search would yield with `chip` REMOVED —
     /// the zero-results rescue ("drop this chip and you'd have N matches").
     /// nil on failure; the rescue row just doesn't show.

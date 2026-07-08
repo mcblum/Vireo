@@ -221,29 +221,24 @@ struct WorkflowsSettings: View {
         }
     }
 
-    /// Full-width condition editor: the search bar's own chip rendering when
-    /// the workflow carries a structured definition (chips wrap in the same
-    /// grouped pills, click toggles include↔exclude, ✕ removes, the or/and
-    /// connector cycles), plus a full-width text row for the free-text part.
-    /// "Edit as text" melts chips into raw query text — one-way, the search
-    /// bar's own rule (no reverse parse).
+    /// Full-width condition editor — the search bar's editing core re-hosted
+    /// (SearchConditionEditor): same chips, same autocomplete dropdown with
+    /// live counts, same browse-filters button and before:/after: calendar.
+    /// Typing `field:value` + Enter/space promotes to a chip here too, so a
+    /// raw-text condition can grow structure. "Edit as Text" melts chips into
+    /// raw query text — one-way, the search bar's own rule (no reverse parse).
     private var conditionEditor: some View {
         VStack(alignment: .leading, spacing: 6) {
             HStack(spacing: 5) {
                 Text("Condition").foregroundStyle(.secondary)
-                FieldHelpDot(text: "Friendly search syntax — the same language as the search bar. Paste it there to see exactly what matches.")
+                FieldHelpDot(text: "Friendly search syntax — the same language as the search bar. Type a field like from: for suggestions, or use the slider button to browse filters.")
                 Spacer()
                 if !stagedChips.isEmpty {
                     TextPillButton(title: "Edit as Text", tint: .secondary) { meltStagedChips() }
                 }
             }
-            if !stagedChips.isEmpty {
-                WorkflowChipsStrip(chips: $stagedChips, groupOps: $stagedGroupOps)
-            }
-            TextField(stagedChips.isEmpty ? "from:*@school.org is:unread" : "More terms…",
-                      text: $stagedText)
-                .textFieldStyle(.roundedBorder)
-                .frame(maxWidth: .infinity)
+            SearchConditionEditor(chips: $stagedChips, text: $stagedText,
+                                  groupOps: $stagedGroupOps)
         }
         .padding(.vertical, 2)
     }
@@ -737,6 +732,8 @@ struct WorkflowActionDraft: Identifiable, Equatable {
 struct WorkflowChipsStrip: View {
     @Binding var chips: [SearchChip]
     @Binding var groupOps: [String: String]
+    /// The chip armed for two-step backspace deletion (rendered ringed).
+    var armedID: UUID? = nil
 
     var body: some View {
         FlowLayout(spacing: 6) {
@@ -795,7 +792,7 @@ struct WorkflowChipsStrip: View {
     }
 
     private func chipView(_ chip: SearchChip, showField: Bool) -> some View {
-        SearchChipView(chip: chip, showField: showField, armed: false,
+        SearchChipView(chip: chip, showField: showField, armed: chip.id == armedID,
                        toggle: {
                            if let i = chips.firstIndex(where: { $0.id == chip.id }) {
                                chips[i] = chip.toggled()

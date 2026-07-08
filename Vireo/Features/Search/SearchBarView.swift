@@ -428,7 +428,9 @@ struct SearchBarView: View {
 
 /// One dropdown row: icon + completion + what it means. Same unified
 /// keyboard/hover highlight as the compose recipient suggestions.
-private struct SearchSuggestionRow: View {
+/// Internal: shared with `SearchConditionEditor` (the workflow condition
+/// editor) so both dropdowns render identically.
+struct SearchSuggestionRow: View {
     let suggestion: SearchSuggestion
     let count: Int?          // live result count (arrives async; nil = not yet/none)
     let highlighted: Bool
