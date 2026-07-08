@@ -153,26 +153,29 @@ final class WorkflowTemplateTests: XCTestCase {
         XCTAssertEqual(out, "Field trip | Lake Country School | news@school.org | matt@mattblum.com | 2026-07-08 | abc@school | Dear parents…")
     }
 
-    func test_render_acceptsAliases_andSingleBraces() {
+    func test_render_acceptsAliases_doubleBracesOnly() {
         let ctx = WorkflowTemplate.Context(subject: "Groceries?", from: "Kess",
                                            to: "matt@mattblum.com")
-        // Matt's exact examples from the field.
-        XCTAssertEqual(WorkflowTemplate.render("From Kess: {subject}", context: ctx),
+        XCTAssertEqual(WorkflowTemplate.render("From Kess: {{subject}}", context: ctx),
                        "From Kess: Groceries?")
-        XCTAssertEqual(WorkflowTemplate.render("New email from {sender} to {recipient}", context: ctx),
+        XCTAssertEqual(WorkflowTemplate.render("New email from {{sender}} to {{recipient}}", context: ctx),
                        "New email from Kess to matt@mattblum.com")
-        XCTAssertEqual(WorkflowTemplate.render("New email from {from} to {to}", context: ctx),
+        XCTAssertEqual(WorkflowTemplate.render("New email from {{from}} to {{to}}", context: ctx),
                        "New email from Kess to matt@mattblum.com")
+        // Single braces stay LITERAL (ruled 2026-07-08): a JSON webhook body
+        // like {"subject": "{{subject}}"} must keep its own braces untouched.
+        XCTAssertEqual(WorkflowTemplate.render(#"{"s": "{{subject}}", "keep": "{subject}"}"#, context: ctx),
+                       #"{"s": "Groceries?", "keep": "{subject}"}"#)
     }
 
-    func test_usesRecipient_detectsAliasesAndBraceStyles() {
+    func test_usesRecipient_detectsAliases() {
         func workflow(body: String) -> Workflow {
             Workflow(name: "w", condition: "q",
                      actions: [.notify(priority: .standard, body: body)])
         }
-        XCTAssertTrue(WorkflowTemplate.usesRecipient(workflow(body: "to {to}")))
+        XCTAssertTrue(WorkflowTemplate.usesRecipient(workflow(body: "to {{to}}")))
         XCTAssertTrue(WorkflowTemplate.usesRecipient(workflow(body: "to {{ recipient }}")))
-        XCTAssertFalse(WorkflowTemplate.usesRecipient(workflow(body: "just {subject}")))
+        XCTAssertFalse(WorkflowTemplate.usesRecipient(workflow(body: "just {{subject}} or {to}")))
     }
 
     func test_render_toleratesWhitespaceInBraces_andDollarSigns() {

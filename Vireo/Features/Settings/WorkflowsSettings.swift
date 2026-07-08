@@ -963,7 +963,7 @@ struct WorkflowActionDraftRow: View {
                 }
             }
             LabeledField(label: "Message", text: $draft.notifyBody,
-                         help: "Optional. Variables: {subject} {from} {fromAddress} {to} {date} {snippet} — {sender}/{recipient} work too, single or double braces. E.g. “From Kess: {subject}”. Empty = “sender — subject”.")
+                         help: "Optional. Variables: {{subject}} {{from}} {{fromAddress}} {{to}} {{date}} {{snippet}} — {{sender}}/{{recipient}} work too. E.g. “From Kess: {{subject}}”. Empty = “sender — subject”.")
         case .setReminder:
             LabeledPicker(label: "Remind", selection: $draft.reminderMode) {
                 ForEach(WorkflowActionDraft.ReminderMode.allCases) {
@@ -980,7 +980,7 @@ struct WorkflowActionDraftRow: View {
                 ForEach(["POST", "PUT", "GET"], id: \.self) { Text($0).tag($0) }
             }
             LabeledField(label: "Body", text: $draft.body,
-                         help: "Optional. Variables: {subject} {from} {fromAddress} {to} {date} {messageID} {snippet} — {sender}/{recipient} work too, single or double braces.")
+                         help: "Optional. Variables: {{subject}} {{from}} {{fromAddress}} {{to}} {{date}} {{messageID}} {{snippet}} — {{sender}}/{{recipient}} work too. Single braces stay literal, so JSON bodies are safe.")
         case .archive, .trash, .markSpam, .markRead, .flag:
             EmptyView()
         }
