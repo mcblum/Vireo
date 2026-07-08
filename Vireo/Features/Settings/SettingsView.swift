@@ -916,10 +916,18 @@ private struct AdvancedSettings: View {
             Divider().padding(.vertical, 2)
             Text("Edit the configuration directly. Define a server once, then reuse it across accounts by name. Passwords live in Keychain, not here.")
                 .font(.caption).foregroundStyle(.secondary)
-            TextEditor(text: $text)
-                .font(.system(.body, design: .monospaced))
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-                .overlay(RoundedRectangle(cornerRadius: Theme.controlRadius).stroke(.quaternary))
+            // GeometryReader on purpose: TextEditor reports its CONTENT width as its
+            // ideal width, so one long unbreakable config line (a 262-char regex
+            // saved-search, seen live) made the detail demand ~1900pt — collapsing
+            // the sidebar and overflowing the window. GeometryReader's ideal size is
+            // simply the proposed size, so the editor gets exactly the pane's width
+            // and long lines wrap inside it instead of driving the layout.
+            GeometryReader { proxy in
+                TextEditor(text: $text)
+                    .font(.system(.body, design: .monospaced))
+                    .frame(width: proxy.size.width, height: proxy.size.height)
+            }
+            .overlay(RoundedRectangle(cornerRadius: Theme.controlRadius).stroke(.quaternary))
             if let error { Text(error).font(.caption).foregroundStyle(.red) }
             if saved { Text("Saved ✓").font(.caption).foregroundStyle(.secondary) }
             HStack {
