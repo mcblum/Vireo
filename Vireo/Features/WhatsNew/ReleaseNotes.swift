@@ -20,6 +20,15 @@ struct ReleaseNote: Identifiable {
 enum ReleaseNotes {
     static let all: [ReleaseNote] = [
         ReleaseNote(
+            version: "0.0.35",
+            date: "July 2026",
+            headline: "One click means one click",
+            changes: [
+                "The sidebar\u{2019}s \u{201C}Relaunch to update\u{201D} pill now does exactly what it says: click it and the update downloads, installs, and relaunches \u{2014} no more \u{201C}An update is available\u{201D} dialog re-asking the question the click already answered.",
+                "About Vireo now shows the exact build number, and development builds label themselves \u{201C}Development build\u{201D} \u{2014} so when a test copy and the real Vireo are both around, one glance at the About window says which is which.",
+                "Housekeeping for testers: crash and hiccup reports from development builds now file to a separate shelf on Vireo\u{2019}s own server, so they can never page anyone like a real user\u{2019}s crash. Reports from installed releases are unchanged.",
+            ]),
+        ReleaseNote(
             version: "0.0.34",
             date: "July 2026",
             headline: "Tightening the nest",

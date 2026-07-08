@@ -30,8 +30,10 @@ struct DiagnosticsConfig: Codable, Equatable {
 ///  2. **No PII.** Even when on, `sendDefaultPii = false` plus a `beforeSend` scrub
 ///     strip user/request. Never attach a subject, address, or body anywhere.
 ///
-/// `SentryDSN` (Info.plist, set from project.yml) points at the instance; an empty
-/// DSN makes it a no-op so dev builds and forks without an instance run untouched.
+/// `SentryDSN` (Info.plist, set from project.yml) points at the instance — DEBUG
+/// builds use `SentryDSNDev` instead (the alert-less macos-app-dev project, so dev
+/// QA noise never emails). An empty/missing DSN makes it a no-op so forks without
+/// an instance run untouched.
 enum Telemetry {
     private static var started = false
 
@@ -74,9 +76,16 @@ enum Telemetry {
     private static func start() {
         #if canImport(Sentry)
         guard !started else { return }
-        // DSN from Info.plist (SentryDSN, set in project.yml). Empty = no instance
-        // configured → stay a no-op even for an opted-in user (dev builds, forks).
-        guard let dsn = Bundle.main.object(forInfoDictionaryKey: "SentryDSN") as? String,
+        // DSN from Info.plist (set in project.yml). Empty = no instance configured →
+        // stay a no-op even for an opted-in user (forks). DEBUG builds use the
+        // dev project's DSN (SentryDSNDev): same instance, but that project has no
+        // alert rules, so dev QA stalls never email like production incidents.
+        #if DEBUG
+        let dsnKey = "SentryDSNDev"
+        #else
+        let dsnKey = "SentryDSN"
+        #endif
+        guard let dsn = Bundle.main.object(forInfoDictionaryKey: dsnKey) as? String,
               !dsn.isEmpty else { return }
 
         let shortVersion = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0"

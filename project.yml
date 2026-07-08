@@ -42,8 +42,8 @@ targets:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: io.nationalmachine.vireo
         SWIFT_VERSION: "5.10"
-        MARKETING_VERSION: "0.0.34"
-        CURRENT_PROJECT_VERSION: "34"   # CFBundleVersion — bump every release; Sparkle compares it
+        MARKETING_VERSION: "0.0.35"
+        CURRENT_PROJECT_VERSION: "35"   # CFBundleVersion — bump every release; Sparkle compares it
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
         # Brand accent (violet on light, raspberry on dark) for every `Color.accentColor`
         # usage app-wide — selection, buttons, sidebar, links. See AccentColor.colorset.
@@ -98,6 +98,12 @@ targets:
         # Empty = telemetry stays a no-op even when a user opts in (dev builds, forks).
         # Reporting is ALSO gated on the user's opt-in — see Settings ▸ Diagnostics.
         SentryDSN: "https://54e9f7db3dc049609138f0d3484fadaf@whoops.dearvireo.com/1"
+        # DEBUG builds report to a SEPARATE GlitchTip project (macos-app-dev) that has
+        # NO alert rules — dev QA stalls/errors stay browsable but never email like
+        # production incidents. (GlitchTip alert rules can't filter by environment, so
+        # the split-project is how "alerts = production only" is expressed server-side.)
+        # Telemetry.start() picks this key under #if DEBUG.
+        SentryDSNDev: "https://87373fe7350647c788ca8347c2ff319e@whoops.dearvireo.com/3"
     entitlements:
       path: Vireo/Vireo.entitlements
       properties:
