@@ -145,8 +145,14 @@ extension AppState {
                    let maildir = meta.accountMaildir,
                    let account = accounts.first(where: { $0.maildir == maildir }) {
                     createFolder(in: account, named: folderName)
-                    folder = workflowResolveFolder(named: folderName, accountMaildir: maildir)
-                    if folder != nil { taken.append("created folder \(folderName) in \(account.address)") }
+                    // Construct the folder directly — the accountFolders cache
+                    // warms ASYNC (never scan on a miss; the 2026-07-08 launch
+                    // crash), so a re-resolve here would read stale truth.
+                    let trimmed = folderName.trimmingCharacters(in: .whitespaces)
+                    if !trimmed.isEmpty {
+                        folder = MailFolder.classify(accountMaildir: maildir, relativePath: trimmed)
+                        taken.append("created folder \(trimmed) in \(account.address)")
+                    }
                 }
                 if let folder {
                     move(messageID: messageID, to: folder, source: source)

@@ -1559,13 +1559,20 @@ final class AppState: ObservableObject {
 
     // MARK: - Folders
 
+    /// Account ids with a folder scan in flight — a cold cache can be probed
+    /// once per body evaluation, and each miss must not spawn another walk.
+    private var folderScansInFlight: Set<String> = []
+
     /// Scan an account's maildir for its folders (off the main thread) and cache,
-    /// applying any saved custom order.
+    /// applying any saved custom order. Deduped per account while in flight.
     func loadFolders(for account: Account) {
+        guard !folderScansInFlight.contains(account.id) else { return }
+        folderScansInFlight.insert(account.id)
         Task.detached(priority: .userInitiated) {
             let folders = FolderScanner.folders(accountMaildir: account.maildir)
             await MainActor.run {
                 self.accountFolders[account.id] = self.applyFolderOrder(folders, accountID: account.id)
+                self.folderScansInFlight.remove(account.id)
             }
         }
     }
@@ -1829,11 +1836,17 @@ final class AppState: ObservableObject {
     /// a synchronous scan). Pure read — safe to call from a menu body.
     func menuFolders(accountID: String) -> [MailFolder] { folders(forAccountID: accountID) }
 
-    /// Cached folders for an account id, scanning synchronously if not loaded yet.
+    /// Cached folders for an account id. NEVER scans synchronously: the old
+    /// cold-cache fallback walked the maildir on the main thread from inside
+    /// SwiftUI body evaluation — during the launch window where mbsync is
+    /// writing that same tree, and NSDirectoryEnumerator crashes on concurrent
+    /// mutation (field crash 2026-07-08, Kess's M2 Air, 0.0.33: SIGSEGV in
+    /// FolderScanner.scan ~2s after launch). A miss returns [] and warms the
+    /// cache async; @Published accountFolders re-renders whoever asked.
     func folders(forAccountID id: String) -> [MailFolder] {
         if let cached = accountFolders[id] { return cached }
-        guard let account = accounts.first(where: { $0.id == id }) else { return [] }
-        return FolderScanner.folders(accountMaildir: account.maildir)
+        if let account = accounts.first(where: { $0.id == id }) { loadFolders(for: account) }
+        return []
     }
 
     /// Map the current sidebar selection to a notmuch query.

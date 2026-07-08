@@ -15,12 +15,21 @@ enum FolderScanner {
     }
 
     /// Relative maildir folder paths under `root` (e.g. "INBOX", "[Gmail]/All Mail").
+    /// The walk tolerates a LIVE maildir: mbsync renames/creates under us on
+    /// every sync, so mid-walk filesystem errors are expected — the handler
+    /// skips and continues instead of letting them propagate (half of the
+    /// 2026-07-08 launch-crash hardening; the other half is never running
+    /// this on the main thread — see AppState.folders(forAccountID:)).
     private static func scan(root: String) -> [String] {
         let fm = FileManager.default
         let rootURL = URL(fileURLWithPath: root)
         guard let walker = fm.enumerator(at: rootURL,
                                          includingPropertiesForKeys: [.isDirectoryKey],
-                                         options: [.skipsHiddenFiles]) else { return [] }
+                                         options: [.skipsHiddenFiles],
+                                         errorHandler: { url, error in
+                                             DebugLog.log("folders: scan skipping \(url.lastPathComponent): \(error.localizedDescription)")
+                                             return true   // skip and continue
+                                         }) else { return [] }
         var found: [String] = []
         for case let url as URL in walker {
             guard (try? url.resourceValues(forKeys: [.isDirectoryKey]))?.isDirectory == true else { continue }
