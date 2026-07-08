@@ -17,11 +17,20 @@ APP="$DDIR/Build/Products/Release/Vireo.app"
 # (2026-07-06: the profile silently vanished — likely an iCloud Local Items sync
 # casualty; store it pinned to the login keychain so sync can't eat it).
 echo "==> [0/5] Preflight: notary profile + signing identity"
-xcrun notarytool history --keychain-profile "$NOTARY_PROFILE" >/dev/null 2>&1 || {
-  echo "ERROR: notarytool profile '$NOTARY_PROFILE' not found/usable." >&2
-  echo "Recreate it (pinned to the login keychain):" >&2
-  echo "  xcrun notarytool store-credentials \"$NOTARY_PROFILE\" --apple-id <email> \\" >&2
-  echo "    --team-id NLJAPE8842 --keychain ~/Library/Keychains/login.keychain-db" >&2
+# Distinguish "no keychain item" from "Apple's notary service is down" — a
+# transient 502 used to print the recreate-your-credentials advice, which is
+# exactly wrong (2026-07-08: creds were fine, Apple blipped for ~1 minute).
+NOTARY_ERR="$(xcrun notarytool history --keychain-profile "$NOTARY_PROFILE" 2>&1 >/dev/null)" || {
+  if echo "$NOTARY_ERR" | grep -qi "No Keychain password item"; then
+    echo "ERROR: notarytool profile '$NOTARY_PROFILE' not found in the keychain." >&2
+    echo "Recreate it (pinned to the login keychain):" >&2
+    echo "  xcrun notarytool store-credentials \"$NOTARY_PROFILE\" --apple-id <email> \\" >&2
+    echo "    --team-id NLJAPE8842 --keychain ~/Library/Keychains/login.keychain-db" >&2
+  else
+    echo "ERROR: notary service unreachable (credentials are probably FINE — do not recreate):" >&2
+    echo "  $NOTARY_ERR" >&2
+    echo "Apple 5xx blips usually pass within minutes; retry." >&2
+  fi
   exit 1
 }
 security find-identity -v -p codesigning | grep -qF "$SIGN_ID" || {
