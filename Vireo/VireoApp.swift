@@ -546,6 +546,10 @@ struct RootView: View {
                 }
             }
             .animation(.easeOut(duration: 0.5), value: state.showLaunchOverlay)
+            // Window-toolbar chrome (the sidebar toggle, the narrow-mode button
+            // strip) draws ABOVE content overlays — hide it while the splash is
+            // up so nothing floats over the bird. Returns as the splash fades.
+            .toolbar(state.showLaunchOverlay ? .hidden : .automatic, for: .windowToolbar)
             .sheet(isPresented: $state.presentAddAccount) {
                 AccountForm(original: Account(
                     displayName: "", address: "", username: "",

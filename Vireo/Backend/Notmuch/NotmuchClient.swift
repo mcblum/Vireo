@@ -403,7 +403,12 @@ actor NotmuchClient {
             return ThreadSummary(
                 threadID: t.thread,
                 topMessageID: bareID,
-                authors: t.authors,
+                // notmuch separates query-MATCHED from unmatched authors with "|"
+                // ("Marsha Blum| Matt Blum" — e.g. your own reply in the thread).
+                // A display string wants one comma-joined list; the distinction
+                // means nothing to the row. (Same cleanup ReminderStore does for
+                // banner text.)
+                authors: ReminderStore.cleanSender(t.authors),
                 subject: t.subject,
                 date: Date(timeIntervalSince1970: t.timestamp),
                 dateRelative: t.date_relative,

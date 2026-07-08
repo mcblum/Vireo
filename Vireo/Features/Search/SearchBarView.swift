@@ -12,6 +12,9 @@ struct SearchBarView: View {
     /// so the field keeps its minimum width instead of clipping under the
     /// sidebar divider. Every folded action stays reachable from the menu.
     var compact: Bool = false
+    /// Shorter field (tighter vertical padding) — the two-row narrow header
+    /// fits buttons + search inside the standard toolbar height.
+    var slim: Bool = false
 
     @EnvironmentObject var state: AppState
     @EnvironmentObject var searchField: SearchFieldModel
@@ -51,7 +54,7 @@ struct SearchBarView: View {
                 browseFiltersButton
             }
         }
-        .padding(.horizontal, 8).padding(.vertical, 7)
+        .padding(.horizontal, 8).padding(.vertical, slim ? 4 : 7)
         .background(RoundedRectangle(cornerRadius: Theme.controlRadius).fill(.quaternary.opacity(0.5)))
         // Measure the bar so the dropdown floats just below it, over the list.
         .background(GeometryReader { g in

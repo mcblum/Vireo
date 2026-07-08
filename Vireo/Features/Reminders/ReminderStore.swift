@@ -118,15 +118,12 @@ final class ReminderStore: ObservableObject {
             DebugLog.log("reminders: removing \(orphans.count) orphaned scheduled banner(s)")
             center.removePendingNotificationRequests(withIdentifiers: orphans)
         }
-        // Already-shown orphans too, so the stale banner leaves Notification
-        // Center instead of lingering in the list.
-        center.getDeliveredNotifications { delivered in
-            let orphans = delivered.map { $0.request.identifier }.filter {
-                !valid.contains($0) && UUID(uuidString: $0) != nil
-            }
-            guard !orphans.isEmpty else { return }
-            center.removeDeliveredNotifications(withIdentifiers: orphans)
-        }
+        // DELIVERED notifications are deliberately left alone: a fired
+        // reminder's store entry is gone by the next launch, so "orphaned
+        // delivered banner" describes every legitimately-fired reminder — the
+        // old cleanup erased them from Notification Center before the user
+        // could act (field report 2026-07-08). Stale test banners can be
+        // cleared by hand; a user's paper trail can't be re-created.
     }
 
     private static func scheduleNotification(for reminder: MailReminder) async {
@@ -147,6 +144,10 @@ final class ReminderStore: ObservableObject {
         content.subtitle = Self.cleanSender(reminder.sender)
         content.body = reminder.subject
         content.sound = .default
+        // A reminder is something the user explicitly asked to be interrupted
+        // for — let it break through Focus and persist on the lock screen
+        // (same level the notification pipelines already use).
+        if reminder.kind == .reminder { content.interruptionLevel = .timeSensitive }
         // subject/sender ride along so banner ACTIONS (Snooze 1 Hour) can
         // rebuild a reminder without a notmuch round-trip.
         content.userInfo = ["messageID": reminder.messageID, "kind": reminder.kind.rawValue,
@@ -161,8 +162,10 @@ final class ReminderStore: ObservableObject {
     }
 
     /// notmuch thread author strings use "|" to split matched from unmatched
-    /// authors ("Margaret Gordon| Matt Blum") — banner text wants a plain list.
-    static func cleanSender(_ s: String) -> String {
+    /// authors ("Margaret Gordon| Matt Blum") — banner text and the list row's
+    /// authors line both want a plain comma list. Pure (nonisolated): also
+    /// called from NotmuchClient's off-main decode.
+    nonisolated static func cleanSender(_ s: String) -> String {
         s.replacingOccurrences(of: "|", with: ",")
             .replacingOccurrences(of: ", ,", with: ",")
             .trimmingCharacters(in: .whitespaces)

@@ -84,15 +84,21 @@ struct AccountForm: View {
             .padding(.horizontal, 20).padding(.vertical, 12)
             Divider()
             VStack(spacing: 12) {
-                LabeledField(label: "Display name", text: $draft.displayName,
+                // Split identity, relabeled after beta feedback: "Display name" +
+                // a "same as display name" placeholder read as REQUIRED-to-match.
+                // Same stored fields (displayName / fromName, nil = fall back) —
+                // pure wording, nothing for existing configs to migrate.
+                LabeledField(label: "Account name", text: $draft.displayName,
                              help: "Only inside Vireo — the sidebar and account pickers. Name it whatever tells your accounts apart (\u{201C}Personal\u{201D}, or the bare address). Recipients never see it.")
-                // Split identity: displayName is the IN-APP label; fromName is
-                // what RECIPIENTS see. Empty = use the display name.
-                LabeledField(label: "Send-as name", text: Binding(
+                LabeledField(label: "Sender name", text: Binding(
                     get: { draft.fromName ?? "" },
                     set: { draft.fromName = $0.isEmpty ? nil : $0 }
-                ), placeholder: "same as display name",
-                   help: "What recipients see as the sender of mail you send \u{2014} e.g. \u{201C}Matt Blum\u{201D}. Leave empty to use the display name.")
+                ), placeholder: "optional",
+                   help: "The name on mail you send \u{2014} e.g. \u{201C}Matt Blum\u{201D}.")
+                Text("\u{201C}Account name\u{201D} labels this account inside Vireo; \u{201C}Sender name\u{201D} is what recipients see on mail you send. They can differ — and if Sender name is left empty, Vireo sends as the account name.")
+                    .font(.caption).foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .frame(maxWidth: .infinity, alignment: .leading)
                 LabeledPicker(label: "Signature", selection: Binding(
                     // Normalize a dangling id (signature deleted out from under
                     // a stale config) to None so the picker always has a match.

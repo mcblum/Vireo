@@ -28,6 +28,14 @@ struct MessageListView: View {
     /// divider re-renders the header ONLY when it crosses the threshold.
     @State private var isCompactColumn = false
     @State private var isTwoRowColumn = false   // narrower still: bar stacks search over buttons
+    @State private var columnWidth: CGFloat = 0 // live column width, for the toolbar-strip row
+    // Window-space X coordinates measured by WindowXSpanReader — the toolbar
+    // strip is a separate hosting hierarchy, so aligning its button row with
+    // the search bar can't use SwiftUI geometry; both sides report real
+    // NSView-in-window frames and the row is laid out from the difference.
+    @State private var searchSpanLo: CGFloat = 0
+    @State private var searchSpanHi: CGFloat = 0
+    @State private var toolbarRowX: CGFloat = 0
     // Mirror of ReminderStore's pending-reminder ids (the store is its own
     // ObservableObject that this view doesn't observe) — @State so the table's
     // bells re-render when it changes. Seeded onAppear, updated onReceive.
@@ -204,6 +212,43 @@ struct MessageListView: View {
         // so the list's pill always agrees with the activity pane's "Trusted". The Task
         // defers past objectWillChange so we read the store AFTER the mutation lands.
         .onReceive(state.trustedSenders.objectWillChange) { Task { @MainActor in rebuildVerdicts() } }
+        // Narrow mode: refresh/summarize (leading) + compose (trailing) render
+        // in the titlebar strip above THIS column (macOS per-column toolbar
+        // sections) — see listBar. Wide mode keeps them inline beside search.
+        .toolbar {
+            if isTwoRowColumn && !state.showLaunchOverlay {
+                // sharedBackgroundVisibility(.hidden) strips macOS 26's glass
+                // capsule chrome so the buttons keep Vireo's own icon style
+                // (older macOS never drew the capsules to begin with).
+                // ONE item sized to the measured column width (the toolbar is a
+                // window-wide strip — placements/spacers align to the WINDOW, so
+                // "right edge of the column" has to be built inside the item).
+                let row = HStack(spacing: 12) {
+                    refreshButton(compact: false)
+                    summarizeButton(compact: false)
+                    Spacer(minLength: 0)
+                    composeButton(compact: false)
+                }
+                // Both edges pinned to the search bar below: inner leading
+                // padding walks the row right to the field's left edge; the
+                // frame ends at the field's right edge. Pure measured math —
+                // toolbar insets differ by launch state and macOS version.
+                .padding(.leading, max(searchSpanLo - toolbarRowX, 0))
+                .frame(width: max(searchSpanHi - toolbarRowX, 10), alignment: .leading)
+                .background(WindowXSpanReader { lo, _ in
+                    if abs(lo - toolbarRowX) > 0.5 { toolbarRowX = lo }
+                })
+                // Sit low in the strip, toward the search bar (system centers
+                // toolbar items high relative to our header underneath).
+                .offset(y: 6)
+                if #available(macOS 26.0, *) {
+                    ToolbarItem(placement: .navigation) { row }
+                        .sharedBackgroundVisibility(.hidden)
+                } else {
+                    ToolbarItem(placement: .navigation) { row }
+                }
+            }
+        }
         // Reminder set/cancelled → refresh the bell overlay. The Task defers past
         // objectWillChange so we read the post-change items.
         .onReceive(state.reminders.objectWillChange) { Task { @MainActor in reminderIDs = state.reminders.reminderMessageIDs } }
@@ -254,9 +299,10 @@ struct MessageListView: View {
         if compact != isCompactColumn { isCompactColumn = compact }
         let twoRow = ListColumnLayout.isTwoRow(width: width)
         if twoRow != isTwoRowColumn { isTwoRowColumn = twoRow }
-        // Mirror to AppState so the reader toolbar can match heights (dividers
-        // on one line). Equality-guarded — divider drags report every pixel.
-        if twoRow != state.listBarIsTwoRow { state.listBarIsTwoRow = twoRow }
+        // The toolbar-strip button row spans exactly the column (see .toolbar) —
+        // whole-point granularity so divider drags don't re-render it per pixel.
+        let rounded = width.rounded()
+        if twoRow, rounded != columnWidth { columnWidth = rounded }
     }
 
     /// Inline search + compose, in SwiftUI content (not the window toolbar) so
@@ -268,42 +314,40 @@ struct MessageListView: View {
     /// reader is squeezed anyway.
     @ViewBuilder private var listBar: some View {
         if isTwoRowColumn {
-            // Two rows: buttons on top (refresh/summarize left, compose right),
-            // search below. Fixed total height — the reader toolbar reads
-            // `state.listBarIsTwoRow` and matches it, so the dividers under
-            // both stay on one line. (A safe-area/titlebar-strip version was
-            // tried and shoved the buttons off the top of the window.)
-            VStack(spacing: 2) {
-                HStack(spacing: 12) {
-                    refreshButton
-                    summarizeButton
-                    Spacer(minLength: 0)
-                    composeButton
-                }
+            // Narrow mode: the header keeps its standard height with ONLY the
+            // search bar; the action buttons move UP into the titlebar strip
+            // (the per-column .toolbar attached in `body`) — full-size controls
+            // in space that was empty anyway, and nothing pushes down.
+            HStack {
                 SearchBarView(compact: true)
+                    .background(WindowXSpanReader { lo, hi in
+                        if abs(lo - searchSpanLo) > 0.5 { searchSpanLo = lo }
+                        if abs(hi - searchSpanHi) > 0.5 { searchSpanHi = hi }
+                    })
             }
-            .padding(.horizontal, 12)
-            .frame(height: Theme.toolbarHeight + Theme.listBarSecondRow)
+                .padding(.horizontal, 12)
+                .frame(height: Theme.toolbarHeight)
         } else {
             HStack(spacing: 12) {
                 SearchBarView(compact: isCompactColumn)
-                refreshButton
-                summarizeButton
-                composeButton
+                refreshButton(compact: false)
+                summarizeButton(compact: false)
+                composeButton(compact: false)
             }
             .padding(.horizontal, 12)
             .frame(height: Theme.toolbarHeight)   // matches the reader toolbar → dividers align
         }
     }
 
-    private var refreshButton: some View {
-        HoverIconButton(size: CGSize(width: 32, height: 32),
+    /// The compact variants fit the two-row 48pt header (20pt tall, small icons).
+    private func refreshButton(compact: Bool) -> some View {
+        HoverIconButton(size: compact ? CGSize(width: 26, height: 20) : CGSize(width: 32, height: 32),
                         disabled: state.syncStatus == .syncing,
                         action: { state.refreshMail() }) {
             if state.syncStatus == .syncing {
-                ProgressView().controlSize(.small)
+                ProgressView().controlSize(.mini)
             } else {
-                Image(systemName: "arrow.clockwise").font(.body)
+                Image(systemName: "arrow.clockwise").font(compact ? .caption : .body)
             }
         }
         .help(syncHelp)
@@ -311,28 +355,29 @@ struct MessageListView: View {
 
     /// Summarize THIS view (nests and Snoozed included) — the newest 20
     /// rows of whatever the list is showing, not a hardcoded inbox.
-    @ViewBuilder private var summarizeButton: some View {
+    @ViewBuilder private func summarizeButton(compact: Bool) -> some View {
         if state.llm.isConfigured && state.llm.summaries {
-            HoverIconButton(size: CGSize(width: 32, height: 32),
+            HoverIconButton(size: compact ? CGSize(width: 26, height: 20) : CGSize(width: 32, height: 32),
                             disabled: state.llmSummarizing,
                             action: {
                 let scope = state.effectiveQuery
                 Task { await state.summarizeRecent(count: 20, scope: scope) }
             }) {
                 if state.llmSummarizing {
-                    ProgressView().controlSize(.small)
+                    ProgressView().controlSize(.mini)
                 } else {
-                    Image(systemName: "sparkles").font(.body)
+                    Image(systemName: "sparkles").font(compact ? .caption : .body)
                 }
             }
             .help("Summarize this view (newest 20)")
         }
     }
 
-    private var composeButton: some View {
-        HoverIconButton(action: { state.newDraft() }) {
+    private func composeButton(compact: Bool) -> some View {
+        HoverIconButton(size: compact ? CGSize(width: 26, height: 20) : CGSize(width: 34, height: 32),
+                        action: { state.newDraft() }) {
             Image(systemName: "square.and.pencil")
-                .font(.title3)
+                .font(compact ? .caption : .title3)
                 .foregroundStyle(Theme.accent)
         }
         .help("New Message (⌘N)")
@@ -2192,5 +2237,44 @@ private struct AssistantPill: View {
             .background(Capsule().fill(d.color.opacity(0.18)))
             .foregroundStyle(d.color)
             .help(badge.reason.isEmpty ? "Assistant: \(d.text)" : badge.reason)
+    }
+}
+
+
+/// Reports this view's horizontal span in WINDOW coordinates (via NSView
+/// conversion), updating on layout and window resize. Exists because the
+/// window-toolbar strip hosts SwiftUI in a separate hierarchy: its GeometryReader
+/// "global" space is NOT the content's, so cross-aligning the narrow-mode button
+/// row with the search bar needs real AppKit frames from both sides.
+private struct WindowXSpanReader: NSViewRepresentable {
+    var onChange: (_ lo: CGFloat, _ hi: CGFloat) -> Void
+    func makeNSView(context: Context) -> NSView {
+        let v = Tracker(); v.onChange = onChange; return v
+    }
+    func updateNSView(_ nsView: NSView, context: Context) { (nsView as? Tracker)?.onChange = onChange }
+
+    final class Tracker: NSView {
+        var onChange: ((CGFloat, CGFloat) -> Void)?
+        private var observer: NSObjectProtocol?
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            if let observer { NotificationCenter.default.removeObserver(observer); self.observer = nil }
+            guard let window else { return }
+            report()
+            observer = NotificationCenter.default.addObserver(
+                forName: NSWindow.didResizeNotification, object: window, queue: .main
+            ) { [weak self] _ in self?.report() }
+        }
+        override func layout() {
+            super.layout()
+            report()   // ancestor moves (divider drags) reach us through layout
+        }
+        private func report() {
+            guard window != nil, bounds.width >= 0 else { return }
+            let inWindow = convert(bounds, to: nil)
+            let lo = inWindow.minX, hi = inWindow.maxX
+            DispatchQueue.main.async { [weak self] in self?.onChange?(lo, hi) }   // out of the layout pass
+        }
+        deinit { if let observer { NotificationCenter.default.removeObserver(observer) } }
     }
 }

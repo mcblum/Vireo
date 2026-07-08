@@ -271,12 +271,7 @@ struct ReaderView: View {
             }
         }
         .padding(.horizontal, Theme.gutter)
-        // Match the list bar's two-row height in narrow layouts so the bottom
-        // dividers stay on one line (pop-out message windows have no list
-        // column beside them — they keep the standard height).
-        .frame(height: !isWindow && state.listBarIsTwoRow
-                       ? Theme.toolbarHeight + Theme.listBarSecondRow
-                       : Theme.toolbarHeight)
+        .frame(height: Theme.toolbarHeight)
     }
 
     /// Message metadata box — subject + mode toggle on top; then a bar with

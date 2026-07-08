@@ -394,10 +394,6 @@ final class AppState: ObservableObject {
     }
     let mcpServer = MCPServer()
 
-    /// The narrow list column stacked its bar into two rows (set by
-    /// MessageListView's width reader, equality-guarded there) — the reader
-    /// toolbar reads it to match heights so the dividers stay aligned.
-    @Published var listBarIsTwoRow = false
 
     /// Crash/error reporting opt-in (config.json `diagnostics`). Off by default;
     /// toggling in Settings ▸ Diagnostics starts/stops the reporter live. Telemetry
@@ -2885,17 +2881,20 @@ final class AppState: ObservableObject {
     /// launch; cancelled on wake/cancel.
     private var reminderWakeTasks: [UUID: Task<Void, Never>] = [:]
 
-    /// Arm the precise wake: the tag restore runs a few seconds BEFORE the
-    /// scheduled banner, so the conversation is already sitting in the inbox
+    /// Arm the precise wake. Snoozes: the tag restore runs a few seconds BEFORE
+    /// the scheduled banner, so the conversation is already sitting in the inbox
     /// when the banner sends the user looking (the 60s sweep alone let the
-    /// banner lead the mail by up to a minute). Snoozes only — a plain
-    /// reminder has no tags to restore.
+    /// banner lead the mail by up to a minute). Plain reminders: no tags to
+    /// restore, but the store entry must clear AT fire time — the bell/strip/
+    /// Reminders nest otherwise showed a fired reminder as pending for up to a
+    /// sweep (or, before a sweep ran, until relaunch — field report 2026-07-08).
     private func scheduleWake(for reminder: MailReminder) {
-        guard reminder.kind == .snooze, reminderWakeTasks[reminder.id] == nil else { return }
-        // 15s: the tag writes queue behind the notmuch single-writer lock (a
-        // sync can hold it for seconds) — measured 5s lead left the restore
-        // landing AT the banner, not before it.
-        let lead: TimeInterval = 15
+        guard reminderWakeTasks[reminder.id] == nil else { return }
+        // Snooze lead 15s: the tag writes queue behind the notmuch single-writer
+        // lock (a sync can hold it for seconds) — measured 5s lead left the
+        // restore landing AT the banner, not before it. Reminders trail by 2s
+        // instead so the wake can't race the banner's delivery.
+        let lead: TimeInterval = reminder.kind == .snooze ? 15 : -2
         let delay = reminder.fireDate.timeIntervalSinceNow - lead
         reminderWakeTasks[reminder.id] = Task { [weak self] in
             if delay > 0 { try? await Task.sleep(for: .seconds(delay)) }
@@ -2909,6 +2908,19 @@ final class AppState: ObservableObject {
     /// sweep path (overdue — the banner already fired or should be dropped).
     private func wake(_ reminder: MailReminder, cancelBanner: Bool) {
         guard reminders.items.contains(where: { $0.id == reminder.id }) else { return }   // already woken
+        if reminder.kind == .reminder {
+            // The banner is gone in seconds (macOS controls banner duration) —
+            // the FIRED reminder must leave a mark in the app itself. Same move
+            // as a snooze wake: the reminded message comes back unread, so the
+            // row re-bolds and the badge ticks until the user looks at it.
+            Task {
+                try? await notmuch.tag(add: ["unread"],
+                                       matching: NotmuchClient.idTerm(reminder.messageID))
+                await notmuch.clearThreadCache()
+                inboxVersion += 1
+                refreshUnreadCounts()
+            }
+        }
         if reminder.kind == .snooze {
             let sel = reminder.selector.isEmpty
                 ? "thread:{\(NotmuchClient.idTerm(reminder.messageID))}"
@@ -4654,8 +4666,9 @@ final class AppState: ObservableObject {
         reopen(pending.draft)
     }
 
-    /// The hold expired: fire the real send. Success shows a brief "Sent" beat
-    /// on the toast then drops it; failure reopens the composer with the error.
+    /// The hold expired: fire the real send. The toast disappeared when the hold
+    /// ended (SendToast renders only while canUndo) — it already said "sent!",
+    /// so success is silent; failure reopens the composer with the error.
     private func performSend(_ pending: PendingSend) async {
         guard pending.canUndo else { return }   // already fired or undone
         pending.phase = .sending
@@ -4663,7 +4676,6 @@ final class AppState: ObservableObject {
             try await sendMessage(pending.outgoing, account: pending.account)
             pending.phase = .sent
             discard(pending.draft)              // local/server/store draft copies are obsolete
-            try? await Task.sleep(nanoseconds: 1_200_000_000)
             pendingSends.removeAll { $0.id == pending.id }
         } catch {
             pendingSends.removeAll { $0.id == pending.id }
