@@ -34,12 +34,14 @@ enum WorkflowTemplate {
          "snippet": context.snippet, "summary": context.summary]
     }
 
-    /// `{{name}}` or a chain `{{a|b|c}}` (first non-empty wins). Whitespace
-    /// inside the braces is tolerated. A token naming anything unknown stays
-    /// LITERAL — same rule as before chains existed. Output is assembled by
-    /// hand (no regex replacement templates), so `$` in mail subjects is safe.
+    /// `{{name}}` or a chain (first non-empty wins) — `{{a|b}}` and `{{a||b}}`
+    /// both work (`||` reads as "or else"; the splitter drops the empty part).
+    /// Whitespace inside the braces is tolerated. A token naming anything
+    /// unknown stays LITERAL — same rule as before chains existed. Output is
+    /// assembled by hand (no regex replacement templates), so `$` in mail
+    /// subjects is safe.
     private static let tokenRegex = try? NSRegularExpression(
-        pattern: "\\{\\{\\s*([A-Za-z]+(?:\\s*\\|\\s*[A-Za-z]+)*)\\s*\\}\\}")
+        pattern: "\\{\\{\\s*([A-Za-z]+(?:\\s*\\|{1,2}\\s*[A-Za-z]+)*)\\s*\\}\\}")
 
     static func render(_ template: String, context: Context) -> String {
         guard template.contains("{{"), let regex = tokenRegex else { return template }

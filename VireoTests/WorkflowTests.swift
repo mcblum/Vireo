@@ -178,6 +178,10 @@ final class WorkflowTemplateTests: XCTestCase {
                        "Field trip", "empty summary falls through the chain")
         XCTAssertEqual(WorkflowTemplate.render("{{ summary | snippet }}", context: without),
                        "Dear parents…", "whitespace tolerated around chain parts")
+        XCTAssertEqual(WorkflowTemplate.render("{{summary||subject}}", context: without),
+                       "Field trip", "|| works too — reads as “or else”")
+        XCTAssertEqual(WorkflowTemplate.render("{{summary||subject}}", context: with),
+                       "School field trip Friday; forms due Wed")
         XCTAssertEqual(WorkflowTemplate.render("{{summary}}", context: without),
                        "", "bare summary with no value renders empty — chains are the explicit fallback")
         XCTAssertEqual(WorkflowTemplate.render("{{summary|nope}}", context: with),
