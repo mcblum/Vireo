@@ -205,6 +205,62 @@ final class WorkflowWebhookTests: XCTestCase {
     }
 }
 
+/// The Settings editor's action drafts: every action round-trips through its
+/// editable form unchanged, invalid drafts name their problem, and unknown
+/// actions survive an edit session untouched.
+final class WorkflowActionDraftTests: XCTestCase {
+
+    func test_everyKnownAction_roundTripsThroughItsDraft() {
+        let actions: [WorkflowAction] = [
+            .move(folder: "School"),
+            .archive, .trash, .markSpam, .markRead, .flag,
+            .tag(add: ["school", "kids"], remove: ["inbox"]),
+            .notify(priority: .timeSensitive, body: "{{subject}}"),
+            .setReminder(after: "2h", at: nil),
+            .setReminder(after: nil, at: "18:00"),
+            .webhook(url: "https://hooks.slack.com/x", method: "POST",
+                     body: "{{from}}", headers: ["X-A": "1"]),
+        ]
+        for action in actions {
+            let draft = WorkflowActionDraft(action: action)
+            XCTAssertNil(draft.problem, "\(action.summary) draft should be valid")
+            XCTAssertEqual(draft.action, action, "\(action.summary) must round-trip")
+        }
+    }
+
+    func test_unknownAction_passesThroughUneditable() {
+        let draft = WorkflowActionDraft(action: .unknown(type: "teleport"))
+        XCTAssertEqual(draft.unknownType, "teleport")
+        XCTAssertEqual(draft.action, .unknown(type: "teleport"))
+    }
+
+    func test_invalidDrafts_nameTheirProblem_andYieldNoAction() {
+        var move = WorkflowActionDraft(kind: .move)
+        move.folder = "  "
+        XCTAssertNotNil(move.problem)
+        XCTAssertNil(move.action)
+
+        var tag = WorkflowActionDraft(kind: .tag)
+        tag.tagAdd = ""; tag.tagRemove = " , "
+        XCTAssertNotNil(tag.problem)
+
+        var hook = WorkflowActionDraft(kind: .webhook)
+        hook.url = "http://insecure.example.com"   // not HTTPS
+        XCTAssertNotNil(hook.problem)
+
+        var reminder = WorkflowActionDraft(kind: .setReminder)
+        reminder.reminderMode = .after
+        reminder.reminderValue = "whenever"
+        XCTAssertNotNil(reminder.problem)
+    }
+
+    func test_tagDraft_splitsOnSpacesAndCommas() {
+        var draft = WorkflowActionDraft(kind: .tag)
+        draft.tagAdd = "school, kids important"
+        XCTAssertEqual(draft.action, .tag(add: ["school", "kids", "important"], remove: []))
+    }
+}
+
 /// Grouped undo: same-group same-kind ops merge; menu label comes from the group.
 final class WorkflowUndoGroupingTests: XCTestCase {
     func test_merge_combinesIDsMovesAndUnread() {

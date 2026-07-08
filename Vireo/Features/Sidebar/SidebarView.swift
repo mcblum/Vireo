@@ -520,6 +520,15 @@ struct SidebarView: View {
                 set: { state.setSavedSearchNotify(saved.name, $0) }
             ))
             Divider()
+            // Seed a workflow from this nest's query and land in the
+            // Settings ▸ Workflows editor to pick the actions. The nest is
+            // untouched; the workflow gets its own copy of the condition.
+            Button("Create Workflow from Nest…") {
+                state.createWorkflow(named: "\(saved.name) workflow",
+                                     condition: saved.text.isEmpty ? saved.query : saved.text)
+                openWindow(id: "settings")
+            }
+            Divider()
             Button("Delete", role: .destructive) { deletingSearch = saved.name }
         }
         .popover(isPresented: Binding(

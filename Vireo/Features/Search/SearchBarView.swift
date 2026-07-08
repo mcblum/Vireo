@@ -18,6 +18,7 @@ struct SearchBarView: View {
 
     @EnvironmentObject var state: AppState
     @EnvironmentObject var searchField: SearchFieldModel
+    @Environment(\.openWindow) private var openWindow
 
     @State private var suggestions: [SearchSuggestion] = []
     @State private var counts: [String: Int] = [:]   // suggestion id → live result count
@@ -121,10 +122,26 @@ struct SearchBarView: View {
             Divider()
             Button("Revert Changes") { state.revertActiveSavedSearch() }
                 .disabled(!state.activeSavedSearchIsDirty)
+            Divider()
+            createWorkflowButton
         } else {
             Button("Save as Nest…") { mailboxName = ""; namingMailbox = true }
                 .disabled(state.currentSearchQueryString.isEmpty)
+            Divider()
+            createWorkflowButton
         }
+    }
+
+    /// "When mail matching THIS arrives, act on it" — seed a workflow from
+    /// whatever's in the bar and land in the Settings ▸ Workflows editor to
+    /// pick the actions. Created disabled; nothing runs until enabled there.
+    private var createWorkflowButton: some View {
+        Button("Create Workflow from Search…") {
+            let name = state.activeSavedSearch.map { "\($0) workflow" } ?? "Search workflow"
+            state.createWorkflow(named: name, condition: state.currentSearchQueryString)
+            openWindow(id: "settings")
+        }
+        .disabled(state.currentSearchQueryString.isEmpty)
     }
 
     /// Browse the filter menu on demand (the old advanced-search panel is

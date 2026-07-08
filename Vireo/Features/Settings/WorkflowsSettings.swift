@@ -1,8 +1,10 @@
 import SwiftUI
 
-/// Settings ▸ Workflows — review-first (WORKFLOWS.md §7): authoring happens
-/// via Claude (MCP) or the JSON editor; this pane is where a human READS a
-/// workflow, watches what it WOULD do (the Datadog-style preview pane), and
+/// Settings ▸ Workflows (WORKFLOWS.md §7): the review surface AND the editor.
+/// Authoring can start anywhere — Claude via MCP, the JSON in Settings ▸
+/// Advanced, "Create Workflow" from the search bar or a Nest's context menu,
+/// or the New Workflow button here — and this pane is where a human shapes the
+/// actions, watches what WOULD happen (the Datadog-style preview pane), and
 /// flips it on. The preview is one surface with three jobs: the review step
 /// for a pending MCP-created workflow, the Test button, and the gateway to
 /// retroactive apply.
@@ -15,6 +17,7 @@ struct WorkflowsSettings: View {
     @State private var stagedName = ""
     @State private var stagedCondition = ""
     @State private var stagedStop = false
+    @State private var stagedDrafts: [WorkflowActionDraft] = []
     @State private var preview: AppState.WorkflowPreview?
     @State private var previewTask: Task<Void, Never>?
     @State private var consentRequest: WebhookConsentRequest?
@@ -39,8 +42,11 @@ struct WorkflowsSettings: View {
             webhookHostsSection
         }
         .formStyle(.grouped).padding()
+        .onAppear(perform: consumeRequestedWorkflow)
+        .onChange(of: state.requestedWorkflowID) { consumeRequestedWorkflow() }
         .onChange(of: selectedID) { stageSelection() }
         .onChange(of: stagedCondition) { schedulePreview() }
+        .onChange(of: stagedDrafts) { schedulePreview() }
         .alert(item: $consentRequest) { request in
             Alert(title: Text("Allow webhooks to \(request.hosts.joined(separator: ", "))?"),
                   message: Text("When “\(request.workflow.name)” fires, Vireo will send an HTTPS request to \(request.hosts.count == 1 ? "this host" : "these hosts") with the message details its template names. Nothing else ever leaves your machine. You can revoke this below at any time."),
@@ -67,11 +73,17 @@ struct WorkflowsSettings: View {
         }
     }
 
+    private func consumeRequestedWorkflow() {
+        guard let id = state.requestedWorkflowID else { return }
+        selectedID = id
+        state.requestedWorkflowID = nil
+    }
+
     // MARK: - List
 
     private var listSection: some View {
         Section("Workflows") {
-            Text("Automations on search semantics: **when mail matching a query arrives, act on it**. Ask Claude to write one (via the MCP server), or edit the JSON in Settings ▸ Advanced — this pane is where you review, test, and enable.")
+            Text("Automations on search semantics: **when mail matching a query arrives, act on it**. Start from the search bar's save menu (\u{201C}Create Workflow from Search\u{201D}), a Nest's right-click menu, the button below — or ask Claude via the MCP server.")
                 .font(.caption).foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
 
@@ -86,10 +98,8 @@ struct WorkflowsSettings: View {
 
             HStack {
                 TextPillButton(title: "New Workflow", tint: Theme.accent) {
-                    let starter = Workflow(name: "New workflow",
-                                           condition: "from:someone@example.com",
-                                           actions: [.archive])
-                    state.addWorkflow(starter)
+                    let starter = state.createWorkflow(named: "New workflow",
+                                                       condition: "from:someone@example.com")
                     selectedID = starter.id
                 }
                 Spacer()
@@ -107,7 +117,7 @@ struct WorkflowsSettings: View {
             .labelsHidden()
             .toggleStyle(.switch)
             .controlSize(.mini)
-            .disabled(workflow.needsNewerVireo)
+            .disabled(workflow.needsNewerVireo || workflow.actions.isEmpty)
 
             VStack(alignment: .leading, spacing: 2) {
                 HStack(spacing: 6) {
@@ -144,7 +154,7 @@ struct WorkflowsSettings: View {
             .foregroundStyle(tint)
     }
 
-    // MARK: - Detail + preview
+    // MARK: - Detail: definition + action editor
 
     @ViewBuilder
     private func detailSections(_ workflow: Workflow) -> some View {
@@ -164,27 +174,88 @@ struct WorkflowsSettings: View {
             LabeledField(label: "Condition", text: $stagedCondition,
                          help: "Friendly search syntax — the same language as the search bar. Paste it there to see exactly what matches.")
             Toggle("Stop later workflows on match", isOn: $stagedStop)
+        }
 
-            ForEach(Array(workflow.actions.enumerated()), id: \.offset) { i, action in
-                HStack(spacing: 8) {
-                    Text("\(i + 1).")
-                        .font(.caption.monospacedDigit()).foregroundStyle(.tertiary)
-                    Text(action.summary)
-                        .font(.callout)
-                    Spacer()
+        Section("Actions — run in order") {
+            if stagedDrafts.isEmpty {
+                Text("No actions yet. A workflow can't be enabled until it does something.")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+            ForEach($stagedDrafts) { $draft in
+                WorkflowActionDraftRow(draft: $draft,
+                                       index: stagedDrafts.firstIndex(where: { $0.id == draft.id }) ?? 0,
+                                       count: stagedDrafts.count,
+                                       knownFolders: knownFolderNames,
+                                       onMoveUp: { move(draft, by: -1) },
+                                       onMoveDown: { move(draft, by: 1) },
+                                       onRemove: { stagedDrafts.removeAll { $0.id == draft.id } })
+            }
+            HStack {
+                Menu {
+                    ForEach(WorkflowActionDraft.Kind.allCases) { kind in
+                        Button(kind.rawValue) { stagedDrafts.append(WorkflowActionDraft(kind: kind)) }
+                    }
+                } label: {
+                    Label("Add Action", systemImage: "plus")
+                }
+                .fixedSize()
+                Spacer()
+            }
+
+            let problems = draftProblems
+            if !problems.isEmpty {
+                ForEach(problems, id: \.self) { p in
+                    Label(p, systemImage: "exclamationmark.triangle")
+                        .font(.caption).foregroundStyle(.orange)
                 }
             }
-            Text("Actions are edited by Claude or in the JSON (Settings ▸ Advanced).")
-                .font(.caption).foregroundStyle(.secondary)
-
             if isDirty(workflow) {
                 HStack {
+                    Text("Unsaved changes — the running workflow still uses the last saved version.")
+                        .font(.caption).foregroundStyle(.secondary)
                     Spacer()
                     TextPillButton(title: "Save Changes", tint: Theme.accent) { saveStaged(workflow) }
                 }
+                .disabled(!problems.isEmpty)
             }
         }
 
+        previewSection(workflow)
+
+        let recent = state.workflowActivity.recent(for: workflow.id, limit: 10)
+        if !recent.isEmpty {
+            Section("Recent activity") {
+                ForEach(recent) { entry in
+                    VStack(alignment: .leading, spacing: 2) {
+                        HStack {
+                            Text(entry.subject.isEmpty ? entry.messageID : entry.subject)
+                                .font(.callout).lineLimit(1)
+                            if entry.retroactive {
+                                badge("apply", tint: .secondary)
+                            }
+                            Spacer()
+                            Text(Self.when.string(from: entry.date))
+                                .font(.caption).foregroundStyle(.tertiary)
+                        }
+                        if !entry.actions.isEmpty {
+                            Text(entry.actions.joined(separator: " · "))
+                                .font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                        }
+                        if !entry.failures.isEmpty {
+                            Text(entry.failures.joined(separator: " · "))
+                                .font(.caption).foregroundStyle(.red).lineLimit(2)
+                        }
+                    }
+                    .padding(.vertical, 1)
+                }
+            }
+        }
+    }
+
+    // MARK: - Preview
+
+    @ViewBuilder
+    private func previewSection(_ workflow: Workflow) -> some View {
         Section("Preview — what would happen") {
             if let preview {
                 HStack {
@@ -197,7 +268,9 @@ struct WorkflowsSettings: View {
                     }
                 }
                 if !workflow.enabled && preview.totalMatches > 0 {
-                    Text("Enable the workflow to apply it to existing matches.")
+                    Text(workflow.actions.isEmpty
+                         ? "Add at least one action, save, and enable to apply."
+                         : "Enable the workflow to apply it to existing matches.")
                         .font(.caption).foregroundStyle(.tertiary)
                 }
                 if let applyResult {
@@ -230,35 +303,6 @@ struct WorkflowsSettings: View {
                     ProgressView().controlSize(.small)
                     Text("Evaluating against your mail…")
                         .font(.caption).foregroundStyle(.secondary)
-                }
-            }
-        }
-
-        let recent = state.workflowActivity.recent(for: workflow.id, limit: 10)
-        if !recent.isEmpty {
-            Section("Recent activity") {
-                ForEach(recent) { entry in
-                    VStack(alignment: .leading, spacing: 2) {
-                        HStack {
-                            Text(entry.subject.isEmpty ? entry.messageID : entry.subject)
-                                .font(.callout).lineLimit(1)
-                            if entry.retroactive {
-                                badge("apply", tint: .secondary)
-                            }
-                            Spacer()
-                            Text(Self.when.string(from: entry.date))
-                                .font(.caption).foregroundStyle(.tertiary)
-                        }
-                        if !entry.actions.isEmpty {
-                            Text(entry.actions.joined(separator: " · "))
-                                .font(.caption).foregroundStyle(.secondary).lineLimit(1)
-                        }
-                        if !entry.failures.isEmpty {
-                            Text(entry.failures.joined(separator: " · "))
-                                .font(.caption).foregroundStyle(.red).lineLimit(2)
-                        }
-                    }
-                    .padding(.vertical, 1)
                 }
             }
         }
@@ -296,35 +340,74 @@ struct WorkflowsSettings: View {
         return f
     }()
 
+    /// Distinct folder names across every account, for the move action's picker.
+    private var knownFolderNames: [String] {
+        var seen = Set<String>()
+        var out: [String] = []
+        for account in state.accounts {
+            for folder in state.folders(forAccountID: account.id) {
+                let key = folder.relativePath.lowercased()
+                if !seen.contains(key) {
+                    seen.insert(key)
+                    out.append(folder.relativePath)
+                }
+            }
+        }
+        return out.sorted()
+    }
+
+    private func move(_ draft: WorkflowActionDraft, by offset: Int) {
+        guard let i = stagedDrafts.firstIndex(where: { $0.id == draft.id }) else { return }
+        let j = i + offset
+        guard stagedDrafts.indices.contains(j) else { return }
+        stagedDrafts.swapAt(i, j)
+    }
+
     private func stageSelection() {
         guard let workflow = selected else { preview = nil; return }
         stagedName = workflow.name
         stagedCondition = workflow.condition
         stagedStop = workflow.stopProcessing
+        stagedDrafts = workflow.actions.map(WorkflowActionDraft.init(action:))
         applyResult = nil
         schedulePreview()
+    }
+
+    private var stagedActions: [WorkflowAction] { stagedDrafts.compactMap(\.action) }
+
+    /// What's wrong with the staged drafts, in the user's terms. A non-empty
+    /// list blocks Save.
+    private var draftProblems: [String] {
+        var out: [String] = []
+        for (i, draft) in stagedDrafts.enumerated() {
+            if let problem = draft.problem { out.append("Action \(i + 1): \(problem)") }
+        }
+        return out
     }
 
     private func isDirty(_ workflow: Workflow) -> Bool {
         stagedName != workflow.name || stagedCondition != workflow.condition
             || stagedStop != workflow.stopProcessing
+            || stagedActions != workflow.actions
     }
 
     private func saveStaged(_ workflow: Workflow) {
+        guard draftProblems.isEmpty else { return }
         var w = workflow
         w.name = stagedName
         w.condition = stagedCondition
         w.stopProcessing = stagedStop
+        w.actions = stagedActions
         state.updateWorkflow(w)
     }
 
-    /// The preview re-evaluates 600ms after the last keystroke (the search
-    /// bar's own debounce discipline; the queries are millisecond-cheap).
+    /// The preview re-evaluates 600ms after the last edit (the search bar's
+    /// own debounce discipline; the queries are millisecond-cheap).
     private func schedulePreview() {
         previewTask?.cancel()
         guard let workflow = selected else { return }
         let staged = Workflow(id: workflow.id, name: stagedName,
-                              condition: stagedCondition, actions: workflow.actions)
+                              condition: stagedCondition, actions: stagedActions)
         previewTask = Task {
             try? await Task.sleep(for: .milliseconds(600))
             guard !Task.isCancelled else { return }
@@ -341,6 +424,7 @@ struct WorkflowsSettings: View {
             state.updateWorkflow(w)
             return
         }
+        guard !workflow.actions.isEmpty else { return }
         let missing = workflow.webhookHosts.filter { !state.authorizedWebhookHosts.contains($0) }
         guard missing.isEmpty else {
             consentRequest = WebhookConsentRequest(workflow: workflow, hosts: missing)
@@ -366,6 +450,236 @@ struct WorkflowsSettings: View {
             if outcome.truncated { note += " — capped at \(AppState.workflowApplyCap); run again for the rest" }
             applyResult = note + "."
             schedulePreview()
+        }
+    }
+}
+
+// MARK: - Action drafts (editable form ↔ WorkflowAction)
+
+/// One action row's editable state. `WorkflowAction`'s associated values are
+/// awkward to bind into SwiftUI fields, so edits happen on this flat draft and
+/// convert back on Save. Unknown actions (from a newer Vireo) pass through
+/// untouched — visible, never editable, never dropped.
+struct WorkflowActionDraft: Identifiable, Equatable {
+    enum Kind: String, CaseIterable, Identifiable {
+        case move = "Move to folder"
+        case archive = "Archive"
+        case trash = "Trash"
+        case markSpam = "Mark as spam"
+        case markRead = "Mark read"
+        case flag = "Flag"
+        case tag = "Edit tags"
+        case notify = "Notify"
+        case setReminder = "Set reminder"
+        case webhook = "Webhook"
+        var id: String { rawValue }
+    }
+    enum ReminderMode: String, CaseIterable, Identifiable {
+        case after = "After a delay"
+        case at = "At a time"
+        var id: String { rawValue }
+    }
+
+    let id = UUID()
+    var kind: Kind
+    var folder = ""
+    var tagAdd = ""
+    var tagRemove = ""
+    var priority: NotificationPipeline.Priority = .standard
+    var notifyBody = ""
+    var reminderMode: ReminderMode = .after
+    var reminderValue = "2h"
+    var url = ""
+    var method = "POST"
+    var body = ""
+    /// Webhook headers aren't form-editable (JSON/Claude territory) but must
+    /// survive an edit round-trip.
+    var preservedHeaders: [String: String]?
+    /// Set for actions this Vireo doesn't know — rendered read-only.
+    var unknownType: String?
+
+    init(kind: Kind) {
+        self.kind = kind
+    }
+
+    init(action: WorkflowAction) {
+        switch action {
+        case .move(let f):        kind = .move; folder = f
+        case .archive:            kind = .archive
+        case .trash:              kind = .trash
+        case .markSpam:           kind = .markSpam
+        case .markRead:           kind = .markRead
+        case .flag:               kind = .flag
+        case .tag(let add, let remove):
+            kind = .tag
+            tagAdd = add.joined(separator: " ")
+            tagRemove = remove.joined(separator: " ")
+        case .notify(let p, let b):
+            kind = .notify
+            priority = p
+            notifyBody = b ?? ""
+        case .setReminder(let after, let at):
+            kind = .setReminder
+            if let at { reminderMode = .at; reminderValue = at }
+            else { reminderMode = .after; reminderValue = after ?? "2h" }
+        case .webhook(let u, let m, let b, let h):
+            kind = .webhook
+            url = u; method = m; body = b ?? ""; preservedHeaders = h
+        case .unknown(let type):
+            kind = .archive   // placeholder; never used while unknownType is set
+            unknownType = type
+        }
+    }
+
+    /// nil while the draft is invalid (see `problem`).
+    var action: WorkflowAction? {
+        if let unknownType { return .unknown(type: unknownType) }
+        guard problem == nil else { return nil }
+        switch kind {
+        case .move:     return .move(folder: folder.trimmingCharacters(in: .whitespaces))
+        case .archive:  return .archive
+        case .trash:    return .trash
+        case .markSpam: return .markSpam
+        case .markRead: return .markRead
+        case .flag:     return .flag
+        case .tag:      return .tag(add: splitTags(tagAdd), remove: splitTags(tagRemove))
+        case .notify:   return .notify(priority: priority,
+                                       body: notifyBody.isEmpty ? nil : notifyBody)
+        case .setReminder:
+            return reminderMode == .after
+                ? .setReminder(after: reminderValue, at: nil)
+                : .setReminder(after: nil, at: reminderValue)
+        case .webhook:
+            return .webhook(url: url, method: method,
+                            body: body.isEmpty ? nil : body, headers: preservedHeaders)
+        }
+    }
+
+    /// Why this draft can't convert yet — user-facing, nil when valid.
+    var problem: String? {
+        if unknownType != nil { return nil }
+        switch kind {
+        case .move where folder.trimmingCharacters(in: .whitespaces).isEmpty:
+            return "pick a folder to move to"
+        case .tag where splitTags(tagAdd).isEmpty && splitTags(tagRemove).isEmpty:
+            return "name at least one tag to add or remove"
+        case .setReminder where WorkflowReminderTime.fireDate(
+            after: reminderMode == .after ? reminderValue : nil,
+            at: reminderMode == .at ? reminderValue : nil) == nil:
+            return reminderMode == .after ? "delay looks like 30m, 2h, or 1d"
+                                          : "time looks like 18:00"
+        case .webhook:
+            guard let u = URL(string: url), u.scheme?.lowercased() == "https", u.host != nil else {
+                return "webhook needs a full https:// URL"
+            }
+            return nil
+        default:
+            return nil
+        }
+    }
+
+    private func splitTags(_ s: String) -> [String] {
+        s.split(whereSeparator: { $0 == " " || $0 == "," }).map(String.init)
+    }
+}
+
+/// One editable action row: kind picker + that kind's parameter fields,
+/// reorder arrows and remove on hover.
+struct WorkflowActionDraftRow: View {
+    @Binding var draft: WorkflowActionDraft
+    let index: Int
+    let count: Int
+    let knownFolders: [String]
+    let onMoveUp: () -> Void
+    let onMoveDown: () -> Void
+    let onRemove: () -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 8) {
+                Text("\(index + 1).")
+                    .font(.caption.monospacedDigit()).foregroundStyle(.tertiary)
+                if let unknown = draft.unknownType {
+                    Text("\(unknown) — needs a newer Vireo")
+                        .font(.callout).foregroundStyle(.secondary)
+                } else {
+                    Picker("", selection: $draft.kind) {
+                        ForEach(WorkflowActionDraft.Kind.allCases) { kind in
+                            Text(kind.rawValue).tag(kind)
+                        }
+                    }
+                    .labelsHidden()
+                    .fixedSize()
+                }
+                Spacer()
+                HoverIconButton(size: CGSize(width: 20, height: 20),
+                                disabled: index == 0, action: onMoveUp) {
+                    Image(systemName: "chevron.up").font(.caption2)
+                }
+                HoverIconButton(size: CGSize(width: 20, height: 20),
+                                disabled: index == count - 1, action: onMoveDown) {
+                    Image(systemName: "chevron.down").font(.caption2)
+                }
+                HoverIconButton(size: CGSize(width: 20, height: 20), action: onRemove) {
+                    Image(systemName: "xmark").font(.caption2).foregroundStyle(.red)
+                }
+            }
+
+            if draft.unknownType == nil {
+                params
+            }
+        }
+        .padding(.vertical, 2)
+    }
+
+    @ViewBuilder private var params: some View {
+        switch draft.kind {
+        case .move:
+            HStack(spacing: 6) {
+                LabeledField(label: "Folder", text: $draft.folder,
+                             help: "Account-relative name, matched per account (e.g. School or Receipts/2026).")
+                if !knownFolders.isEmpty {
+                    Menu {
+                        ForEach(knownFolders, id: \.self) { name in
+                            Button(name) { draft.folder = name }
+                        }
+                    } label: {
+                        Image(systemName: "folder")
+                    }
+                    .fixedSize()
+                }
+            }
+        case .tag:
+            LabeledField(label: "Add tags", text: $draft.tagAdd,
+                         help: "Raw notmuch tags, space-separated — they feed Nests and queries.")
+            LabeledField(label: "Remove tags", text: $draft.tagRemove)
+        case .notify:
+            LabeledPicker(label: "Priority", selection: $draft.priority) {
+                ForEach(NotificationPipeline.Priority.allCases, id: \.self) {
+                    Text($0.label).tag($0)
+                }
+            }
+            LabeledField(label: "Message", text: $draft.notifyBody,
+                         help: "Optional. Template variables: {{subject}} {{from}} {{fromAddress}} {{date}} {{snippet}}. Empty = “sender — subject”.")
+        case .setReminder:
+            LabeledPicker(label: "Remind", selection: $draft.reminderMode) {
+                ForEach(WorkflowActionDraft.ReminderMode.allCases) {
+                    Text($0.rawValue).tag($0)
+                }
+            }
+            LabeledField(label: draft.reminderMode == .after ? "Delay" : "Time",
+                         text: $draft.reminderValue,
+                         help: draft.reminderMode == .after ? "30m, 2h, or 1d" : "24-hour clock, e.g. 18:00")
+        case .webhook:
+            LabeledField(label: "URL", text: $draft.url,
+                         help: "HTTPS only. The host must be authorized when you enable the workflow.")
+            LabeledPicker(label: "Method", selection: $draft.method) {
+                ForEach(["POST", "PUT", "GET"], id: \.self) { Text($0).tag($0) }
+            }
+            LabeledField(label: "Body", text: $draft.body,
+                         help: "Optional. Template variables: {{subject}} {{from}} {{fromAddress}} {{date}} {{messageID}} {{snippet}}.")
+        case .archive, .trash, .markSpam, .markRead, .flag:
+            EmptyView()
         }
     }
 }

@@ -510,6 +510,9 @@ final class AppState: ObservableObject {
     /// Deep-link into Settings: set before opening the settings window to land on a
     /// specific pane (SettingsView consumes and clears it).
     @Published var requestedSettingsTab: SettingsView.Tab? = nil
+    /// Deep-link one level further: the workflow Settings ▸ Workflows should
+    /// select on arrival (the "Create Workflow from Search/Nest" paths).
+    @Published var requestedWorkflowID: UUID? = nil
 
     init() {
         // Debounce live typing into the query layer. Synchronous didSet hook:
@@ -2187,6 +2190,22 @@ final class AppState: ObservableObject {
     }
 
     // MARK: - Workflows (CRUD — the engine lives in WorkflowEngine.swift)
+
+    /// The "make this a workflow" entry points (search bar save menu, a Nest's
+    /// context menu, the pane's New Workflow button): create it DISABLED with
+    /// no actions yet, and stage the deep-link so Settings ▸ Workflows opens
+    /// with it selected in the editor. The caller opens the settings window.
+    @discardableResult
+    func createWorkflow(named name: String, condition: String) -> Workflow {
+        let trimmed = name.trimmingCharacters(in: .whitespaces)
+        let workflow = Workflow(name: trimmed.isEmpty ? "New workflow" : trimmed,
+                                condition: condition, actions: [])
+        workflows.append(workflow)
+        saveConfig()
+        requestedWorkflowID = workflow.id
+        requestedSettingsTab = .workflows
+        return workflow
+    }
 
     func addWorkflow(_ workflow: Workflow) {
         workflows.append(workflow)
