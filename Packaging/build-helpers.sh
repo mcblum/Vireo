@@ -15,6 +15,14 @@ command -v dylibbundler >/dev/null || brew install dylibbundler
 # TODO: build universal (arm64+x86_64) binaries from source for Intel support.
 # Fast path for now: copy the arm64 Homebrew builds.
 BREW="$(brew --prefix)"
+# Preflight ALL tools first with a fix-it message — a missing formula otherwise
+# surfaces as a bare `cp` error mid-release. (Real incident 2026-07-08:
+# `brew install gh` autoremoved bogofilter, which was only marked a dependency.)
+for tool in mbsync notmuch bogofilter; do
+  src="$BREW/bin/$tool"
+  [ -e "$src" ] || { formula=$tool; [ "$tool" = mbsync ] && formula=isync
+    echo "!! $tool missing from Homebrew — run: brew install $formula" >&2; exit 1; }
+done
 for tool in mbsync notmuch bogofilter; do
   cp "$BREW/bin/$tool" "$HELPERS/$tool"
 done
