@@ -1,0 +1,187 @@
+# Workflows — spec (target: 0.0.35+)
+
+Status: DRAFT for review · Owner: Matt · Written 2026-07-08
+
+Mail automation: **trigger → condition → actions**, n8n-shaped but Vireo-flavored.
+The headline use case is LLM authorship — you tell Claude:
+
+> "Write me a workflow that takes all school emails for my kids, sorts them
+> into the School folder, and sends me a Slack message."
+
+and Claude creates it through the MCP server. You review and enable it.
+
+---
+
+## 1. Design principles
+
+1. **Conditions are the search language.** No node graph, no new boolean DSL.
+   A workflow's condition is ONE friendly-syntax query (`from:*@lakecountryschool.org
+   is:unread`), compiled by the same `SearchQueryTranslator` the search bar and
+   MCP tools use. It already does AND/OR/NOT/parens/regex, and every LLM that
+   can drive Vireo's `search_mail` can already write one. Testability for free:
+   paste the condition into the search bar and SEE what matches.
+2. **Actions are the existing verbs.** Move/archive/tag/flag/read run through
+   AppState's triage machinery on the mail-events bus — undo, spam training,
+   assistant reconcile, and the activity log all keep working. A workflow is
+   not a second mail-mutation path; it's a robot clicking the same buttons.
+3. **Declarative JSON in config.json.** Human-readable (`"folder": "School"`,
+   not UUIDs — the server-rename cascade precedent), editable in Settings ▸
+   Advanced, versionable, and exactly the shape an LLM can emit.
+4. **Agents propose, the user disposes.** A workflow created via MCP arrives
+   **disabled** with a pending-review flag. Vireo surfaces it (badge on
+   Settings ▸ Workflows + a banner); the user reads the plain-English summary
+   and clicks Enable. No standing automation ever starts running because an
+   LLM said so. (Same posture as "agents can never send mail".)
+5. **Nothing leaves the machine without opt-in, ever.** The `webhook` action is
+   the one egress: each distinct host is authorized once, explicitly, at
+   enable time, and every firing is logged. SECURITY.md gains a row.
+
+## 2. Data model
+
+```jsonc
+// config.json
+"workflows": [
+  {
+    "id": "9C3A…",                    // UUID, assigned by Vireo
+    "name": "Kids' school mail",
+    "enabled": true,                  // MCP-created workflows start false
+    "source": "mcp",                  // "user" | "mcp" — shown in UI
+    "trigger": "messageReceived",     // see §3
+    "condition": "from:(*@lakecountryschool.org or *@lakecountryschoolnews.org)",
+    "stopProcessing": false,          // true = later workflows skip this message
+    "actions": [                      // run in order; see §4
+      { "type": "move",    "folder": "School" },
+      { "type": "webhook", "url": "https://hooks.slack.com/services/…",
+        "body": "School mail: {{subject}} — {{from}}" },
+      { "type": "markRead" }
+    ]
+  }
+]
+```
+
+Decode tolerantly (the NotificationPipeline pattern): unknown keys ignored,
+missing optionals defaulted, an unknown action type disables the workflow with
+a visible "needs a newer Vireo" note rather than failing the whole config.
+
+**Template variables** in string fields: `{{subject}}`, `{{from}}`,
+`{{fromAddress}}`, `{{date}}`, `{{messageID}}`, `{{snippet}}` (first ~200
+chars, plain-text). No arbitrary code, no shell.
+
+## 3. Triggers
+
+v1 ships ONE trigger; the enum exists so more slot in without migration.
+
+| Trigger | v | Fires |
+|---|---|---|
+| `messageReceived` | 1 | A message NEW to the store matches the condition after a sync/index pass |
+| `reminderFired`   | 2 | A reminder/snooze wake matches the condition |
+| `messageSent`     | 2 | A sent copy lands matching the condition |
+| `scheduled`       | 2 | Cron-ish: re-evaluate condition on a timer ("digest unread newsletters at 5pm") |
+
+`messageReceived` semantics (the NestNotifier/pipeline machinery, generalized):
+- Evaluated once per index tick over the lastmod window (the splice pipeline
+  already computes changed threads — reuse it; no whole-store rescans).
+- **Once per message per workflow.** A persisted seen-watermark
+  (`workflow-state.json`: per-workflow lastmod + recent message-id ring)
+  guarantees at-most-once even across relaunches. First pass after enabling
+  primes silently (no retroactive storm over 87k messages — the NestNotifier
+  lesson).
+- A message can match several workflows: they run in array order;
+  `stopProcessing` short-circuits (Mail.app rules semantics).
+
+## 4. Actions
+
+v1 — all local, all built on existing verbs, plus one gated egress:
+
+| Action | Params | Notes |
+|---|---|---|
+| `move`       | `folder` | Account-relative folder name; real server-side move, undoable |
+| `archive`    | — | |
+| `trash`      | — | |
+| `markSpam`   | — | Trains bogofilter like a click |
+| `markRead`   | — | |
+| `flag`       | — | |
+| `tag`        | `add: [..], remove: [..]` | Raw notmuch tags — power users; feeds nests/queries |
+| `notify`     | `priority: timeSensitive/standard/quiet` | The existing pipeline banner, templated body |
+| `setReminder`| `after: "2h" / at: "18:00"` | Rides the reminder store |
+| `webhook`    | `url`, `method` (POST), `body` (templated), `headers?` | THE bridge to Slack/HA/ntfy/n8n itself. Per-host consent at enable; 10s timeout; failures logged, never retried into a storm (3 attempts, exponential, then drop + log) |
+
+**Deliberately NOT in v1** (each needs its own consent design):
+- `forward` / `autoReply` / anything that SENDS mail (the "agents can never
+  send mail" line holds for robots too; a compose-draft-for-review action is
+  the acceptable future shape)
+- `runShortcut` (macOS Shortcuts — tempting, arbitrary-execution surface)
+- `llm` actions (summarize-then-notify etc. — natural v2 once the base engine
+  is trusted; the assistant plumbing is ready)
+
+## 5. Execution semantics
+
+- Actions run **in order**, on the main actor via AppState verbs; a failed
+  action logs and CONTINUES to the next (a dead Slack hook must not strand
+  the move). Exception: if `move` fails, dependent later actions still run —
+  they're message-scoped, not folder-scoped.
+- **Loop safety:** actions do not re-trigger workflows. The seen-set is
+  checked before evaluation, and workflow-initiated tag/move changes are
+  attributed (`source: workflow`) on the mail-events bus so the engine skips
+  its own wake. A workflow whose action un-matches its own condition is fine;
+  one that re-matches another workflow's condition runs that one ONCE (seen-set
+  still guards per-message).
+- **Activity log:** every firing appends to `workflow-activity.json` (message,
+  workflow, actions taken/failed, timestamp) with a viewer in Settings ▸
+  Workflows — the same auditability contract as the assistant's verdict log.
+  Undo: triage actions land on the normal undo stack, grouped ("Undo workflow
+  'Kids' school mail'").
+
+## 6. MCP surface
+
+New tools (all behind the existing opt-in server + its auth token):
+
+| Tool | Does |
+|---|---|
+| `list_workflows`   | Full definitions + enabled/pending state + recent activity counts |
+| `upsert_workflow`  | Create/update. Validates schema, compiles the condition, resolves folder names, rejects unknown actions. **Created/updated workflows are DISABLED + pending-review** — the response says so and tells the agent to direct the user to Settings ▸ Workflows |
+| `delete_workflow`  | Only workflows with `source: "mcp"`; user-created ones refuse |
+| `test_workflow`    | Dry-run: evaluates the condition over the last N days and returns what WOULD have matched + a per-message action plan. No side effects. The agent's self-check loop |
+
+Authoring flow Claude follows: `test_workflow` the condition → refine →
+`upsert_workflow` → tell Matt "review and enable in Settings ▸ Workflows".
+
+## 7. UI (Settings ▸ Workflows)
+
+v1 is review-first, not editor-first (authoring happens via Claude or the
+JSON editor):
+- List: name, plain-English rendering ("When mail from *@lakecountryschool.org
+  arrives → move to School, Slack, mark read"), enable toggle, source badge
+  (Claude/you), pending-review highlight, per-row activity count.
+- Detail: the JSON, the activity log tail, Test button (same dry-run as MCP).
+- A visual builder is explicitly v2+ — the spec's bet is that query-as-condition
+  + LLM authoring makes hand-built UIs less urgent.
+
+## 8. Pipelines migration
+
+`NotificationPipeline` is a workflow with `trigger: messageReceived` +
+`actions: [notify]`. Once workflows land: pipelines UI stays (it's a nice
+simple lens), but each pipeline is stored/executed AS a workflow under the
+hood; existing config migrates one-time, tolerantly. No user-visible change.
+
+## 9. Open questions (Matt to rule)
+
+1. **Slack first-class or webhook-only v1?** Webhook covers it (Slack incoming
+   webhooks), keeps Vireo vendor-free. A `slack` sugar-action could come later.
+2. **Retroactive apply:** "run this workflow over existing mail" (Gmail's
+   'also apply to matching conversations'). Powerful; scary at 87k messages.
+   Propose: v1 offers it ONLY through `test_workflow` output + explicit
+   "Apply to these N" confirmation, capped.
+3. **Per-account scoping:** condition can express it (`path:` clauses), but a
+   first-class `account:` field might read better in the UI. Lean: condition-only.
+4. **Where does `scheduled` rank?** The newsletter-digest trigger is the most
+   requested non-arrival shape; it drags in timer infra + dedupe-by-window.
+   Propose v2.
+
+## 10. Sequencing
+
+- **0.0.35:** engine (`messageReceived`, seen-watermark, activity log) + v1
+  actions minus webhook + Settings list/enable + MCP tools. Everything local.
+- **0.0.36:** `webhook` with per-host consent + SECURITY.md row + template vars.
+- Later: `scheduled`/`reminderFired`/`messageSent` triggers, LLM actions,
+  draft-for-review, visual builder.
