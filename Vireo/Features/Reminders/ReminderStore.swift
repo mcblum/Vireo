@@ -39,18 +39,23 @@ final class ReminderStore: ObservableObject {
 
     private let storeURL: URL
     private let wakesURL: URL
+    private let scheduler: NotificationScheduling
     nonisolated static var defaultURL: URL {
         BundledTools.supportDirectory.appendingPathComponent("reminders.json")
     }
 
-    /// Injectable URLs so tests use throwaway files. The wakes map lives in its
-    /// own file — reminders.json's shape ([MailReminder]) predates it and old
-    /// files must keep decoding.
+    /// Injectable URLs so tests use throwaway files, and an injectable
+    /// scheduler so tests never plant real banners (a test's "s2" reminder
+    /// once fired on a real Mac an hour after the run). The wakes map lives in
+    /// its own file — reminders.json's shape ([MailReminder]) predates it and
+    /// old files must keep decoding.
     init(url: URL = ReminderStore.defaultURL,
-         wakesURL: URL? = nil) {
+         wakesURL: URL? = nil,
+         scheduler: NotificationScheduling = SystemNotificationScheduler()) {
         storeURL = url
         self.wakesURL = wakesURL
             ?? url.deletingLastPathComponent().appendingPathComponent("reminder-wakes.json")
+        self.scheduler = scheduler
         load()
         loadWakes()
     }
@@ -94,7 +99,11 @@ final class ReminderStore: ObservableObject {
     func add(_ reminder: MailReminder) {
         items.append(reminder)
         save()
-        Task { await Self.scheduleNotification(for: reminder) }
+        // Never schedule a banner already in the past — UNCalendarNotification-
+        // Trigger's behavior there is undefined-ish across versions (immediate
+        // fire), which reads as a phantom "back in your inbox" at launch.
+        guard reminder.fireDate > Date() else { return }
+        scheduler.schedule(reminder)
     }
 
     /// Entries due now (or overdue — the app may have been closed at fire time).
@@ -110,8 +119,7 @@ final class ReminderStore: ObservableObject {
         items.removeAll { $0.id == id }
         save()
         if cancelNotification {
-            UNUserNotificationCenter.current()
-                .removePendingNotificationRequests(withIdentifiers: [id.uuidString])
+            scheduler.cancel(identifiers: [id.uuidString])
         }
     }
 
@@ -132,6 +140,10 @@ final class ReminderStore: ObservableObject {
     /// Ask once, lazily — the first snooze/reminder/nest-notify is the moment
     /// the user has expressed intent, not app launch.
     static func ensureAuthorized() async -> Bool {
+        // Under XCTest the host is the real, already-authorized Vireo — saying
+        // "no" here keeps every ensureAuthorized-gated post (reminders, nest/
+        // pipeline/workflow banners) out of the user's Notification Center.
+        if ProcessInfo.processInfo.isTestHost { return false }
         let center = UNUserNotificationCenter.current()
         let settings = await center.notificationSettings()
         switch settings.authorizationStatus {
@@ -148,6 +160,9 @@ final class ReminderStore: ObservableObject {
     /// the reminder's UUID; nest/pipeline banners ("nest-…"/"pipeline-…") are
     /// delivered immediately and never pend, so they're left alone.
     static func reconcileNotificationCenter(with items: [MailReminder]) {
+        // A test store's item list is empty or synthetic — reconciling against
+        // it would strip the USER's real pending reminders (shared center).
+        if ProcessInfo.processInfo.isTestHost { return }
         let valid = Set(items.map { $0.id.uuidString })
         let center = UNUserNotificationCenter.current()
         center.getPendingNotificationRequests { pending in
@@ -164,41 +179,6 @@ final class ReminderStore: ObservableObject {
         // old cleanup erased them from Notification Center before the user
         // could act (field report 2026-07-08). Stale test banners can be
         // cleared by hand; a user's paper trail can't be re-created.
-    }
-
-    private static func scheduleNotification(for reminder: MailReminder) async {
-        guard await ensureAuthorized() else { return }
-        // Never schedule a banner already in the past — UNCalendarNotification-
-        // Trigger's behavior there is undefined-ish across versions (immediate
-        // fire), which reads as a phantom "back in your inbox" at launch.
-        guard reminder.fireDate > Date() else { return }
-        let content = UNMutableNotificationContent()
-        // Proper notification anatomy (like Mail's): title = what happened,
-        // subtitle = who, body = the subject. Cramming "sender — subject" into
-        // one body line read as a dash pile-up, especially with notmuch's
-        // multi-author strings.
-        switch reminder.kind {
-        case .snooze:   content.title = "Back in your inbox"
-        case .reminder: content.title = "Mail reminder"
-        }
-        content.subtitle = Self.cleanSender(reminder.sender)
-        content.body = reminder.subject
-        content.sound = .default
-        // A reminder is something the user explicitly asked to be interrupted
-        // for — let it break through Focus and persist on the lock screen
-        // (same level the notification pipelines already use).
-        if reminder.kind == .reminder { content.interruptionLevel = .timeSensitive }
-        // subject/sender ride along so banner ACTIONS (Snooze 1 Hour) can
-        // rebuild a reminder without a notmuch round-trip.
-        content.userInfo = ["messageID": reminder.messageID, "kind": reminder.kind.rawValue,
-                            "subject": reminder.subject, "sender": reminder.sender]
-        content.categoryIdentifier = NotificationCategory.mailReminder
-        let comps = Calendar.current.dateComponents([.year, .month, .day, .hour, .minute, .second],
-                                                    from: reminder.fireDate)
-        let trigger = UNCalendarNotificationTrigger(dateMatching: comps, repeats: false)
-        let request = UNNotificationRequest(identifier: reminder.id.uuidString,
-                                            content: content, trigger: trigger)
-        try? await UNUserNotificationCenter.current().add(request)
     }
 
     /// notmuch thread author strings use "|" to split matched from unmatched

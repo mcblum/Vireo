@@ -1,7 +1,7 @@
 import XCTest
 @testable import Vireo
 
-/// Snooze presets + the reminder store's persistence/due logic.
+/// Snooze presets + the reminder store's persistence/due/scheduling logic.
 final class ReminderTests: XCTestCase {
 
     private var cal: Calendar { Calendar.current }
@@ -37,13 +37,28 @@ final class ReminderTests: XCTestCase {
 
     // MARK: store
 
+    /// Records schedule/cancel calls instead of touching the system center —
+    /// the test host is the real, notification-authorized Vireo, and a banner
+    /// scheduled here fires on a real Mac an hour after the run.
+    @MainActor
+    private final class SpyScheduler: NotificationScheduling {
+        var scheduled: [MailReminder] = []
+        var cancelled: [String] = []
+        func schedule(_ reminder: MailReminder) { scheduled.append(reminder) }
+        func cancel(identifiers: [String]) { cancelled.append(contentsOf: identifiers) }
+    }
+
+    private func temporaryStoreURL() -> URL {
+        FileManager.default.temporaryDirectory
+            .appendingPathComponent("reminders-test-\(UUID().uuidString).json")
+    }
+
     @MainActor
     func test_store_persistsAndFindsDue() throws {
-        let url = FileManager.default.temporaryDirectory
-            .appendingPathComponent("reminders-test-\(UUID().uuidString).json")
+        let url = temporaryStoreURL()
         defer { try? FileManager.default.removeItem(at: url) }
 
-        let store = ReminderStore(url: url)
+        let store = ReminderStore(url: url, scheduler: SpyScheduler())
         let past = MailReminder(kind: .snooze, messageID: "m1", subject: "s", sender: "a",
                                 fireDate: Date(timeIntervalSinceNow: -60), selector: "thread:t1")
         let future = MailReminder(kind: .reminder, messageID: "m2", subject: "s2", sender: "b",
@@ -56,11 +71,37 @@ final class ReminderTests: XCTestCase {
         XCTAssertEqual(store.snoozedMessageIDs, ["m1"])
 
         // Reload from disk — the schedule survives a relaunch.
-        let reloaded = ReminderStore(url: url)
+        let reloaded = ReminderStore(url: url, scheduler: SpyScheduler())
         XCTAssertEqual(Set(reloaded.items.map(\.messageID)), ["m1", "m2"])
         XCTAssertEqual(reloaded.items.first { $0.messageID == "m1" }?.selector, "thread:t1")
 
         store.remove(past.id)
         XCTAssertNil(store.pending(forMessageID: "m1"))
+    }
+
+    @MainActor
+    func test_store_schedulesOnlyFutureBanners_andCancelsByUUID() throws {
+        let url = temporaryStoreURL()
+        defer { try? FileManager.default.removeItem(at: url) }
+
+        let spy = SpyScheduler()
+        let store = ReminderStore(url: url, scheduler: spy)
+        let past = MailReminder(kind: .snooze, messageID: "m1", subject: "s", sender: "a",
+                                fireDate: Date(timeIntervalSinceNow: -60))
+        let future = MailReminder(kind: .reminder, messageID: "m2", subject: "s2", sender: "b",
+                                  fireDate: Date(timeIntervalSinceNow: 3600))
+        store.add(past)
+        store.add(future)
+        XCTAssertEqual(spy.scheduled.map(\.id), [future.id],
+                       "a past fire date must never reach the scheduler")
+
+        // The pre-fire wake removes the entry but keeps the banner — macOS
+        // still announces it on schedule.
+        store.remove(past.id, cancelNotification: false)
+        XCTAssertTrue(spy.cancelled.isEmpty)
+
+        // A plain remove cancels the pending banner by the reminder's UUID.
+        store.remove(future.id)
+        XCTAssertEqual(spy.cancelled, [future.id.uuidString])
     }
 }
