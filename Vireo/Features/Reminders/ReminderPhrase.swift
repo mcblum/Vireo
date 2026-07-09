@@ -12,11 +12,15 @@ enum ReminderPhrase {
         if calendar.isDate(fire, inSameDayAs: now) {
             return "Reminder in \(relative(from: now, to: fire))"
         }
-        if calendar.isDateInTomorrow(fire) {
-            return "Reminder tomorrow at \(clock(fire, minutesAlways: false))"
+        // "Tomorrow" relative to the INJECTED clock — isDateInTomorrow reads
+        // the wall clock, which silently diverged from `now` the day the real
+        // calendar caught up with the tests' fixed anchor.
+        if let tomorrow = calendar.date(byAdding: .day, value: 1, to: now),
+           calendar.isDate(fire, inSameDayAs: tomorrow) {
+            return "Reminder tomorrow at \(clock(fire, minutesAlways: false, calendar: calendar))"
         }
         let d = calendar.dateComponents([.month, .day, .year], from: fire)
-        return "Reminder on \(d.month!)/\(d.day!)/\(d.year!) at \(clock(fire, minutesAlways: true))"
+        return "Reminder on \(d.month!)/\(d.day!)/\(d.year!) at \(clock(fire, minutesAlways: true, calendar: calendar))"
     }
 
     /// "33 minutes", "1 hour", "1 hour 5 minutes", "2 hours 10 minutes".
