@@ -24,4 +24,26 @@ final class WindowFloorsTests: XCTestCase {
         // otherwise the full header renders exactly where it can't fit.
         XCTAssertTrue(ListColumnLayout.isCompact(width: WindowFloors.list))
     }
+
+    // The inspector-layout minimums are only safe because they sum, at the window
+    // minimum, to EXACTLY the window's content-min for that inspector state — so no
+    // minimum is ever unsatisfiable and none can force the window to grow off-screen.
+
+    func testOpenWindowMinReservesAllPanesPlusInspector() {
+        XCTAssertEqual(WindowFloors.windowMinWidthOpen,
+                       WindowFloors.sidebar + WindowFloors.list
+                       + WindowFloors.readerFloor + WindowFloors.inspectorMin)
+    }
+
+    func testNavContainerMinIsLeadingPlusReaderFloor() {
+        XCTAssertEqual(WindowFloors.navContainerMin,
+                       WindowFloors.leadingRegionMin + WindowFloors.readerFloor)
+        XCTAssertEqual(WindowFloors.leadingRegionMin,
+                       WindowFloors.sidebar + WindowFloors.list)
+    }
+
+    func testReaderFloorBelowReaderRoom() {
+        // The hard squeeze floor is smaller than the window's comfortable reservation.
+        XCTAssertLessThan(WindowFloors.readerFloor, WindowFloors.readerRoom)
+    }
 }

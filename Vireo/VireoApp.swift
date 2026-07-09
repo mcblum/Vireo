@@ -247,11 +247,32 @@ private struct SettingsMenuCommand: View {
 enum WindowFloors {
     static let sidebar: CGFloat = 180
     static let list: CGFloat = 320
-    /// Not a split-item minimum (the reader must stay the squeeze release valve,
-    /// e.g. for the assistant inspector) — just the share the window min reserves.
+    /// The window-min RESERVATION for the reader (comfortable), deliberately larger
+    /// than the hard squeeze floor below — it's the share the CLOSED-inspector window
+    /// minimum keeps for a usable reader, not a split-item minimum.
     static let readerRoom: CGFloat = 380
-    static let windowMinWidth: CGFloat = 880    // sidebar + list + readerRoom
     static let windowMinHeight: CGFloat = 560
+
+    /// The hard reader squeeze floor. The reader may be dragged/compressed to this
+    /// width (internal WKWebView reflow/scroll below it is acceptable). Set explicitly
+    /// as the detail split item's minimumThickness so it OVERRIDES the large
+    /// content-derived minimum that appears once a message is selected — that override
+    /// is what makes "select a message + open inspector" behave like the empty reader.
+    static let readerFloor: CGFloat = 120
+
+    static let inspectorMin: CGFloat = 300      // == the SwiftUI .inspectorColumnWidth(min:)
+
+    /// Derived split minimums (kept as sums so the coherence math stays visible).
+    static let leadingRegionMin: CGFloat = sidebar + list                 // 500 — sidebar+list HOLD together
+    static let navContainerMin:  CGFloat = leadingRegionMin + readerFloor // 620 — leading + the reader floor
+
+    /// Window content-width floors. The CLOSED value keeps the historical 880 so
+    /// existing callers/tests stay valid; the OPEN value adds the inspector min so
+    /// every hard split minimum is simultaneously satisfiable at the window minimum.
+    /// That equality is the whole safety argument: no minimum can ever be
+    /// unsatisfiable, so none can force the window to grow off-screen.
+    static let windowMinWidth:     CGFloat = sidebar + list + readerRoom            // 880 — inspector closed
+    static let windowMinWidthOpen: CGFloat = navContainerMin + inspectorMin         // 920 — inspector open
 }
 
 /// Restores/saves the window frame and the split-view divider positions across
@@ -262,6 +283,9 @@ enum WindowFloors {
 /// `.frame(minWidth:)` is only a hint on the content).
 private struct WindowStatePersistence: NSViewRepresentable {
     let name: String
+    /// Whether the assistant inspector is open — the window's minimum width flips
+    /// with it (see enforceSizeBounds), so the representable re-runs when it changes.
+    let inspectorOpen: Bool
     func makeNSView(context: Context) -> NSView { let v = NSView(); apply(from: v); return v }
     func updateNSView(_ nsView: NSView, context: Context) { apply(from: nsView) }
 
@@ -271,20 +295,32 @@ private struct WindowStatePersistence: NSViewRepresentable {
             if window.frameAutosaveName != name { window.setFrameAutosaveName(name) }
             // Recover a window that frame restoration left positioned off every screen.
             if !NSScreen.screens.contains(where: { $0.frame.intersects(window.frame) }) { window.center() }
-            enforceMinimumSize(window)
+            enforceSizeBounds(window)
             configureSplitViews(window.contentView, path: "root")
         }
     }
-    /// The window floor: below it some column must clip (the sidebar/list mins
-    /// no longer fit alongside a usable reader). Idempotent; also grows a frame
-    /// that autosave restored from a build with a smaller floor.
-    private func enforceMinimumSize(_ window: NSWindow) {
-        let floor = NSSize(width: WindowFloors.windowMinWidth, height: WindowFloors.windowMinHeight)
-        if window.contentMinSize != floor { window.contentMinSize = floor }
+    /// Window size bounds. The MIN reserves every hard split minimum for the current
+    /// inspector state, so no minimum is ever unsatisfiable (nothing can force the
+    /// window to grow — the off-canvas landmine). The MAX caps content width to the
+    /// current screen, so opening/widening the inspector COMPRESSES the reader instead
+    /// of growing the window off-screen. A max never creates an unsatisfiable minimum,
+    /// so it is always safe. Height is unrestricted. Idempotent.
+    private func enforceSizeBounds(_ window: NSWindow) {
+        let minW = inspectorOpen ? WindowFloors.windowMinWidthOpen : WindowFloors.windowMinWidth
+        let floorMin = NSSize(width: minW, height: WindowFloors.windowMinHeight)
+        if window.contentMinSize != floorMin { window.contentMinSize = floorMin }
+
+        let screenW = (window.screen ?? NSScreen.main)?.visibleFrame.width ?? .greatestFiniteMagnitude
+        let cappedMaxW = max(minW, screenW)   // never let the max drop below the min
+        let maxSize = NSSize(width: cappedMaxW, height: .greatestFiniteMagnitude)
+        if window.contentMaxSize != maxSize { window.contentMaxSize = maxSize }
+
+        // Idempotently pull an over-min/over-max frame back into bounds.
         let content = window.contentRect(forFrameRect: window.frame).size
-        if content.width < floor.width || content.height < floor.height {
-            window.setContentSize(NSSize(width: max(content.width, floor.width),
-                                         height: max(content.height, floor.height)))
+        let clampedW = min(max(content.width, floorMin.width), cappedMaxW)
+        let clampedH = max(content.height, floorMin.height)
+        if clampedW != content.width || clampedH != content.height {
+            window.setContentSize(NSSize(width: clampedW, height: clampedH))
         }
     }
     private func configureSplitViews(_ view: NSView?, path: String) {
@@ -293,39 +329,8 @@ private struct WindowStatePersistence: NSViewRepresentable {
             if (split.autosaveName ?? "").isEmpty {
                 split.autosaveName = "\(name).\(path)"   // stable per hierarchy position
             }
-            // Squeeze ORDER: when the inspector grows (or the window shrinks),
-            // the READER gives up width — not the sidebar or the list. All
-            // columns default to equal holding priority, and AppKit was
-            // squeezing/collapsing the LEADING columns first (the sidebar
-            // vanished to a sliver as the drawer was dragged wider). Raising
-            // the sidebar/content priorities makes the detail pane the one
-            // that contracts. The toolbar's sidebar toggle still collapses
-            // normally — priorities affect resizing, not explicit collapse.
-            // The same pass pins each column's minimum thickness (WindowFloors)
-            // so no divider/inspector drag can crush a column below what its
-            // compact header layout needs. The reader deliberately gets NO
-            // minimum — it stays the pane that contracts first.
             if let controller = split.delegate as? NSSplitViewController {
-                for item in controller.splitViewItems {
-                    switch item.behavior {
-                    case .sidebar:
-                        if item.holdingPriority.rawValue < 261 {
-                            item.holdingPriority = NSLayoutConstraint.Priority(261)
-                        }
-                        if item.minimumThickness < WindowFloors.sidebar {
-                            item.minimumThickness = WindowFloors.sidebar
-                        }
-                    case .contentList:
-                        if item.holdingPriority.rawValue < 260 {
-                            item.holdingPriority = NSLayoutConstraint.Priority(260)
-                        }
-                        if item.minimumThickness < WindowFloors.list {
-                            item.minimumThickness = WindowFloors.list
-                        }
-                    default:
-                        break   // detail + inspector keep their (lower) defaults
-                    }
-                }
+                classifyAndConfigure(controller)
             }
         }
         // Hide the hairline NavigationSplitView paints between the message list and the
@@ -334,6 +339,89 @@ private struct WindowStatePersistence: NSViewRepresentable {
         // line in SwiftUI (see MessageListView's trailing separator).
         if NSStringFromClass(type(of: view)) == "NSSplitDividerView" { view.alphaValue = 0 }
         for (i, sub) in view.subviews.enumerated() { configureSplitViews(sub, path: "\(path).\(i)") }
+    }
+
+    /// The layout is three NESTED NSSplitViews (OUTER [navContainer|inspector] wraps
+    /// MIDDLE [leadingRegion|reader] wraps INNER [sidebar|list]). Holding priorities +
+    /// minimums decide who gives up width: the READER must be the sole flex so ONLY it
+    /// contracts as the inspector widens or the window shrinks. We classify each split by
+    /// its SUBTREE content (never by the behavior SwiftUI stamped on the container
+    /// splits — only the INNER split's .sidebar/.contentList behaviors are reliable), so
+    /// the pass survives SwiftUI internals shifting under us. Priorities only compare
+    /// WITHIN one split, so the absolute numbers per split are what matter, not globally.
+    private func classifyAndConfigure(_ controller: NSSplitViewController) {
+        let items = controller.splitViewItems
+        // INNER [sidebar|list]: keep today's rule — both columns HOLD; the sidebar gives
+        // before the list. (Never actually squeezed: the leadingRegion min == its content
+        // min, so the INNER split has no surplus to give.)
+        if isInnerSidebarSplit(controller) {
+            for item in items {
+                switch item.behavior {
+                case .sidebar:     setHold(item, 261); setMin(item, WindowFloors.sidebar)
+                case .contentList: setHold(item, 260); setMin(item, WindowFloors.list)
+                default:           break
+                }
+            }
+            return
+        }
+        // OUTER [navContainer|inspector] — checked BEFORE middle: the inspector item is the
+        // one whose subtree carries our marker. Inspector holds its width HIGHEST (so a
+        // window resize flexes the navContainer, i.e. the reader, not the inspector); the
+        // navContainer's min (leading + reader floor) is what stops the inspector-widen
+        // drag exactly when the reader reaches its floor — an intentional, window-relative
+        // bound, not an arbitrary cap.
+        if let inspector = items.first(where: { subtreeHasInspectorMarker($0.viewController.view) }) {
+            setHold(inspector, 280); setMin(inspector, WindowFloors.inspectorMin)
+            for item in items where item !== inspector {
+                setHold(item, 260); setMin(item, WindowFloors.navContainerMin)
+            }
+            return
+        }
+        // MIDDLE [leadingRegion|reader]: the two items differ in whether their subtree
+        // hosts the sidebar split. The leadingRegion HOLDS (min = sidebar+list); the reader
+        // is the LOWEST-priority pane with the small reader floor as its EXPLICIT minimum —
+        // that explicit min overrides the large content-derived minimum the reader gets
+        // once a message is selected (the reader-shrink fix). This is the sole flex.
+        let leading = items.first { subtreeHasSidebarSplit($0.viewController.view, excludingRoot: false) }
+        guard let leadingRegion = leading, items.count == 2 else { return }
+        for item in items {
+            if item === leadingRegion {
+                setHold(item, 270); setMin(item, WindowFloors.leadingRegionMin)
+            } else {
+                setHold(item, 250); setMin(item, WindowFloors.readerFloor)
+            }
+        }
+    }
+
+    /// The split's controller directly owns a `.sidebar` item AND that item's subtree
+    /// contains no deeper sidebar-bearing split → this is the INNER [sidebar|list] split.
+    private func isInnerSidebarSplit(_ c: NSSplitViewController) -> Bool {
+        guard let side = c.splitViewItems.first(where: { $0.behavior == .sidebar }) else { return false }
+        return !subtreeHasSidebarSplit(side.viewController.view, excludingRoot: true)
+    }
+
+    /// DFS: does this view's subtree contain an NSSplitView whose delegate is an
+    /// NSSplitViewController that owns a `.sidebar` item? (excludingRoot skips `view` itself.)
+    private func subtreeHasSidebarSplit(_ view: NSView, excludingRoot: Bool) -> Bool {
+        if !excludingRoot, let s = view as? NSSplitView,
+           let c = s.delegate as? NSSplitViewController,
+           c.splitViewItems.contains(where: { $0.behavior == .sidebar }) { return true }
+        return view.subviews.contains { subtreeHasSidebarSplit($0, excludingRoot: false) }
+    }
+
+    /// DFS: does this view's subtree contain the inspector marker view we vend from
+    /// InspectorMaterialPin (see AssistantActivityView.InspectorMarkerView)?
+    private func subtreeHasInspectorMarker(_ view: NSView) -> Bool {
+        if view is InspectorMarkerView { return true }
+        return view.subviews.contains { subtreeHasInspectorMarker($0) }
+    }
+
+    /// Write only when the value differs, to avoid churning layout each pass.
+    private func setHold(_ item: NSSplitViewItem, _ p: Int) {
+        if item.holdingPriority.rawValue != Float(p) { item.holdingPriority = .init(Float(p)) }
+    }
+    private func setMin(_ item: NSSplitViewItem, _ w: CGFloat) {
+        if item.minimumThickness != w { item.minimumThickness = w }
     }
 }
 
@@ -397,17 +485,27 @@ struct RootView: View {
     /// `ideal` from this stored value and write it back as the user drags (see
     /// ThreadTableView's width observer). That makes the width actually stick.
     @AppStorage("pmContentColWidth") private var contentColWidth = 440.0
-    /// Total window content width, tracked live so the inspector's max can be capped
-    /// RELATIVE to the window — a fixed max wide enough to be useful on a big display
-    /// shoves the sidebar off-canvas on a smaller one. Measured on the outermost view
-    /// (past the inspector) so it reflects the whole window, not the shrinking content.
+    /// Persisted sidebar width. SwiftUI re-applies each column's `ideal` on every layout,
+    /// so — like the list — we drive `ideal` from this and write it back as the user drags
+    /// (see SplitColumnWidthPersister). That's what makes the width actually stick.
+    @AppStorage("pmSidebarWidth") private var sidebarWidth = 235.0
+    /// Persisted inspector width. Same mechanism: without it the inspector always reopened
+    /// at the fixed default. Open/close is persisted separately (AppState.showAssistantDrawer).
+    @AppStorage("pmInspectorWidth") private var inspectorWidth = 360.0
+    /// Total window content width, tracked live so the inspector's max scales RELATIVE to
+    /// the window. Measured on the outermost view (past the inspector) so it reflects the
+    /// whole window, not the shrinking content.
     @State private var windowWidth: CGFloat = 1200
 
-    /// Widest the inspector may go without the leading columns losing their minimums
-    /// (sidebar 200 + list 240 + a comfortable reader ~460, plus cushion ≈ 900 reserved),
-    /// so it can never shove the sidebar off-canvas. Never below the old safe 460 floor;
-    /// grows on wide displays.
-    private var inspectorMaxWidth: CGFloat { max(460, windowWidth - 900) }
+    private var clampedSidebarWidth: CGFloat { min(max(sidebarWidth, WindowFloors.sidebar), 380) }
+    /// Clamp the persisted inspector width into [min, window-relative max]. The upper bound
+    /// is the reader-floor-relative stop (windowWidth − navContainerMin), so a value saved on
+    /// a wide display can't overflow a narrow one, and SwiftUI's own cap agrees exactly with
+    /// the AppKit navContainer stop — the two mechanisms never fight.
+    private var clampedInspectorWidth: CGFloat {
+        let maxW = max(WindowFloors.inspectorMin, windowWidth - WindowFloors.navContainerMin)
+        return min(max(inspectorWidth, WindowFloors.inspectorMin), maxW)
+    }
 
     private var columnVisibility: Binding<NavigationSplitViewVisibility> {
         Binding(
@@ -470,7 +568,7 @@ struct RootView: View {
             // toggles) and any `.tint`-driven styling. Explicit `Theme.accent` reads
             // cover the rest; this catches what reads the environment tint.
             .tint(Theme.accent)
-            .background(WindowStatePersistence(name: "VireoMain"))
+            .background(WindowStatePersistence(name: "VireoMain", inspectorOpen: state.showAssistantDrawer))
             .task { state.startAutoSync() }   // sync on open, then on an interval
             .task { showWhatsNewIfNeeded(); maybeAskDiagnosticsConsent() }  // once per version, on first launch of it
             // Crash-feedback offer: the SDK reports "last run crashed" async after
@@ -491,7 +589,13 @@ struct RootView: View {
             .inspector(isPresented: $state.showAssistantDrawer) {
                 AssistantPanel()
                     .environmentObject(state)
-                    .inspectorColumnWidth(min: 300, ideal: 360, max: inspectorMaxWidth)
+                    // `ideal` restores the persisted width; `max` is the reader-floor-relative
+                    // window bound (NOT the old arbitrary cap) so SwiftUI never caps before the
+                    // AppKit navContainer min stops the drag with the reader at its floor.
+                    .inspectorColumnWidth(min: WindowFloors.inspectorMin,
+                                          ideal: clampedInspectorWidth,
+                                          max: max(WindowFloors.inspectorMin,
+                                                   windowWidth - WindowFloors.navContainerMin))
             }
             // Compose is a modal slab over the WHOLE window — placed AFTER the inspector
             // so its scrim + slab cover the assistant too. (Before the inspector, the
@@ -582,7 +686,7 @@ struct RootView: View {
         if state.accounts.isEmpty {
             NavigationSplitView(columnVisibility: columnVisibility) {
                 SidebarView()
-                    .navigationSplitViewColumnWidth(min: WindowFloors.sidebar, ideal: 235, max: 380)
+                    .navigationSplitViewColumnWidth(min: WindowFloors.sidebar, ideal: clampedSidebarWidth, max: 380)
             } detail: {
                 ContentUnavailableView {
                     Label("No mail accounts", systemImage: "tray")
@@ -595,7 +699,7 @@ struct RootView: View {
         } else {
             NavigationSplitView(columnVisibility: columnVisibility) {
                 SidebarView()
-                    .navigationSplitViewColumnWidth(min: WindowFloors.sidebar, ideal: 235, max: 380)
+                    .navigationSplitViewColumnWidth(min: WindowFloors.sidebar, ideal: clampedSidebarWidth, max: 380)
             } content: {
                 MessageListView()
                     // Clamp the stored width into the column's real bounds: a corrupt/

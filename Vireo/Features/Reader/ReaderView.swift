@@ -100,6 +100,15 @@ struct ReaderView: View {
                 }
             }
         }
+        // Advertise the reader's hard squeeze floor and clip overflow rather than fighting
+        // the pane: the detail split item's minimumThickness is pinned to readerFloor (see
+        // WindowStatePersistence), so as the inspector widens the reader compresses to ~120pt.
+        // The message-selected chrome (the `.fixedSize()` mode Picker + date/account column in
+        // metadataBox) then clips cleanly instead of imposing a large content-derived minimum —
+        // which is what made the reader behave identically with or without a selection.
+        .frame(minWidth: WindowFloors.readerFloor, maxWidth: .infinity,
+               maxHeight: .infinity, alignment: .topLeading)
+        .clipped()
         .task(id: sourceID) {
             await load()
             // Summarize-on-view: a conversation you actually settle on gets a

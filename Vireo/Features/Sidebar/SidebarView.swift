@@ -131,6 +131,11 @@ struct SidebarView: View {
             .frame(height: Theme.bottomBarHeight)
         }
         .frame(minWidth: 210)
+        // Persist the sidebar width as the user drags (its nearest enclosing NSSplitView
+        // is the INNER split; this reads the sidebar pane). Restored by feeding the column's
+        // `ideal` from the stored value — see VireoApp `pmSidebarWidth`.
+        .background(SplitColumnWidthPersister(key: "pmSidebarWidth",
+                                             range: WindowFloors.sidebar...380))
         .onAppear { ensureContextFoldersLoaded(); state.refreshUnreadCounts() }   // restore selection on launch → load its folders
         .onChange(of: state.sidebarSelection) { ensureContextFoldersLoaded() }
         .onChange(of: state.inboxVersion) { state.refreshLoadedFolders(); state.refreshUnreadCounts() }   // sync may add folders + change unread

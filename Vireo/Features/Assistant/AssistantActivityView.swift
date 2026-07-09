@@ -80,6 +80,11 @@ struct AssistantPanel: View {
         // border" when focused). With the system in its inactive look it no longer
         // paints the leading divider either — so we draw our own, always.
         .background(InspectorMaterialPin())
+        // Persist the inspector's width as the user drags the OUTER divider (its nearest
+        // enclosing NSSplitView). Upper bound is generous; restore re-clamps window-relative
+        // via clampedInspectorWidth, so a width saved on a wide display can't overflow a narrow one.
+        .background(SplitColumnWidthPersister(key: "pmInspectorWidth",
+                                              range: WindowFloors.inspectorMin...4000))
         .overlay(alignment: .leading) {
             Rectangle()
                 .fill(scheme == .dark ? Color(red: 0x3a / 255.0, green: 0x3a / 255.0, blue: 0x42 / 255.0)   // #3a3a42
@@ -672,8 +677,14 @@ private struct ActivityRow: View {
 /// the panel in its calm look and never draws the focus-only highlight border (the
 /// "double border" when focused). The leading divider is then supplied by the panel
 /// itself. The sidebar is a sibling, so its focus behavior is untouched.
+/// Uniquely-named marker NSView so the split-view walk in WindowStatePersistence can
+/// positively identify the inspector column's subtree (see configureSplitViews). We own
+/// this class, so `view is InspectorMarkerView` is robust — unlike scanning SwiftUI's
+/// debug class names, which only incidentally embed the representable's type name.
+final class InspectorMarkerView: NSView {}
+
 private struct InspectorMaterialPin: NSViewRepresentable {
-    func makeNSView(context: Context) -> NSView { let v = NSView(); pin(from: v); return v }
+    func makeNSView(context: Context) -> NSView { let v = InspectorMarkerView(); pin(from: v); return v }
     func updateNSView(_ nsView: NSView, context: Context) { pin(from: nsView) }
 
     private func pin(from view: NSView) {
