@@ -289,6 +289,31 @@ private struct WindowStatePersistence: NSViewRepresentable {
     func makeNSView(context: Context) -> NSView { let v = NSView(); apply(from: v); return v }
     func updateNSView(_ nsView: NSView, context: Context) { apply(from: nsView) }
 
+    /// The sidebar + list at their PERSISTED widths — what the inspector reserves so
+    /// widening it contracts ONLY the reader and never squeezes the columns (both the
+    /// spec's "columns keep their widths" and what keeps the NavigationSplitView clear of
+    /// its auto-collapse threshold). Reads the same UserDefaults keys the @AppStorage
+    /// column ideals write, so the two never drift; unset keys fall back to RootView's seeds.
+    private var reservedLeadingWidth: CGFloat {
+        func stored(_ key: String, _ def: CGFloat, _ lo: CGFloat, _ hi: CGFloat) -> CGFloat {
+            let v = CGFloat(UserDefaults.standard.double(forKey: key))
+            return min(max(v > 0 ? v : def, lo), hi)
+        }
+        return stored("pmSidebarWidth", 235, WindowFloors.sidebar, 380)
+             + stored("pmContentColWidth", 440, WindowFloors.list, 560)
+    }
+
+    /// The navContainer's minimum thickness: reserve the columns + the reader floor, so
+    /// the inspector-widen drag stops with the reader at its floor and the columns at full
+    /// width. Clamped so the resulting inspector-open window minimum (this + inspectorMin)
+    /// still fits the screen — a minimum wider than the screen is exactly the constraint
+    /// that forced the window to grow off-canvas. Never below the static floor.
+    private func navContainerMin(screenWidth: CGFloat) -> CGFloat {
+        let reserved = reservedLeadingWidth + WindowFloors.readerFloor
+        let screenCap = max(WindowFloors.navContainerMin, screenWidth - WindowFloors.inspectorMin)
+        return max(WindowFloors.navContainerMin, min(reserved, screenCap))
+    }
+
     private func apply(from view: NSView) {
         DispatchQueue.main.async {
             guard let window = view.window else { return }
@@ -306,11 +331,15 @@ private struct WindowStatePersistence: NSViewRepresentable {
     /// of growing the window off-screen. A max never creates an unsatisfiable minimum,
     /// so it is always safe. Height is unrestricted. Idempotent.
     private func enforceSizeBounds(_ window: NSWindow) {
-        let minW = inspectorOpen ? WindowFloors.windowMinWidthOpen : WindowFloors.windowMinWidth
+        let screenW = (window.screen ?? NSScreen.main)?.visibleFrame.width ?? .greatestFiniteMagnitude
+        // Open min = reserved columns + reader floor + inspector min (all satisfiable at once);
+        // closed min keeps the historical 880. navContainerMin is clamped to the screen, so the
+        // open min can never exceed it — the invariant that makes off-canvas impossible.
+        let minW = inspectorOpen ? navContainerMin(screenWidth: screenW) + WindowFloors.inspectorMin
+                                 : WindowFloors.windowMinWidth
         let floorMin = NSSize(width: minW, height: WindowFloors.windowMinHeight)
         if window.contentMinSize != floorMin { window.contentMinSize = floorMin }
 
-        let screenW = (window.screen ?? NSScreen.main)?.visibleFrame.width ?? .greatestFiniteMagnitude
         let cappedMaxW = max(minW, screenW)   // never let the max drop below the min
         let maxSize = NSSize(width: cappedMaxW, height: .greatestFiniteMagnitude)
         if window.contentMaxSize != maxSize { window.contentMaxSize = maxSize }
@@ -371,9 +400,11 @@ private struct WindowStatePersistence: NSViewRepresentable {
         // drag exactly when the reader reaches its floor — an intentional, window-relative
         // bound, not an arbitrary cap.
         if let inspector = items.first(where: { subtreeHasInspectorMarker($0.viewController.view) }) {
+            let screenW = (controller.splitView.window?.screen ?? NSScreen.main)?.visibleFrame.width ?? .greatestFiniteMagnitude
+            let navMin = navContainerMin(screenWidth: screenW)   // reserves the columns; must match enforceSizeBounds
             setHold(inspector, 280); setMin(inspector, WindowFloors.inspectorMin)
             for item in items where item !== inspector {
-                setHold(item, 260); setMin(item, WindowFloors.navContainerMin)
+                setHold(item, 260); setMin(item, navMin)
             }
             return
         }
@@ -479,7 +510,12 @@ struct RootView: View {
     /// per-launch, so it can't re-fire on the next clean start.
     @State private var showCrashFeedbackPrompt = false
     /// Persisted sidebar/column visibility (collapsed state survives relaunch).
-    @AppStorage("columnVisibility") private var columnVisibilityRaw = "automatic"
+    // Never ".automatic": under width pressure (a wide inspector) SwiftUI's automatic
+    // NavigationSplitView visibility SNAPS to detail-only, dumping BOTH leading columns
+    // off-canvas ("re-calculates and breaks completely"). Pinning an explicit state keeps
+    // all columns present and lets our AppKit minimums govern the squeeze instead. The
+    // sidebar toggle still works — it drives this between .all and .doubleColumn.
+    @AppStorage("columnVisibility") private var columnVisibilityRaw = "all"
     /// Persisted width of the message-list column. SwiftUI re-applies the column's
     /// `ideal` on every layout (overriding the AppKit divider autosave), so we drive
     /// `ideal` from this stored value and write it back as the user drags (see
@@ -498,23 +534,31 @@ struct RootView: View {
     @State private var windowWidth: CGFloat = 1200
 
     private var clampedSidebarWidth: CGFloat { min(max(sidebarWidth, WindowFloors.sidebar), 380) }
-    /// Clamp the persisted inspector width into [min, window-relative max]. The upper bound
-    /// is the reader-floor-relative stop (windowWidth − navContainerMin), so a value saved on
-    /// a wide display can't overflow a narrow one, and SwiftUI's own cap agrees exactly with
-    /// the AppKit navContainer stop — the two mechanisms never fight.
+    private var clampedListWidth: CGFloat { min(max(contentColWidth, WindowFloors.list), 560) }
+    /// The width the inspector reserves for everything to its left: the columns (at their
+    /// persisted widths, so they HOLD) plus the reader's floor. Reads the same values
+    /// WindowStatePersistence reserves in AppKit, so SwiftUI's cap and the AppKit navContainer
+    /// stop agree — the two mechanisms never fight.
+    private var reservedLeadingWidth: CGFloat { clampedSidebarWidth + clampedListWidth }
+    /// Widest the inspector may go: whatever's left after the reserved leading width + reader
+    /// floor. Window-relative, not an arbitrary cap — it grows with the window and shrinks the
+    /// reader to its floor, never the columns.
+    private var inspectorMaxWidth: CGFloat {
+        max(WindowFloors.inspectorMin, windowWidth - (reservedLeadingWidth + WindowFloors.readerFloor))
+    }
+    /// Clamp the persisted inspector width into [min, window-relative max] so a value saved
+    /// on a wide display can't overflow a narrow one.
     private var clampedInspectorWidth: CGFloat {
-        let maxW = max(WindowFloors.inspectorMin, windowWidth - WindowFloors.navContainerMin)
-        return min(max(inspectorWidth, WindowFloors.inspectorMin), maxW)
+        min(max(inspectorWidth, WindowFloors.inspectorMin), inspectorMaxWidth)
     }
 
     private var columnVisibility: Binding<NavigationSplitViewVisibility> {
         Binding(
             get: {
                 switch columnVisibilityRaw {
-                case "all":          return .all
                 case "detailOnly":   return .detailOnly
                 case "doubleColumn": return .doubleColumn
-                default:             return .automatic
+                default:             return .all   // incl. a legacy "automatic" — never auto-collapse
                 }
             },
             set: { v in
@@ -594,8 +638,7 @@ struct RootView: View {
                     // AppKit navContainer min stops the drag with the reader at its floor.
                     .inspectorColumnWidth(min: WindowFloors.inspectorMin,
                                           ideal: clampedInspectorWidth,
-                                          max: max(WindowFloors.inspectorMin,
-                                                   windowWidth - WindowFloors.navContainerMin))
+                                          max: inspectorMaxWidth)
             }
             // Compose is a modal slab over the WHOLE window — placed AFTER the inspector
             // so its scrim + slab cover the assistant too. (Before the inspector, the
