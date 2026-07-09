@@ -83,13 +83,16 @@ struct AssistantPanel: View {
         // Width is driven from RootView's `pmInspectorWidth` via the reader/panel drag
         // handle now (the panel is a sibling of the reader inside the detail column, not a
         // split column), so there's no enclosing inspector split to observe here.
+        // Full-height leading separator, top-aligned with the reader's toolbar row. It spans
+        // exactly the panel (the detail column's content) — no `.ignoresSafeArea()`: that was
+        // for the old window-level `.inspector` and now pushes the line up into the empty
+        // title-bar strip where it stops short of the top (the "weird border" bug).
         .overlay(alignment: .leading) {
             Rectangle()
                 .fill(scheme == .dark ? Color(red: 0x3a / 255.0, green: 0x3a / 255.0, blue: 0x42 / 255.0)   // #3a3a42
                                       : Color(red: 0xd4 / 255.0, green: 0xd4 / 255.0, blue: 0xda / 255.0))   // #d4d4da
                 .frame(width: 1)
-                .ignoresSafeArea()   // reach the very top of the header, no gap
-                .allowsHitTesting(false)   // never swallow the inspector's resize handle
+                .allowsHitTesting(false)   // never swallow the resize handle just to its left
         }
         // Populate the model list so the footer picker is usable without a trip
         // to Settings.
