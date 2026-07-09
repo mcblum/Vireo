@@ -2017,6 +2017,13 @@ struct NativeList<Item: Identifiable, RowContent: View>: NSViewRepresentable {
         let scroll = NSScrollView()
         scroll.documentView = table
         scroll.hasVerticalScroller = true
+        // OVERLAY scroller so the vertical scrollbar FLOATS instead of taking layout width.
+        // These rows are variable-height (measured), so an inline scrollbar appearing once the
+        // content overflows would shrink the content width, re-wrap the text, change every row's
+        // height and visibly reflow — the "rows shrink into place" the user sees (and the reason
+        // the fixed-height message list never does). Overlay keeps the width stable.
+        scroll.scrollerStyle = .overlay
+        scroll.autohidesScrollers = true
         scroll.drawsBackground = false
         context.coordinator.table = table
         context.coordinator.rebuild()
@@ -2087,7 +2094,11 @@ struct NativeList<Item: Identifiable, RowContent: View>: NSViewRepresentable {
             resizeWork?.cancel()
             let work = DispatchWorkItem { [weak self] in
                 guard let self, let table = self.table else { return }
-                table.noteHeightOfRows(withIndexesChanged: IndexSet(integersIn: 0..<self.parent.items.count))
+                // Zero-duration so a height re-measure NEVER animates — NSTableView animates
+                // noteHeightOfRows by default, which reads as rows sliding/shrinking into place.
+                NSAnimationContext.runAnimationGroup { $0.duration = 0
+                    table.noteHeightOfRows(withIndexesChanged: IndexSet(integersIn: 0..<self.parent.items.count))
+                }
             }
             resizeWork = work
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.08, execute: work)
