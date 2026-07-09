@@ -24,6 +24,7 @@ struct ReaderView: View {
 
     @State private var messages: [ParsedMessage] = []   // the whole thread, oldest → newest
     @State private var loadFailed = false               // showThread threw even after reconcile — show an error, not a blank
+    @State private var reconciling = false              // reconciling a stale index path (notmuch new) — show a spinner
     @State private var mode: Mode = .reader
     @State private var loadRemote = false
     // Local mirrors of the open message's tags, for responsive toolbar icons
@@ -105,6 +106,11 @@ struct ReaderView: View {
                         Button("Try Again") { Task { await load() } }
                     }
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
+                } else if reconciling {
+                    // Reconciling a stale index path (notmuch new) on a cold open — this can
+                    // take a beat on a large maildir, so show a spinner rather than a blank.
+                    ProgressView().controlSize(.small)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
                 } else {
                     // Selected, but the thread hasn't loaded yet — hold a stable, full-size
                     // blank rather than rendering an empty conversation.
@@ -613,8 +619,13 @@ struct ReaderView: View {
         DebugLog.log("reader: load thread for id=\(id)")
         loadFailed = false
         do {
-            let thread = try await state.notmuch.showThread(messageID: id)
-            guard let newest = thread.last else { return }
+            let thread = try await loadThreadResilient(id)
+            // The awaits above can run for SECONDS on a stale-path reconcile; if the selection
+            // moved meanwhile, don't clobber the reader (or mark the wrong thread read).
+            guard sourceID == id else { return }
+            guard let newest = thread.last else {   // empty even after reconcile — error, not a silent blank
+                messages = []; loadedID = nil; loadFailed = true; return
+            }
             DebugLog.log("reader: thread OK \(thread.count) message(s), subject=\(newest.subject)")
             // Pre-build every message's HTML OFF the main actor before publishing
             // the thread: sanitize+linkify on a heavy marketing email blocks for
@@ -646,6 +657,27 @@ struct ReaderView: View {
             messages = []
             loadedID = nil
             loadFailed = true                       // show a visible error + Retry, never a silent blank
+        }
+    }
+
+    /// `showThread`, resilient to a stale index path. On the staleIndex signal (a message file
+    /// was renamed/moved out from under notmuch), reconcile through the app's indexer — which
+    /// detects the rename AND runs the refresh cascade, so nothing is silently dropped — then
+    /// retry. If the file is truly gone, fall back to the partial thread (the messages notmuch
+    /// could still read). Never blanks.
+    private func loadThreadResilient(_ id: String) async throws -> [ParsedMessage] {
+        do {
+            return try await state.notmuch.showThread(messageID: id)
+        } catch let NotmuchClient.ShowError.staleIndex(partial) {
+            DebugLog.warn("reader: stale index path — reconciling and retrying")
+            reconciling = true
+            defer { reconciling = false }
+            await state.reconcileIndex()
+            guard sourceID == id else { throw CancellationError() }   // selection moved during the reconcile
+            if let recovered = try? await state.notmuch.showThread(messageID: id), !recovered.isEmpty {
+                return recovered
+            }
+            return partial   // file truly gone — render what we could read (may be empty → the error view)
         }
     }
 

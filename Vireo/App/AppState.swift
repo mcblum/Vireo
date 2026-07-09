@@ -1201,6 +1201,13 @@ final class AppState: ObservableObject {
         }
     }
 
+    /// Reconcile the index when the reader hits a stale path (a message file renamed/moved
+    /// out from under notmuch). Routes through the SAME `indexNewMail` the sync uses, so the
+    /// rename is detected once and the whole refresh cascade runs (cache clear, new-mail
+    /// splice, screening, notifications) — a private `notmuch new` in the reader would consume
+    /// that one-shot detection and silently drop unrelated new mail.
+    func reconcileIndex() async { await indexNewMail() }
+
     /// Reload key for the message list: query + sync version.
     var reloadKey: String { "\(effectiveQuery.string)#\(inboxVersion)" }
 

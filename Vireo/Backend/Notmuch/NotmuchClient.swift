@@ -126,15 +126,6 @@ actor NotmuchClient {
         return out
     }
 
-    /// Reconcile the index after files were renamed/removed under notmuch (`notmuch new`
-    /// detects a renamed file at its new path via Message-ID, drops truly-gone ones).
-    /// Serialized through the write gate so it can't collide with the sync's own index pass.
-    func reindex() async {
-        try? await NotmuchWriteGate.shared.withLock {
-            _ = try? await self.run(["new"], lane: .interactive)
-        }
-    }
-
     /// Clear `unread` across the WHOLE thread containing `messageID` (opening a thread
     /// marks all of it read). One tag write via the `thread:{…}` subquery — no separate
     /// search/count pass (the reader already cleared the dot optimistically, so there's
@@ -364,43 +355,37 @@ actor NotmuchClient {
         if let cached = threadCache[messageID] { return cached }
         let args = ["show", "--format=json", "--include-html",
                     "--entire-thread=true", Self.idTerm(messageID)]
-        let data = try await showData(args)
+        do {
+            let messages = try await parseThread(run(args), fallbackID: messageID)
+            threadCache[messageID] = messages          // cache only COMPLETE results
+            return messages
+        } catch let error as NotmuchError where Self.isMissingFileError(error) {
+            // A message file was renamed/moved out from under the index (a Maildir flag
+            // change or a Sent-append does this), so `notmuch show` exits non-zero — which
+            // used to blank the whole thread. `show` still emitted JSON for the files it
+            // COULD open: parse THAT as the partial thread and signal the caller to reconcile
+            // (via the app's indexer) and retry. We deliberately do NOT run our own
+            // `notmuch new` here — that consumes the sync's one-shot change detection and
+            // would silently drop unrelated new mail. Not cached: a reconcile+reopen retries.
+            let partial = (try? await parseThread(Self.stdout(of: error), fallbackID: messageID)) ?? []
+            throw ShowError.staleIndex(partial: partial)
+        }
+    }
+
+    /// Parse a `notmuch show --format=json` forest into enriched, date-sorted messages.
+    private func parseThread(_ data: Data, fallbackID: String) async throws -> [ParsedMessage] {
         let forest = try JSONSerialization.jsonObject(with: data)
-        let all = Self.allMessages(forest).map { Self.parse(messageDict: $0, fallbackID: messageID) }
+        let all = Self.allMessages(forest).map { Self.parse(messageDict: $0, fallbackID: fallbackID) }
             .sorted { $0.date < $1.date }
-        // Expunge-pending ghosts (every file T-flagged, e.g. a superseded draft
-        // copy) must not render as thread messages — notmuch dedup would show the
-        // STALE file's content as if it were live mail. Keep them only if they're
-        // all the thread has (a directly-opened trashed message still needs a body).
+        // Expunge-pending ghosts (every file T-flagged, e.g. a superseded draft copy) must
+        // not render as thread messages — notmuch dedup would show the STALE file's content
+        // as if it were live mail. Keep them only if they're all the thread has (a
+        // directly-opened trashed message still needs a body).
         let live = all.filter { !$0.isTrashed }
         let parsed = live.isEmpty ? all : live
         var messages: [ParsedMessage] = []
         for m in parsed { messages.append(await enrich(m)) }   // backfill Cc + unsubscribe per message
-        threadCache[messageID] = messages
         return messages
-    }
-
-    /// `notmuch show` for a thread, resilient to a stale index path. If a message's file was
-    /// renamed/moved out from under notmuch (a Maildir flag change or a Sent-append does this),
-    /// `show` exits non-zero — which used to blank the whole thread. Here we (1) `notmuch new`
-    /// to reconcile the path and retry, and (2) if it STILL can't open a file, render the
-    /// partial JSON `show` already produced for the messages it COULD open. A thread must
-    /// never refuse to load.
-    private func showData(_ args: [String]) async throws -> Data {
-        do {
-            return try await run(args)
-        } catch let error as NotmuchError where Self.isMissingFileError(error) {
-            DebugLog.warn("notmuch show: stale index path — reconciling (notmuch new) and retrying")
-            await reindex()
-            do {
-                return try await run(args)
-            } catch let retryError as NotmuchError {
-                let partial = Self.stdout(of: retryError)
-                guard !partial.isEmpty else { throw retryError }
-                DebugLog.warn("notmuch show: still unreadable after reconcile — rendering the partial thread")
-                return partial
-            }
-        }
     }
 
     /// Warm the cache for a message without surfacing errors — used to prefetch
@@ -477,7 +462,13 @@ actor NotmuchClient {
         }
     }
 
-    enum ShowError: Error { case noMessage }
+    enum ShowError: Error {
+        case noMessage
+        /// `notmuch show` couldn't open a file (stale index path). `partial` is whatever it
+        /// DID emit — the caller reconciles via the app's indexer and retries, and falls back
+        /// to this partial if the file is truly gone. See ReaderView.load / AppState.reconcileIndex.
+        case staleIndex(partial: [ParsedMessage])
+    }
 
     /// `notmuch show --format=json` is a nested forest of `[message, [replies]]`
     /// tuples mixing dicts and arrays — irregular enough that a manual walk is
