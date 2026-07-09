@@ -371,32 +371,35 @@ private struct WindowWidthReader: NSViewRepresentable {
 }
 
 /// The drag handle between the reader and the assistant panel. Dragging LEFT widens the
-/// panel (and compresses the reader); dragging RIGHT narrows it. Writes the persisted
-/// `pmInspectorWidth` directly, clamped to `bounds` (min .. the width that leaves the
-/// reader its floor), so the panel can never squeeze the reader past its floor. A thin
-/// hit target with a resize cursor; the panel draws its own 1px separator underneath.
-private struct InspectorResizeHandle: View {
+/// panel (compressing the reader); RIGHT narrows it. Writes the persisted `pmInspectorWidth`
+/// directly, clamped to `bounds` (min .. the width that leaves the reader its floor). An
+/// AppKit view so the resize cursor is a real cursor RECT — SwiftUI's `.onHover` + NSCursor
+/// push/pop is unreliable next to the WKWebView reader (the cursor didn't change).
+private struct InspectorResizeHandle: NSViewRepresentable {
     @Binding var width: Double
     let bounds: ClosedRange<CGFloat>
-    @State private var dragStart: Double?
 
-    var body: some View {
-        Rectangle()
-            .fill(Color.clear)
-            .frame(width: 6)
-            .frame(maxHeight: .infinity)
-            .contentShape(Rectangle())
-            .onHover { $0 ? NSCursor.resizeLeftRight.push() : NSCursor.pop() }
-            .gesture(
-                DragGesture(minimumDistance: 1)
-                    .onChanged { g in
-                        let base = dragStart ?? width
-                        if dragStart == nil { dragStart = width }
-                        let proposed = CGFloat(base - g.translation.width)   // drag left → wider
-                        width = Double(min(max(proposed, bounds.lowerBound), bounds.upperBound))
-                    }
-                    .onEnded { _ in dragStart = nil }
-            )
+    func makeNSView(context: Context) -> NSView { HandleView() }
+    func updateNSView(_ nsView: NSView, context: Context) {
+        guard let v = nsView as? HandleView else { return }
+        v.readWidth = { CGFloat(width) }
+        v.writeWidth = { width = Double(min(max($0, bounds.lowerBound), bounds.upperBound)) }
+    }
+
+    final class HandleView: NSView {
+        var readWidth: (() -> CGFloat)?
+        var writeWidth: ((CGFloat) -> Void)?
+        private var anchorX: CGFloat = 0
+        private var anchorW: CGFloat = 0
+
+        override func resetCursorRects() { addCursorRect(bounds, cursor: .resizeLeftRight) }
+        override func mouseDown(with e: NSEvent) {
+            anchorX = e.locationInWindow.x
+            anchorW = readWidth?() ?? 0
+        }
+        override func mouseDragged(with e: NSEvent) {
+            writeWidth?(anchorW - (e.locationInWindow.x - anchorX))   // drag left → wider
+        }
     }
 }
 
@@ -443,6 +446,9 @@ struct RootView: View {
     /// the window. Measured on the outermost view (past the inspector) so it reflects the
     /// whole window, not the shrinking content.
     @State private var windowWidth: CGFloat = 1200
+    /// True once the assistant panel has been opened this session — keeps it mounted (see
+    /// `detailPane`) so reopening is instant.
+    @State private var inspectorEverOpened = false
 
     private var clampedSidebarWidth: CGFloat { min(max(sidebarWidth, WindowFloors.sidebar), 380) }
     private var clampedListWidth: CGFloat { min(max(contentColWidth, WindowFloors.list), 560) }
@@ -662,6 +668,7 @@ struct RootView: View {
     /// (the landmine the old `.inspector`-on-detail placement hit). Opening the panel
     /// compresses only the reader; nothing to its left moves.
     @ViewBuilder private var detailPane: some View {
+        let open = state.showAssistantDrawer
         HStack(spacing: 0) {
             Group {
                 if state.queryWorkbenchActive {
@@ -672,15 +679,27 @@ struct RootView: View {
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
 
-            if state.showAssistantDrawer {
+            if open {
                 InspectorResizeHandle(width: $inspectorWidth,
                                       bounds: WindowFloors.inspectorMin...inspectorMaxWidth)
-                AssistantPanel()
-                    .environmentObject(state)
-                    .frame(width: clampedInspectorWidth)
+                    .frame(width: 8)
                     .frame(maxHeight: .infinity)
             }
+            // Sticky mount: once opened, the panel stays in the tree (width 0 when closed) so
+            // reopening is instant instead of rebuilding the whole panel each time — SwiftUI's
+            // `.inspector` kept it warm; a plain `if` would tear it down on every close.
+            if inspectorEverOpened {
+                AssistantPanel()
+                    .environmentObject(state)
+                    .frame(width: open ? clampedInspectorWidth : 0)
+                    .frame(maxHeight: .infinity)
+                    .opacity(open ? 1 : 0)
+                    .allowsHitTesting(open)
+                    .clipped()
+            }
         }
+        .onChange(of: state.showAssistantDrawer) { if state.showAssistantDrawer { inspectorEverOpened = true } }
+        .onAppear { if state.showAssistantDrawer { inspectorEverOpened = true } }
     }
 
     /// Notion-style compose: a full-height panel that slides in from the right
