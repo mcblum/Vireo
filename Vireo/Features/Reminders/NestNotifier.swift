@@ -96,6 +96,26 @@ final class NestNotifier {
         try? await UNUserNotificationCenter.current().add(request)
     }
 
+    /// A queued folder move failed server-side (missing/renamed folder,
+    /// connectivity, permissions). Unlike trash/spam, a move has no reconcile to
+    /// self-heal it — the mail is still in the Inbox, NOT where a rule or workflow
+    /// already reported it went. Staying silent here is exactly "said it worked
+    /// when it didn't", so tell the user.
+    static func postMoveFailed(count: Int, folder: String, account: String) async {
+        guard await ReminderStore.ensureAuthorized() else { return }
+        let content = UNMutableNotificationContent()
+        content.title = "Move failed"
+        if !account.isEmpty { content.subtitle = account }
+        let noun = count == 1 ? "message" : "messages"
+        content.body = "Couldn’t move \(count) \(noun) to “\(folder)”. They’re still in your Inbox."
+        content.interruptionLevel = .active
+        content.sound = .default
+        content.categoryIdentifier = NotificationCategory.nestAlert
+        let request = UNNotificationRequest(identifier: "move-failed-\(UUID().uuidString)",
+                                            content: content, trigger: nil)   // deliver now
+        try? await UNUserNotificationCenter.current().add(request)
+    }
+
     private static func post(pipeline: NotificationPipeline, fresh: [ThreadSummary]) async {
         guard await ReminderStore.ensureAuthorized() else { return }
         let content = UNMutableNotificationContent()

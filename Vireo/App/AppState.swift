@@ -2707,6 +2707,16 @@ final class AppState: ObservableObject {
             }
         } catch {
             DebugLog.log("ops: batch failed (\(first.batchKey)): \(error.localizedDescription)")
+            // trash/spam self-heal (the post-sync reconciles re-route them), but a
+            // folder move does not — the mail stays in the Inbox while a rule or
+            // workflow already reported it moved. Never let that pass silently.
+            switch first.kind {
+            case .moveTo(let folder), .moveBack(_, let folder):
+                await NestNotifier.postMoveFailed(count: batch.count, folder: folder,
+                                                  account: account.address)
+            case .trash, .restoreFromTrash, .routeSpam, .rescueSpam:
+                break
+            }
         }
     }
 

@@ -93,6 +93,21 @@ final class IMAPClientIntegrationTests: XCTestCase {
         try IMAPFixture.imapctl("delete", dest)
     }
 
+    /// Moving into a folder the server doesn't have yet must CREATE it on the fly
+    /// (the `[TRYCREATE]` idiom) rather than fail — the workflow "move to folder"
+    /// bug where a missing destination silently stranded the mail in the Inbox.
+    func test_move_autoCreatesMissingDestination() async throws {
+        let mid = "\(IMAPFixture.uniqueID("it-move-create"))@vireo.test"
+        let dest = IMAPFixture.uniqueID("it-move-create-dest")   // deliberately NOT created
+        try IMAPFixture.imapctl("append", "INBOX", mid, "Move me to a new folder")
+        try await IMAPFixture.client().move(locations: [(folder: "INBOX", messageID: mid)],
+                                            toMailbox: dest,
+                                            username: IMAPFixture.username, auth: IMAPFixture.auth)
+        XCTAssertEqual(try IMAPFixture.imapctl("uid-count", "INBOX", mid), "0", "source copy must be gone")
+        XCTAssertEqual(try IMAPFixture.imapctl("uid-count", dest, mid), "1", "destination was auto-created")
+        try IMAPFixture.imapctl("delete", dest)
+    }
+
     func test_moveToTrash_autoDetectsTrashFolder() async throws {
         let mid = "\(IMAPFixture.uniqueID("it-trash"))@vireo.test"
         try IMAPFixture.imapctl("append", "INBOX", mid, "Trash me")

@@ -137,10 +137,11 @@ extension AppState {
             case .move(let folderName):
                 var folder = workflowResolveFolder(named: folderName, accountMaildir: meta.accountMaildir)
                 // Relative move, folder absent in the receiving account →
-                // AUTO-CREATE it there (top-level only; mbsync `Create Both`
-                // pushes it server-side on the next sync). The hybrid picker's
-                // contract: a relative name means "this folder, wherever the
-                // mail landed, making it if needed".
+                // AUTO-CREATE it there (top-level only). This makes the local
+                // maildir so it shows in the sidebar at once; the SERVER mailbox
+                // is created by the move itself when the op queue hits `[TRYCREATE]`
+                // (IMAPClient.move). The hybrid picker's contract: a relative name
+                // means "this folder, wherever the mail landed, making it if needed".
                 if folder == nil, !folderName.contains("/"),
                    let maildir = meta.accountMaildir,
                    let account = accounts.first(where: { $0.maildir == maildir }) {

@@ -110,6 +110,8 @@ actor IMAPClient {
     /// Folder"). `locations` are (source folder, Message-ID) pairs; `destination`
     /// is the server mailbox name (== the folder's maildir relativePath, since
     /// mbsync mirrors folders Verbatim). Same UID MOVE + COPY/\Deleted fallback.
+    /// A destination the server doesn't have yet is CREATEd on the fly (the
+    /// `[TRYCREATE]` idiom), so moving into a brand-new folder just works.
     ///
     /// Returns the locations the server DEFINITIVELY didn't have — SELECT and
     /// SEARCH succeeded but no message with that Message-ID exists in the source
@@ -196,6 +198,7 @@ actor IMAPClient {
     private func moveLocations(_ locations: [(folder: String, messageID: String)],
                                to destination: String) async throws -> [(folder: String, messageID: String)] {
         var unresolved: [(folder: String, messageID: String)] = []
+        var destinationEnsured = false   // CREATE the destination at most once, lazily on [TRYCREATE]
         let byFolder = Dictionary(grouping: locations, by: { $0.folder })
         for (folder, locs) in byFolder where folder.caseInsensitiveCompare(destination) != .orderedSame {
             try await run("SELECT \(quote(folder))")
@@ -207,18 +210,48 @@ actor IMAPClient {
             guard !uids.isEmpty else { continue }
             let set = uids.joined(separator: ",")
             do {
-                try await run("UID MOVE \(set) \(quote(destination))")     // RFC 6851
+                try await moveOrCopy(set, to: destination)
             } catch {
-                // Fallback for servers without MOVE: copy + flag deleted, then a
-                // UID-targeted expunge so the source copy actually leaves (plain
-                // EXPUNGE would also drop unrelated \Deleted mail). UIDPLUS only —
-                // if unsupported, mbsync reconciles on the next sync.
-                try await run("UID COPY \(set) \(quote(destination))")
-                try await run("UID STORE \(set) +FLAGS (\\Deleted)")
-                try? await run("UID EXPUNGE \(set)")
+                // The server rejected the move because the destination mailbox
+                // doesn't exist (`NO [TRYCREATE]`). The RFC 3501 idiom is exactly
+                // this: CREATE the mailbox, then retry — so "move to a folder that
+                // isn't there yet" MAKES it server-side (mbsync mirrors it back
+                // down on the drain sync). CREATE at most once per session.
+                guard !destinationEnsured, Self.isTryCreate(error) else { throw error }
+                try await run("CREATE \(quote(destination))")
+                try? await run("SUBSCRIBE \(quote(destination))")   // so LSUB-filtering clients see it
+                destinationEnsured = true
+                try await moveOrCopy(set, to: destination)
             }
         }
         return unresolved
+    }
+
+    /// UID MOVE `set` into `destination`, falling back to COPY + `\Deleted` +
+    /// UID-targeted expunge for servers without RFC 6851 MOVE (plain EXPUNGE
+    /// would also drop unrelated `\Deleted` mail; UIDPLUS only — if unsupported,
+    /// mbsync reconciles on the next sync). A `[TRYCREATE]` failure re-throws
+    /// UNCHANGED so the caller can CREATE the mailbox and retry — the COPY
+    /// fallback would hit the very same missing-mailbox wall.
+    private func moveOrCopy(_ set: String, to destination: String) async throws {
+        do {
+            try await run("UID MOVE \(set) \(quote(destination))")     // RFC 6851
+        } catch {
+            if Self.isTryCreate(error) { throw error }
+            try await run("UID COPY \(set) \(quote(destination))")
+            try await run("UID STORE \(set) +FLAGS (\\Deleted)")
+            try? await run("UID EXPUNGE \(set)")
+        }
+    }
+
+    /// A tagged `NO [TRYCREATE]` — the server refusing a COPY/MOVE because the
+    /// destination mailbox doesn't exist (RFC 3501 §6.4.7–6.4.8). `requireOK`
+    /// wraps the whole tagged status line in `.auth`, so match the response code.
+    private static func isTryCreate(_ error: Error) -> Bool {
+        if case IMAPError.auth(let line) = error {
+            return line.localizedCaseInsensitiveContains("TRYCREATE")
+        }
+        return false
     }
 
     /// Resolve a message's live server UID in the selected mailbox via
