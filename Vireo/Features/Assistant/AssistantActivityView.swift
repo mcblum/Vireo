@@ -372,10 +372,13 @@ struct AssistantActivityView: View {
     /// the whole app jump. Settle once per quiet window instead. (The message list debounces
     /// the same signal; the panel didn't.)
     @State private var displayRevision = 0
-    /// False until the first haystack build + table settle completes. While false the list
-    /// shows skeleton rows OVER the table — the NSTableView measures its rows underneath
-    /// (which briefly shows a single centered row mid-measure); the skeletons hide that
-    /// until it's ready, then fade out. One-shot: it never flips back on later verdicts.
+    /// Two-step reveal so opening the panel never flashes the NSTableView's row-measure
+    /// (which briefly shows a single centered row): show skeleton rows FIRST (`listMounted`
+    /// false → the heavy table isn't built yet, so the panel paints instantly), then mount
+    /// the table UNDER the skeletons, let it measure, and finally fade the skeletons out
+    /// (`hasSettledOnce`). Fresh @State each open (the panel is rebuilt per open), so it
+    /// covers every open, not just the first.
+    @State private var listMounted = false
     @State private var hasSettledOnce = false
 
     /// One decoded+lowercased searchable string per entry, rebuilt once per log
@@ -407,13 +410,20 @@ struct AssistantActivityView: View {
             listContent.frame(maxWidth: .infinity, maxHeight: .infinity)
         }
         .onAppear { displayRevision = log.revision; rebuildHaystackIfNeeded() }
+        // Reveal sequence (once per open): skeleton → mount table under it → measure → fade.
+        .task {
+            try? await Task.sleep(for: .milliseconds(30))   // let the skeleton paint first
+            listMounted = true
+            try? await Task.sleep(for: .milliseconds(340))  // table lays out + re-measures (80ms coalesce)
+            guard !Task.isCancelled else { return }
+            withAnimation(.easeOut(duration: 0.2)) { hasSettledOnce = true }
+        }
         // Coalesce a burst of new verdicts into ONE table reload + haystack rebuild.
         .task(id: log.revision) {
             try? await Task.sleep(for: .milliseconds(300))
             guard !Task.isCancelled else { return }
             rebuildHaystackIfNeeded()
             displayRevision = log.revision
-            withAnimation(.easeOut(duration: 0.2)) { hasSettledOnce = true }
         }
         // Debounce: filter (and reload the table) only once typing settles, so a fast
         // typist doesn't trigger a filter pass per character.
@@ -435,20 +445,23 @@ struct AssistantActivityView: View {
             ZStack {
                 // Same NSTableView engine as the message list (edge-to-edge rows). The version
                 // folds in the debounced query so the list rebuilds only when the filter settles.
-                NativeList(items: filtered,
-                           version: displayRevision &+ query.hashValue &+ retrying.hashValue
-                               &+ trustedSenders.trusted.count &+ trustedSenders.blocked.count) { entry in
-                    ActivityRow(entry: entry,
-                                isRetrying: entry.messageID.map(retrying.contains) ?? false,
-                                isTrusted: MailSender.extractAddress(entry.from).map(trustedSenders.contains) ?? false,
-                                onReveal: { onReveal(entry) },
-                                onApprove: { onApprove(entry) },
-                                onReject: { onReject(entry, $0) },
-                                onUnspam: { onUnspam(entry) },
-                                onRetry: { onRetry(entry) },
-                                onReclassifySpam: { onReclassifySpam(entry) })
+                // Mounted a beat AFTER the skeleton so its row-measure happens hidden.
+                if listMounted {
+                    NativeList(items: filtered,
+                               version: displayRevision &+ query.hashValue &+ retrying.hashValue
+                                   &+ trustedSenders.trusted.count &+ trustedSenders.blocked.count) { entry in
+                        ActivityRow(entry: entry,
+                                    isRetrying: entry.messageID.map(retrying.contains) ?? false,
+                                    isTrusted: MailSender.extractAddress(entry.from).map(trustedSenders.contains) ?? false,
+                                    onReveal: { onReveal(entry) },
+                                    onApprove: { onApprove(entry) },
+                                    onReject: { onReject(entry, $0) },
+                                    onUnspam: { onUnspam(entry) },
+                                    onRetry: { onRetry(entry) },
+                                    onReclassifySpam: { onReclassifySpam(entry) })
+                    }
                 }
-                // Cover the table's initial row-measure flash with skeletons, then fade out.
+                // Skeleton covers the mount + measure, then fades to the real rows.
                 if !hasSettledOnce {
                     ActivitySkeletonRows()
                         .background(Color(nsColor: .windowBackgroundColor))

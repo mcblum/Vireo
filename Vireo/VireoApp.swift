@@ -446,9 +446,6 @@ struct RootView: View {
     /// the window. Measured on the outermost view (past the inspector) so it reflects the
     /// whole window, not the shrinking content.
     @State private var windowWidth: CGFloat = 1200
-    /// True once the assistant panel has been opened this session — keeps it mounted (see
-    /// `detailPane`) so reopening is instant.
-    @State private var inspectorEverOpened = false
 
     private var clampedSidebarWidth: CGFloat { min(max(sidebarWidth, WindowFloors.sidebar), 380) }
     private var clampedListWidth: CGFloat { min(max(contentColWidth, WindowFloors.list), 560) }
@@ -668,7 +665,6 @@ struct RootView: View {
     /// (the landmine the old `.inspector`-on-detail placement hit). Opening the panel
     /// compresses only the reader; nothing to its left moves.
     @ViewBuilder private var detailPane: some View {
-        let open = state.showAssistantDrawer
         HStack(spacing: 0) {
             Group {
                 if state.queryWorkbenchActive {
@@ -679,27 +675,24 @@ struct RootView: View {
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
 
-            if open {
+            if state.showAssistantDrawer {
                 InspectorResizeHandle(width: $inspectorWidth,
                                       bounds: WindowFloors.inspectorMin...inspectorMaxWidth)
                     .frame(width: 8)
                     .frame(maxHeight: .infinity)
-            }
-            // Sticky mount: once opened, the panel stays in the tree (width 0 when closed) so
-            // reopening is instant instead of rebuilding the whole panel each time — SwiftUI's
-            // `.inspector` kept it warm; a plain `if` would tear it down on every close.
-            if inspectorEverOpened {
+                // Leading separator drawn HERE at the detail-column level (not inside the
+                // panel) so `.ignoresSafeArea()` reaches the top like the list column's own
+                // separator does — a copy nested inside the panel could only span the content.
+                Rectangle()
+                    .fill(Color(nsColor: .separatorColor))
+                    .frame(width: 1)
+                    .ignoresSafeArea()
                 AssistantPanel()
                     .environmentObject(state)
-                    .frame(width: open ? clampedInspectorWidth : 0)
+                    .frame(width: clampedInspectorWidth)
                     .frame(maxHeight: .infinity)
-                    .opacity(open ? 1 : 0)
-                    .allowsHitTesting(open)
-                    .clipped()
             }
         }
-        .onChange(of: state.showAssistantDrawer) { if state.showAssistantDrawer { inspectorEverOpened = true } }
-        .onAppear { if state.showAssistantDrawer { inspectorEverOpened = true } }
     }
 
     /// Notion-style compose: a full-height panel that slides in from the right
