@@ -416,7 +416,9 @@ struct AssistantActivityView: View {
             listMounted = true
             try? await Task.sleep(for: .milliseconds(340))  // table lays out + re-measures (80ms coalesce)
             guard !Task.isCancelled else { return }
-            withAnimation(.easeOut(duration: 0.2)) { hasSettledOnce = true }
+            // No animation on the reveal: the message list's rows appear in place, so match it.
+            // An animated swap made the settled rows slide in on the y-axis.
+            hasSettledOnce = true
         }
         // Coalesce a burst of new verdicts into ONE table reload + haystack rebuild.
         .task(id: log.revision) {
@@ -461,11 +463,11 @@ struct AssistantActivityView: View {
                                     onReclassifySpam: { onReclassifySpam(entry) })
                     }
                 }
-                // Skeleton covers the mount + measure, then fades to the real rows.
+                // Skeleton covers the mount + measure, then is removed in place (no transition,
+                // so the real rows don't animate in — matching the message list).
                 if !hasSettledOnce {
                     ActivitySkeletonRows()
                         .background(Color(nsColor: .windowBackgroundColor))
-                        .transition(.opacity)
                 }
             }
         }

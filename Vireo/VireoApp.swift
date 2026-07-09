@@ -676,10 +676,6 @@ struct RootView: View {
             .frame(maxWidth: .infinity, maxHeight: .infinity)
 
             if state.showAssistantDrawer {
-                InspectorResizeHandle(width: $inspectorWidth,
-                                      bounds: WindowFloors.inspectorMin...inspectorMaxWidth)
-                    .frame(width: 8)
-                    .frame(maxHeight: .infinity)
                 // Leading separator drawn HERE at the detail-column level (not inside the
                 // panel) so `.ignoresSafeArea()` reaches the top like the list column's own
                 // separator does — a copy nested inside the panel could only span the content.
@@ -691,6 +687,16 @@ struct RootView: View {
                     .environmentObject(state)
                     .frame(width: clampedInspectorWidth)
                     .frame(maxHeight: .infinity)
+                    // Resize handle straddling the separator as an OVERLAY (zero layout width),
+                    // so the reader sits FLUSH against the separator — its toolbar rule and the
+                    // empty-state divider reach it instead of stopping a handle-width short.
+                    .overlay(alignment: .leading) {
+                        InspectorResizeHandle(width: $inspectorWidth,
+                                              bounds: WindowFloors.inspectorMin...inspectorMaxWidth)
+                            .frame(width: 12)
+                            .frame(maxHeight: .infinity)
+                            .offset(x: -6.5)
+                    }
             }
         }
     }
