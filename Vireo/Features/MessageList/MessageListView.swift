@@ -1986,6 +1986,11 @@ struct NativeList<Item: Identifiable, RowContent: View>: NSViewRepresentable {
     let items: [Item]
     let version: Int                       // bump when item data changes → reload
     var topToken: Int = 0                  // bump to scroll back to the top (newest)
+    /// FIXED row height per list (the caller sets it — taller for activity, shorter for
+    /// subscriptions), exactly like the message list's ThreadTableView. Fixed heights mean the
+    /// table never measures or re-measures a row, so rows can't reflow/animate into place. Row
+    /// content taller than this clips; shorter content top-aligns.
+    let rowHeight: CGFloat
     let content: (Item) -> RowContent
 
     func makeCoordinator() -> Coordinator { Coordinator(self) }
@@ -1995,11 +2000,10 @@ struct NativeList<Item: Identifiable, RowContent: View>: NSViewRepresentable {
         table.headerView = nil
         table.backgroundColor = .clear
         table.style = .plain
-        // Measure each row explicitly at the CURRENT column width (see heightOfRow):
-        // `usesAutomaticRowHeights` under-measures multi-line SwiftUI rows (NSHostingView
-        // reports its unwrapped/ideal height), so tall rows overlapped — and it never
-        // re-measured when the panel was resized.
+        // FIXED row height (like the message list's ThreadTableView): the table never measures
+        // a row, so nothing can re-measure/reflow/animate on layout or resize.
         table.usesAutomaticRowHeights = false
+        table.rowHeight = rowHeight
         table.intercellSpacing = .zero
         table.selectionHighlightStyle = .none    // rows draw their own hover; no native selection
         table.allowsEmptySelection = true
@@ -2008,33 +2012,25 @@ struct NativeList<Item: Identifiable, RowContent: View>: NSViewRepresentable {
         table.addTableColumn(col)
         table.dataSource = context.coordinator
         table.delegate = context.coordinator
-        // Re-measure all rows when the table's width changes (panel resize) — heights
-        // are width-dependent (text reflows), and the table caches them otherwise.
-        table.postsFrameChangedNotifications = true
-        NotificationCenter.default.addObserver(context.coordinator,
-            selector: #selector(Coordinator.tableFrameChanged),
-            name: NSView.frameDidChangeNotification, object: table)
         let scroll = NSScrollView()
         scroll.documentView = table
         scroll.hasVerticalScroller = true
-        // OVERLAY scroller so the vertical scrollbar FLOATS instead of taking layout width.
-        // These rows are variable-height (measured), so an inline scrollbar appearing once the
-        // content overflows would shrink the content width, re-wrap the text, change every row's
-        // height and visibly reflow — the "rows shrink into place" the user sees (and the reason
-        // the fixed-height message list never does). Overlay keeps the width stable.
-        scroll.scrollerStyle = .overlay
+        scroll.scrollerStyle = .overlay          // float the scrollbar; never steal layout width
         scroll.autohidesScrollers = true
         scroll.drawsBackground = false
         context.coordinator.table = table
-        context.coordinator.rebuild()
+        context.coordinator.appliedRowHeight = rowHeight
+        table.reloadData()
         return scroll
     }
 
     func updateNSView(_ scroll: NSScrollView, context: Context) {
         let c = context.coordinator
         c.parent = self
-        if c.version != version { c.version = version; c.rebuild() }
-        c.flushPendingReloadIfReady()   // width may have arrived without a frame-change notification
+        if let t = c.table, c.appliedRowHeight != rowHeight {   // a differently-sized caller reused the view
+            c.appliedRowHeight = rowHeight; t.rowHeight = rowHeight
+        }
+        if c.version != version { c.version = version; c.table?.reloadData() }
         if c.topToken != topToken {
             c.topToken = topToken
             if !items.isEmpty { c.table?.scrollRowToVisible(0) }
@@ -2046,62 +2042,16 @@ struct NativeList<Item: Identifiable, RowContent: View>: NSViewRepresentable {
         weak var table: NSTableView?
         var version = Int.min
         var topToken = 0
-        private let sizer = NSHostingView(rootView: AnyView(EmptyView()))   // offscreen, for height measurement
-        private var lastWidth: CGFloat = -1
-        private var pendingReload = false
-        private var resizeWork: DispatchWorkItem?
+        var appliedRowHeight: CGFloat = -1
         init(_ parent: NativeList) { self.parent = parent }
-        deinit { NotificationCenter.default.removeObserver(self) }
-
-        /// Defer the FIRST load until the table actually has a width. Measuring rows at the
-        /// 0/transient width returns `heightOfRow`'s fallback, so they'd paint at the wrong
-        /// height and visibly reflow (shrink/grow) the moment the real width arrives — the
-        /// "rows start one height then animate into place" bug. Flushed by the first frame
-        /// change / update once width > 1.
-        func rebuild() {
-            guard let table else { return }
-            if table.bounds.width > 1 { pendingReload = false; table.reloadData() }
-            else { pendingReload = true }
-        }
-        func flushPendingReloadIfReady() {
-            guard pendingReload, let table, table.bounds.width > 1 else { return }
-            pendingReload = false
-            table.reloadData()
-        }
         func numberOfRows(in tableView: NSTableView) -> Int { parent.items.count }
         func tableView(_ tableView: NSTableView, viewFor tableColumn: NSTableColumn?, row: Int) -> NSView? {
             let id = NSUserInterfaceItemIdentifier("nlcell")
             let cell = (tableView.makeView(withIdentifier: id, owner: self) as? GenericHostingCell) ?? GenericHostingCell(id: id)
-            cell.host.rootView = AnyView(parent.content(parent.items[row]))
+            // Top-align the row content in the fixed-height cell so shorter rows sit at the top
+            // (not vertically centered) — reads like a normal list; taller content clips.
+            cell.host.rootView = AnyView(parent.content(parent.items[row]).frame(maxHeight: .infinity, alignment: .top))
             return cell
-        }
-        /// Height for the row's SwiftUI content at the table's current width (so wrapped
-        /// text gets the space it needs and rows never overlap).
-        func tableView(_ tableView: NSTableView, heightOfRow row: Int) -> CGFloat {
-            let width = tableView.bounds.width
-            guard width > 1, row < parent.items.count else { return 44 }
-            sizer.rootView = AnyView(parent.content(parent.items[row]).frame(width: width))
-            return max(sizer.fittingSize.height.rounded(.up), 1)
-        }
-        @objc func tableFrameChanged() {
-            guard let table, table.bounds.width != lastWidth else { return }
-            lastWidth = table.bounds.width
-            guard table.bounds.width > 1 else { return }   // ignore the 0/transient width
-            if pendingReload { flushPendingReloadIfReady(); return }   // first paint, now at a real width
-            // Re-measuring every row (NSHostingView.fittingSize ×N) on EACH resize frame made
-            // dragging the inspector painfully slow. Coalesce to one pass once the drag settles;
-            // rows keep their current heights mid-drag (a brief, harmless visual lag).
-            resizeWork?.cancel()
-            let work = DispatchWorkItem { [weak self] in
-                guard let self, let table = self.table else { return }
-                // Zero-duration so a height re-measure NEVER animates — NSTableView animates
-                // noteHeightOfRows by default, which reads as rows sliding/shrinking into place.
-                NSAnimationContext.runAnimationGroup { $0.duration = 0
-                    table.noteHeightOfRows(withIndexesChanged: IndexSet(integersIn: 0..<self.parent.items.count))
-                }
-            }
-            resizeWork = work
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.08, execute: work)
         }
         // Not table-selectable — rows handle their own clicks so inner buttons work.
         func tableView(_ tableView: NSTableView, shouldSelectRow row: Int) -> Bool { false }

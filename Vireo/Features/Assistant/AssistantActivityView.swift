@@ -372,14 +372,6 @@ struct AssistantActivityView: View {
     /// the whole app jump. Settle once per quiet window instead. (The message list debounces
     /// the same signal; the panel didn't.)
     @State private var displayRevision = 0
-    /// Two-step reveal so opening the panel never flashes the NSTableView's row-measure
-    /// (which briefly shows a single centered row): show skeleton rows FIRST (`listMounted`
-    /// false → the heavy table isn't built yet, so the panel paints instantly), then mount
-    /// the table UNDER the skeletons, let it measure, and finally fade the skeletons out
-    /// (`hasSettledOnce`). Fresh @State each open (the panel is rebuilt per open), so it
-    /// covers every open, not just the first.
-    @State private var listMounted = false
-    @State private var hasSettledOnce = false
 
     /// One decoded+lowercased searchable string per entry, rebuilt once per log
     /// revision — NOT per keystroke. Re-decoding subject/from for up to 1000 rows on
@@ -410,16 +402,6 @@ struct AssistantActivityView: View {
             listContent.frame(maxWidth: .infinity, maxHeight: .infinity)
         }
         .onAppear { displayRevision = log.revision; rebuildHaystackIfNeeded() }
-        // Reveal sequence (once per open): skeleton → mount table under it → measure → fade.
-        .task {
-            try? await Task.sleep(for: .milliseconds(30))   // let the skeleton paint first
-            listMounted = true
-            try? await Task.sleep(for: .milliseconds(340))  // table lays out + re-measures (80ms coalesce)
-            guard !Task.isCancelled else { return }
-            // No animation on the reveal: the message list's rows appear in place, so match it.
-            // An animated swap made the settled rows slide in on the y-axis.
-            hasSettledOnce = true
-        }
         // Coalesce a burst of new verdicts into ONE table reload + haystack rebuild.
         .task(id: log.revision) {
             try? await Task.sleep(for: .milliseconds(300))
@@ -444,31 +426,22 @@ struct AssistantActivityView: View {
             ContentUnavailableView("No matches", systemImage: "magnifyingglass",
                 description: Text("No activity matches “\(query)”."))
         } else {
-            ZStack {
-                // Same NSTableView engine as the message list (edge-to-edge rows). The version
-                // folds in the debounced query so the list rebuilds only when the filter settles.
-                // Mounted a beat AFTER the skeleton so its row-measure happens hidden.
-                if listMounted {
-                    NativeList(items: filtered,
-                               version: displayRevision &+ query.hashValue &+ retrying.hashValue
-                                   &+ trustedSenders.trusted.count &+ trustedSenders.blocked.count) { entry in
-                        ActivityRow(entry: entry,
-                                    isRetrying: entry.messageID.map(retrying.contains) ?? false,
-                                    isTrusted: MailSender.extractAddress(entry.from).map(trustedSenders.contains) ?? false,
-                                    onReveal: { onReveal(entry) },
-                                    onApprove: { onApprove(entry) },
-                                    onReject: { onReject(entry, $0) },
-                                    onUnspam: { onUnspam(entry) },
-                                    onRetry: { onRetry(entry) },
-                                    onReclassifySpam: { onReclassifySpam(entry) })
-                    }
-                }
-                // Skeleton covers the mount + measure, then is removed in place (no transition,
-                // so the real rows don't animate in — matching the message list).
-                if !hasSettledOnce {
-                    ActivitySkeletonRows()
-                        .background(Color(nsColor: .windowBackgroundColor))
-                }
+            // Same fixed-height NSTableView engine as the message list. The version folds in the
+            // debounced query so the list rebuilds only when the filter settles. Row height is
+            // fixed (taller than the subscriptions list) so rows never measure or reflow.
+            NativeList(items: filtered,
+                       version: displayRevision &+ query.hashValue &+ retrying.hashValue
+                           &+ trustedSenders.trusted.count &+ trustedSenders.blocked.count,
+                       rowHeight: 104) { entry in
+                ActivityRow(entry: entry,
+                            isRetrying: entry.messageID.map(retrying.contains) ?? false,
+                            isTrusted: MailSender.extractAddress(entry.from).map(trustedSenders.contains) ?? false,
+                            onReveal: { onReveal(entry) },
+                            onApprove: { onApprove(entry) },
+                            onReject: { onReject(entry, $0) },
+                            onUnspam: { onUnspam(entry) },
+                            onRetry: { onRetry(entry) },
+                            onReclassifySpam: { onReclassifySpam(entry) })
             }
         }
     }
@@ -476,37 +449,6 @@ struct AssistantActivityView: View {
 
 /// Placeholder rows shown while the activity table measures its rows on first open — same
 /// silhouette as `ActivityRow` (a verdict pill + three text lines), pulsing softly.
-private struct ActivitySkeletonRows: View {
-    @State private var pulse = false
-    var body: some View {
-        VStack(alignment: .leading, spacing: 0) {
-            ForEach(0..<9, id: \.self) { _ in
-                HStack(alignment: .top, spacing: 12) {
-                    bar(width: 54, height: 16, radius: 5)          // verdict pill
-                    VStack(alignment: .leading, spacing: 6) {
-                        bar(width: 210, height: 10)                // subject
-                        bar(width: 260, height: 9)                 // sender
-                        bar(width: 150, height: 9)                 // reason
-                    }
-                    Spacer()
-                }
-                .padding(.horizontal, 16)
-                .padding(.vertical, 12)
-            }
-            Spacer()
-        }
-        .opacity(pulse ? 0.45 : 0.8)
-        .onAppear { withAnimation(.easeInOut(duration: 0.8).repeatForever(autoreverses: true)) { pulse = true } }
-        .allowsHitTesting(false)
-    }
-
-    private func bar(width: CGFloat, height: CGFloat, radius: CGFloat = 4) -> some View {
-        RoundedRectangle(cornerRadius: radius)
-            .fill(Color(nsColor: .quaternaryLabelColor))
-            .frame(width: width, height: height)
-    }
-}
-
 private struct ActivityRow: View {
     let entry: LLMActivity
     var isRetrying = false
@@ -789,7 +731,7 @@ private struct SubscriptionsList: View {
             ContentUnavailableView("No matches", systemImage: "magnifyingglass",
                 description: Text("No subscriptions match “\(search)”."))
         } else {
-            NativeList(items: filtered, version: store.revision &+ search.hashValue) { sub in
+            NativeList(items: filtered, version: store.revision &+ search.hashValue, rowHeight: 70) { sub in
                 SubscriptionRow(sub: sub, onUnsubscribe: { onUnsubscribe(sub) }, onForget: { store.remove(sub.id) })
             }
         }
