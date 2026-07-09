@@ -2027,6 +2027,7 @@ struct NativeList<Item: Identifiable, RowContent: View>: NSViewRepresentable {
         let c = context.coordinator
         c.parent = self
         if c.version != version { c.version = version; c.rebuild() }
+        c.flushPendingReloadIfReady()   // width may have arrived without a frame-change notification
         if c.topToken != topToken {
             c.topToken = topToken
             if !items.isEmpty { c.table?.scrollRowToVisible(0) }
@@ -2040,10 +2041,26 @@ struct NativeList<Item: Identifiable, RowContent: View>: NSViewRepresentable {
         var topToken = 0
         private let sizer = NSHostingView(rootView: AnyView(EmptyView()))   // offscreen, for height measurement
         private var lastWidth: CGFloat = -1
+        private var pendingReload = false
         private var resizeWork: DispatchWorkItem?
         init(_ parent: NativeList) { self.parent = parent }
         deinit { NotificationCenter.default.removeObserver(self) }
-        func rebuild() { table?.reloadData() }
+
+        /// Defer the FIRST load until the table actually has a width. Measuring rows at the
+        /// 0/transient width returns `heightOfRow`'s fallback, so they'd paint at the wrong
+        /// height and visibly reflow (shrink/grow) the moment the real width arrives — the
+        /// "rows start one height then animate into place" bug. Flushed by the first frame
+        /// change / update once width > 1.
+        func rebuild() {
+            guard let table else { return }
+            if table.bounds.width > 1 { pendingReload = false; table.reloadData() }
+            else { pendingReload = true }
+        }
+        func flushPendingReloadIfReady() {
+            guard pendingReload, let table, table.bounds.width > 1 else { return }
+            pendingReload = false
+            table.reloadData()
+        }
         func numberOfRows(in tableView: NSTableView) -> Int { parent.items.count }
         func tableView(_ tableView: NSTableView, viewFor tableColumn: NSTableColumn?, row: Int) -> NSView? {
             let id = NSUserInterfaceItemIdentifier("nlcell")
@@ -2062,6 +2079,8 @@ struct NativeList<Item: Identifiable, RowContent: View>: NSViewRepresentable {
         @objc func tableFrameChanged() {
             guard let table, table.bounds.width != lastWidth else { return }
             lastWidth = table.bounds.width
+            guard table.bounds.width > 1 else { return }   // ignore the 0/transient width
+            if pendingReload { flushPendingReloadIfReady(); return }   // first paint, now at a real width
             // Re-measuring every row (NSHostingView.fittingSize ×N) on EACH resize frame made
             // dragging the inspector painfully slow. Coalesce to one pass once the drag settles;
             // rows keep their current heights mid-drag (a brief, harmless visual lag).
