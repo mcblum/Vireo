@@ -83,17 +83,9 @@ struct AssistantPanel: View {
         // Width is driven from RootView's `pmInspectorWidth` via the reader/panel drag
         // handle now (the panel is a sibling of the reader inside the detail column, not a
         // split column), so there's no enclosing inspector split to observe here.
-        // Full-height leading separator, top-aligned with the reader's toolbar row. It spans
-        // exactly the panel (the detail column's content) — no `.ignoresSafeArea()`: that was
-        // for the old window-level `.inspector` and now pushes the line up into the empty
-        // title-bar strip where it stops short of the top (the "weird border" bug).
-        .overlay(alignment: .leading) {
-            Rectangle()
-                .fill(scheme == .dark ? Color(red: 0x3a / 255.0, green: 0x3a / 255.0, blue: 0x42 / 255.0)   // #3a3a42
-                                      : Color(red: 0xd4 / 255.0, green: 0xd4 / 255.0, blue: 0xda / 255.0))   // #d4d4da
-                .frame(width: 1)
-                .allowsHitTesting(false)   // never swallow the resize handle just to its left
-        }
+        // No leading separator: inside the detail column it can only span the content (it
+        // can't paint up into the window's title-bar strip), so it always stopped short of
+        // the top and read as a stray stub. The resize handle's gap separates the panes.
         // Populate the model list so the footer picker is usable without a trip
         // to Settings.
         .task { if state.availableModels.isEmpty, state.llm.isConfigured { _ = await state.syncLLMModels() } }
@@ -380,6 +372,11 @@ struct AssistantActivityView: View {
     /// the whole app jump. Settle once per quiet window instead. (The message list debounces
     /// the same signal; the panel didn't.)
     @State private var displayRevision = 0
+    /// False until the first haystack build + table settle completes. While false the list
+    /// shows skeleton rows OVER the table — the NSTableView measures its rows underneath
+    /// (which briefly shows a single centered row mid-measure); the skeletons hide that
+    /// until it's ready, then fade out. One-shot: it never flips back on later verdicts.
+    @State private var hasSettledOnce = false
 
     /// One decoded+lowercased searchable string per entry, rebuilt once per log
     /// revision — NOT per keystroke. Re-decoding subject/from for up to 1000 rows on
@@ -416,6 +413,7 @@ struct AssistantActivityView: View {
             guard !Task.isCancelled else { return }
             rebuildHaystackIfNeeded()
             displayRevision = log.revision
+            withAnimation(.easeOut(duration: 0.2)) { hasSettledOnce = true }
         }
         // Debounce: filter (and reload the table) only once typing settles, so a fast
         // typist doesn't trigger a filter pass per character.
@@ -434,22 +432,63 @@ struct AssistantActivityView: View {
             ContentUnavailableView("No matches", systemImage: "magnifyingglass",
                 description: Text("No activity matches “\(query)”."))
         } else {
-            // Same NSTableView engine as the message list (edge-to-edge rows). The version
-            // folds in the debounced query so the list rebuilds only when the filter settles.
-            NativeList(items: filtered,
-                       version: displayRevision &+ query.hashValue &+ retrying.hashValue
-                           &+ trustedSenders.trusted.count &+ trustedSenders.blocked.count) { entry in
-                ActivityRow(entry: entry,
-                            isRetrying: entry.messageID.map(retrying.contains) ?? false,
-                            isTrusted: MailSender.extractAddress(entry.from).map(trustedSenders.contains) ?? false,
-                            onReveal: { onReveal(entry) },
-                            onApprove: { onApprove(entry) },
-                            onReject: { onReject(entry, $0) },
-                            onUnspam: { onUnspam(entry) },
-                            onRetry: { onRetry(entry) },
-                            onReclassifySpam: { onReclassifySpam(entry) })
+            ZStack {
+                // Same NSTableView engine as the message list (edge-to-edge rows). The version
+                // folds in the debounced query so the list rebuilds only when the filter settles.
+                NativeList(items: filtered,
+                           version: displayRevision &+ query.hashValue &+ retrying.hashValue
+                               &+ trustedSenders.trusted.count &+ trustedSenders.blocked.count) { entry in
+                    ActivityRow(entry: entry,
+                                isRetrying: entry.messageID.map(retrying.contains) ?? false,
+                                isTrusted: MailSender.extractAddress(entry.from).map(trustedSenders.contains) ?? false,
+                                onReveal: { onReveal(entry) },
+                                onApprove: { onApprove(entry) },
+                                onReject: { onReject(entry, $0) },
+                                onUnspam: { onUnspam(entry) },
+                                onRetry: { onRetry(entry) },
+                                onReclassifySpam: { onReclassifySpam(entry) })
+                }
+                // Cover the table's initial row-measure flash with skeletons, then fade out.
+                if !hasSettledOnce {
+                    ActivitySkeletonRows()
+                        .background(Color(nsColor: .windowBackgroundColor))
+                        .transition(.opacity)
+                }
             }
         }
+    }
+}
+
+/// Placeholder rows shown while the activity table measures its rows on first open — same
+/// silhouette as `ActivityRow` (a verdict pill + three text lines), pulsing softly.
+private struct ActivitySkeletonRows: View {
+    @State private var pulse = false
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            ForEach(0..<9, id: \.self) { _ in
+                HStack(alignment: .top, spacing: 12) {
+                    bar(width: 54, height: 16, radius: 5)          // verdict pill
+                    VStack(alignment: .leading, spacing: 6) {
+                        bar(width: 210, height: 10)                // subject
+                        bar(width: 260, height: 9)                 // sender
+                        bar(width: 150, height: 9)                 // reason
+                    }
+                    Spacer()
+                }
+                .padding(.horizontal, 16)
+                .padding(.vertical, 12)
+            }
+            Spacer()
+        }
+        .opacity(pulse ? 0.45 : 0.8)
+        .onAppear { withAnimation(.easeInOut(duration: 0.8).repeatForever(autoreverses: true)) { pulse = true } }
+        .allowsHitTesting(false)
+    }
+
+    private func bar(width: CGFloat, height: CGFloat, radius: CGFloat = 4) -> some View {
+        RoundedRectangle(cornerRadius: radius)
+            .fill(Color(nsColor: .quaternaryLabelColor))
+            .frame(width: width, height: height)
     }
 }
 
