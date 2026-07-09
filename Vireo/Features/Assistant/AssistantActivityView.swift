@@ -80,11 +80,9 @@ struct AssistantPanel: View {
         // border" when focused). With the system in its inactive look it no longer
         // paints the leading divider either — so we draw our own, always.
         .background(InspectorMaterialPin())
-        // Persist the inspector's width as the user drags the OUTER divider (its nearest
-        // enclosing NSSplitView). Upper bound is generous; restore re-clamps window-relative
-        // via clampedInspectorWidth, so a width saved on a wide display can't overflow a narrow one.
-        .background(SplitColumnWidthPersister(key: "pmInspectorWidth",
-                                              range: WindowFloors.inspectorMin...4000))
+        // Width is driven from RootView's `pmInspectorWidth` via the reader/panel drag
+        // handle now (the panel is a sibling of the reader inside the detail column, not a
+        // split column), so there's no enclosing inspector split to observe here.
         .overlay(alignment: .leading) {
             Rectangle()
                 .fill(scheme == .dark ? Color(red: 0x3a / 255.0, green: 0x3a / 255.0, blue: 0x42 / 255.0)   // #3a3a42
