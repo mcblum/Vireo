@@ -23,6 +23,7 @@ struct ReaderView: View {
     private var isWindow: Bool { overrideMessageID != nil }
 
     @State private var messages: [ParsedMessage] = []   // the whole thread, oldest → newest
+    @State private var loadFailed = false               // showThread threw even after reconcile — show an error, not a blank
     @State private var mode: Mode = .reader
     @State private var loadRemote = false
     // Local mirrors of the open message's tags, for responsive toolbar icons
@@ -93,6 +94,17 @@ struct ReaderView: View {
                     if !displayedAttachments.isEmpty { attachmentBar }
                     Divider()
                     messageBody()
+                } else if loadFailed {
+                    // A genuine load failure (couldn't read the message even after reconciling).
+                    // Never a silent blank — say so and offer a retry (which re-runs load()).
+                    ContentUnavailableView {
+                        Label("Couldn’t load this conversation", systemImage: "exclamationmark.triangle")
+                    } description: {
+                        Text("One of its messages couldn’t be read from the local index.")
+                    } actions: {
+                        Button("Try Again") { Task { await load() } }
+                    }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
                 } else {
                     // Selected, but the thread hasn't loaded yet — hold a stable, full-size
                     // blank rather than rendering an empty conversation.
@@ -599,6 +611,7 @@ struct ReaderView: View {
             guard sourceID == id else { return }
         }
         DebugLog.log("reader: load thread for id=\(id)")
+        loadFailed = false
         do {
             let thread = try await state.notmuch.showThread(messageID: id)
             guard let newest = thread.last else { return }
@@ -629,6 +642,10 @@ struct ReaderView: View {
             state.markThreadRead(messageID: newest.id)
         } catch {
             DebugLog.log("reader: thread load FAILED: \(error)")
+            guard sourceID == id else { return }   // a newer selection is loading; don't flag the old one
+            messages = []
+            loadedID = nil
+            loadFailed = true                       // show a visible error + Retry, never a silent blank
         }
     }
 

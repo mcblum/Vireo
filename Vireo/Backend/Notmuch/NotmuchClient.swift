@@ -108,8 +108,31 @@ actor NotmuchClient {
     /// notmuch's single-writer lock error ("Unable to acquire database write
     /// lock" / "database is locked", wording varies by version).
     private static func isLockError(_ error: NotmuchError) -> Bool {
-        guard case .nonZeroExit(_, let stderr) = error else { return false }
+        guard case .nonZeroExit(_, _, let stderr) = error else { return false }
         return stderr.lowercased().contains("lock")
+    }
+
+    /// notmuch couldn't open a file it has indexed — its stored path is stale (a Maildir
+    /// flag change or a Sent-append renamed the file and `notmuch new` hasn't reconciled).
+    private static func isMissingFileError(_ error: NotmuchError) -> Bool {
+        guard case .nonZeroExit(_, _, let stderr) = error else { return false }
+        let s = stderr.lowercased()
+        return s.contains("error opening") || s.contains("no such file") || s.contains("failed to open")
+    }
+
+    /// Whatever the process wrote to stdout before failing (valid partial JSON, for `show`).
+    private static func stdout(of error: NotmuchError) -> Data {
+        guard case .nonZeroExit(_, let out, _) = error else { return Data() }
+        return out
+    }
+
+    /// Reconcile the index after files were renamed/removed under notmuch (`notmuch new`
+    /// detects a renamed file at its new path via Message-ID, drops truly-gone ones).
+    /// Serialized through the write gate so it can't collide with the sync's own index pass.
+    func reindex() async {
+        try? await NotmuchWriteGate.shared.withLock {
+            _ = try? await self.run(["new"], lane: .interactive)
+        }
     }
 
     /// Clear `unread` across the WHOLE thread containing `messageID` (opening a thread
@@ -339,8 +362,9 @@ actor NotmuchClient {
     /// Served from `threadCache` on a hit (no child process at all).
     func showThread(messageID: String) async throws -> [ParsedMessage] {
         if let cached = threadCache[messageID] { return cached }
-        let data = try await run(["show", "--format=json", "--include-html",
-                                  "--entire-thread=true", Self.idTerm(messageID)])
+        let args = ["show", "--format=json", "--include-html",
+                    "--entire-thread=true", Self.idTerm(messageID)]
+        let data = try await showData(args)
         let forest = try JSONSerialization.jsonObject(with: data)
         let all = Self.allMessages(forest).map { Self.parse(messageDict: $0, fallbackID: messageID) }
             .sorted { $0.date < $1.date }
@@ -354,6 +378,29 @@ actor NotmuchClient {
         for m in parsed { messages.append(await enrich(m)) }   // backfill Cc + unsubscribe per message
         threadCache[messageID] = messages
         return messages
+    }
+
+    /// `notmuch show` for a thread, resilient to a stale index path. If a message's file was
+    /// renamed/moved out from under notmuch (a Maildir flag change or a Sent-append does this),
+    /// `show` exits non-zero — which used to blank the whole thread. Here we (1) `notmuch new`
+    /// to reconcile the path and retry, and (2) if it STILL can't open a file, render the
+    /// partial JSON `show` already produced for the messages it COULD open. A thread must
+    /// never refuse to load.
+    private func showData(_ args: [String]) async throws -> Data {
+        do {
+            return try await run(args)
+        } catch let error as NotmuchError where Self.isMissingFileError(error) {
+            DebugLog.warn("notmuch show: stale index path — reconciling (notmuch new) and retrying")
+            await reindex()
+            do {
+                return try await run(args)
+            } catch let retryError as NotmuchError {
+                let partial = Self.stdout(of: retryError)
+                guard !partial.isEmpty else { throw retryError }
+                DebugLog.warn("notmuch show: still unreadable after reconcile — rendering the partial thread")
+                return partial
+            }
+        }
     }
 
     /// Warm the cache for a message without surfacing errors — used to prefetch
@@ -536,7 +583,10 @@ actor NotmuchClient {
 
     // MARK: - Process plumbing
 
-    enum NotmuchError: Error { case nonZeroExit(code: Int32, stderr: String) }
+    // `stdout` is carried even on a non-zero exit: `notmuch show` still emits valid JSON
+    // for the messages it COULD open when one file in the thread is missing, and we render
+    // that partial thread rather than blanking (see showThread).
+    enum NotmuchError: Error { case nonZeroExit(code: Int32, stdout: Data, stderr: String) }
 
     /// Thread-safe Data holder so the two concurrent pipe readers can hand their
     /// result to the termination handler without an unsafe shared `var` capture.
@@ -641,6 +691,7 @@ actor NotmuchClient {
                     if p.terminationStatus != 0 {
                         cont.resume(throwing: NotmuchError.nonZeroExit(
                             code: p.terminationStatus,
+                            stdout: outBox.value,
                             stderr: String(decoding: errBox.value, as: UTF8.self)))
                     } else {
                         cont.resume(returning: outBox.value)

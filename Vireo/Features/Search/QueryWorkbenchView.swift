@@ -44,7 +44,7 @@ struct QueryWorkbenchView: View {
                 let n = try await state.notmuch.count(state.effectiveQuery, includeSnoozed: state.isExplicitSearch)
                 matchCount = n
                 queryError = nil
-            } catch let NotmuchClient.NotmuchError.nonZeroExit(_, stderr) {
+            } catch let NotmuchClient.NotmuchError.nonZeroExit(_, _, stderr) {
                 guard !Task.isCancelled else { return }
                 matchCount = nil
                 queryError = Self.friendlyParseError(stderr)
