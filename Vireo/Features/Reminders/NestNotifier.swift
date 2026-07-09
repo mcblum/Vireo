@@ -13,7 +13,6 @@ import UserNotifications
 @MainActor
 final class NestNotifier {
     private var seen: [String: Set<String>] = [:]   // nest name → announced/primed ids
-    private var seenPipelines: [UUID: Set<String>] = [:]   // pipeline id → same
 
     func check(nests: [SavedSearch], notmuch: NotmuchClient) async {
         let watching = nests.filter(\.notify)
@@ -34,27 +33,6 @@ final class NestNotifier {
         }
     }
 
-    /// Pipeline pass — same new-by-message-id semantics as nests, keyed by
-    /// pipeline id. `compiled` is the query already through the translator
-    /// (the caller owns the newsletter-sender context).
-    func check(pipelines: [(pipeline: NotificationPipeline, compiled: String)],
-               notmuch: NotmuchClient) async {
-        let active = pipelines.filter { $0.pipeline.enabled }
-        for id in seenPipelines.keys where !active.contains(where: { $0.pipeline.id == id }) {
-            seenPipelines[id] = nil
-        }
-        for (pipeline, compiled) in active {
-            let query = "(\(compiled)) and tag:unread"
-            guard let threads = try? await notmuch.search(.freeText(query), limit: 50) else { continue }
-            let prior = seenPipelines[pipeline.id]
-            seenPipelines[pipeline.id, default: []].formUnion(threads.map(\.topMessageID))
-            guard let prior else { continue }   // first pass primes silently
-            let fresh = threads.filter { !prior.contains($0.topMessageID) }
-            guard !fresh.isEmpty else { continue }
-            await Self.post(pipeline: pipeline, fresh: fresh)
-        }
-    }
-
     private static func post(nest: SavedSearch, fresh: [ThreadSummary]) async {
         guard await ReminderStore.ensureAuthorized() else { return }
         let content = UNMutableNotificationContent()
@@ -71,27 +49,40 @@ final class NestNotifier {
         try? await UNUserNotificationCenter.current().add(request)
     }
 
-    /// A workflow `notify` action's banner — same delivery-style vocabulary as
-    /// pipelines, but the body is the workflow's rendered template and the
-    /// click reveals the workflow's condition as a search (the same view the
-    /// rule watches). Public: the engine posts one per firing message.
-    static func postWorkflow(named name: String, body: String, subtitle: String,
-                             condition: String, messageID: String,
-                             priority: NotificationPipeline.Priority) async {
+    /// A workflow `notify` action's banner — the same delivery machinery that
+    /// nests and pipelines share, generalized so the engine can post ONE banner
+    /// for a whole arrival tick (§8 batching). The caller owns:
+    /// - `title` — "New in <name>" for a pipeline-lens rule (unchanged from the
+    ///   old pipeline banner), the bare workflow name otherwise;
+    /// - `body` — a fully rendered template for a single match, or the pipeline
+    ///   "<subject>  (+N more)" shape for a batch (a batch can't render N
+    ///   templates, and must never wait on N summaries);
+    /// - `messageIDs` — every message the banner stands for, so the banner's
+    ///   Mark Read action clears them all.
+    /// `sound` mirrors the pipeline's independent toggle: a sound plays only
+    /// when set AND the priority isn't quiet.
+    static func postWorkflow(title: String, body: String, subtitle: String,
+                             condition: String, messageIDs: [String],
+                             priority: NotificationPipeline.Priority, sound: Bool) async {
         guard await ReminderStore.ensureAuthorized() else { return }
         let content = UNMutableNotificationContent()
-        content.title = name
+        content.title = title
         if !subtitle.isEmpty { content.subtitle = ReminderStore.cleanSender(subtitle) }
         content.body = body
+        // Delivery style is the rule's whole point: time-sensitive banners for
+        // people, a silent Notification Center entry for machinery. macOS
+        // downgrades .timeSensitive gracefully where it isn't allowed.
         switch priority {
         case .timeSensitive: content.interruptionLevel = .timeSensitive
         case .standard:      content.interruptionLevel = .active
         case .quiet:         content.interruptionLevel = .passive
         }
-        if priority != .quiet { content.sound = .default }
-        content.userInfo = ["pipelineQuery": condition, "messageIDs": [messageID]]
+        if sound && priority != .quiet { content.sound = .default }
+        content.userInfo = ["pipelineQuery": condition, "messageIDs": messageIDs]
         content.categoryIdentifier = NotificationCategory.nestAlert
-        let request = UNNotificationRequest(identifier: "workflow-\(name)-\(UUID().uuidString)",
+        // A stable-ish identifier in the nest/pipeline family; the UUID keeps
+        // rapid ticks from coalescing into one system banner.
+        let request = UNNotificationRequest(identifier: "workflow-\(UUID().uuidString)",
                                             content: content, trigger: nil)   // deliver now
         try? await UNUserNotificationCenter.current().add(request)
     }
@@ -112,30 +103,6 @@ final class NestNotifier {
         content.sound = .default
         content.categoryIdentifier = NotificationCategory.nestAlert
         let request = UNNotificationRequest(identifier: "move-failed-\(UUID().uuidString)",
-                                            content: content, trigger: nil)   // deliver now
-        try? await UNUserNotificationCenter.current().add(request)
-    }
-
-    private static func post(pipeline: NotificationPipeline, fresh: [ThreadSummary]) async {
-        guard await ReminderStore.ensureAuthorized() else { return }
-        let content = UNMutableNotificationContent()
-        content.title = "New in \(pipeline.name)"
-        let first = fresh[0]
-        content.subtitle = ReminderStore.cleanSender(first.authors)
-        content.body = fresh.count == 1 ? first.subject : "\(first.subject)  (+\(fresh.count - 1) more)"
-        // Delivery style is the pipeline's whole point: time-sensitive banners
-        // for people, a silent Notification Center entry for machinery. macOS
-        // downgrades .timeSensitive gracefully where it isn't allowed.
-        switch pipeline.priority {
-        case .timeSensitive: content.interruptionLevel = .timeSensitive
-        case .standard:      content.interruptionLevel = .active
-        case .quiet:         content.interruptionLevel = .passive
-        }
-        if pipeline.sound && pipeline.priority != .quiet { content.sound = .default }
-        content.userInfo = ["pipelineQuery": pipeline.query,
-                            "messageIDs": fresh.map(\.topMessageID)]
-        content.categoryIdentifier = NotificationCategory.nestAlert
-        let request = UNNotificationRequest(identifier: "pipeline-\(pipeline.id)-\(UUID().uuidString)",
                                             content: content, trigger: nil)   // deliver now
         try? await UNUserNotificationCenter.current().add(request)
     }

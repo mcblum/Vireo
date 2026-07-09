@@ -4,14 +4,11 @@ Status: IMPLEMENTED 2026-07-08 (0.0.36) · Owner: Matt · Written 2026-07-08
 
 > Implementation notes: engine = `Backend/Workflows/` (WorkflowEngine +
 > WorkflowStateStore + WorkflowActivityLog + WorkflowTemplate +
-> WorkflowWebhook), model = `Models/Workflow.swift`, UI =
-> `Features/Settings/WorkflowsSettings.swift`, MCP tools in
+> WorkflowWebhook + PipelineWorkflowMigration), model = `Models/Workflow.swift`,
+> UI = `Features/Settings/WorkflowsSettings.swift`, MCP tools in
 > `Backend/MCP/MCPTools.swift`. §8 (pipelines stored/executed as workflows)
-> is DEFERRED to 0.0.37+: workflow `notify` posts per message while pipeline
-> banners batch fresh matches into one ("+N more") — migrating in the
-> engine's debut release would silently change notification behavior; the
-> migration needs batching semantics first. Everything else below shipped,
-> including `webhook` (originally slated for the release after the engine).
+> SHIPPED in 0.0.37 — see below. Everything else shipped in 0.0.36, including
+> `webhook` (originally slated for the release after the engine).
 
 Mail automation: **trigger → condition → actions**, n8n-shaped but Vireo-flavored.
 The headline use case is LLM authorship — you tell Claude:
@@ -113,7 +110,7 @@ v1 — all local, all built on existing verbs, plus one gated egress:
 | `markRead`   | — | |
 | `flag`       | — | |
 | `tag`        | `add: [..], remove: [..]` | Raw notmuch tags — power users; feeds nests/queries |
-| `notify`     | `priority: timeSensitive/standard/quiet` | The existing pipeline banner, templated body |
+| `notify`     | `priority: timeSensitive/standard/quiet`, `sound` (default true) | The existing pipeline banner, templated body. One arrival tick that fires the same workflow's notify for N>1 messages posts ONE banner ("<subject> (+N more)", the pipeline shape); a lone match keeps full template rendering incl. the deferred `{{summary}}`. `sound` is the pipeline's independent toggle (§8 fidelity). |
 | `setReminder`| `after: "2h" / at: "18:00"` | Rides the reminder store |
 | `webhook`    | `url`, `method` (POST), `body` (templated), `headers?` | THE bridge to Slack/HA/ntfy/n8n itself. Per-host consent at enable; 10s timeout; failures logged, never retried into a storm (3 attempts, exponential, then drop + log) |
 
@@ -179,12 +176,38 @@ JSON editor):
   query-as-condition + LLM authoring + the preview pane make hand-built rule
   UIs less urgent.
 
-## 8. Pipelines migration
+## 8. Pipelines migration — SHIPPED 0.0.37
 
 `NotificationPipeline` is a workflow with `trigger: messageReceived` +
-`actions: [notify]`. Once workflows land: pipelines UI stays (it's a nice
-simple lens), but each pipeline is stored/executed AS a workflow under the
-hood; existing config migrates one-time, tolerantly. No user-visible change.
+`actions: [notify]`. Each pipeline is now stored/executed AS a workflow; the
+Settings ▸ Notifications pipelines UI stays as a simple lens over the
+notify-only, `.pipeline`-marked workflows. `workflows` is the ONE source of
+truth; `config.json`'s old `pipelines` array is dropped on first save.
+
+How it landed (`PipelineWorkflowMigration`):
+- **Batched notify first** (the deferral reason): a workflow's `notify` now
+  batches per-workflow, per-tick into one "<subject> (+N more)" banner — the
+  pipeline behavior — so the migration changes nothing a user sees. A single
+  match still renders its full template (incl. the 45s `{{summary}}` defer,
+  which a batch skips). Retroactive apply coalesces to one banner too.
+- **One-time, tolerant, idempotent.** `loadConfig`/`applyJSON` fold stored
+  pipelines into workflows (id preserved), then clear the array — a second run
+  sees nothing to do, and a re-entry never duplicates (guarded by id). A
+  pipeline has no unknown-action surface; the model's existing tolerant decode
+  still parks a genuinely unknown workflow (`needsNewerVireo`) without eating
+  config.
+- **Active stays active.** An enabled pipeline becomes an enabled workflow and
+  primes its watermark SILENTLY on the first engine tick — the no-watermark →
+  prime path, identical to any enable, never a retroactive storm.
+- **Where they render.** Migrated pipelines appear ONLY in the pipelines lens,
+  not the Settings ▸ Workflows list (`editorWorkflows` filters out
+  `isPipelineShaped`) — least surprise, no double-editing. A `.pipeline`
+  workflow hand-edited to grow a real action stops being pipeline-shaped and
+  reappears in the Workflows list rather than vanishing.
+- **Fidelity.** The lens keeps its independent sound toggle because the
+  `notify` action carries `sound`; the banner title stays "New in <name>" for
+  lens rules. Grouped undo, activity receipts, `source: workflow` attribution,
+  and the 200-msg/tick cap all apply to migrated pipelines like any workflow.
 
 ## 9. Decisions & open questions
 
@@ -224,10 +247,9 @@ hood; existing config migrates one-time, tolerantly. No user-visible change.
    per-message retention rules ("nightly: archive read newsletters older
    than 7d"). Digest-shaped scheduled workflows (ONE notify for N matches)
    need batched notify — same work item as §8, do together.
-3. **§8 pipelines-as-workflows** — deferred out of .36 deliberately:
-   workflow notify is per-message, pipeline banners batch ("+N more");
-   migrating without batching would silently change notification behavior.
-   Ship batched notify, then the one-time tolerant migration.
+3. **§8 pipelines-as-workflows** — SHIPPED 0.0.37. Batched notify landed
+   first, then the one-time tolerant migration (see §8). Digest-shaped
+   `scheduled` workflows (item 2) can now reuse the same batched-notify path.
 4. **Manual trigger ("Run on selection")** — a workflow invoked from the
    message list's context menu; workflows as reusable triage macros and the
    trust on-ramp for automation. Cheap: the retroactive-apply executor

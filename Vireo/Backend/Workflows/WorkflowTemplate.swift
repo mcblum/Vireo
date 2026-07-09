@@ -124,7 +124,7 @@ enum WorkflowTemplate {
     static func templatedStrings(of workflow: Workflow) -> [String] {
         workflow.actions.flatMap { action -> [String] in
             switch action {
-            case let .notify(_, body):              return [body].compactMap { $0 }
+            case let .notify(_, body, _):           return [body].compactMap { $0 }
             case let .webhook(_, _, body, headers): return [body].compactMap { $0 } + (headers.map(Array.init)?.map(\.value) ?? [])
             default:                                return []
             }

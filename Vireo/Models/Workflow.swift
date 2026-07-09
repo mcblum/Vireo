@@ -14,12 +14,20 @@ struct Workflow: Identifiable, Codable, Hashable {
     /// Who authored it — shown as a badge in Settings ▸ Workflows.
     enum Source: String, Codable { case user, mcp }
 
+    /// Which Settings surface owns this workflow. `.workflow` (default) shows in
+    /// Settings ▸ Workflows; `.pipeline` is a notify-only rule that renders ONLY
+    /// in the Settings ▸ Notifications pipelines lens (§8) — same stored type,
+    /// one source of truth, no double-editing. Migrated NotificationPipelines and
+    /// pipelines added through that lens carry `.pipeline`.
+    enum Presentation: String, Codable { case workflow, pipeline }
+
     var id: UUID
     var name: String
     /// Off by default everywhere: a missing key never silently enables
     /// standing automation, and MCP-created workflows always start false.
     var enabled: Bool = false
     var source: Source = .user
+    var presentation: Presentation = .workflow
     /// Set on MCP create/update; cleared when the user enables (or explicitly
     /// dismisses) in Settings ▸ Workflows.
     var pendingReview: Bool = false
@@ -45,7 +53,8 @@ struct Workflow: Identifiable, Codable, Hashable {
     var actions: [WorkflowAction]
 
     init(id: UUID = UUID(), name: String, enabled: Bool = false,
-         source: Source = .user, pendingReview: Bool = false,
+         source: Source = .user, presentation: Presentation = .workflow,
+         pendingReview: Bool = false,
          trigger: WorkflowTrigger = .messageReceived, condition: String,
          chips: [SearchChip] = [], text: String = "", groupOps: [String: String] = [:],
          stopProcessing: Bool = false, actions: [WorkflowAction]) {
@@ -53,6 +62,7 @@ struct Workflow: Identifiable, Codable, Hashable {
         self.name = name
         self.enabled = enabled
         self.source = source
+        self.presentation = presentation
         self.pendingReview = pendingReview
         self.trigger = trigger
         self.condition = condition
@@ -68,7 +78,7 @@ struct Workflow: Identifiable, Codable, Hashable {
     // fail the whole config — it decodes as `.unknown`, and `needsNewerVireo`
     // disables the workflow with a visible note instead.
     enum CodingKeys: String, CodingKey {
-        case id, name, enabled, source, pendingReview, trigger, condition, chips, text, groupOps, stopProcessing, actions
+        case id, name, enabled, source, presentation, pendingReview, trigger, condition, chips, text, groupOps, stopProcessing, actions
     }
 
     init(from decoder: Decoder) throws {
@@ -77,6 +87,7 @@ struct Workflow: Identifiable, Codable, Hashable {
         name = try c.decode(String.self, forKey: .name)
         enabled = try c.decodeIfPresent(Bool.self, forKey: .enabled) ?? false
         source = try c.decodeIfPresent(Source.self, forKey: .source) ?? .user
+        presentation = try c.decodeIfPresent(Presentation.self, forKey: .presentation) ?? .workflow
         pendingReview = try c.decodeIfPresent(Bool.self, forKey: .pendingReview) ?? false
         trigger = WorkflowTrigger(rawValue: try c.decodeIfPresent(String.self, forKey: .trigger) ?? "messageReceived")
         condition = try c.decode(String.self, forKey: .condition)
@@ -93,6 +104,7 @@ struct Workflow: Identifiable, Codable, Hashable {
         try c.encode(name, forKey: .name)
         try c.encode(enabled, forKey: .enabled)
         try c.encode(source, forKey: .source)
+        if presentation != .workflow { try c.encode(presentation, forKey: .presentation) }
         if pendingReview { try c.encode(pendingReview, forKey: .pendingReview) }
         try c.encode(trigger.rawValue, forKey: .trigger)
         try c.encode(condition, forKey: .condition)
@@ -109,6 +121,16 @@ struct Workflow: Identifiable, Codable, Hashable {
     var needsNewerVireo: Bool {
         if case .unknown = trigger { return true }
         return actions.contains { if case .unknown = $0 { return true } else { return false } }
+    }
+
+    /// A notify-only rule that belongs in the pipelines lens (§8): marked
+    /// `.pipeline`, a single `notify` action, arrival-triggered. The extra
+    /// action/trigger checks keep a hand-edited `.pipeline` workflow that grew
+    /// real actions VISIBLE in Settings ▸ Workflows rather than vanishing.
+    var isPipelineShaped: Bool {
+        guard presentation == .pipeline, trigger == .messageReceived,
+              actions.count == 1, case .notify = actions[0] else { return false }
+        return true
     }
 
     /// Every distinct host this workflow's webhook actions target — the
@@ -168,13 +190,16 @@ enum WorkflowAction: Hashable, Codable {
     case markRead
     case flag
     case tag(add: [String], remove: [String])
-    case notify(priority: NotificationPipeline.Priority, body: String?)
+    /// `sound` carries the pipeline's independent sound toggle (§8 fidelity):
+    /// a banner plays a sound only when `sound` is set AND the priority isn't
+    /// quiet. Absent in JSON ⇒ true, so pre-§8 notify actions are unchanged.
+    case notify(priority: NotificationPipeline.Priority, body: String?, sound: Bool)
     case setReminder(after: String?, at: String?)
     case webhook(url: String, method: String, body: String?, headers: [String: String]?)
     case unknown(type: String)
 
     enum CodingKeys: String, CodingKey {
-        case type, folder, add, remove, priority, body, after, at, url, method, headers
+        case type, folder, add, remove, priority, body, sound, after, at, url, method, headers
     }
 
     init(from decoder: Decoder) throws {
@@ -194,7 +219,8 @@ enum WorkflowAction: Hashable, Codable {
         case "notify":
             let raw = try c.decodeIfPresent(String.self, forKey: .priority)
             self = .notify(priority: raw.flatMap(NotificationPipeline.Priority.init(rawValue:)) ?? .standard,
-                           body: try c.decodeIfPresent(String.self, forKey: .body))
+                           body: try c.decodeIfPresent(String.self, forKey: .body),
+                           sound: try c.decodeIfPresent(Bool.self, forKey: .sound) ?? true)
         case "setReminder":
             self = .setReminder(after: try c.decodeIfPresent(String.self, forKey: .after),
                                 at: try c.decodeIfPresent(String.self, forKey: .at))
@@ -223,10 +249,11 @@ enum WorkflowAction: Hashable, Codable {
             try c.encode("tag", forKey: .type)
             if !add.isEmpty { try c.encode(add, forKey: .add) }
             if !remove.isEmpty { try c.encode(remove, forKey: .remove) }
-        case let .notify(priority, body):
+        case let .notify(priority, body, sound):
             try c.encode("notify", forKey: .type)
             try c.encode(priority.rawValue, forKey: .priority)
             try c.encodeIfPresent(body, forKey: .body)
+            if !sound { try c.encode(sound, forKey: .sound) }
         case let .setReminder(after, at):
             try c.encode("setReminder", forKey: .type)
             try c.encodeIfPresent(after, forKey: .after)
@@ -255,7 +282,7 @@ enum WorkflowAction: Hashable, Codable {
         case let .tag(add, remove):
             let parts = add.map { "+\($0)" } + remove.map { "-\($0)" }
             return "tag \(parts.joined(separator: " "))"
-        case let .notify(priority, _): return priority == .standard ? "notify" : "notify (\(priority.label.lowercased()))"
+        case let .notify(priority, _, _): return priority == .standard ? "notify" : "notify (\(priority.label.lowercased()))"
         case let .setReminder(after, at):
             if let after { return "remind after \(after)" }
             if let at { return "remind at \(at)" }

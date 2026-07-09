@@ -34,6 +34,74 @@ extension AppState {
         init(webhooks: Int) { webhooksRemaining = webhooks }
     }
 
+    /// One tick's `notify` firings, collected so the engine can post ONE banner
+    /// per workflow instead of one per message (§8 batching — the pipeline
+    /// contract). `executeWorkflow` records here as it runs each message; the
+    /// caller flushes once at the end (`flushNotifyBatch`). Grouping is
+    /// per-workflow, then per delivery style — different workflows, or the same
+    /// workflow's differing priorities/sounds, never merge into one banner.
+    final class WorkflowNotifyBatch {
+        struct Pending {
+            let priority: NotificationPipeline.Priority
+            let sound: Bool
+            let template: String
+            let messageID: String
+            let subject: String
+            let from: String
+            let context: WorkflowTemplate.Context
+            /// True only for a live single-match render awaiting {{summary}} —
+            /// a batch never waits (see flush).
+            let summaryPending: Bool
+        }
+        struct Group { let title: String; let condition: String; var pendings: [Pending] }
+        /// Insertion-ordered so banners post in workflow-array order.
+        private(set) var order: [UUID] = []
+        private(set) var groups: [UUID: Group] = [:]
+
+        func add(workflowID: UUID, title: String, condition: String, _ pending: Pending) {
+            if groups[workflowID] == nil {
+                order.append(workflowID)
+                groups[workflowID] = Group(title: title, condition: condition, pendings: [])
+            }
+            groups[workflowID]?.pendings.append(pending)
+        }
+
+        /// One banner to post. The batching DECISION lives here (pure, tested):
+        /// a lone pending renders its full template; N pendings collapse to the
+        /// pipeline "<subject> (+N more)" shape carrying every id.
+        enum Banner {
+            case single(Pending)
+            case batched(subject: String, extra: Int, from: String, messageIDs: [String],
+                         priority: NotificationPipeline.Priority, sound: Bool)
+        }
+
+        /// The banners for one workflow's tick: split by delivery style
+        /// (priority + sound) preserving arrival order — a workflow with two
+        /// notify actions of different priorities yields two banners, each
+        /// internally batched — then single-vs-batched per style bucket.
+        static func banners(for pendings: [Pending]) -> [Banner] {
+            var order: [String] = []
+            var buckets: [String: [Pending]] = [:]
+            for p in pendings {
+                let key = "\(p.priority.rawValue)#\(p.sound)"
+                if buckets[key] == nil { order.append(key) }
+                buckets[key, default: []].append(p)
+            }
+            return order.compactMap { buckets[$0] }.map { bucket -> Banner in
+                guard bucket.count > 1 else { return .single(bucket[0]) }
+                let first = bucket[0]
+                return .batched(subject: first.subject, extra: bucket.count - 1, from: first.from,
+                                messageIDs: bucket.map(\.messageID),
+                                priority: first.priority, sound: first.sound)
+            }
+        }
+
+        /// The batched banner's body — the pipeline phrasing, one place.
+        static func batchedBody(subject: String, extra: Int) -> String {
+            "\(subject)  (+\(extra) more)"
+        }
+    }
+
     // MARK: - Arrival evaluation (the messageReceived trigger)
 
     /// One pass over the lastmod window for every enabled workflow. Called from
@@ -75,6 +143,7 @@ extension AppState {
         if !matched.isEmpty {
             DebugLog.log("workflow: \(matched.count) fresh message(s) to process")
             let budget = WorkflowRunBudget(webhooks: Self.workflowTickWebhookCap)
+            let notify = WorkflowNotifyBatch()
             var runIDs: [UUID: UUID] = [:]   // one undo group per workflow per tick
             for wf in active { runIDs[wf.id] = UUID() }
             for mid in matched {
@@ -83,10 +152,11 @@ extension AppState {
                     workflowState.markSeen([mid], workflow: wf.id)
                     if stopped { continue }
                     await executeWorkflow(wf, on: mid, runID: runIDs[wf.id] ?? UUID(),
-                                          retroactive: false, budget: budget)
+                                          retroactive: false, budget: budget, notify: notify)
                     if wf.stopProcessing { stopped = true }
                 }
             }
+            await flushNotifyBatch(notify, retroactive: false)
         }
 
         for wf in active where workflowState.watermark(for: wf.id)?.dbUUID == rev.uuid {
@@ -123,7 +193,8 @@ extension AppState {
     /// still train, and appends the activity receipt.
     @discardableResult
     func executeWorkflow(_ workflow: Workflow, on messageID: String, runID: UUID,
-                         retroactive: Bool, budget: WorkflowRunBudget) async -> (taken: [String], failures: [String]) {
+                         retroactive: Bool, budget: WorkflowRunBudget,
+                         notify: WorkflowNotifyBatch) async -> (taken: [String], failures: [String]) {
         let meta = await workflowMessageMeta(messageID: messageID,
                                              wantSnippet: WorkflowTemplate.usesSnippet(workflow),
                                              wantRecipient: WorkflowTemplate.usesRecipient(workflow),
@@ -181,31 +252,22 @@ extension AppState {
             case .tag(let add, let remove):
                 setWorkflowTags(add: add, remove: remove, messageID: messageID)
                 taken.append(action.summary)
-            case .notify(let priority, let body):
+            case .notify(let priority, let body, let sound):
+                // Collect, don't post: the tick's flush decides single vs.
+                // batched (§8). A single live match still gets full template
+                // rendering incl. the deferred {{summary}} path; a batch of N
+                // renders the pipeline "<subject> (+N more)" shape and never
+                // waits on N summaries. Title matches the pipeline banner for a
+                // lens rule ("New in <name>"), the bare name otherwise.
                 let template = body ?? "{{from}} — {{subject}}"
-                if workflowSummaryPending(templates: [template], meta: meta, retroactive: retroactive) {
-                    // Content over immediacy, per-workflow: the banner fires
-                    // when the assistant's one-liner lands (or the timeout
-                    // falls back). Detached — never stalls the engine loop.
-                    let workflowName = workflow.name
-                    let condition = workflow.condition
-                    Task { @MainActor [weak self] in
-                        guard let self else { return }
-                        var context = meta.templateContext
-                        context.summary = await self.awaitWorkflowSummary(messageID: messageID)
-                        await NestNotifier.postWorkflow(named: workflowName,
-                                                        body: WorkflowTemplate.render(template, context: context),
-                                                        subtitle: meta.from, condition: condition,
-                                                        messageID: messageID, priority: priority)
-                    }
-                    taken.append(action.summary + " (awaiting summary)")
-                } else {
-                    let rendered = WorkflowTemplate.render(template, context: meta.templateContext)
-                    await NestNotifier.postWorkflow(named: workflow.name, body: rendered,
-                                                    subtitle: meta.from, condition: workflow.condition,
-                                                    messageID: messageID, priority: priority)
-                    taken.append(action.summary)
-                }
+                let title = workflow.isPipelineShaped ? "New in \(workflow.name)" : workflow.name
+                notify.add(workflowID: workflow.id, title: title, condition: workflow.condition,
+                           .init(priority: priority, sound: sound, template: template,
+                                 messageID: messageID, subject: meta.subject, from: meta.from,
+                                 context: meta.templateContext,
+                                 summaryPending: workflowSummaryPending(templates: [template],
+                                                                        meta: meta, retroactive: retroactive)))
+                taken.append(action.summary)
             case .setReminder(let after, let at):
                 if let fire = WorkflowReminderTime.fireDate(after: after, at: at) {
                     remindThread(messageID: messageID, at: fire, subject: meta.subject, sender: meta.from)
@@ -240,6 +302,57 @@ extension AppState {
             DebugLog.log("workflow: “\(workflow.name)” on \(messageID): \(failures.joined(separator: "; "))")
         }
         return (taken, failures)
+    }
+
+    // MARK: - Notify batching (§8)
+
+    /// Post one banner per (workflow × delivery style) for the whole tick. A
+    /// single pending renders its full template — including the deferred
+    /// {{summary}} transport (detached, 45s timeout, fallback chain), which a
+    /// batch deliberately skips (a batched banner must never block on N
+    /// summaries). N>1 pendings collapse to the pipeline shape: the first
+    /// message's subject + "(+N more)", carrying every id so Mark Read clears
+    /// the lot.
+    func flushNotifyBatch(_ batch: WorkflowNotifyBatch, retroactive: Bool) async {
+        for workflowID in batch.order {
+            guard let group = batch.groups[workflowID] else { continue }
+            for banner in WorkflowNotifyBatch.banners(for: group.pendings) {
+                switch banner {
+                case .single(let p):
+                    await postSingleNotify(p, title: group.title, condition: group.condition)
+                case let .batched(subject, extra, from, messageIDs, priority, sound):
+                    await NestNotifier.postWorkflow(
+                        title: group.title,
+                        body: WorkflowNotifyBatch.batchedBody(subject: subject, extra: extra),
+                        subtitle: from, condition: group.condition,
+                        messageIDs: messageIDs, priority: priority, sound: sound)
+                }
+            }
+        }
+    }
+
+    /// One matched message → its fully rendered banner. When the template still
+    /// wants {{summary}} and this is a live arrival, the post is detached and
+    /// waits for the assistant's one-liner (or times out) — never stalling the
+    /// engine loop.
+    private func postSingleNotify(_ p: WorkflowNotifyBatch.Pending, title: String, condition: String) async {
+        if p.summaryPending {
+            let mid = p.messageID
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                var context = p.context
+                context.summary = await self.awaitWorkflowSummary(messageID: mid)
+                await NestNotifier.postWorkflow(title: title,
+                                                body: WorkflowTemplate.render(p.template, context: context),
+                                                subtitle: p.from, condition: condition,
+                                                messageIDs: [mid], priority: p.priority, sound: p.sound)
+            }
+        } else {
+            await NestNotifier.postWorkflow(title: title,
+                                            body: WorkflowTemplate.render(p.template, context: p.context),
+                                            subtitle: p.from, condition: condition,
+                                            messageIDs: [p.messageID], priority: p.priority, sound: p.sound)
+        }
     }
 
     private enum WebhookOutcome { case sent, deferred, failed(String) }
@@ -460,7 +573,7 @@ extension AppState {
                                                    messageID: t.topMessageID)
             let lines = workflow.actions.map { action -> String in
                 switch action {
-                case .notify(_, let body):
+                case .notify(_, let body, _):
                     let rendered = WorkflowTemplate.render(body ?? "{{from}} — {{subject}}", context: context)
                     return "\(action.summary): “\(rendered)”"
                 case .webhook(_, _, let body, _):
@@ -520,13 +633,18 @@ extension AppState {
 
         let runID = UUID()
         let budget = WorkflowRunBudget(webhooks: Self.workflowApplyWebhookCap)
+        // One batch for the whole apply → one coalesced "(+N more)" banner, not
+        // N banners over the retroactive matches (the same restraint the webhook
+        // cap gives egress; a retroactive apply never waits on summaries).
+        let notify = WorkflowNotifyBatch()
         for mid in run {
             workflowState.markSeen([mid], workflow: workflow.id)
             let report = await executeWorkflow(workflow, on: mid, runID: runID,
-                                               retroactive: true, budget: budget)
+                                               retroactive: true, budget: budget, notify: notify)
             outcome.applied += 1
             if !report.failures.isEmpty { outcome.failures += 1 }
         }
+        await flushNotifyBatch(notify, retroactive: true)
         outcome.webhooksCapped = budget.webhookCapHit
         DebugLog.log("workflow: retroactive apply “\(workflow.name)” → \(outcome.applied) message(s), \(outcome.failures) with failures")
         return outcome

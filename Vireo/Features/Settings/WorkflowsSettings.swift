@@ -35,11 +35,11 @@ struct WorkflowsSettings: View {
         let hosts: [String]
     }
 
-    private var selected: Workflow? { state.workflows.first { $0.id == selectedID } }
+    private var selected: Workflow? { state.editorWorkflows.first { $0.id == selectedID } }
 
     var body: some View {
         Group {
-            if state.workflows.isEmpty {
+            if state.editorWorkflows.isEmpty {
                 emptyState
             } else {
                 HStack(spacing: 0) {
@@ -51,7 +51,7 @@ struct WorkflowsSettings: View {
         }
         .onAppear {
             consumeRequestedWorkflow()
-            if selected == nil { selectedID = state.workflows.first?.id }
+            if selected == nil { selectedID = state.editorWorkflows.first?.id }
             stageSelection()
         }
         .onChange(of: state.requestedWorkflowID) { consumeRequestedWorkflow() }
@@ -127,7 +127,7 @@ struct WorkflowsSettings: View {
         VStack(spacing: 0) {
             ScrollView {
                 VStack(spacing: 2) {
-                    ForEach(state.workflows) { workflow in
+                    ForEach(state.editorWorkflows) { workflow in
                         row(workflow)
                     }
                 }
@@ -549,7 +549,7 @@ struct WorkflowsSettings: View {
 
     private func delete(_ workflow: Workflow) {
         state.removeWorkflow(workflow.id)
-        if selectedID == workflow.id { selectedID = state.workflows.first?.id }
+        if selectedID == workflow.id { selectedID = state.editorWorkflows.first?.id }
     }
 
     private func move(_ draft: WorkflowActionDraft, by offset: Int) {
@@ -694,6 +694,7 @@ struct WorkflowActionDraft: Identifiable, Equatable {
     var tagRemove = ""
     var priority: NotificationPipeline.Priority = .standard
     var notifyBody = ""
+    var notifySound = true
     var reminderMode: ReminderMode = .after
     var reminderValue = "2h"
     var url = ""
@@ -721,10 +722,11 @@ struct WorkflowActionDraft: Identifiable, Equatable {
             kind = .tag
             tagAdd = add.joined(separator: " ")
             tagRemove = remove.joined(separator: " ")
-        case .notify(let p, let b):
+        case .notify(let p, let b, let s):
             kind = .notify
             priority = p
             notifyBody = b ?? ""
+            notifySound = s
         case .setReminder(let after, let at):
             kind = .setReminder
             if let at { reminderMode = .at; reminderValue = at }
@@ -751,7 +753,8 @@ struct WorkflowActionDraft: Identifiable, Equatable {
         case .flag:     return .flag
         case .tag:      return .tag(add: splitTags(tagAdd), remove: splitTags(tagRemove))
         case .notify:   return .notify(priority: priority,
-                                       body: notifyBody.isEmpty ? nil : notifyBody)
+                                       body: notifyBody.isEmpty ? nil : notifyBody,
+                                       sound: notifySound)
         case .setReminder:
             return reminderMode == .after
                 ? .setReminder(after: reminderValue, at: nil)
@@ -962,6 +965,8 @@ struct WorkflowActionDraftRow: View {
                     Text($0.label).tag($0)
                 }
             }
+            Toggle("Play a sound", isOn: $draft.notifySound)
+                .disabled(draft.priority == .quiet)   // quiet never sounds
             LabeledField(label: "Message", text: $draft.notifyBody,
                          help: "Optional. Variables: {{subject}} {{from}} {{fromAddress}} {{to}} {{date}} {{snippet}} {{summary}} — {{sender}}/{{recipient}} work too, and {{summary|snippet}} falls back when no summary exists. Using {{summary}} waits for the assistant (up to 45s), so the banner lands a little later. E.g. “From Kess: {{subject}}”. Empty = “sender — subject”.")
         case .setReminder:

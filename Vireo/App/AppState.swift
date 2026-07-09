@@ -124,13 +124,25 @@ final class AppState: ObservableObject {
     /// persists in config.json; rich bodies are keyed-archive files
     /// (`SignatureStore`), hydrated here on load. Accounts reference by id.
     @Published var signatures: [Signature] = []
-    /// Notification rules on search semantics ("notify me for is:human
-    /// arrivals") — see NotificationPipeline. Persisted in config.json.
-    @Published var pipelines: [NotificationPipeline] = []
     /// Mail automations (trigger → condition → actions) — see Workflow and
     /// WorkflowEngine.swift. Persisted in config.json; runtime state
-    /// (seen-watermark, receipts) lives in its own stores.
+    /// (seen-watermark, receipts) lives in its own stores. Since §8 this is the
+    /// single source of truth for notification pipelines too — a pipeline is a
+    /// notify-only workflow marked `.pipeline` (see `pipelines`).
     @Published var workflows: [Workflow] = []
+
+    /// Notification rules on search semantics ("notify me for is:human
+    /// arrivals") — the Settings ▸ Notifications lens over the notify-only,
+    /// `.pipeline`-marked workflows (§8). Read-through projection; mutate via
+    /// addPipeline/updatePipeline/removePipeline, which write the workflow.
+    var pipelines: [NotificationPipeline] {
+        workflows.compactMap { NotificationPipeline(workflow: $0) }
+    }
+
+    /// Workflows shown in Settings ▸ Workflows — everything except the pipeline
+    /// lens entries, which live only in Settings ▸ Notifications. One rule, one
+    /// UI (no double-editing).
+    var editorWorkflows: [Workflow] { workflows.filter { !$0.isPipelineShaped } }
     /// Hosts the user has explicitly authorized for the `webhook` action —
     /// THE one workflow egress. Granted per host at enable time; revocable in
     /// Settings ▸ Workflows. Persisted in config.json (hosts aren't secrets).
@@ -772,8 +784,13 @@ final class AppState: ObservableObject {
         groups = cfg.groups
         savedSearches = cfg.savedSearches
         signatures = hydratedSignatures(cfg.signatures)
-        pipelines = cfg.pipelines
-        workflows = cfg.workflows
+        // §8: fold any stored NotificationPipelines into workflows (once). The
+        // save below drops `pipelines` from config.json, so this is idempotent;
+        // migrated enabled pipelines stay enabled and prime silently on the
+        // first engine tick (no retroactive storm).
+        let pipelineMigration = PipelineWorkflowMigration.migrate(pipelines: cfg.pipelines,
+                                                                  into: cfg.workflows)
+        workflows = pipelineMigration.workflows
         authorizedWebhookHosts = cfg.authorizedWebhookHosts
         defaultAccount = cfg.defaultAccount
         // Legacy dev configs carried a per-account plain-text `signature`
@@ -785,7 +802,7 @@ final class AppState: ObservableObject {
             accounts = migration.accounts
             signatures = migration.signatures
         }
-        if !existed || hadGmailServer || migration.changed { saveConfig() }   // materialize seed / drop stored Gmail / drop legacy signatures
+        if !existed || hadGmailServer || migration.changed || pipelineMigration.changed { saveConfig() }   // materialize seed / drop stored Gmail / drop legacy signatures / fold pipelines into workflows
         // A restored nest selection must re-activate: the property initializer
         // (UserDefaults) doesn't fire didSet, and the nests weren't loaded yet
         // anyway. A nest that no longer exists falls back to the inbox.
@@ -805,7 +822,8 @@ final class AppState: ObservableObject {
     private var currentConfig: MailConfig {
         MailConfig(servers: servers, accounts: accounts, groups: groups,
                    savedSearches: savedSearches, signatures: signatures,
-                   pipelines: pipelines, workflows: workflows,
+                   pipelines: [],   // §8: pipelines now live in `workflows` (marked .pipeline)
+                   workflows: workflows,
                    authorizedWebhookHosts: authorizedWebhookHosts,
                    defaultAccount: defaultAccount, llm: llm,
                    mcp: mcpConfig, diagnostics: diagnostics)
@@ -823,8 +841,10 @@ final class AppState: ObservableObject {
         groups = cfg.groups
         savedSearches = cfg.savedSearches
         signatures = hydratedSignatures(cfg.signatures)
-        pipelines = cfg.pipelines
-        workflows = cfg.workflows
+        // §8 migration applies to pasted JSON too — a power user may still have
+        // a `pipelines` array; fold it into workflows (the save below drops it).
+        workflows = PipelineWorkflowMigration.migrate(pipelines: cfg.pipelines,
+                                                      into: cfg.workflows).workflows
         authorizedWebhookHosts = cfg.authorizedWebhookHosts
         llm = cfg.llm ?? .default   // didSet persists + rebuilds the spam pipeline
         mcpConfig = cfg.mcp ?? .default   // didSet restarts the MCP listener
@@ -1169,14 +1189,14 @@ final class AppState: ObservableObject {
         // and even steady-state it must never delay new mail appearing. Runs on quiet
         // passes too (cheap no-op once the backlog is clear). Self-guarded.
         Task { await screenSenders() }
-        // Nest notifications + pipelines: announce new unread matches.
-        // Detached; the first pass after launch primes silently.
+        // Nest notifications: announce new unread matches. Detached; the first
+        // pass after launch primes silently.
         if changed {
             Task { await nestNotifier.check(nests: savedSearches, notmuch: notmuch) }
-            Task { await nestNotifier.check(pipelines: compiledPipelines(), notmuch: notmuch) }
-            // Workflows: evaluate the lastmod window, at-most-once per message
-            // per workflow (durable seen-watermark). Detached like the
-            // notifiers; self-guards overlap.
+            // Workflows (incl. §8 notification pipelines): evaluate the lastmod
+            // window, at-most-once per message per workflow (durable
+            // seen-watermark), notify banners batched per workflow per tick.
+            // Detached like the nest notifier; self-guards overlap.
             Task { await runWorkflows() }
         }
     }
@@ -2174,33 +2194,24 @@ final class AppState: ObservableObject {
         saveConfig()
     }
 
-    // MARK: - Notification pipelines
+    // MARK: - Notification pipelines (the §8 lens over notify-only workflows)
 
-    /// Each enabled pipeline paired with its query compiled to notmuch syntax.
-    /// Translation happens here (not in the notifier) because it needs the
-    /// newsletter-sender context, same as the search bar and MCP tools.
-    func compiledPipelines() -> [(pipeline: NotificationPipeline, compiled: String)] {
-        pipelines.filter(\.enabled).map {
-            ($0, SearchQueryTranslator.translate($0.query, newsletterSenders: newsletterSenders))
-        }
-    }
-
+    /// Add a pipeline = add its notify-only workflow (marked `.pipeline`).
+    /// Reuses the workflow enable path so an enabled pipeline primes its
+    /// watermark now, exactly like any enabled workflow.
     func addPipeline(_ pipeline: NotificationPipeline) {
-        pipelines.append(pipeline)
-        saveConfig()
+        addWorkflow(Workflow(pipeline: pipeline))
         if pipeline.enabled { Task { _ = await ReminderStore.ensureAuthorized() } }
     }
 
+    /// Apply a lens edit to the underlying workflow — enable/disable priming,
+    /// grouped undo, and seen-state all flow through `updateWorkflow`.
     func updatePipeline(_ pipeline: NotificationPipeline) {
-        guard let i = pipelines.firstIndex(where: { $0.id == pipeline.id }) else { return }
-        pipelines[i] = pipeline
-        saveConfig()
+        guard let existing = workflows.first(where: { $0.id == pipeline.id }) else { return }
+        updateWorkflow(existing.applying(pipeline: pipeline))
     }
 
-    func removePipeline(_ id: UUID) {
-        pipelines.removeAll { $0.id == id }
-        saveConfig()
-    }
+    func removePipeline(_ id: UUID) { removeWorkflow(id) }
 
     // MARK: - Workflows (CRUD — the engine lives in WorkflowEngine.swift)
 

@@ -30,7 +30,7 @@ final class WorkflowTests: XCTestCase {
                                        headers: ["X-Custom": "1"]),
                               .markRead,
                               .tag(add: ["school"], remove: ["inbox"]),
-                              .notify(priority: .timeSensitive, body: nil),
+                              .notify(priority: .timeSensitive, body: nil, sound: true),
                               .setReminder(after: "2h", at: nil),
                           ])
         let data = try JSONEncoder().encode(wf)
@@ -222,7 +222,7 @@ final class WorkflowTemplateTests: XCTestCase {
     func test_usesRecipient_detectsAliases() {
         func workflow(body: String) -> Workflow {
             Workflow(name: "w", condition: "q",
-                     actions: [.notify(priority: .standard, body: body)])
+                     actions: [.notify(priority: .standard, body: body, sound: true)])
         }
         XCTAssertTrue(WorkflowTemplate.usesRecipient(workflow(body: "to {{to}}")))
         XCTAssertTrue(WorkflowTemplate.usesRecipient(workflow(body: "to {{ recipient }}")))
@@ -244,7 +244,7 @@ final class WorkflowTemplateTests: XCTestCase {
         let with = Workflow(name: "w", condition: "q", actions: [
             .webhook(url: "https://x.y/z", method: "POST", body: "{{ snippet }}", headers: nil)])
         let without = Workflow(name: "w", condition: "q", actions: [
-            .notify(priority: .standard, body: "{{subject}}")])
+            .notify(priority: .standard, body: "{{subject}}", sound: true)])
         XCTAssertTrue(WorkflowTemplate.usesSnippet(with))
         XCTAssertFalse(WorkflowTemplate.usesSnippet(without))
     }
@@ -309,7 +309,7 @@ final class WorkflowActionDraftTests: XCTestCase {
             .move(folder: "School"),
             .archive, .trash, .markSpam, .markRead, .flag,
             .tag(add: ["school", "kids"], remove: ["inbox"]),
-            .notify(priority: .timeSensitive, body: "{{subject}}"),
+            .notify(priority: .timeSensitive, body: "{{subject}}", sound: true),
             .setReminder(after: "2h", at: nil),
             .setReminder(after: nil, at: "18:00"),
             .webhook(url: "https://hooks.slack.com/x", method: "POST",
