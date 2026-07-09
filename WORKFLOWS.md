@@ -208,8 +208,35 @@ hood; existing config migrates one-time, tolerantly. No user-visible change.
 
 ## 10. Sequencing
 
-- **0.0.35:** engine (`messageReceived`, seen-watermark, activity log) + v1
-  actions minus webhook + Settings list/enable + MCP tools. Everything local.
-- **0.0.36:** `webhook` with per-host consent + SECURITY.md row + template vars.
-- Later: `scheduled`/`reminderFired`/`messageSent` triggers, LLM actions,
-  draft-for-review, visual builder.
+- **0.0.36 (SHIPPED 2026-07-08):** everything above except §8 — engine,
+  all v1 actions including `webhook` (per-host consent, SECURITY.md row 12),
+  template vars (incl. `{{summary}}` w/ 45s deferred render, `{{body}}`,
+  fallback chains, JSON auto-escaping), the full Settings editor (trigger
+  section, chip conditions via SearchConditionEditor, hybrid move picker w/
+  folder auto-create), create-from-Search/Nest, MCP tools, grouped undo.
+
+### 0.0.37 plan (ruled with Matt, 2026-07-08)
+
+1. **`messageSent` trigger** — fires when the user's sent copy lands.
+   Auto-file sent mail by recipient; with `setReminder` it's follow-up
+   tracking ("mail to the client → remind me in 4 days").
+2. **`scheduled` trigger, sweeps first** — cron-ish re-evaluation for
+   per-message retention rules ("nightly: archive read newsletters older
+   than 7d"). Digest-shaped scheduled workflows (ONE notify for N matches)
+   need batched notify — same work item as §8, do together.
+3. **§8 pipelines-as-workflows** — deferred out of .36 deliberately:
+   workflow notify is per-message, pipeline banners batch ("+N more");
+   migrating without batching would silently change notification behavior.
+   Ship batched notify, then the one-time tolerant migration.
+4. **Manual trigger ("Run on selection")** — a workflow invoked from the
+   message list's context menu; workflows as reusable triage macros and the
+   trust on-ramp for automation. Cheap: the retroactive-apply executor
+   pointed at a selection.
+5. **`reminderFired` trigger** — a snooze/reminder wake matching the
+   condition escalates (banner/webhook).
+6. **`llm` action (v2 gate)** — summarize/extract-then-act INSIDE Vireo
+   (closes the loop the `webhook`+`{{body}}`→Ollama pattern only half
+   closes). Needs its own consent design: per-workflow model-call budget.
+7. **Housekeeping:** migrate SearchBarView onto SearchConditionEditor (one
+   implementation of the editing glue); rejected for good: read-state
+   triggers (fuzzy semantics, race-prone).
