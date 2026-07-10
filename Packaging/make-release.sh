@@ -82,14 +82,26 @@ DMG="Vireo-$VERSION.dmg"
 # (`security add-generic-password -a vireo -s glitchtip-token`), so a normal
 # release symbolicates with no environment setup at all.
 GLITCHTIP_AUTH_TOKEN="${GLITCHTIP_AUTH_TOKEN:-$(security find-generic-password -a vireo -s glitchtip-token -w 2>/dev/null || true)}"
-if command -v sentry-cli >/dev/null && [ -n "${GLITCHTIP_AUTH_TOKEN:-}" ]; then
-  echo "==> [dSYMs] Upload debug symbols to GlitchTip (symbolication)"
-  sentry-cli --url "${GLITCHTIP_URL:-https://whoops.dearvireo.com/}" \
-    --auth-token "$GLITCHTIP_AUTH_TOKEN" \
-    upload-dif --org "${GLITCHTIP_ORG:-vireo}" --project "${GLITCHTIP_PROJECT:-macos-app}" \
-    "$DDIR/Build/Products/Release" || echo "  (dSYM upload failed — non-fatal, crashes will be unsymbolicated)"
+DSYM_ROOT="$DDIR/Build/Products/Release"
+DSYM_COUNT="$(find "$DSYM_ROOT" -name '*.dSYM' -maxdepth 2 2>/dev/null | wc -l | tr -d ' ')"
+if ! command -v sentry-cli >/dev/null || [ -z "${GLITCHTIP_AUTH_TOKEN:-}" ]; then
+  # Loud, not silent: an unsymbolicated crash report is nearly useless, and this
+  # used to be swallowed so nobody noticed dSYMs stopped uploading (0.0.33 shipped
+  # blind — GlitchTip only had 0.0.28's). Warn hard; the release still proceeds.
+  echo "!! [dSYMs] NOT UPLOADED — $( command -v sentry-cli >/dev/null || echo 'sentry-cli missing; ' )${GLITCHTIP_AUTH_TOKEN:+}$( [ -z "${GLITCHTIP_AUTH_TOKEN:-}" ] && echo 'glitchtip-token missing; ')crashes on this build will NOT symbolicate." >&2
+elif [ "$DSYM_COUNT" = "0" ]; then
+  echo "!! [dSYMs] No .dSYM found under $DSYM_ROOT — the Release build emitted no debug symbols" >&2
+  echo "   (check DEBUG_INFORMATION_FORMAT=dwarf-with-dsym). Crashes will NOT symbolicate. Release continues." >&2
 else
-  echo "==> [dSYMs] Skipped (set GLITCHTIP_AUTH_TOKEN + install sentry-cli to symbolicate crashes)"
+  echo "==> [dSYMs] Uploading $DSYM_COUNT dSYM bundle(s) to GlitchTip (org ${GLITCHTIP_ORG:-vireo}/project ${GLITCHTIP_PROJECT:-macos-app})"
+  if sentry-cli --url "${GLITCHTIP_URL:-https://whoops.dearvireo.com/}" \
+       --auth-token "$GLITCHTIP_AUTH_TOKEN" \
+       upload-dif --org "${GLITCHTIP_ORG:-vireo}" --project "${GLITCHTIP_PROJECT:-macos-app}" \
+       "$DSYM_ROOT"; then
+    echo "   [dSYMs] Upload OK — this release's crashes will symbolicate."
+  else
+    echo "!! [dSYMs] Upload FAILED (see sentry-cli output above) — crashes will NOT symbolicate. Release continues." >&2
+  fi
 fi
 
 echo "==> [4/5] Build + sign the DMG ($DMG)"
