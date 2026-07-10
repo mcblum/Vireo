@@ -20,6 +20,17 @@ struct ReleaseNote: Identifiable {
 enum ReleaseNotes {
     static let all: [ReleaseNote] = [
         ReleaseNote(
+            version: "0.0.37",
+            date: "July 2026",
+            headline: "The assistant panel grows up \u{2014} and your mail always loads",
+            changes: [
+                "The AI panel is now a real resizable pane: drag the divider between it and the reader and the reader makes room \u{2014} the sidebar, message list, and panel keep their widths, and nothing ever collapses off-screen. Its width and open/closed state are remembered across launches.",
+                "A conversation can never refuse to load. If Vireo\u{2019}s local index drifts out of step with a message file \u{2014} a message that was moved, or one you just sent \u{2014} it now reconciles and recovers on the spot instead of showing a blank reader.",
+                "New Settings \u{25B8} Updates: see the version you\u{2019}re running, check for updates on demand, and turn automatic update checks on or off \u{2014} all in one place, instead of buried in Diagnostics.",
+                "A workflow that files mail into a brand-new folder now creates and subscribes that folder properly (locally and on the server), so it shows up right away instead of briefly vanishing.",
+                "Notification pipelines now run on the workflows engine under the hood, and a workflow that notifies about several new messages at once batches them into one notification (\u{201C}+N more\u{201D}) instead of a burst.",
+            ]),
+        ReleaseNote(
             version: "0.0.36",
             date: "July 2026",
             headline: "Your mail, on autopilot \u{2014} with your hand on the switch",
