@@ -1,30 +1,15 @@
 import SwiftUI
 
-/// Settings ▸ Diagnostics — the opt-in switch for crash & error reporting, and
-/// the automatic-update-check toggle. This pane owns "what talks to the network
-/// beyond your mail servers": the copy is explicit about what does and does not
-/// leave the machine. Crash reporting binds straight to `state.diagnostics`
-/// (whose didSet persists and starts/stops the reporter live); the update toggle
-/// binds to Sparkle's own persisted setting.
+/// Settings ▸ Diagnostics — the opt-in switch for crash & error reporting. This pane
+/// owns "what talks to the network beyond your mail servers": the copy is explicit
+/// about what does and does not leave the machine. Crash reporting binds straight to
+/// `state.diagnostics` (whose didSet persists and starts/stops the reporter live).
+/// (Software-update controls moved to Settings ▸ Updates.)
 struct DiagnosticsSettings: View {
     @EnvironmentObject var state: AppState
-    @EnvironmentObject var appUpdater: AppUpdater
-    // Mirrors Sparkle's persisted automaticallyChecksForUpdates (SPUUpdater isn't
-    // observable) — seeded onAppear, written back on toggle.
-    @State private var autoCheckUpdates = true
 
     var body: some View {
         Form {
-            Section("Software updates") {
-                Toggle("Check for updates automatically", isOn: $autoCheckUpdates)
-                    .onChange(of: autoCheckUpdates) {
-                        appUpdater.updater.automaticallyChecksForUpdates = autoCheckUpdates
-                    }
-                Text("On by default. Vireo asks its update server for the latest version shortly after launch and about every 30 minutes; the request reveals your IP address and Vireo's version — nothing else. Updates never install without you clicking the sidebar's \u{201C}Relaunch to update\u{201D}. Turn this off and Vireo only checks when you choose Vireo ▸ Check for Updates…")
-                    .font(.caption).foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-
             Section("Crash & error reporting") {
                 Toggle("Send crash reports to help fix Vireo", isOn: Binding(
                     get: { state.diagnostics.enabled },
@@ -55,6 +40,5 @@ struct DiagnosticsSettings: View {
             }
         }
         .formStyle(.grouped).padding()
-        .onAppear { autoCheckUpdates = appUpdater.updater.automaticallyChecksForUpdates }
     }
 }

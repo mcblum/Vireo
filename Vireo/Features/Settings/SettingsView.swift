@@ -6,7 +6,7 @@ struct SettingsView: View {
     enum Tab: String, CaseIterable, Identifiable {
         case accounts = "Accounts", servers = "Servers", folders = "Folders"
         case groups = "Groups", signatures = "Signatures"
-        case appearance = "Appearance"
+        case appearance = "Appearance", updates = "Updates"
         case spam = "Spam", assistant = "Assistant", workflows = "Workflows"
         case notifications = "Notifications", mcp = "MCP"
         case diagnostics = "Diagnostics", advanced = "Advanced"
@@ -20,6 +20,7 @@ struct SettingsView: View {
             case .groups:        "rectangle.3.group"
             case .signatures:    "signature"
             case .appearance:    "circle.lefthalf.filled"
+            case .updates:       "arrow.down.circle"
             case .spam:          "hand.raised"
             case .assistant:     "sparkles"
             case .workflows:     "arrow.trianglehead.branch"
@@ -33,7 +34,7 @@ struct SettingsView: View {
         /// Sidebar grouping (System Settings style). Order + membership drive the list;
         /// every case must appear in exactly one section (checked by SettingsTabTests).
         static let sections: [(title: String, tabs: [Tab])] = [
-            ("Appearance",              [.appearance]),
+            ("App",                     [.appearance, .updates]),
             ("Mail",                    [.accounts, .servers, .folders, .groups]),
             ("Composing",               [.signatures]),
             ("Filtering",               [.spam, .assistant, .workflows]),
@@ -87,6 +88,7 @@ struct SettingsView: View {
         case .groups:    GroupsSettings()
         case .signatures: SignaturesSettings()
         case .appearance: AppearanceSettings()
+        case .updates:    UpdatesSettings()
         case .spam:      SpamSettings(openAssistant: { tab = .assistant })
         case .assistant: AssistantSettings(openSpam: { tab = .spam })
         case .workflows: WorkflowsSettings()
