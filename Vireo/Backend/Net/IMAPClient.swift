@@ -267,7 +267,20 @@ actor IMAPClient {
         return nil
     }
 
-    // MARK: - Folder management (rename / empty / delete)
+    // MARK: - Folder management (create / rename / empty / delete)
+
+    /// Create a mailbox server-side (RFC 3501 CREATE) and SUBSCRIBE it. The
+    /// subscribe is the point: Vireo's own `reconcileSubscriptions` (and clients
+    /// like Postbox) hide any custom folder missing from the server's LSUB, so a
+    /// freshly created folder that isn't subscribed flickers hidden until a later
+    /// sync. A CREATE that fails because the mailbox already exists is fine — the
+    /// SUBSCRIBE still runs and is what matters.
+    func createMailbox(_ name: String, username: String, auth: SMTPClient.Auth) async throws {
+        let connection = try await openSession(username: username, auth: auth)
+        defer { connection.cancel(); conn = nil; buffer.removeAll(); tagSeq = 0 }
+        try? await run("CREATE \(quote(name))")   // may already exist; SUBSCRIBE is the goal
+        try await run("SUBSCRIBE \(quote(name))")
+    }
 
     /// Rename a mailbox server-side (RFC 3501 RENAME). Caller renames the matching
     /// local maildir in lockstep so mbsync doesn't recreate the old name.

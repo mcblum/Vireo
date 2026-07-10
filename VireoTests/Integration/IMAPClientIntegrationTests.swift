@@ -146,6 +146,20 @@ final class IMAPClientIntegrationTests: XCTestCase {
 
     // MARK: - Subscriptions (LSUB reconcile)
 
+    /// A newly created folder must be SUBSCRIBED, not just created — an
+    /// unsubscribed folder is hidden by reconcileSubscriptions until a later sync.
+    func test_createMailbox_createsAndSubscribes() async throws {
+        let name = IMAPFixture.uniqueID("it-create-sub")
+        let client = IMAPFixture.client()
+        try await client.createMailbox(name, username: IMAPFixture.username, auth: IMAPFixture.auth)
+        XCTAssertTrue(try IMAPFixture.imapctl("list").components(separatedBy: "\n").contains(name),
+                      "mailbox must exist")
+        let subscribed = try await client.subscribedMailboxes(username: IMAPFixture.username,
+                                                              auth: IMAPFixture.auth)
+        XCTAssertTrue(subscribed.contains(name), "new folder must be subscribed so it isn't hidden")
+        try IMAPFixture.imapctl("delete", name)
+    }
+
     func test_setSubscribed_roundTripsThroughLSUB() async throws {
         let name = IMAPFixture.uniqueID("it-sub")
         try IMAPFixture.imapctl("create", name)

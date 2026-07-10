@@ -1727,8 +1727,12 @@ final class AppState: ObservableObject {
         }
     }
 
-    /// Create a folder under an account's maildir. It shows immediately and, with
-    /// mbsync `Create Both`, is pushed to the server on the next sync.
+    /// Create a folder under an account's maildir. It shows immediately (local
+    /// maildir) and is created + SUBSCRIBED server-side right away, so the
+    /// post-sync `reconcileSubscriptions` — which hides any custom folder missing
+    /// from the server's LSUB — doesn't flicker it hidden until a later sync.
+    /// (mbsync's `Create Both` would mirror the maildir up eventually, but without
+    /// subscribing it, which is exactly what left a fresh folder hidden.)
     func createFolder(in account: Account, named name: String) {
         let trimmed = name.trimmingCharacters(in: .whitespaces)
         guard !trimmed.isEmpty, !trimmed.contains("/") else { return }
@@ -1738,6 +1742,16 @@ final class AppState: ObservableObject {
             try? fm.createDirectory(atPath: "\(base)/\(sub)", withIntermediateDirectories: true)
         }
         loadFolders(for: account)
+        guard let server = mailServer(for: account) else { return }
+        Task {   // async + best-effort; the local folder already shows
+            guard let auth = try? await smtpAuth(for: account, server: server) else { return }
+            do {
+                try await IMAPClient(host: server.imapHost, port: UInt16(server.imapPort))
+                    .createMailbox(trimmed, username: account.username, auth: auth)
+            } catch {
+                DebugLog.log("createFolder: server-side create/subscribe failed (\(trimmed)): \(error.localizedDescription)")
+            }
+        }
     }
 
     /// Non-trashed message count for a folder — for destructive-action confirms.
@@ -2722,7 +2736,14 @@ final class AppState: ObservableObject {
             // folder move does not — the mail stays in the Inbox while a rule or
             // workflow already reported it moved. Never let that pass silently.
             switch first.kind {
-            case .moveTo(let folder), .moveBack(_, let folder):
+            case .moveTo(let folder):
+                await NestNotifier.postMoveFailed(count: batch.count, folder: folder,
+                                                  account: account.address)
+                // Roll back moveToFolder's optimistic Inbox removal — the move
+                // didn't happen, so put the mail back where the user still sees it.
+                try? await notmuch.tag(add: ["inbox"], matching: Self.idSelector(batch.map(\.messageID)))
+                inboxVersion += 1
+            case .moveBack(_, let folder):
                 await NestNotifier.postMoveFailed(count: batch.count, folder: folder,
                                                   account: account.address)
             case .trash, .restoreFromTrash, .routeSpam, .rescueSpam:
@@ -2787,10 +2808,14 @@ final class AppState: ObservableObject {
 
     /// Move the message(s) matching `selector` into `folder`, scoped to that
     /// folder's account (a thread can span accounts; only that account's mail
-    /// moves). The move is server-authoritative (IMAP MOVE), then we AWAIT a sync
-    /// so mbsync relocates the local maildir file, and only THEN drop the `inbox`
-    /// tag. Doing it in this order means the message is never invisible: it stays
-    /// in the Inbox until its file lands in the destination, then cleanly moves.
+    /// moves). UI-first (like trash): the `inbox` tag drops NOW so the mail leaves
+    /// the Inbox instantly — a background/workflow move has no keypress veil to
+    /// hide the row, so without this it lingers until the drain sync. The move is
+    /// server-authoritative and rides the op queue; on success the post-sync
+    /// `postSyncInboxUntagIDs` re-strips `inbox` once the file physically lands
+    /// (notmuch `new` can re-tag the relocated copy), and on FAILURE the executor
+    /// rolls the tag back (executeMailIntents) so a rejected move can't strand the
+    /// mail out of every view.
     private func moveToFolder(selector: String, to folder: MailFolder,
                               source: MailEventSource = .user) {
         Task {
@@ -2812,9 +2837,11 @@ final class AppState: ObservableObject {
             mailEvents.send(.outcome(.init(kind: .moved(destination: folder.relativePath),
                                            messageIDs: locations.map { $0.messageID },
                                            files: srcFiles, source: source)))
-            // The move rides the op queue; the drain's ONE sync pulls it down and
-            // only then drops the `inbox` tag (postSyncInboxUntagIDs) — same
-            // never-invisible ordering as before, without a sync per move.
+            // UI-first: leave the Inbox NOW. The op queue relocates the file behind
+            // us; postSyncInboxUntagIDs re-strips `inbox` after the drain sync, and
+            // a failed move re-adds it (see executeMailIntents).
+            try? await notmuch.tag(remove: ["inbox"], matching: scoped)
+            inboxVersion += 1
             await mailOps.enqueue(locations.map {
                 MailIntent(accountMaildir: folder.accountMaildir, messageID: $0.messageID,
                            sourceFolder: $0.folder, kind: .moveTo(folder: folder.relativePath))
