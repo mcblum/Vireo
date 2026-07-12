@@ -560,6 +560,13 @@ struct RootView: View {
             // Compose is a modal slab over the WHOLE window — placed AFTER the inspector
             // so its scrim + slab cover the assistant too. (Before the inspector, the
             // assistant column sat uncovered to the right of the compose panel.)
+            // While it's up, everything beneath goes hit-test-dead: SwiftUI `.onHover`
+            // fires for OVERLAPPED views too (overlays don't occlude hover the way they
+            // occlude clicks), so the covered reader/list/sidebar chrome kept pushing
+            // its hand/I-beam cursors under the panel. `.onHover` is documented to track
+            // the view's hit-testable area, so this is the supported off-switch — and
+            // clicks were already blocked by the scrim, so nothing interactive is lost.
+            .allowsHitTesting(state.composeDraft == nil)
             .overlay { composePanel }
             // Held sends ("Sending — Undo"), above the compose slab so the toast
             // survives the user opening another draft mid-hold.

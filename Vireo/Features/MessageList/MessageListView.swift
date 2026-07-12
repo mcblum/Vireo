@@ -1957,6 +1957,21 @@ private final class RowHostingView<Content: View>: NSHostingView<Content> {
         guard let sv = superview else { return super.hitTest(point) }
         return bounds.contains(convert(point, from: sv)) ? self : nil
     }
+    // A row's SwiftUI tree hovers via THIS view's tracking area, which fires even
+    // when the compose panel covers the list — so hover-revealed triage buttons
+    // pushed their hand cursor (and hover chrome animated) from UNDER the panel.
+    // This nested hosting tree can't see the panel (it lives in the window's root
+    // hosting view), so gate hover on the click oracle (`NSView.isPointerTarget`).
+    // mouseExited stays ungated: it only clears hover state, and must still fire
+    // when the panel slides over a hovered row.
+    override func mouseEntered(with event: NSEvent) {
+        guard isPointerTarget(at: event.locationInWindow) else { return }
+        super.mouseEntered(with: event)
+    }
+    override func mouseMoved(with event: NSEvent) {
+        guard isPointerTarget(at: event.locationInWindow) else { return }
+        super.mouseMoved(with: event)
+    }
     override func rightMouseDown(with event: NSEvent) {
         onContextMenu?()
         super.rightMouseDown(with: event)

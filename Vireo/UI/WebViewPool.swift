@@ -61,25 +61,17 @@ final class PMWebView: WKWebView {
     /// unaffected — as is wheel scroll and text selection.)
     override func scrollToVisible(_ rect: NSRect) -> Bool { false }
 
-    /// Whether hover events at this window location should reach WebKit. WebKit
-    /// re-asserts the web content's cursor (arrow over text, hand over links) from
-    /// its own mouse-moved tracking area — and tracking areas fire GEOMETRICALLY,
-    /// ignoring occlusion. So with the compose panel slid over the reader, the
-    /// cursor kept mirroring the covered web content underneath. SwiftUI overlays
-    /// do block clicks via hit-testing, so gate hover on the same oracle: forward
-    /// only when this view (or a descendant) is what the pointer is actually over.
-    func shouldForwardHover(at locationInWindow: NSPoint) -> Bool {
-        guard let content = window?.contentView else { return false }
-        return content.hitTest(locationInWindow)?.isDescendant(of: self) == true
-    }
-
+    /// WebKit re-asserts the web content's cursor (arrow over text, hand over
+    /// links) from its own mouse-moved tracking area, which keeps firing when the
+    /// compose panel covers the reader — so gate hover on the click oracle
+    /// (`NSView.isPointerTarget(at:)`, see CursorOcclusion.swift).
     override func mouseMoved(with event: NSEvent) {
-        guard shouldForwardHover(at: event.locationInWindow) else { return }
+        guard isPointerTarget(at: event.locationInWindow) else { return }
         super.mouseMoved(with: event)
     }
 
     override func mouseEntered(with event: NSEvent) {
-        guard shouldForwardHover(at: event.locationInWindow) else { return }
+        guard isPointerTarget(at: event.locationInWindow) else { return }
         super.mouseEntered(with: event)
     }
 
