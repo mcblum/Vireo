@@ -27,50 +27,59 @@ final class MCPServer {
 
     /// When non-nil, every request must present `Authorization: Bearer <this>`
     /// or it's refused with 401 before any JSON-RPC dispatch. Set (with the
-    /// Keychain-held token) by AppState before start(); nil = open loopback.
+    /// Keychain-held token) by AppState — read fresh on every request (see
+    /// `handle`), so flipping Settings ▸ MCP ▸ Require authentication takes
+    /// effect on the very next request with **no socket rebind**: AppState's
+    /// `applyMCPServerState` only calls `start(port:)` when the port or the
+    /// enabled flag actually changes.
     var requiredToken: String?
 
     private var listener: NWListener?
     private(set) var port: UInt16?
     private(set) var lastError: String?
+    /// True while a stop-then-bind is in flight (a real port change, or a
+    /// retry after a transient EADDRINUSE). Settings shows "Restarting…"
+    /// instead of misreporting this as a failure. Never set for auth-only
+    /// config changes, which don't touch the socket at all.
+    private(set) var isRestarting = false
+
+    /// Fires on the main thread whenever isRunning/lastError/isRestarting
+    /// changes. MCPServer is a plain class, not ObservableObject, so SwiftUI
+    /// wouldn't otherwise know a background bind/retry finished — AppState
+    /// wires this once to its own `objectWillChange.send()`.
+    var onStatusChange: (() -> Void)?
 
     /// Protocol revisions we'll echo back; anything else negotiates down to the
     /// oldest streamable-HTTP revision.
     private static let supportedVersions: Set<String> = ["2025-03-26", "2025-06-18"]
     private static let fallbackVersion = "2025-03-26"
+    /// Retries for a bind that fails with EADDRINUSE — our own just-cancelled
+    /// listener can still hold the port for a moment (close/TIME_WAIT race),
+    /// which is not a real external conflict. Internal (not private) so the
+    /// policy itself is asserted in MCPServerTests.
+    static let bindRetryAttempts = 5
+    static let bindRetryDelay: TimeInterval = 0.35
+    /// Safety net if NWListener's cancel→cancelled transition never fires.
+    static let releaseTimeout: TimeInterval = 0.5
 
+    /// Bind a fresh listener on `port`, first gracefully releasing any
+    /// listener already running — awaiting the OS's `.cancelled`
+    /// confirmation (NWListener cancellation is asynchronous) before binding
+    /// again. That await is what prevents "port already in use": binding
+    /// immediately after `cancel()` used to race the old socket's release.
     func start(port: UInt16) {
-        stop()
         lastError = nil
-        do {
-            let params = NWParameters.tcp
-            guard let nwPort = NWEndpoint.Port(rawValue: port) else {
-                lastError = "invalid port \(port)"; return
-            }
-            params.requiredLocalEndpoint = NWEndpoint.hostPort(host: .ipv4(.loopback), port: nwPort)
-            params.allowLocalEndpointReuse = true
-            let l = try NWListener(using: params)
-            l.stateUpdateHandler = { [weak self] st in
-                if case .failed(let err) = st {
-                    self?.lastError = err.localizedDescription
-                    DebugLog.log("mcp: listener failed: \(err)")
-                }
-            }
-            l.newConnectionHandler = { [weak self] conn in self?.serve(conn) }
-            l.start(queue: .global(qos: .userInitiated))
-            listener = l
-            self.port = port
-            DebugLog.log("mcp: listening on 127.0.0.1:\(port)")
-        } catch {
-            lastError = error.localizedDescription
-            DebugLog.log("mcp: listen failed on \(port): \(error)")
+        isRestarting = listener != nil
+        notify()
+        releaseCurrentListener { [weak self] in
+            self?.bind(port: port, attempt: 0)
         }
     }
 
     func stop() {
-        listener?.cancel()
-        listener = nil
-        port = nil
+        isRestarting = false
+        releaseCurrentListener {}
+        notify()
     }
 
     /// Refuse to start and surface why (e.g. auth required but no token could
@@ -79,9 +88,108 @@ final class MCPServer {
         stop()
         lastError = message
         DebugLog.error("mcp: \(message)")
+        notify()
     }
 
     var isRunning: Bool { listener != nil }
+
+    // MARK: - bind / release
+
+    /// Cancel the current listener (if any) and wait for the OS to confirm
+    /// the port is released before calling `completion`. Safe to call with
+    /// nothing running — proceeds straight to `completion`.
+    private func releaseCurrentListener(completion: @escaping () -> Void) {
+        guard let l = listener else { completion(); return }
+        listener = nil
+        port = nil
+        var finished = false
+        let finish = {
+            guard !finished else { return }
+            finished = true
+            completion()
+        }
+        l.stateUpdateHandler = { st in
+            if case .cancelled = st { DispatchQueue.main.async(execute: finish) }
+        }
+        l.cancel()
+        DispatchQueue.main.asyncAfter(deadline: .now() + Self.releaseTimeout, execute: finish)
+    }
+
+    private func bind(port: UInt16, attempt: Int) {
+        do {
+            let params = NWParameters.tcp
+            guard let nwPort = NWEndpoint.Port(rawValue: port) else {
+                isRestarting = false
+                lastError = "invalid port \(port)"
+                notify()
+                return
+            }
+            params.requiredLocalEndpoint = NWEndpoint.hostPort(host: .ipv4(.loopback), port: nwPort)
+            params.allowLocalEndpointReuse = true
+            let l = try NWListener(using: params)
+            l.stateUpdateHandler = { [weak self] st in
+                DispatchQueue.main.async { self?.handleBindState(st, attemptListener: l, port: port, attempt: attempt) }
+            }
+            l.newConnectionHandler = { [weak self] conn in self?.serve(conn) }
+            l.start(queue: .global(qos: .userInitiated))
+            listener = l
+            self.port = port
+            DebugLog.log("mcp: listening on 127.0.0.1:\(port)")
+        } catch {
+            isRestarting = false
+            lastError = error.localizedDescription
+            DebugLog.log("mcp: listen failed on \(port): \(error)")
+            notify()
+        }
+    }
+
+    /// Handles a listener's state transitions on the main thread. `attempt`
+    /// tracks retries for this one bind; `attemptListener` identifies which
+    /// attempt this callback belongs to, so a superseded attempt (port
+    /// changed again mid-retry) can't clobber a newer one.
+    private func handleBindState(_ state: NWListener.State, attemptListener: NWListener, port: UInt16, attempt: Int) {
+        switch state {
+        case .ready:
+            guard attemptListener === listener else { return }
+            isRestarting = false
+            notify()
+        case .failed(let err):
+            guard attemptListener === listener else { return }
+            if Self.isAddressInUse(err), attempt < Self.bindRetryAttempts {
+                DebugLog.log("mcp: bind busy on \(port), retry \(attempt + 1)/\(Self.bindRetryAttempts)")
+                listener = nil
+                self.port = nil
+                attemptListener.cancel()
+                DispatchQueue.main.asyncAfter(deadline: .now() + Self.bindRetryDelay) { [weak self] in
+                    self?.bind(port: port, attempt: attempt + 1)
+                }
+            } else {
+                isRestarting = false
+                lastError = Self.isAddressInUse(err)
+                    ? "port \(port) is in use by another app — choose a different port above"
+                    : err.localizedDescription
+                listener = nil
+                self.port = nil
+                DebugLog.log("mcp: listener failed: \(err)")
+                notify()
+            }
+        default:
+            break
+        }
+    }
+
+    /// Internal (not private) so MCPServerTests can pin the EADDRINUSE
+    /// detection directly — the thing that decides "retry" vs. "real
+    /// conflict, report it."
+    static func isAddressInUse(_ error: NWError) -> Bool {
+        if case .posix(let code) = error, code == .EADDRINUSE { return true }
+        return false
+    }
+
+    private func notify() {
+        if Thread.isMainThread { onStatusChange?() }
+        else { DispatchQueue.main.async { [weak self] in self?.onStatusChange?() } }
+    }
 
     // MARK: - HTTP plumbing
 

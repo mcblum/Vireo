@@ -2,16 +2,23 @@ import SwiftUI
 import AppKit
 
 /// Settings ▸ MCP — the opt-in switch for the agent server. Kept deliberately
-/// small: a toggle, a port, a live status line, and the one command an agent
-/// user needs to connect. Everything binds straight to `state.mcpConfig`
-/// (whose didSet persists + restarts the listener).
+/// small: a toggle, a port, a live status line, and a connect snippet for
+/// whichever agent harness the user picks (Matt: "I only use Claude, but
+/// maybe OpenCode / Codex / whatever people use"). Everything binds straight
+/// to `state.mcpConfig` (whose didSet persists + rebinds the listener only
+/// when the port or enabled flag actually changes — see
+/// AppState.applyMCPServerState — so the auth toggle below never restarts
+/// the socket).
 struct MCPSettings: View {
     @EnvironmentObject var state: AppState
     @State private var portText = ""
     @State private var copied = false
     // The token lives in the Keychain, invisible to SwiftUI — bump this after
-    // Regenerate so body re-runs and the connect command shows the new token.
+    // Regenerate so body re-runs and the connect snippet shows the new token.
     @State private var tokenEpoch = 0
+    /// Which harness's snippet to show — persisted like other Settings UI
+    /// prefs (AppearanceMode / TextSize pattern), not routed through AppState.
+    @AppStorage(MCPHarness.storageKey) private var harnessRaw = MCPHarness.claudeCode.rawValue
 
     var body: some View {
         Form {
@@ -43,7 +50,7 @@ struct MCPSettings: View {
                     get: { state.mcpConfig.isAuthRequired },
                     set: { state.mcpConfig.requireAuth = $0 }
                 ))
-                Text("Off: any process on this Mac can talk to the server (it is still never reachable from the network). On: Vireo generates a token — kept in your Keychain — and refuses connections without it. The connect command below includes the token automatically.")
+                Text("Off: any process on this Mac can talk to the server (it is still never reachable from the network). On: Vireo generates a token — kept in your Keychain — and refuses connections without it. The connect snippet below includes the token automatically.")
                     .font(.caption).foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
                 if state.mcpConfig.isAuthRequired {
@@ -56,26 +63,46 @@ struct MCPSettings: View {
                         }
                         Spacer()
                     }
-                    Text("Regenerating invalidates the old token — reconnect agents with the new command.")
+                    Text("Regenerating invalidates the old token — reconnect agents with the new snippet.")
                         .font(.caption2).foregroundStyle(.tertiary)
                 }
             }
 
             if state.mcpConfig.enabled {
                 Section("Connect an agent") {
-                    HStack(spacing: 8) {
-                        Text(connectCommand)
-                            .font(.system(size: 11, design: .monospaced))
-                            .textSelection(.enabled)
-                            .lineLimit(1).truncationMode(.middle)
-                        Spacer()
-                        TextPillButton(title: copied ? "Copied" : "Copy", tint: Theme.accent) {
-                            NSPasteboard.general.clearContents()
-                            NSPasteboard.general.setString(connectCommand, forType: .string)
-                            copied = true
-                            Task { try? await Task.sleep(for: .seconds(2)); copied = false }
+                    LabeledPicker(label: "Harness", selection: $harnessRaw) {
+                        ForEach(MCPHarness.allCases) { harness in
+                            Text(harness.label).tag(harness.rawValue)
                         }
                     }
+
+                    VStack(alignment: .leading, spacing: 6) {
+                        HStack {
+                            Spacer()
+                            TextPillButton(title: copied ? "Copied" : "Copy", tint: Theme.accent) {
+                                NSPasteboard.general.clearContents()
+                                NSPasteboard.general.setString(connectSnippet, forType: .string)
+                                copied = true
+                                Task { try? await Task.sleep(for: .seconds(2)); copied = false }
+                            }
+                        }
+                        ScrollView(.vertical) {
+                            Text(connectSnippet)
+                                .font(.system(size: 11, design: .monospaced))
+                                .textSelection(.enabled)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                        }
+                        .frame(maxHeight: 160)
+                    }
+                    .padding(8)
+                    .background(RoundedRectangle(cornerRadius: Theme.controlRadius).fill(Color.secondary.opacity(0.08)))
+
+                    if let caption = selectedHarness.caption {
+                        Text(caption)
+                            .font(.caption2).foregroundStyle(.tertiary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+
                     Text("Tools: search_mail (Vireo's search syntax, including is:human), read_thread, triage (archive/trash/flag/spam/move — all undoable), list_mailboxes, save_nest, compose_draft, plus workflows (list/upsert/delete/test/apply — a workflow an agent creates stays OFF until you enable it in Settings ▸ Workflows).")
                         .font(.caption).foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
@@ -85,15 +112,24 @@ struct MCPSettings: View {
         .formStyle(.grouped).padding()
     }
 
-    private var connectCommand: String {
-        var cmd = "claude mcp add --transport http vireo http://127.0.0.1:\(state.mcpConfig.port)/mcp"
-        if state.mcpConfig.isAuthRequired, let token = state.mcpAuthToken(createIfMissing: true) {
-            cmd += " --header \"Authorization: Bearer \(token)\""
-        }
-        return cmd
+    private var selectedHarness: MCPHarness { MCPHarness(rawValue: harnessRaw) ?? .claudeCode }
+
+    /// The snippet for whichever harness is selected — recomputed from live
+    /// state every time the port, the auth toggle, or the harness picker
+    /// changes. The token is minted lazily (Keychain, first use) only when
+    /// auth is on AND this section is actually on screen.
+    private var connectSnippet: String {
+        let token = state.mcpConfig.isAuthRequired ? state.mcpAuthToken(createIfMissing: true) : nil
+        return selectedHarness.snippet(port: state.mcpConfig.port, token: token)
     }
 
     private var statusInfo: StatusInfo {
+        // Restarting (a port change, or an EADDRINUSE retry after our own
+        // just-cancelled listener) is transient, not a failure — only a
+        // genuine external conflict after retries land in lastError below.
+        if state.mcpServer.isRestarting {
+            return .init(kind: .running, message: "Restarting…")
+        }
         if let err = state.mcpServer.lastError { return .init(kind: .failure, message: "Failed: \(err)") }
         if state.mcpServer.isRunning {
             return .init(kind: .success, message: "Listening on 127.0.0.1:\(state.mcpConfig.port)")

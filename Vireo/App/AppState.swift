@@ -423,7 +423,7 @@ final class AppState: ObservableObject {
         didSet {
             guard mcpConfig != oldValue else { return }
             saveConfig()
-            applyMCPServerState()
+            applyMCPServerState(previous: oldValue)
         }
     }
     let mcpServer = MCPServer()
@@ -459,8 +459,23 @@ final class AppState: ObservableObject {
 
     /// Start or stop the MCP listener to match the config. Called on config
     /// changes and once at launch (the property initializer can't — `self`).
-    func applyMCPServerState() {
+    ///
+    /// Only rebinds the socket when the change actually requires it (the
+    /// port, or enabled flipping). `Require authentication` — and Regenerate
+    /// — just update `mcpServer.requiredToken`, which the server reads fresh
+    /// on every request; no restart, no interruption for a connected agent.
+    /// This is also the fix for the "port already in use" bug a
+    /// restart-on-every-change policy used to hit: toggling auth no longer
+    /// touches the socket at all, so there's nothing to race.
+    ///
+    /// `previous` is the config before this change (nil when there's nothing
+    /// running yet, e.g. at launch — always safe, since a fresh bind is
+    /// harmless when idle).
+    func applyMCPServerState(previous: MCPConfig? = nil) {
         mcpServer.state = self
+        if mcpServer.onStatusChange == nil {
+            mcpServer.onStatusChange = { [weak self] in self?.objectWillChange.send() }
+        }
         if mcpConfig.isAuthRequired {
             guard let token = mcpAuthToken(createIfMissing: true) else {
                 // Fail CLOSED: auth demanded but no token available (Keychain
@@ -472,11 +487,13 @@ final class AppState: ObservableObject {
         } else {
             mcpServer.requiredToken = nil
         }
-        if mcpConfig.enabled {
-            mcpServer.start(port: mcpConfig.port)
-        } else {
+
+        guard mcpConfig.enabled else {
             mcpServer.stop()
+            return
         }
+        guard mcpConfig.needsRebind(from: previous, isRunning: mcpServer.isRunning) else { return }
+        mcpServer.start(port: mcpConfig.port)
     }
 
     /// The MCP bearer token (Keychain `mcp-token`, service "Vireo") — created on
@@ -494,11 +511,13 @@ final class AppState: ObservableObject {
         return token
     }
 
-    /// Mint a fresh MCP token (invalidates the old one everywhere) and rebind
-    /// the listener. For "the token leaked / I pasted it somewhere public."
+    /// Mint a fresh MCP token (invalidates the old one everywhere). Doesn't
+    /// touch the socket — just swaps `mcpServer.requiredToken`, which the
+    /// server reads fresh per request — so this doesn't interrupt whatever's
+    /// already connected. For "the token leaked / I pasted it somewhere public."
     func mcpRegenerateAuthToken() {
         Keychain.delete(account: "mcp-token", service: "Vireo")
-        applyMCPServerState()
+        applyMCPServerState(previous: mcpConfig)
     }
     /// Mailing lists the user is on (harvested from List-Unsubscribe headers as mail
     /// is opened) — drives the Subscriptions screen + one-click unsubscribe.
