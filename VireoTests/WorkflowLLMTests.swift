@@ -395,6 +395,45 @@ final class WorkflowLLMHelperTests: XCTestCase {
     }
 }
 
+/// MCP consent hygiene: an upsert carries a stored model grant forward ONLY
+/// when it leaves every llm action untouched (pure seam, `carriedLLMBudget`).
+final class MCPWorkflowLLMBudgetTests: XCTestCase {
+
+    private func workflow(prompt: String, budget: Int? = nil,
+                          extra: [WorkflowAction] = []) -> Workflow {
+        Workflow(name: "w", condition: "is:unread", llmBudget: budget,
+                 actions: [.llm(prompt: prompt, fields: [], output: "llm",
+                                gate: nil, model: "", scope: .message)] + extra)
+    }
+
+    func test_unchangedLLMActions_carryTheBudgetForward() {
+        let existing = workflow(prompt: "p", budget: 50)
+        let update = workflow(prompt: "p", extra: [.markRead])   // non-llm edits are fine
+        XCTAssertEqual(MCPTools.carriedLLMBudget(new: update, existing: existing), 50)
+    }
+
+    func test_changedPrompt_clearsTheBudget() {
+        let existing = workflow(prompt: "p", budget: 50)
+        let update = workflow(prompt: "p2 — now with {{body}}")
+        XCTAssertNil(MCPTools.carriedLLMBudget(new: update, existing: existing),
+                     "a rewritten prompt = different data sent to the model = re-consent")
+    }
+
+    func test_newWorkflow_orFirstLLMAction_neverArrivesGranted() {
+        let new = workflow(prompt: "p", budget: 999)   // payload budget is never consulted
+        XCTAssertNil(MCPTools.carriedLLMBudget(new: new, existing: nil))
+        let existingNoLLM = Workflow(name: "w", condition: "q", llmBudget: 50, actions: [.archive])
+        XCTAssertNil(MCPTools.carriedLLMBudget(new: new, existing: existingNoLLM))
+    }
+
+    func test_noLLMActions_meansNoBudget() {
+        let existing = workflow(prompt: "p", budget: 50)
+        let update = Workflow(name: "w", condition: "q", actions: [.archive])
+        XCTAssertNil(MCPTools.carriedLLMBudget(new: update, existing: existing),
+                     "dropping the llm actions drops the grant")
+    }
+}
+
 /// `setReminder at:` grows two shapes for llm-extracted dates (design §3).
 final class WorkflowReminderTimeLLMTests: XCTestCase {
     private var cal: Calendar = {

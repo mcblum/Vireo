@@ -126,17 +126,31 @@ enum MCPTools {
             is that one message, never a schedule or the whole store, and it can fire again if the same \
             reminder is re-snoozed and wakes again later). The condition is \
             search_mail's friendly syntax; actions run in order, each \
-            {"type": "move"|"archive"|"trash"|"markSpam"|"markRead"|"flag"|"tag"|"notify"|"setReminder"|"webhook", …} \
+            {"type": "move"|"archive"|"trash"|"markSpam"|"markRead"|"flag"|"tag"|"notify"|"setReminder"|"webhook"|"llm", …} \
             (move: folder; tag: add/remove arrays; notify: priority timeSensitive/standard/quiet + \
-            templated body; setReminder: after "2h" or at "18:00"; webhook: HTTPS url/method/body/headers, \
+            templated body; setReminder: after "2h" or at "18:00"/"2026-07-20" (a date fires 09:00 local) \
+            /ISO datetime; webhook: HTTPS url/method/body/headers, \
             templated with {{subject}} {{from}} {{fromAddress}} {{to}} {{date}} {{messageID}} {{snippet}} \
             {{summary}} (the assistant's one-liner; notify/webhook wait up to 45s for it on live arrivals) \
             and {{body}} (full plain text, capped ~8,000 chars) — {{sender}}/{{recipient}} are aliases, \
             {{summary|snippet}} chains fall back to the first non-empty value; double braces only, single \
             braces stay literal. Webhook bodies with a JSON content type (the default) get substituted \
-            values JSON-escaped automatically). \
+            values JSON-escaped automatically. \
+            llm: ONE call to the user's own assistant server — {"type": "llm", "prompt": templated user \
+            content, "fields"?: {name: instruction | {instruction, oneOf: [allowed values]}}, "output"?: \
+            binding namespace (default "llm"), "gate"?: one field name answered true/false (false/failed \
+            skips the workflow's REMAINING actions — fail closed), "model"?: an installed model (same \
+            server only), "scope"?: "message" (per match) or "run" (ONE digest call per scheduled run, \
+            binding into the batched notify body)}. Later actions read {{llm}} / {{llm.field}} — so \
+            move folders, tag names, notify/webhook bodies, and setReminder times can be model-directed. \
+            HARD RULE: a move folder templated from an llm output must use a field with oneOf (the model \
+            cannot invent folders); same for tag names unless that tag action sets "freeform": true. \
+            Batched/scheduled runs also provide {{count}} (matches this run) and {{matches}} (their \
+            subjects, capped 10). \
             The workflow is saved DISABLED and pending review — the user must enable it in Vireo's \
-            Settings ▸ Workflows; webhook hosts are authorized there too. Use test_workflow first to check the condition.
+            Settings ▸ Workflows; webhook hosts are authorized there too, and llm actions run only after \
+            the user grants a per-workflow daily model-call budget at enable (any upsert that adds or \
+            changes llm actions clears an existing grant). Use test_workflow first to check the condition.
             """,
             "inputSchema": [
                 "type": "object",
@@ -399,6 +413,15 @@ enum MCPTools {
             if wf.needsNewerVireo { row["needs_newer_vireo"] = true }
             let unauthorized = wf.webhookHosts.filter { !state.authorizedWebhookHosts.contains($0) }
             if !unauthorized.isEmpty { row["unauthorized_webhook_hosts"] = unauthorized }
+            if wf.hasLLMActions {
+                // Mirrors unauthorized_webhook_hosts: the model grant's state.
+                if let budget = wf.llmBudget {
+                    row["llm_budget"] = budget
+                    row["llm_calls_today"] = state.workflowState.llmCallsToday(wf.id)
+                } else {
+                    row["llm_unapproved"] = true
+                }
+            }
             return row
         }
         return json(["workflows": rows,
@@ -439,6 +462,20 @@ enum MCPTools {
                     throw MCPToolError("webhook url must be a valid HTTPS URL: \(url)")
                 }
             }
+            if case let .llm(prompt, fields, output, gate, _, scope) = action {
+                if let problem = WorkflowLLM.validationProblem(prompt: prompt, fields: fields,
+                                                               output: output, gate: gate,
+                                                               scope: scope) {
+                    throw MCPToolError("llm action: \(problem)")
+                }
+            }
+        }
+        // Cross-action llm rules (one rulebook with the editor): duplicate
+        // output names, and the model-routing guard — a move folder (or
+        // non-freeform tag) templated from an llm output must name a
+        // choice field (`oneOf`), so a hallucinated folder is impossible.
+        if let routing = WorkflowLLM.routingProblem(actions: workflow.actions) {
+            throw MCPToolError(routing)
         }
         // The condition must actually execute — notmuch is the validator.
         let compiled = state.workflowMatchSelector(workflow)
@@ -466,13 +503,19 @@ enum MCPTools {
         workflow.pendingReview = true
         workflow.source = .mcp
 
+        // The model grant can NEVER arrive through this tool: the payload's
+        // llmBudget is discarded; a stored budget carries forward only when
+        // the upsert leaves every llm action untouched. Adding or CHANGING
+        // any llm action (a rewritten prompt = different data sent to the
+        // model) clears it — the human re-grants at enable.
+        let existing = state.workflows.first { $0.id == workflow.id }
+            ?? state.workflows.first { $0.name == workflow.name && $0.source == .mcp }
+        workflow.llmBudget = Self.carriedLLMBudget(new: workflow, existing: existing)
+        let llmChanged = workflow.llmActions != (existing?.llmActions ?? [])
+
         let verb: String
-        if let i = state.workflows.firstIndex(where: { $0.id == workflow.id }) {
-            state.updateWorkflow(workflow)
-            _ = i
-            verb = "updated"
-        } else if let i = state.workflows.firstIndex(where: { $0.name == workflow.name && $0.source == .mcp }) {
-            workflow.id = state.workflows[i].id
+        if let existing {
+            workflow.id = existing.id
             state.updateWorkflow(workflow)
             verb = "updated"
         } else {
@@ -490,6 +533,10 @@ enum MCPTools {
         if !unauthorized.isEmpty {
             result["webhook_consent_needed"] = unauthorized
             result["webhook_note"] = "The user will be asked to authorize these hosts when enabling."
+        }
+        if workflow.hasLLMActions, workflow.llmBudget == nil {
+            result["llm_consent_needed"] = true
+            result["llm_note"] = "This workflow's llm actions \(llmChanged && existing?.llmBudget != nil ? "changed, so its model-call approval was cleared — " : "")run only after the user approves model use (a per-workflow daily call budget) when enabling in Settings ▸ Workflows."
         }
         return json(result)
     }
@@ -581,6 +628,16 @@ enum MCPTools {
         ]
         if outcome.webhooksCapped { result["webhooks_capped_at"] = AppState.workflowApplyWebhookCap }
         return json(result)
+    }
+
+    /// The model grant an MCP upsert may carry forward (pure, tested): the
+    /// stored budget survives ONLY when every llm action is byte-identical to
+    /// the existing workflow's — an agent can propose or rewrite prompts, but
+    /// any change to what would be sent to the model routes the human back
+    /// through the consent alert at enable. The payload's own llmBudget is
+    /// never consulted: agents cannot self-grant.
+    nonisolated static func carriedLLMBudget(new: Workflow, existing: Workflow?) -> Int? {
+        new.llmActions == (existing?.llmActions ?? []) ? existing?.llmBudget : nil
     }
 
     /// Decode a workflow from a tools/call JSON object via the same tolerant
