@@ -140,11 +140,13 @@ struct VireoApp: App {
             CommandGroup(replacing: .help) { HelpMenuCommands(state: state) }
         }
 
-        // Standalone reader windows — "Open in New Window" on any message. Keyed by
-        // message id, so opening the same message twice focuses the existing window.
-        WindowGroup(id: "message", for: String.self) { $messageID in
-            if let messageID {
-                ReaderView(overrideMessageID: messageID)
+        // Standalone reader windows — "Open in New Window" on any message: the
+        // whole thread, or one message solo when a conversation block was
+        // selected (MessageWindowRequest.solo). Keyed by the request, so
+        // re-opening the same one focuses the existing window.
+        WindowGroup(id: "message", for: MessageWindowRequest.self) { $request in
+            if let request {
+                ReaderView(overrideMessageID: request.messageID, soloMessage: request.solo)
                     .environmentObject(state)
                     .environmentObject(state.llmActivity)
                     .frame(minWidth: 620, minHeight: 440)

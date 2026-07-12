@@ -96,7 +96,7 @@ private struct MessageBlock: View {
     @State private var bodyHeight: CGFloat = 24
     @State private var hovering = false
     // "Discard Draft…" pending confirmation (destructive → always confirm).
-    @State private var confirmingDraftDiscard = false
+    @State private var draftToDiscard: ParsedMessage?
 
     private static let railWidth: CGFloat = 30
     private static let nodeY: CGFloat = 16        // node center, aligned to the sender line (8pt pad + ~half-line)
@@ -163,115 +163,19 @@ private struct MessageBlock: View {
         .contentShape(Rectangle())
         .onTapGesture { onSelect() }
         .onHover { hovering = $0 }
-        // Right-click anywhere on the message block = the reader toolbar's verbs
-        // (parity with the list's row menu). Message-scoped where the toolbar is
-        // (archive/trash/move THIS message); snooze/remind are thread-level by
-        // design — a return ticket for the conversation. The sender-name menu
-        // (search include/exclude) stays its own, more specific target.
+        // Right-click anywhere on the message block = the shared message-scoped
+        // menu (parity with the list's sub-rows — see MessageMenuItems for the
+        // verb set and the draft collapse). The sender-name menu (search
+        // include/exclude) stays its own, more specific target.
         .contextMenu {
-            if message.isDraft {
-                // Unsent draft — the surface collapses to the draft verbs
-                // (mirrors the reader toolbar): resume it, or discard it.
-                // Triage verbs (flag/snooze/archive/spam/trash) are meaningless
-                // or misleading on unsent mail; trash folds into Discard, which
-                // also cleans up the server copy.
-                Button {
-                    if let windowID = state.editDraft(message) {
-                        openWindow(id: "compose", value: windowID)
-                    }
-                } label: {
-                    Label("Edit Draft", systemImage: "square.and.pencil")
-                }
-                Divider()
-                Button(role: .destructive) { confirmingDraftDiscard = true } label: {
-                    Label("Discard Draft…", systemImage: "trash")
-                }
-            } else {
-                Button { state.reply(to: message, all: false) } label: {
-                    Label("Reply", systemImage: "arrowshape.turn.up.left")
-                }
-                Button { state.reply(to: message, all: true) } label: {
-                    Label("Reply All", systemImage: "arrowshape.turn.up.left.2")
-                }
-                Button { state.forward(message) } label: {
-                    Label("Forward", systemImage: "arrowshape.turn.up.right")
-                }
-                Divider()
-                Button { state.setFlag(!message.isFlagged, messageID: message.id) } label: {
-                    Label(message.isFlagged ? "Unflag" : "Flag",
-                          systemImage: message.isFlagged ? "star.slash" : "star")
-                }
-                Button { state.setUnread(!message.isUnread, messageID: message.id) } label: {
-                    Label(message.isUnread ? "Mark as Read" : "Mark as Unread",
-                          systemImage: message.isUnread ? "envelope.open" : "envelope.badge")
-                }
-                // Export THIS message as a raw .eml (a copy of its maildir file).
-                Button { state.exportMessage(message) } label: {
-                    Label("Save As…", systemImage: "square.and.arrow.down")
-                }
-                // Headers, body, MIME structure exactly as stored — see RawSourceView.
-                Button {
-                    openWindow(id: "raw-source", value: RawSourceRequest(messageID: message.id, subject: message.subject))
-                } label: {
-                    Label("View Raw Source", systemImage: "doc.plaintext")
-                }
-                Divider()
-                Menu {
-                    SnoozeMenuItems { date in
-                        state.snoozeThread(messageID: message.id, until: date,
-                                           subject: message.subject, sender: message.from.display)
-                    } custom: {
-                        state.customSnoozeRequest = CustomSnoozeRequest(kind: .snooze) { [weak state] date in
-                            state?.snoozeThread(messageID: message.id, until: date,
-                                                subject: message.subject, sender: message.from.display)
-                        }
-                    }
-                } label: {
-                    Label("Snooze", systemImage: "clock")
-                }
-                Menu {
-                    SnoozeMenuItems { date in
-                        state.remindThread(messageID: message.id, at: date,
-                                           subject: message.subject, sender: message.from.display)
-                    } custom: {
-                        state.customSnoozeRequest = CustomSnoozeRequest(kind: .reminder) { [weak state] date in
-                            state?.remindThread(messageID: message.id, at: date,
-                                                subject: message.subject, sender: message.from.display)
-                        }
-                    }
-                } label: {
-                    Label("Remind Me", systemImage: "bell")
-                }
-                Divider()
-                Button { state.archive(messageID: message.id) } label: {
-                    Label("Archive", systemImage: "archivebox")
-                }
-                Menu {
-                    MoveToFolderItems(state: state) { folder in
-                        state.move(messageID: message.id, to: folder)
-                    }
-                } label: {
-                    Label("Move to Folder", systemImage: "folder")
-                }
-                Button { state.markSpam(messageID: message.id) } label: {
-                    Label("Mark as Spam", systemImage: "xmark.bin")
-                }
-                Button(role: .destructive) { state.trash(messageID: message.id) } label: {
-                    Label("Trash", systemImage: "trash")
-                }
-            }
+            MessageMenuItems(state: state, openWindow: openWindow, message: message,
+                             onDiscardDraft: { draftToDiscard = message })
         }
         // Discard is destructive → always confirm. The dialog lives on this
         // block's own node (one alert-family modifier per node — macOS drops
         // extras silently).
-        .confirmationDialog("Discard this draft?",
-                            isPresented: $confirmingDraftDiscard,
-                            titleVisibility: .visible) {
-            Button("Discard Draft", role: .destructive) { state.discardDraftMessage(message) }
-            Button("Keep Draft", role: .cancel) {}
-        } message: {
-            Text("The draft will be deleted from the Drafts folder. This can't be undone.")
-        }
+        .modifier(DraftDiscardConfirm(item: $draftToDiscard,
+                                      discard: { state.discardDraftMessage($0) }))
         // A little breathing room between messages. It's outside the highlight (so the
         // selection stays tight) and inside the block (so the rail spans it and the
         // timeline line stays continuous).
