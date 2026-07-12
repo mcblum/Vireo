@@ -29,6 +29,16 @@ final class LLMActivityLog: ObservableObject {
     init() { load() }
 
     func record(_ entry: LLMActivity) {
+        // A USER decision is inviolable: once the user has said spam/not-spam, a
+        // later automatic verdict must never replace it (a re-review after a tag
+        // wipe, a duplicate-file pass, a retry — none of them outrank the user).
+        // Only a fresh summary is adopted, additively.
+        if let mid = entry.messageID, let existing = byMessage[mid], existing.userDecided == true {
+            if existing.summary == nil, let summary = entry.summary {
+                setSummary(messageID: mid, summary: summary)
+            }
+            return
+        }
         // One timeline row per message: a re-review (or a retry after an error)
         // replaces the prior row rather than stacking a duplicate.
         if let mid = entry.messageID { recent.removeAll { $0.messageID == mid } }
@@ -64,19 +74,32 @@ final class LLMActivityLog: ObservableObject {
     /// Apply the user's explicit spam / not-spam decision (from the message list or
     /// context menu) to a recorded verdict. The user is ground truth, so the verdict
     /// flips to match — keeping the inline badge and this log in sync with the mailbox.
-    /// No-op for mail the assistant never reviewed (nothing to sync).
+    /// Marks the entry `userDecided` so no automatic verdict can ever replace it, and
+    /// UPSERTS when the assistant never reviewed the message: this store is the
+    /// durable watermark (notmuch `llm-*` tags die with a maildir re-download), so a
+    /// user decision must be persisted here even for never-reviewed mail.
     func setUserDecision(messageID mid: String, spam: Bool) {
-        guard var entry = byMessage[mid] else { return }
-        entry.verdict = spam ? "spam" : "ham"
-        entry.applied = spam       // spam → it's in the Spam folder now; ham → it isn't
-        entry.resolved = true
-        entry.outcome = nil        // it's now exactly where the user put it
-        byMessage[mid] = entry
+        if var entry = byMessage[mid] {
+            entry.verdict = spam ? "spam" : "ham"
+            entry.applied = spam       // spam → it's in the Spam folder now; ham → it isn't
+            entry.resolved = true
+            entry.outcome = nil        // it's now exactly where the user put it
+            entry.userDecided = true
+            byMessage[mid] = entry
+        } else {
+            byMessage[mid] = LLMActivity(date: Date(), from: "", subject: "",
+                                         messageID: mid, model: "user",
+                                         verdict: spam ? "spam" : "ham",
+                                         confidence: nil, category: nil, reason: nil,
+                                         latencyMs: nil, applied: spam, resolved: true,
+                                         userDecided: true)
+        }
         for i in recent.indices where recent[i].messageID == mid {
-            recent[i].verdict = entry.verdict
-            recent[i].applied = entry.applied
+            recent[i].verdict = spam ? "spam" : "ham"
+            recent[i].applied = spam
             recent[i].resolved = true
             recent[i].outcome = nil
+            recent[i].userDecided = true
         }
         revision += 1
         persist()

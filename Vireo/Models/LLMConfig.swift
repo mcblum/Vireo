@@ -121,6 +121,10 @@ struct LLMActivity: Codable, Identifiable {
     /// In Confirm-first mode, whether the user has handled this flag (approved or
     /// dismissed). nil/false + spam verdict = still awaiting review.
     var resolved: Bool? = nil
+    /// True when `verdict` is the USER's explicit spam/not-spam decision — ground
+    /// truth. An automatic verdict must never replace it (`LLMActivityLog.record`
+    /// enforces this; the notmuch side is the `llm-user` tag). nil for back-compat.
+    var userDecided: Bool? = nil
     /// What became of the message *outside* the assistant (trashed, archived, moved,
     /// filed as spam from the list). When set, the row reads as struck-through with
     /// this label, so the log reflects reality. nil = still where the assistant left it.

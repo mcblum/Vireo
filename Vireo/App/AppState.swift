@@ -3346,9 +3346,14 @@ final class AppState: ObservableObject {
     /// Persist an LLM decision to the DB as notmuch tags — the permanent record.
     /// `llm-reviewed` marks that the assistant has seen it; `llm-spam`/`llm-ham`
     /// is its verdict. These never auto-clear (only the explicit reset removes them).
-    func applyLLMTags(messageID mid: String, spam: Bool) async {
-        try? await notmuch.tag(add: ["llm-reviewed", spam ? "llm-spam" : "llm-ham"],
-                               remove: [spam ? "llm-ham" : "llm-spam"], matching: NotmuchClient.idTerm(mid),
+    /// `userDecided: false` (every automatic verdict) is guarded by `not tag:llm-user`
+    /// so it can NEVER overwrite a user decision; `userDecided: true` writes
+    /// unconditionally and stamps `llm-user` — the user's word is ground truth.
+    func applyLLMTags(messageID mid: String, spam: Bool, userDecided: Bool = false) async {
+        var add = ["llm-reviewed", spam ? "llm-spam" : "llm-ham"]
+        if userDecided { add.append("llm-user") }
+        try? await notmuch.tag(add: add, remove: [spam ? "llm-ham" : "llm-spam"],
+                               matching: Self.llmTagSelector(messageID: mid, userDecided: userDecided),
                                lane: .background)
     }
 
@@ -3356,7 +3361,7 @@ final class AppState: ObservableObject {
     /// `llm-*` tags from the DB AND wipe the reason store. Nothing else clears them.
     func resetAssistantDecisions() {
         Task {
-            try? await notmuch.tag(remove: ["llm-reviewed", "llm-spam", "llm-ham"], matching: "tag:llm-reviewed")
+            try? await notmuch.tag(remove: ["llm-reviewed", "llm-spam", "llm-ham", "llm-user"], matching: "tag:llm-reviewed")
             try? await notmuch.tag(remove: ["llm-error"], matching: "tag:llm-error")   // let errored mail re-process
             llmActivity.reset()
             inboxVersion += 1
@@ -4048,8 +4053,10 @@ final class AppState: ObservableObject {
             // tags) NOW, synchronously, BEFORE routeSpamFiles triggers a sync → catch-up.
             // Otherwise the catch-up can re-classify a just-rescued message before the
             // async reconcile gets around to tagging it, and re-flag your vet as spam.
+            // `llm-user` marks the decision as the USER's: every automatic tag write is
+            // guarded by `not tag:llm-user`, so the model can never overturn it.
             if source == .user {
-                try? await notmuch.tag(add: ["llm-reviewed", spam ? "llm-spam" : "llm-ham"],
+                try? await notmuch.tag(add: ["llm-reviewed", "llm-user", spam ? "llm-spam" : "llm-ham"],
                                        remove: [spam ? "llm-ham" : "llm-spam"], matching: selector)
             }
             inboxVersion += 1
@@ -4074,7 +4081,7 @@ final class AppState: ObservableObject {
                 correctAssistant(entry, note: reason)    // teach it (reads the ORIGINAL verdict)
             }
             llmActivity.setUserDecision(messageID: mid, spam: spam)
-            Task { await applyLLMTags(messageID: mid, spam: spam) }
+            Task { await applyLLMTags(messageID: mid, spam: spam, userDecided: true) }
         }
     }
 
