@@ -945,6 +945,12 @@ struct MessageListView: View {
             Button { state.exportMessage(messageID: thread.topMessageID, subject: thread.subject) } label: {
                 Label("Save As…", systemImage: "square.and.arrow.down")
             }
+            // Headers, body, MIME structure exactly as stored — see RawSourceView.
+            Button {
+                openWindow(id: "raw-source", value: RawSourceRequest(messageID: thread.topMessageID, subject: thread.subject))
+            } label: {
+                Label("View Raw Source", systemImage: "doc.plaintext")
+            }
             // Datadog-style include/exclude: turn a property of THIS message into a
             // search chip. Sender address is resolved lazily (the row only has a
             // display string).
