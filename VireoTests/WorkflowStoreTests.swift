@@ -102,6 +102,76 @@ final class WorkflowStoreTests: XCTestCase {
         XCTAssertNil(store.watermark(for: keep))
     }
 
+    // MARK: - LLM spend (the daily budget's counter)
+
+    func test_llmSpend_countsAndRollsOverByDay() {
+        let store = WorkflowStateStore()
+        let id = UUID()
+        XCTAssertEqual(store.llmCallsToday(id, day: "2026-07-12"), 0)
+        store.recordLLMSpend(id, day: "2026-07-12")
+        store.recordLLMSpend(id, calls: 3, day: "2026-07-12")
+        XCTAssertEqual(store.llmCallsToday(id, day: "2026-07-12"), 4)
+        XCTAssertEqual(store.llmCallsToday(id, day: "2026-07-13"), 0,
+                       "a new local day resets the counter at check time")
+        store.recordLLMSpend(id, day: "2026-07-13")
+        XCTAssertEqual(store.llmCallsToday(id, day: "2026-07-13"), 1)
+    }
+
+    func test_llmSpend_survivesDisableEnable_dropsOnPurge() {
+        let store = WorkflowStateStore()
+        let id = UUID()
+        store.prime(id, revision: 1, dbUUID: "db")
+        store.recordLLMSpend(id, calls: 7, day: "2026-07-12")
+        // Disable drops the Mark — the spend MUST survive, or an
+        // enable/disable toggle is a one-click budget bypass.
+        store.drop(id)
+        XCTAssertNil(store.watermark(for: id))
+        XCTAssertEqual(store.llmCallsToday(id, day: "2026-07-12"), 7)
+        // Deleting the workflow purges everything.
+        store.purge(id)
+        XCTAssertEqual(store.llmCallsToday(id, day: "2026-07-12"), 0)
+    }
+
+    func test_llmSpend_persists_andRetainPrunes() {
+        let id = UUID()
+        do {
+            let store = WorkflowStateStore()
+            store.recordLLMSpend(id, calls: 5, day: "2026-07-12")
+        }
+        let reloaded = WorkflowStateStore()
+        XCTAssertEqual(reloaded.llmCallsToday(id, day: "2026-07-12"), 5,
+                       "spend survives relaunch")
+        reloaded.retain(ids: [])
+        XCTAssertEqual(reloaded.llmCallsToday(id, day: "2026-07-12"), 0,
+                       "retain prunes spend for deleted workflows too")
+    }
+
+    func test_legacyStateFile_marksOnly_stillDecodes() throws {
+        // Pre-llm files were the bare [UUID: Mark] dictionary. Write one the
+        // way the old persist() did, then load through the new shape.
+        let id = UUID()
+        let legacy = [id: WorkflowStateStore.Mark(dbUUID: "db-old", lastmod: 42, seen: ["m1"])]
+        let url = tempRoot.appendingPathComponent("workflow-state.json")
+        try JSONEncoder().encode(legacy).write(to: url)
+        let store = WorkflowStateStore()
+        XCTAssertEqual(store.watermark(for: id)?.lastmod, 42)
+        XCTAssertTrue(store.hasSeen("m1", workflow: id))
+        XCTAssertEqual(store.llmCallsToday(id, day: "2026-07-12"), 0)
+        // And it persists forward in the new shape without losing the mark.
+        store.recordLLMSpend(id, day: "2026-07-12")
+        let reloaded = WorkflowStateStore()
+        XCTAssertEqual(reloaded.watermark(for: id)?.lastmod, 42)
+        XCTAssertEqual(reloaded.llmCallsToday(id, day: "2026-07-12"), 1)
+    }
+
+    func test_dayString_isLocalCalendarDay() {
+        var cal = Calendar(identifier: .gregorian)
+        cal.timeZone = TimeZone(identifier: "America/Chicago")!
+        // 2026-07-13 02:30 UTC is still July 12 in Chicago.
+        let lateNight = ISO8601DateFormatter().date(from: "2026-07-13T02:30:00Z")!
+        XCTAssertEqual(WorkflowStateStore.day(of: lateNight, calendar: cal), "2026-07-12")
+    }
+
     // MARK: - WorkflowActivityLog
 
     func test_activity_appends_newestFirst_andCaps() {

@@ -2330,7 +2330,7 @@ final class AppState: ObservableObject {
 
     func removeWorkflow(_ id: UUID) {
         workflows.removeAll { $0.id == id }
-        workflowState.drop(id)
+        workflowState.purge(id)   // delete drops watermark AND llm spend
         saveConfig()
         rescheduleWorkflowTimer()
     }

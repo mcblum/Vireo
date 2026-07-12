@@ -49,14 +49,51 @@ final class WorkflowStateStore: ObservableObject {
     /// comfortably outlasts any window where lastmod could re-offer them.
     static let seenRingLimit = 1000
 
+    /// One workflow's model-call spend for one local calendar day — the
+    /// `llm` action's daily-budget counter. Deliberately NOT inside `Mark`:
+    /// disabling a workflow drops its Mark (re-enable re-primes), and an
+    /// enable/disable toggle must never reset the day's spend — that would be
+    /// a one-click budget bypass. Spend is dropped only with the workflow
+    /// itself (`purge`/`retain`).
+    struct LLMSpend: Codable {
+        var day: String
+        var calls: Int
+    }
+
     private var marks: [UUID: Mark] = [:]
     private var seenSets: [UUID: Set<String>] = [:]   // fast lookup mirror of each ring
+    private var llmSpend: [UUID: LLMSpend] = [:]
 
     private var storeURL: URL {
         BundledTools.supportDirectory.appendingPathComponent("workflow-state.json")
     }
 
     init() { load() }
+
+    // MARK: - LLM spend (the daily budget's counter)
+
+    /// The local calendar day spend is bucketed by ("2026-07-12"). Injected
+    /// into the calls below for tests; rollover = the stored day differing
+    /// from the asked-about day.
+    nonisolated static func day(of date: Date = Date(), calendar: Calendar = .current) -> String {
+        let c = calendar.dateComponents([.year, .month, .day], from: date)
+        return String(format: "%04d-%02d-%02d", c.year ?? 0, c.month ?? 0, c.day ?? 0)
+    }
+
+    /// Model calls this workflow has spent today. A stored entry from an
+    /// earlier day reads as 0 (rollover happens at check time, no timer).
+    func llmCallsToday(_ id: UUID, day: String = WorkflowStateStore.day()) -> Int {
+        guard let spend = llmSpend[id], spend.day == day else { return 0 }
+        return spend.calls
+    }
+
+    /// Count spent model calls (call BEFORE the model call — an attempt spends
+    /// the budget whether or not the server answers; fail-closed accounting).
+    func recordLLMSpend(_ id: UUID, calls: Int = 1, day: String = WorkflowStateStore.day()) {
+        let current = llmCallsToday(id, day: day)
+        llmSpend[id] = LLMSpend(day: day, calls: current + calls)
+        persist()
+    }
 
     func watermark(for id: UUID) -> Mark? { marks[id] }
 
@@ -133,8 +170,10 @@ final class WorkflowStateStore: ObservableObject {
         persist()
     }
 
-    /// Forget a disabled/deleted workflow's state — re-enabling re-primes
-    /// (the NestNotifier toggle semantics).
+    /// Forget a DISABLED workflow's watermark — re-enabling re-primes
+    /// (the NestNotifier toggle semantics). The day's llm spend deliberately
+    /// SURVIVES this: a disable/enable toggle must not reset the budget
+    /// (see `LLMSpend`). Deleting a workflow goes through `purge`.
     func drop(_ id: UUID) {
         guard marks[id] != nil else { return }
         marks[id] = nil
@@ -142,24 +181,47 @@ final class WorkflowStateStore: ObservableObject {
         persist()
     }
 
-    /// Prune state for workflows that no longer exist in config.
-    func retain(ids: [UUID]) {
-        let keep = Set(ids)
-        let stale = marks.keys.filter { !keep.contains($0) }
-        guard !stale.isEmpty else { return }
-        stale.forEach { marks[$0] = nil; seenSets[$0] = nil }
+    /// Forget EVERYTHING about a deleted workflow — watermark and spend.
+    func purge(_ id: UUID) {
+        guard marks[id] != nil || llmSpend[id] != nil else { return }
+        marks[id] = nil
+        seenSets[id] = nil
+        llmSpend[id] = nil
         persist()
     }
 
+    /// Prune state for workflows that no longer exist in config.
+    func retain(ids: [UUID]) {
+        let keep = Set(ids)
+        let stale = Set(marks.keys).union(llmSpend.keys).filter { !keep.contains($0) }
+        guard !stale.isEmpty else { return }
+        stale.forEach { marks[$0] = nil; seenSets[$0] = nil; llmSpend[$0] = nil }
+        persist()
+    }
+
+    /// On-disk shape since the llm action: `{marks, llmSpend}`. Files written
+    /// before that were the bare marks dictionary (which UUID keys encode as a
+    /// flat JSON array), so the legacy decode below can never false-match.
+    private struct StoreFile: Codable {
+        var marks: [UUID: Mark]
+        var llmSpend: [UUID: LLMSpend]?
+    }
+
     private func load() {
-        guard let data = try? Data(contentsOf: storeURL),
-              let decoded = try? JSONDecoder().decode([UUID: Mark].self, from: data) else { return }
-        marks = decoded
-        seenSets = decoded.mapValues { Set($0.seen) }
+        guard let data = try? Data(contentsOf: storeURL) else { return }
+        if let decoded = try? JSONDecoder().decode(StoreFile.self, from: data) {
+            marks = decoded.marks
+            llmSpend = decoded.llmSpend ?? [:]
+        } else if let legacy = try? JSONDecoder().decode([UUID: Mark].self, from: data) {
+            marks = legacy   // pre-llm file: watermarks only, no spend yet
+        } else {
+            return
+        }
+        seenSets = marks.mapValues { Set($0.seen) }
     }
 
     private func persist() {
-        guard let data = try? JSONEncoder().encode(marks) else { return }
+        guard let data = try? JSONEncoder().encode(StoreFile(marks: marks, llmSpend: llmSpend)) else { return }
         try? data.write(to: storeURL, options: .atomic)
     }
 }
