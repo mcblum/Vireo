@@ -3423,7 +3423,7 @@ final class AppState: ObservableObject {
         // Already-reviewed state lives in the DB (`tag:llm-reviewed`), so repeated
         // previews ADVANCE to the next unreviewed batch — and survive a log clear.
         let files = (try? await notmuch.files(
-            matching: "tag:inbox and (\(inboxClause)) and not tag:llm-reviewed\(ownMailExclusion())",
+            matching: "tag:inbox and (\(inboxClause)) and not tag:llm-reviewed\(assistantExclusion())",
             limit: count)) ?? []
         let classifier = LLMClassifier(client: LLMClient(baseURL: llm.baseURL, model: llm.model),
                                        log: llmActivity, mode: .previewOnly, corrections: llm.corrections,
@@ -3464,7 +3464,7 @@ final class AppState: ObservableObject {
         }
         llmSummarizing = true
         defer { llmSummarizing = false }
-        let files = (try? await notmuch.files(matching: selector + ownMailExclusion(), limit: count)) ?? []
+        let files = (try? await notmuch.files(matching: selector + assistantExclusion(), limit: count)) ?? []
         let classifier = LLMClassifier(client: LLMClient(baseURL: llm.baseURL, model: llm.model),
                                        log: llmActivity, mode: .previewOnly, corrections: llm.corrections,
                                        summaries: true, summaryClient: summaryClient,
@@ -3504,7 +3504,7 @@ final class AppState: ObservableObject {
         let inboxClause = inboxFolderClause()
         guard !inboxClause.isEmpty else { return }
         let since = Int(Date().addingTimeInterval(-30 * 24 * 3600).timeIntervalSince1970)   // last 30 days
-        let window = "tag:inbox and (\(inboxClause)) and not tag:llm-reviewed and not tag:llm-error and date:@\(since)..\(ownMailExclusion())"
+        let window = "tag:inbox and (\(inboxClause)) and not tag:llm-reviewed and not tag:llm-error and date:@\(since)..\(assistantExclusion())"
         // Draw a HARD line on the backlog. Newest-first, so when the un-reviewed pile is
         // bigger than the cap (first enable, a reset, or a long sleep), only the most
         // recent `assistantBacklogCap` are ever sent to the model — everything older is
@@ -3593,6 +3593,9 @@ final class AppState: ObservableObject {
         llmActivity.beginSummarizing(id)
         defer { llmActivity.endSummarizing(id) }
         guard let file = (try? await notmuch.files(matching: NotmuchClient.idTerm(id)))?.first else { return }
+        // Drafts and the user's own mail never reach the model (ruled) — this is
+        // the path that once summarized a half-written draft reply.
+        guard !assistantExcludedFile(file) else { return }
         let classifier = LLMClassifier(client: LLMClient(baseURL: llm.baseURL, model: llm.model),
                                        log: llmActivity, summaries: true, summaryClient: summaryClient)
         let context = withThreadContext ? await threadContext(forFile: file) : nil
@@ -3608,8 +3611,14 @@ final class AppState: ObservableObject {
     /// nothing filed).
     func summarizeExpandedThread(_ messages: [ParsedMessage], cap: Int = 5) {
         guard llm.isConfigured, llm.summaries else { return }
+        // Drafts and the user's own messages in the thread are skipped (ruled) —
+        // the backfill once summarized a draft reply mid-composition.
+        let own = ownAddressSet
         let want = messages
             .sorted { $0.date > $1.date }
+            .filter { !Self.assistantExcluded(isDraft: $0.isDraft,
+                                              senderAddress: $0.from.address,
+                                              ownAddresses: own) }
             .filter { llmActivity.byMessage[$0.id]?.summary == nil }
             .prefix(cap)
         guard !want.isEmpty else { return }
@@ -3701,15 +3710,41 @@ final class AppState: ObservableObject {
         }
     }
 
-    /// Excludes the user's OWN mail from LLM auto-passes: summarizing/classifying
-    /// a message the user WROTE is nonsense at best — and the model, handed a
-    /// question, will happily answer it with invented facts instead of
-    /// summarizing (field case: a kayak-tour inquiry "summarized" as a $50
-    /// price quote that appears nowhere). Empty when no accounts.
-    private func ownMailExclusion() -> String {
-        let clauses = accounts.map { "from:\($0.address)" }
-        guard !clauses.isEmpty else { return "" }
-        return " and not (\(clauses.joined(separator: " or ")))"
+    /// Excludes drafts AND the user's OWN mail from every LLM pass (ruled):
+    /// summarizing/classifying a message the user WROTE is nonsense at best —
+    /// and the model, handed a question, will happily answer it with invented
+    /// facts instead of summarizing (field case: a kayak-tour inquiry
+    /// "summarized" as a $50 price quote that appears nowhere; a half-written
+    /// draft apology got a summary). See assistantExclusionClause.
+    private func assistantExclusion() -> String {
+        Self.assistantExclusionClause(ownAddresses: accounts.map(\.address),
+                                      draftsPaths: draftsFolderPaths())
+    }
+
+    /// The user's own addresses, lowercased — the "is this my mail?" set for the
+    /// per-message exclusion checks.
+    private var ownAddressSet: Set<String> {
+        Set(accounts.map { $0.address.lowercased() })
+    }
+
+    /// Per-FILE form of the assistant exclusion, for paths that start from a
+    /// maildir file: a draft (maildir `D` flag or parked in a Drafts folder) or
+    /// the user's own mail never reaches the model.
+    private func assistantExcludedFile(_ file: String) -> Bool {
+        let isDraft = ParsedMessage.maildirFlags(of: file).contains("D")
+            || !Self.junkFolderFiles([file], junkPaths: draftsFolderPaths()).isEmpty
+        return Self.assistantExcluded(isDraft: isDraft,
+                                      senderAddress: MailSender.address(file: file),
+                                      ownAddresses: ownAddressSet)
+    }
+
+    /// notmuch paths of every account's drafts-role folders (Drafts, [Gmail]/Drafts, …).
+    private func draftsFolderPaths() -> [String] {
+        accounts.flatMap { account in
+            folders(forAccountID: account.id)
+                .filter { $0.common == .drafts }
+                .map(\.notmuchPath)
+        }
     }
 
     /// notmuch `folder:` clauses for every account's INBOX, OR-joined.

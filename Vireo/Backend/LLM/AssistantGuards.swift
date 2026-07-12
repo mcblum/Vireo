@@ -22,4 +22,36 @@ extension AppState {
         let base = NotmuchClient.idTerm(mid)
         return userDecided ? base : "\(base) and not tag:llm-user"
     }
+
+    // MARK: - Drafts + own mail stay out of the assistant (ruled)
+
+    /// Query-suffix exclusion for every assistant pass: no classification, no
+    /// spam processing, no summaries for DRAFTS (`tag:draft` + the accounts'
+    /// Drafts folders — a re-saved draft is new files for the same logical
+    /// message, and the model once "summarized" a half-written apology), and
+    /// none for the user's OWN mail (handed his own question, a small model
+    /// answers it with invented facts instead of summarizing it).
+    nonisolated static func assistantExclusionClause(ownAddresses: [String],
+                                                     draftsPaths: [String]) -> String {
+        var clause = ""
+        let own = ownAddresses.filter { !$0.isEmpty }
+        if !own.isEmpty {
+            clause += " and not (\(own.map { "from:\($0)" }.joined(separator: " or ")))"
+        }
+        clause += " and not tag:draft"
+        if !draftsPaths.isEmpty {
+            clause += " and not (\(draftsPaths.map { "folder:\"\($0)\"" }.joined(separator: " or ")))"
+        }
+        return clause
+    }
+
+    /// Per-message form of the same rule, for the paths that don't go through a
+    /// notmuch query (the reader's Summarize, the expand backfill): drafts and
+    /// the user's own mail are excluded from assistant processing.
+    nonisolated static func assistantExcluded(isDraft: Bool, senderAddress: String?,
+                                              ownAddresses: Set<String>) -> Bool {
+        if isDraft { return true }
+        guard let sender = senderAddress?.lowercased(), !sender.isEmpty else { return false }
+        return ownAddresses.contains(sender)
+    }
 }

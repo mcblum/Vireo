@@ -20,6 +20,46 @@ final class AssistantGuardTests: XCTestCase {
         XCTAssertEqual(AppState.llmTagSelector(messageID: "m@x", userDecided: true), "id:\"m@x\"")
     }
 
+    // MARK: - Draft / own-mail exclusion (ruled: no classification, no
+    // spam processing, no summaries for drafts or the user's own mail)
+
+    func test_exclusionClause_alwaysExcludesDraftTag() {
+        XCTAssertEqual(AppState.assistantExclusionClause(ownAddresses: [], draftsPaths: []),
+                       " and not tag:draft")
+    }
+
+    func test_exclusionClause_excludesOwnAddressesAndDraftsFolders() {
+        let clause = AppState.assistantExclusionClause(
+            ownAddresses: ["matt@mattblum.com", "m@gmail.com"],
+            draftsPaths: ["work/Drafts", "gmail/[Gmail]/Drafts"])
+        XCTAssertEqual(clause,
+                       " and not (from:matt@mattblum.com or from:m@gmail.com)"
+                       + " and not tag:draft"
+                       + " and not (folder:\"work/Drafts\" or folder:\"gmail/[Gmail]/Drafts\")")
+    }
+
+    func test_exclusionClause_skipsEmptyAddresses() {
+        XCTAssertEqual(AppState.assistantExclusionClause(ownAddresses: [""], draftsPaths: []),
+                       " and not tag:draft")
+    }
+
+    func test_excluded_draftIsAlwaysExcluded() {
+        XCTAssertTrue(AppState.assistantExcluded(isDraft: true, senderAddress: "other@x.com",
+                                                 ownAddresses: []))
+    }
+
+    func test_excluded_ownMailIsExcludedCaseInsensitively() {
+        XCTAssertTrue(AppState.assistantExcluded(isDraft: false, senderAddress: "Matt@MattBlum.com",
+                                                 ownAddresses: ["matt@mattblum.com"]))
+    }
+
+    func test_excluded_incomingMailIsNot() {
+        XCTAssertFalse(AppState.assistantExcluded(isDraft: false, senderAddress: "nytdirect@nytimes.com",
+                                                  ownAddresses: ["matt@mattblum.com"]))
+        XCTAssertFalse(AppState.assistantExcluded(isDraft: false, senderAddress: nil,
+                                                  ownAddresses: ["matt@mattblum.com"]))
+    }
+
     // MARK: - LLMActivityLog: user decisions inviolable (store side)
 
     private var tempSupport: URL!
