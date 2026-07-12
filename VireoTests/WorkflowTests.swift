@@ -45,6 +45,23 @@ final class WorkflowTests: XCTestCase {
         XCTAssertTrue(wf.needsNewerVireo, "unknown actions park the workflow, never fail the config")
     }
 
+    func test_messageSentTrigger_decodes_roundTrips_andRuns() throws {
+        let json = #"{"name": "Client follow-up", "trigger": "messageSent", "condition": "to:client@example.com", "actions": [{"type": "setReminder", "after": "4d"}]}"#
+        let wf = try JSONDecoder().decode(Workflow.self, from: Data(json.utf8))
+        XCTAssertEqual(wf.trigger, .messageSent)
+        XCTAssertFalse(wf.needsNewerVireo, "messageSent is a KNOWN trigger now — never parked")
+        let back = try JSONDecoder().decode(Workflow.self, from: try JSONEncoder().encode(wf))
+        XCTAssertEqual(back.trigger, .messageSent)
+        XCTAssertEqual(back, wf)
+    }
+
+    func test_missingTrigger_tolerantlyDefaultsToMessageReceived() throws {
+        // Old configs (pre-0.0.38) carry no trigger key at all.
+        let wf = try JSONDecoder().decode(Workflow.self, from: Data(
+            #"{"name": "Legacy", "condition": "is:unread"}"#.utf8))
+        XCTAssertEqual(wf.trigger, .messageReceived)
+    }
+
     func test_unknownTrigger_parksTheWorkflow_andRoundTripsRaw() throws {
         let json = #"{"name": "Later", "trigger": "scheduled", "condition": "is:newsletter", "actions": [{"type": "archive"}]}"#
         let wf = try JSONDecoder().decode(Workflow.self, from: Data(json.utf8))
@@ -75,6 +92,13 @@ final class WorkflowTests: XCTestCase {
         let wf = Workflow(name: "School", condition: "from:*@school.org",
                           actions: [.move(folder: "School"), .markRead])
         XCTAssertEqual(wf.summary, "When mail matching “from:*@school.org” arrives → move to School, mark read")
+    }
+
+    func test_summary_messageSent_readsAsSending() {
+        let wf = Workflow(name: "Follow up", trigger: .messageSent,
+                          condition: "to:client@example.com",
+                          actions: [.setReminder(after: "4d", at: nil)])
+        XCTAssertEqual(wf.summary, "When you send mail matching “to:client@example.com” → remind after 4d")
     }
 
     func test_structuredDefinition_roundTrips_andStaysOptional() throws {
@@ -136,6 +160,66 @@ final class WorkflowTests: XCTestCase {
         XCTAssertNotEqual(a, c, "a changed mailbox must invalidate the staged plan")
         let d = AppState.workflowPlanHash(workflowID: id, actions: [.trash], messageIDs: ["m1", "m2"])
         XCTAssertNotEqual(a, d, "changed actions must invalidate the staged plan")
+    }
+}
+
+/// The trigger dispatch seam (pure): which slice of the store each trigger
+/// sees. `messageSent` = the user's own sent copies (sent-role folders);
+/// `messageReceived` = everything else. The scopes PARTITION arrivals — the
+/// cross-trigger half of at-most-once (the per-workflow seen-watermark, tested
+/// in WorkflowStoreTests, is the other half).
+final class WorkflowTriggerScopeTests: XCTestCase {
+    private let sent = #"folder:"acct/Sent" or folder:"acct/[Gmail]/Sent Mail""#
+
+    func test_messageSent_scopesToSentFolders_only() {
+        let selector = AppState.workflowScopedSelector(compiledCondition: "to:client@example.com",
+                                                       trigger: .messageSent, sentClause: sent)
+        XCTAssertEqual(selector, "(to:client@example.com) and (\(sent))")
+    }
+
+    func test_messageReceived_excludesSentFolders() {
+        let selector = AppState.workflowScopedSelector(compiledCondition: "from:kess@example.com",
+                                                       trigger: .messageReceived, sentClause: sent)
+        XCTAssertEqual(selector, "(from:kess@example.com) and not (\(sent))",
+                       "a received workflow must never fire on the user's own sent copies")
+    }
+
+    func test_scopes_partitionTheStore() {
+        // Same condition, both triggers: one selector demands the sent slice,
+        // the other negates exactly that slice — no message satisfies both, so
+        // a message can never double-fire across the two trigger kinds.
+        let received = AppState.workflowScopedSelector(compiledCondition: "q",
+                                                       trigger: .messageReceived, sentClause: sent)
+        let sentSel = AppState.workflowScopedSelector(compiledCondition: "q",
+                                                      trigger: .messageSent, sentClause: sent)
+        XCTAssertEqual(received, "(q) and not (\(sent))")
+        XCTAssertEqual(sentSel, "(q) and (\(sent))")
+    }
+
+    func test_noSentFolderYet_sentMatchesNothing_receivedUnscoped() {
+        // Before any sent folder has synced, no sent copies exist: a sent
+        // workflow must fire on NOTHING (never fall back to the whole store),
+        // and a received workflow sees the store as before.
+        XCTAssertEqual(AppState.workflowScopedSelector(compiledCondition: "q",
+                                                       trigger: .messageSent, sentClause: ""),
+                       AppState.workflowMatchNothing)
+        XCTAssertEqual(AppState.workflowScopedSelector(compiledCondition: "q",
+                                                       trigger: .messageReceived, sentClause: ""),
+                       "q")
+    }
+
+    func test_unknownTrigger_matchesNothing() {
+        XCTAssertEqual(AppState.workflowScopedSelector(compiledCondition: "q",
+                                                       trigger: .unknown("scheduled"), sentClause: sent),
+                       AppState.workflowMatchNothing,
+                       "parked upstream by needsNewerVireo; the selector fails closed too")
+    }
+
+    func test_isIndexDriven_marksTheArrivalTriggers() {
+        XCTAssertTrue(WorkflowTrigger.messageReceived.isIndexDriven)
+        XCTAssertTrue(WorkflowTrigger.messageSent.isIndexDriven)
+        XCTAssertFalse(WorkflowTrigger.unknown("scheduled").isIndexDriven,
+                       "future triggers get their own wake sources, never the index tick")
     }
 }
 

@@ -114,7 +114,9 @@ enum MCPTools {
             "name": "upsert_workflow",
             "description": """
             Create or update a mail workflow. `workflow` is the full definition: \
-            {name, condition, actions, stopProcessing?, id? (update)}. The condition is \
+            {name, condition, actions, trigger?, stopProcessing?, id? (update)}. The trigger is \
+            "messageReceived" (default — new incoming mail) or "messageSent" (the user's own sent \
+            copy lands: auto-file by recipient, or setReminder for follow-up tracking). The condition is \
             search_mail's friendly syntax; actions run in order, each \
             {"type": "move"|"archive"|"trash"|"markSpam"|"markRead"|"flag"|"tag"|"notify"|"setReminder"|"webhook", …} \
             (move: folder; tag: add/remove arrays; notify: priority timeSensitive/standard/quiet + \
@@ -408,7 +410,7 @@ enum MCPTools {
         }
         guard !workflow.actions.isEmpty else { throw MCPToolError("workflow.actions must not be empty") }
         if case .unknown(let raw) = workflow.trigger {
-            throw MCPToolError("unknown trigger \"\(raw)\" — this Vireo supports: messageReceived")
+            throw MCPToolError("unknown trigger \"\(raw)\" — this Vireo supports: messageReceived, messageSent")
         }
         for action in workflow.actions {
             if case .unknown(let type) = action {

@@ -74,6 +74,23 @@ final class WorkflowStoreTests: XCTestCase {
                       "at-most-once holds ACROSS RELAUNCHES — the whole point of the file")
     }
 
+    func test_seenState_isPerWorkflow() {
+        // At-most-once is per (message × workflow): a sent-triggered and a
+        // received-triggered workflow each keep their own watermark + ring
+        // (disjoint trigger scopes are what stop one message reaching both).
+        let store = WorkflowStateStore()
+        let received = UUID(), sent = UUID()
+        store.prime(received, revision: 100, dbUUID: "db")
+        store.prime(sent, revision: 100, dbUUID: "db")
+        store.markSeen(["m1"], workflow: received)
+        XCTAssertTrue(store.hasSeen("m1", workflow: received))
+        XCTAssertFalse(store.hasSeen("m1", workflow: sent),
+                       "one workflow's history never blocks another's")
+        store.advance(received, to: 120)
+        XCTAssertEqual(store.watermark(for: sent)?.lastmod, 100,
+                       "watermarks advance independently")
+    }
+
     func test_drop_andRetain_forgetState() {
         let store = WorkflowStateStore()
         let keep = UUID(), lose = UUID()

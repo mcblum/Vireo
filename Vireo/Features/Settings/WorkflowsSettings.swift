@@ -13,6 +13,7 @@ struct WorkflowsSettings: View {
 
     @State private var selectedID: UUID?
     @State private var stagedName = ""
+    @State private var stagedTrigger: WorkflowTrigger = .messageReceived
     @State private var stagedChips: [SearchChip] = []
     @State private var stagedText = ""
     @State private var stagedGroupOps: [String: String] = [:]
@@ -56,6 +57,7 @@ struct WorkflowsSettings: View {
         }
         .onChange(of: state.requestedWorkflowID) { consumeRequestedWorkflow() }
         .onChange(of: selectedID) { stageSelection() }
+        .onChange(of: stagedTrigger) { schedulePreview() }
         .onChange(of: stagedText) { schedulePreview() }
         .onChange(of: stagedChips) { schedulePreview() }
         .onChange(of: stagedGroupOps) { schedulePreview() }
@@ -275,13 +277,20 @@ struct WorkflowsSettings: View {
         }
     }
 
-    /// Trigger = when the workflow wakes. v1 ships ONE (email is received);
-    /// the picker exists so v2 triggers (reminder fired, scheduled, …) slot in
-    /// without redesign. Conditions narrow WHICH received mail fires it.
+    /// Trigger = when the workflow wakes: mail is received, or your own sent
+    /// copy lands (auto-file by recipient; with a reminder action, follow-up
+    /// tracking). Future triggers (scheduled, reminder fired) slot in here
+    /// without redesign. Conditions narrow WHICH mail fires it. A parked
+    /// trigger from a newer Vireo shows as its own choice so an open/save
+    /// cycle never rewrites it.
     private var triggerSection: some View {
         card("Trigger") {
-            LabeledPicker(label: "When", selection: .constant("messageReceived")) {
-                Text("Email is received").tag("messageReceived")
+            LabeledPicker(label: "When", selection: $stagedTrigger) {
+                Text("Email is received").tag(WorkflowTrigger.messageReceived)
+                Text("Email is sent").tag(WorkflowTrigger.messageSent)
+                if case .unknown(let raw) = stagedTrigger {
+                    Text("\(raw) (needs a newer Vireo)").tag(stagedTrigger)
+                }
             }
             conditionEditor
         }
@@ -562,6 +571,7 @@ struct WorkflowsSettings: View {
     private func stageSelection() {
         guard let workflow = selected else { preview = nil; return }
         stagedName = workflow.name
+        stagedTrigger = workflow.trigger
         stagedChips = workflow.chips
         stagedGroupOps = workflow.groupOps
         // Raw workflows (MCP/JSON, or melted) carry no structured definition —
@@ -588,6 +598,7 @@ struct WorkflowsSettings: View {
 
     private func isDirty(_ workflow: Workflow) -> Bool {
         stagedName != workflow.name
+            || stagedTrigger != workflow.trigger
             || stagedConditionCompiled != workflow.condition
             || stagedChips != workflow.chips
             || stagedStop != workflow.stopProcessing
@@ -599,6 +610,7 @@ struct WorkflowsSettings: View {
         guard draftProblems.isEmpty else { return }
         var w = workflow
         w.name = stagedName
+        w.trigger = stagedTrigger
         w.condition = stagedConditionCompiled
         w.chips = stagedChips
         w.text = stagedChips.isEmpty ? "" : stagedText
@@ -613,7 +625,7 @@ struct WorkflowsSettings: View {
     private func schedulePreview() {
         previewTask?.cancel()
         guard let workflow = selected else { return }
-        let staged = Workflow(id: workflow.id, name: stagedName,
+        let staged = Workflow(id: workflow.id, name: stagedName, trigger: stagedTrigger,
                               condition: stagedConditionCompiled, actions: stagedActions)
         previewTask = Task {
             try? await Task.sleep(for: .milliseconds(600))
