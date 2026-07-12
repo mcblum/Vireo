@@ -4855,6 +4855,60 @@ final class AppState: ObservableObject {
         return result
     }
 
+    // MARK: - Resume a draft message in the composer
+
+    /// Open a draft *message* (the copy in a Drafts folder, seen in the reader
+    /// or the message list) in the composer. If a live compose session already
+    /// owns this draft — open panel, minimized pill, or its own window — that
+    /// session is FOCUSED instead: two editors on one draft is data loss
+    /// waiting to happen. Returns the id of a windowed session the caller must
+    /// bring forward via `openWindow(id: "compose", value:)` (AppState can't
+    /// front SwiftUI windows itself); nil when the slide-in panel handled it.
+    @discardableResult
+    func editDraft(_ m: ParsedMessage) -> UUID? {
+        if let live = liveComposeSession(forDraftMessageID: m.id) {
+            if windowedDrafts[live.id] != nil { return live.id }
+            if composeDraft?.id != live.id { reopen(live) }
+            return nil
+        }
+        stashCurrent()
+        let file = m.filenames.first
+        let headers = file.flatMap { Self.rawHeaders(atPath: $0) } ?? [:]
+        composeDraft = DraftOpener.compose(
+            from: m,
+            headers: headers,
+            accounts: accounts,
+            accountMaildir: file.flatMap(Self.folderLocation)?.accountMaildir,
+            defaultAccount: sendingAccount)
+        return nil
+    }
+
+    /// Message-list path: resolve the thread and open its draft message (the
+    /// newest, if several) for editing. Same windowed-id contract as
+    /// `editDraft(_:)`.
+    func editDraft(inThread topMessageID: String) async -> UUID? {
+        guard let messages = try? await notmuch.showThread(messageID: topMessageID),
+              let draft = messages.last(where: { $0.isDraft }) else { return nil }
+        return editDraft(draft)
+    }
+
+    /// The live compose session that owns a draft message, if any: matched by
+    /// the UUID a Vireo-authored Message-ID embeds, or by the foreign original
+    /// a session was opened from.
+    private func liveComposeSession(forDraftMessageID mid: String) -> ComposeDraft? {
+        let uuid = DraftOpener.draftUUID(fromMessageID: mid)
+        func owns(_ d: ComposeDraft) -> Bool { d.id == uuid || d.origin?.messageID == mid }
+        if let d = composeDraft, owns(d) { return d }
+        return minimizedDrafts.first(where: owns) ?? windowedDrafts.values.first(where: owns)
+    }
+
+    /// Raw header map of a maildir file (Bcc / In-Reply-To / References — the
+    /// fields notmuch's JSON omits). Header block only, never the body.
+    nonisolated static func rawHeaders(atPath path: String) -> [String: String]? {
+        guard let data = FileManager.default.contents(atPath: path) else { return nil }
+        return NotmuchClient.headerBlock(data.prefix(65536))
+    }
+
     /// Collapse the open draft to a pill (keeping it) so the user can browse.
     /// Empty drafts are dropped rather than cluttering the tray.
     /// Drafts that have been popped out into their own window (no pill while open).
@@ -4892,7 +4946,8 @@ final class AppState: ObservableObject {
         if composeDraft?.id == draft.id { composeDraft = nil }
         draftStore.delete(draft.id)     // sent or discarded → drop the saved copy
         serverDeleteDraft(draft)        // …and the server copy, if it was synced there
-        purgeLocalDraftFiles(draft)     // …and any already-synced maildir copies, NOW
+        purgeLocalDraftFiles(messageID: Self.draftMessageID(for: draft))   // …and any already-synced maildir copies, NOW
+        supersedeOrigin(of: draft)      // …and the foreign original it was opened from
     }
 
     /// Remove a retired draft's local maildir copies immediately, not at the next
@@ -4900,8 +4955,7 @@ final class AppState: ObservableObject {
     /// send and the next mbsync the thread view would still show the draft — and
     /// notmuch dedup can serve a STALE earlier save of it, which reads as "my sent
     /// email is missing a paragraph".
-    private func purgeLocalDraftFiles(_ draft: ComposeDraft) {
-        let mid = Self.draftMessageID(for: draft)
+    private func purgeLocalDraftFiles(messageID mid: String) {
         Task {
             guard let paths = try? await notmuch.files(matching: NotmuchClient.idTerm(mid)),
                   !paths.isEmpty else { return }
@@ -5040,8 +5094,32 @@ final class AppState: ObservableObject {
                 try await IMAPClient(host: server.imapHost, port: UInt16(server.imapPort))
                     .saveToDrafts(rfc822: raw, messageID: mid, folder: account.folder(for: .drafts),
                                   username: account.username, auth: auth)
+                // Our copy is on the server — retire the foreign original this
+                // session was opened from, or the Drafts folder shows both.
+                supersedeOrigin(of: draft)
             } catch { DebugLog.log("save-to-Drafts failed: \(error.localizedDescription)") }
         }
+    }
+
+    /// Remove the foreign draft original a compose session was opened from
+    /// (see `ComposeDraft.Origin`) — server copy and already-synced maildir
+    /// files. Runs after the first successful re-save under our own id, and
+    /// again from `discard` (send/discard) in case that save never happened
+    /// (offline minimize, send straight from the composer). Clearing `origin`
+    /// first makes it idempotent.
+    private func supersedeOrigin(of draft: ComposeDraft) {
+        guard let origin = draft.origin else { return }
+        draft.origin = nil
+        let account = accounts.first { $0.id == origin.accountAddress } ?? draftAccount(for: draft)
+        if let account, let server = mailServer(for: account) {
+            Task {
+                guard let auth = try? await smtpAuth(for: account, server: server) else { return }
+                try? await IMAPClient(host: server.imapHost, port: UInt16(server.imapPort))
+                    .deleteDraft(messageID: origin.messageID, folder: account.folder(for: .drafts),
+                                 username: account.username, auth: auth)
+            }
+        }
+        purgeLocalDraftFiles(messageID: origin.messageID)
     }
 
     /// Remove the draft's server copy (it was sent or discarded). No-op if never synced.

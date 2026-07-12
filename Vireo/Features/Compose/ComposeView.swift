@@ -17,6 +17,20 @@ final class ComposeDraft: ObservableObject, Identifiable {
     @Published var attachments: [ComposeAttachment] = []
     var inReplyTo: String?
     var references: [String]
+    /// The server/maildir draft this session was opened from, when its
+    /// Message-ID ISN'T ours (another client wrote it — see `DraftOpener`).
+    /// Vireo re-saves under its own stable id, so the foreign original must be
+    /// superseded — deleted from the server Drafts folder and the local
+    /// maildir — after the first successful re-save and on send/discard
+    /// (`AppState.supersedeOrigin`). Vireo-authored drafts don't need this:
+    /// their embedded UUID makes every save/delete hit the same server copy.
+    struct Origin {
+        let messageID: String
+        /// The account whose Drafts folder held it at open time — deletion
+        /// targets THIS account even if the user switches From mid-edit.
+        let accountAddress: String?
+    }
+    var origin: Origin?
     /// A send that failed after the composer closed (see `AppState.performSend`) —
     /// the composer reopens with this in its status line. Cleared on the next Send.
     @Published var sendError: String?

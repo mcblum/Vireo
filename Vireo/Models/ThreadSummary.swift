@@ -21,6 +21,9 @@ struct ThreadSummary: Identifiable, Hashable {
     var isFlagged: Bool { tags.contains("flagged") }
     var hasAttachment: Bool { tags.contains("attachment") }
     var isInInbox: Bool { tags.contains("inbox") }
+    /// The thread contains an unsent draft (notmuch mirrors the maildir `D`
+    /// flag as `draft`) — the row/menu should offer "Edit Draft", not reply verbs.
+    var hasDraft: Bool { tags.contains("draft") }
 
     /// List identity AND selection key. SwiftUI `List(selection:)` keys off the
     /// element `id` (NOT `.tag`), so this must be the message we want to open.

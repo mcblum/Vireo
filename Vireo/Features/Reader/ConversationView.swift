@@ -74,6 +74,8 @@ private struct MessageBlock: View {
     @EnvironmentObject var state: AppState
     /// Effective scheme (the conversation pins this to .light in Original mode).
     @Environment(\.colorScheme) private var colorScheme
+    /// Fronts an already-windowed compose session from "Edit Draft".
+    @Environment(\.openWindow) private var openWindow
     /// Text Size setting — a change rebuilds this block's document with the new
     /// `--body-size`, re-typesetting the open conversation live.
     @AppStorage(TextSize.storageKey) private var textSizeRaw = TextSize.standard.rawValue
@@ -164,14 +166,26 @@ private struct MessageBlock: View {
         // design — a return ticket for the conversation. The sender-name menu
         // (search include/exclude) stays its own, more specific target.
         .contextMenu {
-            Button { state.reply(to: message, all: false) } label: {
-                Label("Reply", systemImage: "arrowshape.turn.up.left")
-            }
-            Button { state.reply(to: message, all: true) } label: {
-                Label("Reply All", systemImage: "arrowshape.turn.up.left.2")
-            }
-            Button { state.forward(message) } label: {
-                Label("Forward", systemImage: "arrowshape.turn.up.right")
+            if message.isDraft {
+                // Unsent draft — reply verbs are meaningless on it; the one
+                // action is resuming it in the composer (mirrors the toolbar).
+                Button {
+                    if let windowID = state.editDraft(message) {
+                        openWindow(id: "compose", value: windowID)
+                    }
+                } label: {
+                    Label("Edit Draft", systemImage: "square.and.pencil")
+                }
+            } else {
+                Button { state.reply(to: message, all: false) } label: {
+                    Label("Reply", systemImage: "arrowshape.turn.up.left")
+                }
+                Button { state.reply(to: message, all: true) } label: {
+                    Label("Reply All", systemImage: "arrowshape.turn.up.left.2")
+                }
+                Button { state.forward(message) } label: {
+                    Label("Forward", systemImage: "arrowshape.turn.up.right")
+                }
             }
             Divider()
             Button { state.setFlag(!message.isFlagged, messageID: message.id) } label: {

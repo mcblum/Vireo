@@ -984,9 +984,18 @@ struct MessageListView: View {
                 Label("Treat Sender", systemImage: "person.crop.circle.badge.questionmark")
             }
             Divider()
-            Button { perform(.reply, on: targets) } label: { Label("Reply", systemImage: "arrowshape.turn.up.left") }
-            Button { perform(.replyAll, on: targets) } label: { Label("Reply All", systemImage: "arrowshape.turn.up.left.2") }
-            Button { perform(.forward, on: targets) } label: { Label("Forward", systemImage: "arrowshape.turn.up.right") }
+            if thread.hasDraft {
+                // The thread holds an unsent draft — offer resuming it instead
+                // of reply verbs (which are meaningless on unsent mail; on a
+                // mixed thread the reader toolbar still offers them per message).
+                Button { openDraftEditor(thread) } label: {
+                    Label("Edit Draft", systemImage: "square.and.pencil")
+                }
+            } else {
+                Button { perform(.reply, on: targets) } label: { Label("Reply", systemImage: "arrowshape.turn.up.left") }
+                Button { perform(.replyAll, on: targets) } label: { Label("Reply All", systemImage: "arrowshape.turn.up.left.2") }
+                Button { perform(.forward, on: targets) } label: { Label("Forward", systemImage: "arrowshape.turn.up.right") }
+            }
         }
         Divider()
         if state.sidebarSelection == "snoozed" {
@@ -1107,6 +1116,16 @@ struct MessageListView: View {
 
     /// Reply/forward need the parsed message; the list only holds a summary, so
     /// load the thread's top message on demand, then hand off to the composer.
+    /// Resume the draft inside this thread in the composer (context-menu path).
+    /// A session already open in its own window is FRONTED, not duplicated.
+    private func openDraftEditor(_ thread: ThreadSummary) {
+        Task {
+            if let windowID = await state.editDraft(inThread: thread.topMessageID) {
+                openWindow(id: "compose", value: windowID)
+            }
+        }
+    }
+
     private func openReply(_ action: Action, for thread: ThreadSummary) {
         Task {
             // Target the latest message NOT sent by us, so the quote is the most recent

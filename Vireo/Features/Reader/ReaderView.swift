@@ -233,6 +233,15 @@ struct ReaderView: View {
             inSpam: inSpam)
     }
 
+    /// Resume a draft in the composer. When the draft's compose session is
+    /// already open in its own window, `editDraft` hands back the window id and
+    /// we front THAT window — never a second editor on the same draft.
+    private func openDraftEditor(_ m: ParsedMessage) {
+        if let windowID = state.editDraft(m) {
+            openWindow(id: "compose", value: windowID)
+        }
+    }
+
     /// After triaging the open message, advance to the next one (updates both the list
     /// and this reader) instead of clearing the selection — so triage keeps flowing.
     /// A standalone message window has no list to advance, so it just clears.
@@ -250,17 +259,31 @@ struct ReaderView: View {
     /// optional message so it can render (disabled) before the first load lands.
     private func toolbar(_ m: ParsedMessage?) -> some View {
         HStack(spacing: 14) {
-            Group {
-                Button { if let m = replyTarget { state.reply(to: m, all: false) } } label: { Label("Reply", systemImage: "arrowshape.turn.up.left") }
-                Button { if let m = replyTarget { state.reply(to: m, all: true) } } label: { Label("Reply All", systemImage: "arrowshape.turn.up.left.2") }
-                Button { if let m = replyTarget { state.forward(m) } } label: { Label("Forward", systemImage: "arrowshape.turn.up.right") }
+            if let m, m.isDraft {
+                // The displayed message is an UNSENT draft — Reply/Reply All/
+                // Forward are meaningless on it. The one action that makes
+                // sense is resuming it in the composer, styled as the primary
+                // action (the Load Images pattern).
+                Button { openDraftEditor(m) } label: {
+                    Label("Edit Draft", systemImage: "square.and.pencil")
+                }
+                .buttonStyle(.borderedProminent)
+                .controlSize(.small)
+                .tint(Theme.accent)
+                .font(.callout)
+            } else {
+                Group {
+                    Button { if let m = replyTarget { state.reply(to: m, all: false) } } label: { Label("Reply", systemImage: "arrowshape.turn.up.left") }
+                    Button { if let m = replyTarget { state.reply(to: m, all: true) } } label: { Label("Reply All", systemImage: "arrowshape.turn.up.left.2") }
+                    Button { if let m = replyTarget { state.forward(m) } } label: { Label("Forward", systemImage: "arrowshape.turn.up.right") }
+                }
+                .buttonStyle(.borderless)
+                .font(.callout)
+                // Borderless buttons render their label in the tint; the brand accent made
+                // these low-contrast. Force the primary label color so they stay readable.
+                .tint(.primary)
+                .disabled(m == nil)   // action buttons need a message; the Assistant toggle below doesn't
             }
-            .buttonStyle(.borderless)
-            .font(.callout)
-            // Borderless buttons render their label in the tint; the brand accent made
-            // these low-contrast. Force the primary label color so they stay readable.
-            .tint(.primary)
-            .disabled(m == nil)   // action buttons need a message; the Assistant toggle below doesn't
             Spacer()
             if !isWindow, let m {
                 TriageButton(systemName: "macwindow.on.rectangle", help: "Open in New Window") {
