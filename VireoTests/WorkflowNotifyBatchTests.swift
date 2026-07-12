@@ -35,15 +35,16 @@ final class WorkflowNotifyBatchTests: XCTestCase {
             pending("m3", subject: "Third", from: "Carol"),
         ])
         XCTAssertEqual(banners.count, 1, "N messages → ONE banner")
-        guard case let .batched(subject, extra, from, ids, priority, sound) = banners[0] else {
+        guard case let .batched(bucket) = banners[0] else {
             return XCTFail("expected batched")
         }
-        XCTAssertEqual(subject, "First", "batched body leads with the first match's subject")
-        XCTAssertEqual(extra, 2)
-        XCTAssertEqual(from, "Alice", "subtitle is the first match's sender")
-        XCTAssertEqual(ids, ["m1", "m2", "m3"], "every id rides along so Mark Read clears them all")
-        XCTAssertEqual(priority, .standard)
-        XCTAssertTrue(sound)
+        XCTAssertEqual(bucket[0].subject, "First", "batched body leads with the first match's subject")
+        XCTAssertEqual(bucket.count - 1, 2)
+        XCTAssertEqual(bucket[0].from, "Alice", "subtitle is the first match's sender")
+        XCTAssertEqual(bucket.map(\.messageID), ["m1", "m2", "m3"],
+                       "every id rides along so Mark Read clears them all")
+        XCTAssertEqual(bucket[0].priority, .standard)
+        XCTAssertTrue(bucket[0].sound)
     }
 
     func test_batchedBody_matchesPipelinePhrasing() {
@@ -62,14 +63,14 @@ final class WorkflowNotifyBatchTests: XCTestCase {
         XCTAssertEqual(banners.count, 2, "different priorities never share a banner")
         guard case .single(let loud) = banners[0] else { return XCTFail("first is single") }
         XCTAssertEqual(loud.subject, "Loud")
-        guard case let .batched(subject, extra, _, ids, priority, sound) = banners[1] else {
+        guard case let .batched(bucket) = banners[1] else {
             return XCTFail("second is batched")
         }
-        XCTAssertEqual(subject, "Quiet one")
-        XCTAssertEqual(extra, 1)
-        XCTAssertEqual(ids, ["m2", "m3"])
-        XCTAssertEqual(priority, .quiet)
-        XCTAssertFalse(sound, "the quiet pair keeps sound off")
+        XCTAssertEqual(bucket[0].subject, "Quiet one")
+        XCTAssertEqual(bucket.count - 1, 1)
+        XCTAssertEqual(bucket.map(\.messageID), ["m2", "m3"])
+        XCTAssertEqual(bucket[0].priority, .quiet)
+        XCTAssertFalse(bucket[0].sound, "the quiet pair keeps sound off")
     }
 
     func test_soundIsPartOfTheStyleKey() {

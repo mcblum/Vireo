@@ -3057,6 +3057,12 @@ final class AppState: ObservableObject {
     let workflowActivity = WorkflowActivityLog()
     /// Engine overlap guard — one evaluation pass at a time.
     var workflowRunInFlight = false
+    /// Test seam for the workflow `llm` action: substitute a fake model
+    /// client (WorkflowEngineLLM.swift builds the real `LLMClient` otherwise).
+    var workflowLLMChatOverride: ((_ model: String) -> LLMChatting)?
+    /// Budget-exhaustion DebugLog throttle: workflow id → the local day
+    /// already logged (exhaustion is silent in UI; the log notes it once/day).
+    var workflowLLMExhaustionLogged: [UUID: String] = [:]
     /// The `scheduled` trigger's wake source (WorkflowScheduler.swift): one
     /// shot armed for the earliest next fire across enabled scheduled
     /// workflows; each tick re-arms.

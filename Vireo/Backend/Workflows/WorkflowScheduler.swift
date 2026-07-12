@@ -163,13 +163,19 @@ extension AppState {
 
         DebugLog.log("workflow: scheduled “\(workflow.name)” firing on \(run.count) match(es)")
         let runID = UUID()   // one undo group per run
-        let budget = WorkflowRunBudget(webhooks: Self.workflowApplyWebhookCap)
+        let budget = WorkflowRunBudget(webhooks: Self.workflowApplyWebhookCap,
+                                       llm: Self.workflowApplyLLMCap)
+        await installRunOverlay(for: workflow, budget: budget,
+                                selector: selector, count: run.count)
         let notify = WorkflowNotifyBatch()
         for mid in run where !workflowState.hasSeen(mid, workflow: workflow.id) {
             workflowState.markSeen([mid], workflow: workflow.id)
             await executeWorkflow(workflow, on: mid, runID: runID,
                                   origin: .scheduled, budget: budget, notify: notify)
         }
-        await flushNotifyBatch(notify)
+        // Run-scoped llm actions (digest synthesis) make their ONE call here,
+        // binding into the batched banner render below.
+        let runOutputs = await finishWorkflowRunLLM(budget: budget, origin: .scheduled)
+        await flushNotifyBatch(notify, runOutputs: runOutputs)
     }
 }

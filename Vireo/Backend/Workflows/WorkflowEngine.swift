@@ -53,11 +53,62 @@ extension AppState {
     }
 
     /// Mutable spend-tracking for one engine run (class so the per-message
-    /// execution loop can decrement it without inout-across-await).
+    /// execution loop can decrement it without inout-across-await). Also
+    /// carries the run's shared render state: the per-workflow run-level
+    /// template overlay ({{count}}/{{matches}}) and the run-scoped llm
+    /// collections that flush into ONE call at end of run.
     final class WorkflowRunBudget {
         var webhooksRemaining: Int
         var webhookCapHit = false
-        init(webhooks: Int) { webhooksRemaining = webhooks }
+        var llmRemaining: Int
+        let llmCap: Int
+        var llmCapHit = false
+
+        /// Run-level template variables per workflow, set by the run's caller
+        /// BEFORE messages execute (Amendment 2: model-free, batched runs).
+        struct RunOverlay {
+            var count: String
+            var matches: String
+        }
+        var runOverlay: [UUID: RunOverlay] = [:]
+
+        /// One run-scoped llm action's collected per-message prompt blocks
+        /// (design §6). Budget/name copied at collect time so the flush can't
+        /// race a config edit mid-run.
+        struct RunScopeLLM {
+            let workflowID: UUID
+            let workflowName: String
+            let llmBudget: Int?
+            let fields: [WorkflowLLMField]
+            let output: String
+            let model: String
+            var blocks: [String] = []
+            var total = 0
+        }
+        private(set) var runScopeOrder: [String] = []
+        private(set) var runScope: [String: RunScopeLLM] = [:]
+
+        init(webhooks: Int, llm: Int) {
+            webhooksRemaining = webhooks
+            llmRemaining = llm
+            llmCap = llm
+        }
+
+        func collectRunScope(workflow: Workflow, actionIndex: Int,
+                             fields: [WorkflowLLMField], output: String,
+                             model: String, block: String) {
+            let key = "\(workflow.id.uuidString)#\(actionIndex)"
+            if runScope[key] == nil {
+                runScopeOrder.append(key)
+                runScope[key] = RunScopeLLM(workflowID: workflow.id, workflowName: workflow.name,
+                                            llmBudget: workflow.llmBudget, fields: fields,
+                                            output: output, model: model)
+            }
+            if runScope[key]!.blocks.count < WorkflowLLM.runBlockLimit {
+                runScope[key]!.blocks.append(String(block.prefix(WorkflowLLM.runBlockCap)))
+            }
+            runScope[key]!.total += 1
+        }
     }
 
     /// One tick's `notify` firings, collected so the engine can post ONE banner
@@ -78,6 +129,11 @@ extension AppState {
             /// True only for a live single-match render awaiting {{summary}} —
             /// a batch never waits (see flush).
             let summaryPending: Bool
+            /// Whether the user authored a body template (vs. the "from —
+            /// subject" default). A batched banner renders a CUSTOM template
+            /// against the run-level context; the default keeps the pipeline
+            /// "(+N more)" shape.
+            var hasCustomTemplate = false
         }
         struct Group { let title: String; let condition: String; var pendings: [Pending] }
         /// Insertion-ordered so banners post in workflow-array order.
@@ -93,12 +149,13 @@ extension AppState {
         }
 
         /// One banner to post. The batching DECISION lives here (pure, tested):
-        /// a lone pending renders its full template; N pendings collapse to the
-        /// pipeline "<subject> (+N more)" shape carrying every id.
+        /// a lone pending renders its full template; N pendings collapse to
+        /// ONE banner over the whole bucket — the pipeline "<subject> (+N
+        /// more)" shape, or the custom template rendered against the
+        /// run-level context when one was authored (see flush).
         enum Banner {
             case single(Pending)
-            case batched(subject: String, extra: Int, from: String, messageIDs: [String],
-                         priority: NotificationPipeline.Priority, sound: Bool)
+            case batched(bucket: [Pending])
         }
 
         /// The banners for one workflow's tick: split by delivery style
@@ -114,11 +171,7 @@ extension AppState {
                 buckets[key, default: []].append(p)
             }
             return order.compactMap { buckets[$0] }.map { bucket -> Banner in
-                guard bucket.count > 1 else { return .single(bucket[0]) }
-                let first = bucket[0]
-                return .batched(subject: first.subject, extra: bucket.count - 1, from: first.from,
-                                messageIDs: bucket.map(\.messageID),
-                                priority: first.priority, sound: first.sound)
+                bucket.count > 1 ? .batched(bucket: bucket) : .single(bucket[0])
             }
         }
 
@@ -171,7 +224,20 @@ extension AppState {
         let matched = orderedUnion(active.compactMap { freshByWorkflow[$0.id] })
         if !matched.isEmpty {
             DebugLog.log("workflow: \(matched.count) fresh message(s) to process")
-            let budget = WorkflowRunBudget(webhooks: Self.workflowTickWebhookCap)
+            let budget = WorkflowRunBudget(webhooks: Self.workflowTickWebhookCap,
+                                           llm: Self.workflowTickLLMCap)
+            // Run-level template overlay per workflow ({{count}}/{{matches}}
+            // — Amendment 2); the matches subjects cost a search, so only
+            // workflows whose templates ask pay for it.
+            for wf in active {
+                guard let fresh = freshByWorkflow[wf.id] else { continue }
+                var matches = ""
+                if WorkflowTemplate.uses(wf, anyOf: ["matches"]) {
+                    let selector = "(" + fresh.map { NotmuchClient.idTerm($0) }.joined(separator: " or ") + ")"
+                    matches = await workflowRunMatches(selector: selector, total: fresh.count)
+                }
+                budget.runOverlay[wf.id] = .init(count: String(fresh.count), matches: matches)
+            }
             let notify = WorkflowNotifyBatch()
             var runIDs: [UUID: UUID] = [:]   // one undo group per workflow per tick
             for wf in active { runIDs[wf.id] = UUID() }
@@ -185,7 +251,8 @@ extension AppState {
                     if wf.stopProcessing { stopped = true }
                 }
             }
-            await flushNotifyBatch(notify)
+            let runOutputs = await finishWorkflowRunLLM(budget: budget, origin: .arrival)
+            await flushNotifyBatch(notify, runOutputs: runOutputs)
         }
 
         for wf in active where workflowState.watermark(for: wf.id)?.dbUUID == rev.uuid {
@@ -270,9 +337,10 @@ extension AppState {
     // MARK: - Execution (one workflow × one message)
 
     /// Run every action in order via the triage verbs; a failed action logs and
-    /// CONTINUES (a dead Slack hook must not strand the move). Publishes with
-    /// `source: .workflow` so the undo log groups the batch and classifiers
-    /// still train, and appends the activity receipt.
+    /// CONTINUES (a dead Slack hook must not strand the move) — EXCEPT past a
+    /// closed llm gate, where remaining actions skip (fail closed). Publishes
+    /// with `source: .workflow` so the undo log groups the batch and
+    /// classifiers still train, and appends the activity receipt.
     @discardableResult
     func executeWorkflow(_ workflow: Workflow, on messageID: String, runID: UUID,
                          origin: WorkflowRunOrigin, budget: WorkflowRunBudget,
@@ -285,9 +353,33 @@ extension AppState {
         var taken: [String] = []
         var failures: [String] = []
 
-        for action in workflow.actions {
+        // The render context, mutated as llm actions bind outputs — array
+        // order, forward-only: actions ABOVE an llm action see its names
+        // pre-seeded "" (never leaked literals); actions below see values.
+        var context = meta.templateContext
+        context.outputs = WorkflowTemplate.seedOutputs(for: workflow)
+        if let overlay = budget.runOverlay[workflow.id] {
+            context.count = overlay.count
+            context.matches = overlay.matches
+        }
+
+        /// A templated string rendered for use as a routing PARAM (move
+        /// folder / tag name): nil when the template rendered empty — that
+        /// one action fails with a receipt, the chain continues.
+        func renderedParam(_ template: String) -> String? {
+            guard template.contains("{{") else { return template }
+            let rendered = WorkflowTemplate.render(template, context: context)
+                .trimmingCharacters(in: .whitespaces)
+            return rendered.isEmpty ? nil : rendered
+        }
+
+        actionLoop: for (index, action) in workflow.actions.enumerated() {
             switch action {
-            case .move(let folderName):
+            case .move(let folderTemplate):
+                guard let folderName = renderedParam(folderTemplate) else {
+                    failures.append("move: folder rendered empty")
+                    continue
+                }
                 var folder = workflowResolveFolder(named: folderName, accountMaildir: meta.accountMaildir)
                 // Relative move, folder absent in the receiving account →
                 // AUTO-CREATE it there (top-level only). createFolder makes the
@@ -311,7 +403,7 @@ extension AppState {
                 }
                 if let folder {
                     move(messageID: messageID, to: folder, source: source)
-                    taken.append(action.summary)
+                    taken.append("move to \(folderName)")   // the RENDERED target, receipts tell the truth
                 } else {
                     failures.append(folderName.contains("/")
                         ? "move: no folder “\(folderName)” for this account (nested folders aren't auto-created)"
@@ -332,9 +424,33 @@ extension AppState {
             case .flag:
                 setFlag(true, messageID: messageID)
                 taken.append(action.summary)
-            case .tag(let add, let remove, _):
-                setWorkflowTags(add: add, remove: remove, messageID: messageID)
-                taken.append(action.summary)
+            case .tag(let addTemplates, let removeTemplates, _):
+                // Tag names render through the context (model-directed
+                // labels). A TEMPLATED name additionally passes the tag
+                // sanitizer — free-form model output must land in the app's
+                // tag charset; a name that renders/sanitizes to nothing skips
+                // with a receipt, static names pass through untouched.
+                var renderedEmpty = false
+                func renderTags(_ templates: [String]) -> [String] {
+                    templates.compactMap { template in
+                        guard template.contains("{{") else { return template }
+                        guard let rendered = renderedParam(template),
+                              case let clean = WorkflowLLM.sanitizedTag(rendered),
+                              !clean.isEmpty else {
+                            renderedEmpty = true
+                            return nil
+                        }
+                        return clean
+                    }
+                }
+                let add = renderTags(addTemplates)
+                let remove = renderTags(removeTemplates)
+                if renderedEmpty { failures.append("tag: name rendered empty") }
+                if !add.isEmpty || !remove.isEmpty {
+                    setWorkflowTags(add: add, remove: remove, messageID: messageID)
+                    let parts = add.map { "+\($0)" } + remove.map { "-\($0)" }
+                    taken.append("tag \(parts.joined(separator: " "))")
+                }
             case .notify(let priority, let body, let sound):
                 // Collect, don't post: the tick's flush decides single vs.
                 // batched (§8). A single live match still gets full template
@@ -347,11 +463,17 @@ extension AppState {
                 notify.add(workflowID: workflow.id, title: title, condition: workflow.condition,
                            .init(priority: priority, sound: sound, template: template,
                                  messageID: messageID, subject: meta.subject, from: meta.from,
-                                 context: meta.templateContext,
+                                 context: context,
                                  summaryPending: workflowSummaryPending(templates: [template],
-                                                                        meta: meta, origin: origin)))
+                                                                        meta: meta, origin: origin),
+                                 hasCustomTemplate: body != nil))
                 taken.append(action.summary)
-            case .setReminder(let after, let at):
+            case .setReminder(let afterTemplate, let atTemplate):
+                // Both times render through the context first — the payoff of
+                // extract-then-act: `at: "{{llm.dueDate}}"` becomes a real
+                // date (YYYY-MM-DD → 09:00 local) before parsing.
+                let after = afterTemplate.map { WorkflowTemplate.render($0, context: context) }
+                let at = atTemplate.map { WorkflowTemplate.render($0, context: context) }
                 if let fire = WorkflowReminderTime.fireDate(after: after, at: at) {
                     remindThread(messageID: messageID, at: fire, subject: meta.subject, sender: meta.from)
                     taken.append(action.summary)
@@ -362,7 +484,7 @@ extension AppState {
                 let templated = [body].compactMap { $0 } + (headers.map { Array($0.values) } ?? [])
                 let outcome = await fireWebhook(workflow: workflow, messageID: messageID,
                                                 urlString: urlString, method: method, body: body,
-                                                headers: headers, meta: meta, budget: budget,
+                                                headers: headers, context: context, budget: budget,
                                                 awaitSummary: workflowSummaryPending(templates: templated,
                                                                                      meta: meta,
                                                                                      origin: origin))
@@ -371,10 +493,18 @@ extension AppState {
                 case .deferred:            taken.append(action.summary + " (awaiting summary)")
                 case .failed(let why):     failures.append("\(action.summary): \(why)")
                 }
-            case .llm:
-                // Executor lands with WorkflowEngineLLM.swift; until then the
-                // action fails closed like an unapproved call would.
-                failures.append("llm: not approved — re-enable the workflow to approve model use")
+            case .llm(let prompt, let fields, let output, let gate, let model, let scope):
+                let result = await executeLLMAction(prompt: prompt, fields: fields, output: output,
+                                                    gate: gate, modelOverride: model, scope: scope,
+                                                    actionIndex: index, workflow: workflow,
+                                                    meta: meta, context: context, budget: budget)
+                taken += result.taken
+                if let failure = result.failure { failures.append(failure) }
+                for (name, value) in result.outputs { context.outputs[name] = value }
+                if result.skipRemaining {
+                    if let note = result.skipNote { taken.append(note) }
+                    break actionLoop   // the gate fails CLOSED — remaining actions skip
+                }
             case .unknown(let type):
                 failures.append("\(type): needs a newer Vireo")
             }
@@ -397,22 +527,37 @@ extension AppState {
     /// single pending renders its full template — including the deferred
     /// {{summary}} transport (detached, 45s timeout, fallback chain), which a
     /// batch deliberately skips (a batched banner must never block on N
-    /// summaries). N>1 pendings collapse to the pipeline shape: the first
-    /// message's subject + "(+N more)", carrying every id so Mark Read clears
-    /// the lot.
-    func flushNotifyBatch(_ batch: WorkflowNotifyBatch) async {
+    /// summaries). N>1 pendings collapse to ONE banner carrying every id (so
+    /// Mark Read clears the lot): a CUSTOM body template renders against the
+    /// run-level context (first match's per-message vars + {{count}}/
+    /// {{matches}} + any run-scoped llm digest via `runOutputs`); the default
+    /// keeps the pipeline "<subject> (+N more)" shape.
+    func flushNotifyBatch(_ batch: WorkflowNotifyBatch,
+                          runOutputs: [UUID: [String: String]] = [:]) async {
         for workflowID in batch.order {
             guard let group = batch.groups[workflowID] else { continue }
+            let extraOutputs = runOutputs[workflowID] ?? [:]
             for banner in WorkflowNotifyBatch.banners(for: group.pendings) {
                 switch banner {
                 case .single(let p):
-                    await postSingleNotify(p, title: group.title, condition: group.condition)
-                case let .batched(subject, extra, from, messageIDs, priority, sound):
+                    await postSingleNotify(p, title: group.title, condition: group.condition,
+                                           extraOutputs: extraOutputs)
+                case .batched(let bucket):
+                    let first = bucket[0]
+                    let body: String
+                    if let custom = bucket.first(where: \.hasCustomTemplate) {
+                        var context = first.context
+                        for (name, value) in extraOutputs { context.outputs[name] = value }
+                        body = WorkflowTemplate.render(custom.template, context: context)
+                    } else {
+                        body = WorkflowNotifyBatch.batchedBody(subject: first.subject,
+                                                               extra: bucket.count - 1)
+                    }
                     await NestNotifier.postWorkflow(
-                        title: group.title,
-                        body: WorkflowNotifyBatch.batchedBody(subject: subject, extra: extra),
-                        subtitle: from, condition: group.condition,
-                        messageIDs: messageIDs, priority: priority, sound: sound)
+                        title: group.title, body: body,
+                        subtitle: first.from, condition: group.condition,
+                        messageIDs: bucket.map(\.messageID),
+                        priority: first.priority, sound: first.sound)
                 }
             }
         }
@@ -421,22 +566,26 @@ extension AppState {
     /// One matched message → its fully rendered banner. When the template still
     /// wants {{summary}} and this is a live arrival, the post is detached and
     /// waits for the assistant's one-liner (or times out) — never stalling the
-    /// engine loop.
-    private func postSingleNotify(_ p: WorkflowNotifyBatch.Pending, title: String, condition: String) async {
+    /// engine loop. `extraOutputs` is the run-scoped llm digest (single-match
+    /// runs: the run IS the message).
+    private func postSingleNotify(_ p: WorkflowNotifyBatch.Pending, title: String,
+                                  condition: String, extraOutputs: [String: String] = [:]) async {
+        var context = p.context
+        for (name, value) in extraOutputs { context.outputs[name] = value }
         if p.summaryPending {
             let mid = p.messageID
             Task { @MainActor [weak self] in
                 guard let self else { return }
-                var context = p.context
-                context.summary = await self.awaitWorkflowSummary(messageID: mid)
+                var deferred = context
+                deferred.summary = await self.awaitWorkflowSummary(messageID: mid)
                 await NestNotifier.postWorkflow(title: title,
-                                                body: WorkflowTemplate.render(p.template, context: context),
+                                                body: WorkflowTemplate.render(p.template, context: deferred),
                                                 subtitle: p.from, condition: condition,
                                                 messageIDs: [mid], priority: p.priority, sound: p.sound)
             }
         } else {
             await NestNotifier.postWorkflow(title: title,
-                                            body: WorkflowTemplate.render(p.template, context: p.context),
+                                            body: WorkflowTemplate.render(p.template, context: context),
                                             subtitle: p.from, condition: condition,
                                             messageIDs: [p.messageID], priority: p.priority, sound: p.sound)
         }
@@ -453,7 +602,7 @@ extension AppState {
     /// lands or times out. Every firing is logged (activity + DebugLog).
     private func fireWebhook(workflow: Workflow, messageID: String,
                              urlString: String, method: String, body: String?,
-                             headers: [String: String]?, meta: WorkflowMessageMeta,
+                             headers: [String: String]?, context: WorkflowTemplate.Context,
                              budget: WorkflowRunBudget, awaitSummary: Bool = false) async -> WebhookOutcome {
         guard let url = URL(string: urlString), let host = url.host,
               url.scheme?.lowercased() == "https" else {
@@ -510,13 +659,13 @@ extension AppState {
         if awaitSummary {
             Task { @MainActor [weak self] in
                 guard let self else { return }
-                var context = meta.templateContext
-                context.summary = await self.awaitWorkflowSummary(messageID: messageID)
-                _ = await send(context)   // late failures reach the log via retryDetached
+                var deferred = context
+                deferred.summary = await self.awaitWorkflowSummary(messageID: messageID)
+                _ = await send(deferred)   // late failures reach the log via retryDetached
             }
             return .deferred
         }
-        if let why = await send(meta.templateContext) { return .failed(why) }
+        if let why = await send(context) { return .failed(why) }
         return .sent
     }
 
@@ -656,9 +805,14 @@ extension AppState {
                                                  lane: .background)) ?? []
         var items: [WorkflowPreviewItem] = []
         for t in threads {
-            let context = WorkflowTemplate.Context(subject: t.subject, from: t.authors,
+            // Model outputs are never simulated (the pane is millisecond-cheap
+            // by contract): the pre-seeded empties mean a downstream template
+            // shows its fallback — "what you'd see if the model returned
+            // nothing". The preview card carries a caption saying so.
+            var context = WorkflowTemplate.Context(subject: t.subject, from: t.authors,
                                                    date: WorkflowEngineFormat.iso.string(from: t.date),
                                                    messageID: t.topMessageID)
+            context.outputs = WorkflowTemplate.seedOutputs(for: workflow)
             let lines = workflow.actions.map { action -> String in
                 switch action {
                 case .notify(_, let body, _):
@@ -720,7 +874,10 @@ extension AppState {
         }
 
         let runID = UUID()
-        let budget = WorkflowRunBudget(webhooks: Self.workflowApplyWebhookCap)
+        let budget = WorkflowRunBudget(webhooks: Self.workflowApplyWebhookCap,
+                                       llm: Self.workflowApplyLLMCap)
+        await installRunOverlay(for: workflow, budget: budget,
+                                selector: selector, count: run.count)
         // One batch for the whole apply → one coalesced "(+N more)" banner, not
         // N banners over the retroactive matches (the same restraint the webhook
         // cap gives egress; a retroactive apply never waits on summaries).
@@ -732,7 +889,8 @@ extension AppState {
             outcome.applied += 1
             if !report.failures.isEmpty { outcome.failures += 1 }
         }
-        await flushNotifyBatch(notify)
+        let runOutputs = await finishWorkflowRunLLM(budget: budget, origin: .apply)
+        await flushNotifyBatch(notify, runOutputs: runOutputs)
         outcome.webhooksCapped = budget.webhookCapHit
         DebugLog.log("workflow: retroactive apply “\(workflow.name)” → \(outcome.applied) message(s), \(outcome.failures) with failures")
         return outcome

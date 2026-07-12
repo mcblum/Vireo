@@ -77,7 +77,11 @@ extension AppState {
 
         DebugLog.log("workflow: manual run “\(workflow.name)” firing on \(run.count) selected message(s)")
         let runID = UUID()   // one undo group for the whole run
-        let budget = WorkflowRunBudget(webhooks: Self.workflowApplyWebhookCap)
+        let budget = WorkflowRunBudget(webhooks: Self.workflowApplyWebhookCap,
+                                       llm: Self.workflowApplyLLMCap)
+        await installRunOverlay(for: workflow, budget: budget,
+                                selector: Self.manualRunSelector(threadIDs: threadIDs),
+                                count: run.count)
         // One batch for the whole run → one coalesced "(+N more)" notify
         // banner, the same restraint retroactive apply gives (§8 batching).
         let notify = WorkflowNotifyBatch()
@@ -89,7 +93,8 @@ extension AppState {
             outcome.applied += 1
             if !report.failures.isEmpty { outcome.failures += 1 }
         }
-        await flushNotifyBatch(notify)
+        let runOutputs = await finishWorkflowRunLLM(budget: budget, origin: .manual)
+        await flushNotifyBatch(notify, runOutputs: runOutputs)
         outcome.webhooksCapped = budget.webhookCapHit
         DebugLog.log("workflow: manual run “\(workflow.name)” → \(outcome.applied) message(s), \(outcome.failures) with failures")
         return outcome

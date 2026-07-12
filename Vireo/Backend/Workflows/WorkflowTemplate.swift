@@ -184,12 +184,14 @@ enum WorkflowTemplate {
 
     /// The `{{matches}}` value: matched subjects one per line, capped, with
     /// the overflow noted — the same capping voice the llm run-scope prompt
-    /// assembly uses.
-    static func matchesList(subjects: [String], cap: Int = 10) -> String {
+    /// assembly uses. `total` covers callers that fetched only the first page
+    /// of a bigger run.
+    static func matchesList(subjects: [String], total: Int? = nil, cap: Int = 10) -> String {
         let shown = subjects.prefix(cap).map { $0.isEmpty ? "(no subject)" : $0 }
         var out = shown.joined(separator: "\n")
-        if subjects.count > cap {
-            out += "\n… and \(subjects.count - cap) more"
+        let all = max(total ?? subjects.count, subjects.count)
+        if all > shown.count {
+            out += "\n… and \(all - shown.count) more"
         }
         return out
     }

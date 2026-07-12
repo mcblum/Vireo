@@ -76,7 +76,13 @@ extension AppState {
 
         DebugLog.log("workflow: reminder wake on \(reminder.messageID) → \(run.count) workflow(s) matched")
         let runID = UUID()   // one undo group for this firing
-        let budget = WorkflowRunBudget(webhooks: Self.workflowApplyWebhookCap)
+        let budget = WorkflowRunBudget(webhooks: Self.workflowApplyWebhookCap,
+                                       llm: Self.workflowApplyLLMCap)
+        // Scope is always the ONE fired message: {{count}} = 1 by definition.
+        for wf in run {
+            await installRunOverlay(for: wf, budget: budget,
+                                    selector: NotmuchClient.idTerm(reminder.messageID), count: 1)
+        }
         // One message, so batching only matters across a workflow's own
         // notify actions of differing priority/sound — the same §8 machinery
         // every other origin uses, kept for consistency rather than need.
@@ -88,6 +94,7 @@ extension AppState {
             await executeWorkflow(wf, on: reminder.messageID, runID: runID,
                                   origin: .reminder, budget: budget, notify: notify)
         }
-        await flushNotifyBatch(notify)
+        let runOutputs = await finishWorkflowRunLLM(budget: budget, origin: .reminder)
+        await flushNotifyBatch(notify, runOutputs: runOutputs)
     }
 }
