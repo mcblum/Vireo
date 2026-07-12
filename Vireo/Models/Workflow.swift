@@ -53,8 +53,20 @@ struct Workflow: Identifiable, Codable, Hashable {
     /// Mail.app rules semantics: when this workflow fires on a message, later
     /// workflows in the array skip that message.
     var stopProcessing: Bool = false
+    /// The `llm` action's consent record AND ceiling: model calls allowed per
+    /// local calendar day. **`nil` means never run** — an llm action on a
+    /// workflow without a budget fails closed, exactly like an unauthorized
+    /// webhook host. Set only by the human consent alert at enable time
+    /// (budget presence IS consent; same trust model as
+    /// `authorizedWebhookHosts` — plain config, human-granted).
+    var llmBudget: Int? = nil
     /// Run in order; a failure logs and CONTINUES to the next.
     var actions: [WorkflowAction]
+
+    /// Default daily model-call budget offered by the consent alert
+    /// (editable 1–500 there and in the editor).
+    static let defaultLLMBudget = 50
+    static let llmBudgetRange = 1...500
 
     init(id: UUID = UUID(), name: String, enabled: Bool = false,
          source: Source = .user, presentation: Presentation = .workflow,
@@ -62,7 +74,7 @@ struct Workflow: Identifiable, Codable, Hashable {
          trigger: WorkflowTrigger = .messageReceived,
          schedule: WorkflowSchedule? = nil, condition: String,
          chips: [SearchChip] = [], text: String = "", groupOps: [String: String] = [:],
-         stopProcessing: Bool = false, actions: [WorkflowAction]) {
+         stopProcessing: Bool = false, llmBudget: Int? = nil, actions: [WorkflowAction]) {
         self.id = id
         self.name = name
         self.enabled = enabled
@@ -76,6 +88,7 @@ struct Workflow: Identifiable, Codable, Hashable {
         self.text = text
         self.groupOps = groupOps
         self.stopProcessing = stopProcessing
+        self.llmBudget = llmBudget
         self.actions = actions
     }
 
@@ -84,7 +97,7 @@ struct Workflow: Identifiable, Codable, Hashable {
     // fail the whole config — it decodes as `.unknown`, and `needsNewerVireo`
     // disables the workflow with a visible note instead.
     enum CodingKeys: String, CodingKey {
-        case id, name, enabled, source, presentation, pendingReview, trigger, schedule, condition, chips, text, groupOps, stopProcessing, actions
+        case id, name, enabled, source, presentation, pendingReview, trigger, schedule, condition, chips, text, groupOps, stopProcessing, llmBudget, actions
     }
 
     init(from decoder: Decoder) throws {
@@ -102,6 +115,7 @@ struct Workflow: Identifiable, Codable, Hashable {
         text = try c.decodeIfPresent(String.self, forKey: .text) ?? ""
         groupOps = try c.decodeIfPresent([String: String].self, forKey: .groupOps) ?? [:]
         stopProcessing = try c.decodeIfPresent(Bool.self, forKey: .stopProcessing) ?? false
+        llmBudget = try c.decodeIfPresent(Int.self, forKey: .llmBudget)
         actions = try c.decodeIfPresent([WorkflowAction].self, forKey: .actions) ?? []
     }
 
@@ -120,6 +134,7 @@ struct Workflow: Identifiable, Codable, Hashable {
         if !text.isEmpty { try c.encode(text, forKey: .text) }
         if !groupOps.isEmpty { try c.encode(groupOps, forKey: .groupOps) }
         if stopProcessing { try c.encode(stopProcessing, forKey: .stopProcessing) }
+        try c.encodeIfPresent(llmBudget, forKey: .llmBudget)
         try c.encode(actions, forKey: .actions)
     }
 
@@ -147,6 +162,30 @@ struct Workflow: Identifiable, Codable, Hashable {
         guard presentation == .pipeline, trigger == .messageReceived,
               actions.count == 1, case .notify = actions[0] else { return false }
         return true
+    }
+
+    /// Whether any action asks the assistant model — the consent unit for
+    /// `llmBudget` (per workflow, granted at enable time).
+    var hasLLMActions: Bool {
+        actions.contains { if case .llm = $0 { return true } else { return false } }
+    }
+
+    /// The `llm` actions themselves — what the MCP upsert compares to decide
+    /// whether a change to "what would be sent to the model" must clear the
+    /// budget (re-consent).
+    var llmActions: [WorkflowAction] {
+        actions.filter { if case .llm = $0 { return true } else { return false } }
+    }
+
+    /// Distinct output namespaces of this workflow's llm actions, array order.
+    var llmOutputNames: [String] {
+        var out: [String] = []
+        for action in actions {
+            if case let .llm(_, _, output, _, _, _) = action, !out.contains(output) {
+                out.append(output)
+            }
+        }
+        return out
     }
 
     /// Every distinct host this workflow's webhook actions target — the
@@ -294,10 +333,34 @@ enum WorkflowSchedule: Hashable, Codable {
     }
 }
 
+/// One declared output of an `llm` action: a name the model must answer under,
+/// the per-field instruction handed to it, and (optionally) an allowed-value
+/// list compiled to a JSON-schema enum — the model CANNOT answer outside it
+/// (the routing guard for model-supplied move targets rides on this).
+/// Every field is schema type `string`, except the one named by the action's
+/// `gate`, which is `boolean` — one rule, no type syntax to teach.
+struct WorkflowLLMField: Hashable, Codable {
+    var name: String
+    var instruction: String
+    /// Allowed values (a "choice field"). nil/empty = free-form string.
+    var oneOf: [String]? = nil
+
+    var isChoice: Bool { !(oneOf ?? []).isEmpty }
+}
+
+/// An `llm` action's scope: one call per matched message (default), or ONE
+/// call per engine run over every matched message ("run" — digest synthesis,
+/// the natural companion of the `scheduled` trigger). Unknown strings decode
+/// as `.message` (tolerant, per the §2 contract).
+enum WorkflowLLMScope: String, Hashable {
+    case message, run
+}
+
 /// One workflow step. All local verbs ride AppState's triage machinery (undo,
-/// spam training, the activity log all keep working); `webhook` is the one
-/// gated egress. Encoded as `{"type": "move", "folder": "School", …}` — the
-/// shape an LLM emits. Unknown types decode as `.unknown` (tolerated, never run).
+/// spam training, the activity log all keep working); `webhook` and `llm` are
+/// the two gated egresses. Encoded as `{"type": "move", "folder": "School", …}`
+/// — the shape an LLM emits. Unknown types decode as `.unknown` (tolerated,
+/// never run).
 enum WorkflowAction: Hashable, Codable {
     case move(folder: String)
     case archive
@@ -305,17 +368,69 @@ enum WorkflowAction: Hashable, Codable {
     case markSpam
     case markRead
     case flag
-    case tag(add: [String], remove: [String])
+    /// `freeform` is the explicit opt-out on the model-routing guard: tag
+    /// name templates referencing an llm output must name a CHOICE field
+    /// unless this is set ("allow free-form tag names from the model" —
+    /// free-form values are sanitized to the tag charset before applying).
+    /// Absent in JSON ⇒ false.
+    case tag(add: [String], remove: [String], freeform: Bool)
     /// `sound` carries the pipeline's independent sound toggle (§8 fidelity):
     /// a banner plays a sound only when `sound` is set AND the priority isn't
     /// quiet. Absent in JSON ⇒ true, so pre-§8 notify actions are unchanged.
     case notify(priority: NotificationPipeline.Priority, body: String?, sound: Bool)
     case setReminder(after: String?, at: String?)
     case webhook(url: String, method: String, body: String?, headers: [String: String]?)
+    /// ONE call to the configured assistant model (Settings ▸ Assistant — the
+    /// only endpoint, ever); the answer binds back into the template system as
+    /// `{{output}}` / `{{output.field}}` for LATER actions in the array.
+    /// `prompt` is templated user-content (same variables/chains as notify
+    /// bodies); `fields` declares named outputs (empty = one free-text answer);
+    /// `gate` names one field, declared boolean — false/failed/skipped means
+    /// the workflow's REMAINING actions skip (fail closed); `model` overrides
+    /// the assistant's model on the SAME server (empty = the assistant's);
+    /// `scope` is per-message or per-run (§ digest synthesis).
+    case llm(prompt: String, fields: [WorkflowLLMField], output: String,
+             gate: String?, model: String, scope: WorkflowLLMScope)
     case unknown(type: String)
 
     enum CodingKeys: String, CodingKey {
-        case type, folder, add, remove, priority, body, sound, after, at, url, method, headers
+        case type, folder, add, remove, freeform, priority, body, sound, after, at, url, method, headers
+        case prompt, fields, output, gate, model, scope
+    }
+
+    /// A field's JSON value is either the plain instruction STRING or an
+    /// object `{instruction, oneOf?}` — decoded tolerantly, encoded back in
+    /// the smallest shape that holds the data.
+    struct LLMFieldSpec: Codable {
+        var instruction: String
+        var oneOf: [String]?
+
+        enum SpecKeys: String, CodingKey { case instruction, oneOf }
+        init(instruction: String, oneOf: [String]?) {
+            self.instruction = instruction
+            self.oneOf = oneOf
+        }
+        init(from decoder: Decoder) throws {
+            if let single = try? decoder.singleValueContainer(),
+               let s = try? single.decode(String.self) {
+                instruction = s
+                oneOf = nil
+                return
+            }
+            let c = try decoder.container(keyedBy: SpecKeys.self)
+            instruction = try c.decodeIfPresent(String.self, forKey: .instruction) ?? ""
+            oneOf = try c.decodeIfPresent([String].self, forKey: .oneOf)
+        }
+        func encode(to encoder: Encoder) throws {
+            if let oneOf, !oneOf.isEmpty {
+                var c = encoder.container(keyedBy: SpecKeys.self)
+                try c.encode(instruction, forKey: .instruction)
+                try c.encode(oneOf, forKey: .oneOf)
+            } else {
+                var c = encoder.singleValueContainer()
+                try c.encode(instruction)
+            }
+        }
     }
 
     init(from decoder: Decoder) throws {
@@ -331,7 +446,8 @@ enum WorkflowAction: Hashable, Codable {
         case "flag":     self = .flag
         case "tag":
             self = .tag(add: try c.decodeIfPresent([String].self, forKey: .add) ?? [],
-                        remove: try c.decodeIfPresent([String].self, forKey: .remove) ?? [])
+                        remove: try c.decodeIfPresent([String].self, forKey: .remove) ?? [],
+                        freeform: try c.decodeIfPresent(Bool.self, forKey: .freeform) ?? false)
         case "notify":
             let raw = try c.decodeIfPresent(String.self, forKey: .priority)
             self = .notify(priority: raw.flatMap(NotificationPipeline.Priority.init(rawValue:)) ?? .standard,
@@ -345,6 +461,21 @@ enum WorkflowAction: Hashable, Codable {
                             method: try c.decodeIfPresent(String.self, forKey: .method) ?? "POST",
                             body: try c.decodeIfPresent(String.self, forKey: .body),
                             headers: try c.decodeIfPresent([String: String].self, forKey: .headers))
+        case "llm":
+            // Fields arrive as a JSON object; objects are unordered, so the
+            // decoded array is name-sorted for determinism (summary, schema,
+            // and receipts read the same after every relaunch).
+            let specs = ((try? c.decodeIfPresent([String: LLMFieldSpec].self, forKey: .fields)) ?? nil) ?? [:]
+            let fields = specs.keys.sorted().map {
+                WorkflowLLMField(name: $0, instruction: specs[$0]?.instruction ?? "",
+                                 oneOf: specs[$0]?.oneOf)
+            }
+            self = .llm(prompt: try c.decodeIfPresent(String.self, forKey: .prompt) ?? "",
+                        fields: fields,
+                        output: try c.decodeIfPresent(String.self, forKey: .output) ?? "llm",
+                        gate: try c.decodeIfPresent(String.self, forKey: .gate),
+                        model: try c.decodeIfPresent(String.self, forKey: .model) ?? "",
+                        scope: WorkflowLLMScope(rawValue: try c.decodeIfPresent(String.self, forKey: .scope) ?? "message") ?? .message)
         default:
             self = .unknown(type: type)
         }
@@ -361,10 +492,11 @@ enum WorkflowAction: Hashable, Codable {
         case .markSpam: try c.encode("markSpam", forKey: .type)
         case .markRead: try c.encode("markRead", forKey: .type)
         case .flag:     try c.encode("flag", forKey: .type)
-        case let .tag(add, remove):
+        case let .tag(add, remove, freeform):
             try c.encode("tag", forKey: .type)
             if !add.isEmpty { try c.encode(add, forKey: .add) }
             if !remove.isEmpty { try c.encode(remove, forKey: .remove) }
+            if freeform { try c.encode(freeform, forKey: .freeform) }
         case let .notify(priority, body, sound):
             try c.encode("notify", forKey: .type)
             try c.encode(priority.rawValue, forKey: .priority)
@@ -380,6 +512,19 @@ enum WorkflowAction: Hashable, Codable {
             try c.encode(method, forKey: .method)
             try c.encodeIfPresent(body, forKey: .body)
             try c.encodeIfPresent(headers, forKey: .headers)
+        case let .llm(prompt, fields, output, gate, model, scope):
+            try c.encode("llm", forKey: .type)
+            try c.encode(prompt, forKey: .prompt)
+            if !fields.isEmpty {
+                let specs = Dictionary(uniqueKeysWithValues: fields.map {
+                    ($0.name, LLMFieldSpec(instruction: $0.instruction, oneOf: $0.oneOf))
+                })
+                try c.encode(specs, forKey: .fields)
+            }
+            if output != "llm" { try c.encode(output, forKey: .output) }
+            try c.encodeIfPresent(gate, forKey: .gate)
+            if !model.isEmpty { try c.encode(model, forKey: .model) }
+            if scope != .message { try c.encode(scope.rawValue, forKey: .scope) }
         case let .unknown(type):
             try c.encode(type, forKey: .type)
         }
@@ -395,7 +540,7 @@ enum WorkflowAction: Hashable, Codable {
         case .markSpam:               return "mark as spam"
         case .markRead:               return "mark read"
         case .flag:                   return "flag"
-        case let .tag(add, remove):
+        case let .tag(add, remove, _):
             let parts = add.map { "+\($0)" } + remove.map { "-\($0)" }
             return "tag \(parts.joined(separator: " "))"
         case let .notify(priority, _, _): return priority == .standard ? "notify" : "notify (\(priority.label.lowercased()))"
@@ -405,6 +550,22 @@ enum WorkflowAction: Hashable, Codable {
             return "remind"
         case let .webhook(url, _, _, _):
             return "webhook \(URL(string: url)?.host ?? url)"
+        case let .llm(_, fields, _, gate, _, _):
+            // "ask model → vendor, amount, dueDate"; a gate field reads
+            // "needsReply?" with "(gates later actions)" appended; choice
+            // fields show their allowed list "category (a|b|c)".
+            guard !fields.isEmpty else { return "ask model" }
+            let parts = fields.map { field -> String in
+                var p = field.name
+                if let oneOf = field.oneOf, !oneOf.isEmpty {
+                    p += " (\(oneOf.joined(separator: "|")))"
+                }
+                if field.name == gate { p += "?" }
+                return p
+            }
+            var s = "ask model → " + parts.joined(separator: ", ")
+            if gate != nil { s += " (gates later actions)" }
+            return s
         case let .unknown(type):      return "\(type) (needs a newer Vireo)"
         }
     }

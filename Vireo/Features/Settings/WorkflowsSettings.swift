@@ -741,6 +741,7 @@ struct WorkflowActionDraft: Identifiable, Equatable {
         case notify = "Notify"
         case setReminder = "Set reminder"
         case webhook = "Webhook"
+        case llm = "Ask model"
         var id: String { rawValue }
     }
     enum ReminderMode: String, CaseIterable, Identifiable {
@@ -748,12 +749,43 @@ struct WorkflowActionDraft: Identifiable, Equatable {
         case at = "At a time"
         var id: String { rawValue }
     }
+    /// One editable llm-field line (name + instruction + optional allowed
+    /// values, comma-separated) — the ordered mirror of `WorkflowLLMField`.
+    struct LLMFieldDraft: Identifiable, Equatable {
+        let id = UUID()
+        var name = ""
+        var instruction = ""
+        var choices = ""
+
+        init(name: String = "", instruction: String = "", choices: String = "") {
+            self.name = name
+            self.instruction = instruction
+            self.choices = choices
+        }
+
+        var choiceList: [String] {
+            choices.split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces) }
+                .filter { !$0.isEmpty }
+        }
+
+        var field: WorkflowLLMField {
+            WorkflowLLMField(name: name.trimmingCharacters(in: .whitespaces),
+                             instruction: instruction.trimmingCharacters(in: .whitespaces),
+                             oneOf: choiceList.isEmpty ? nil : choiceList)
+        }
+    }
+
+    /// The editor's prefill for a new llm action's prompt.
+    static let llmPromptPrefill = "From: {{from}}\nSubject: {{subject}}\n\n{{body}}"
 
     let id = UUID()
     var kind: Kind
     var folder = ""
     var tagAdd = ""
     var tagRemove = ""
+    /// Opt-out on the model-routing guard: allow tag names rendered from a
+    /// free-form (non-choice) llm output; values are sanitized before applying.
+    var tagFreeform = false
     var priority: NotificationPipeline.Priority = .standard
     var notifyBody = ""
     var notifySound = true
@@ -762,6 +794,13 @@ struct WorkflowActionDraft: Identifiable, Equatable {
     var url = ""
     var method = "POST"
     var body = ""
+    // llm ("Ask model") params — the flat mirror of WorkflowAction.llm.
+    var llmPrompt = ""
+    var llmFields: [LLMFieldDraft] = []
+    var llmGate = ""            // "" = off
+    var llmOutput = "llm"
+    var llmModel = ""           // "" = the assistant's model
+    var llmScope: WorkflowLLMScope = .message
     /// Webhook headers aren't form-editable (JSON/Claude territory) but must
     /// survive an edit round-trip.
     var preservedHeaders: [String: String]?
@@ -770,6 +809,7 @@ struct WorkflowActionDraft: Identifiable, Equatable {
 
     init(kind: Kind) {
         self.kind = kind
+        if kind == .llm { llmPrompt = Self.llmPromptPrefill }
     }
 
     init(action: WorkflowAction) {
@@ -780,10 +820,11 @@ struct WorkflowActionDraft: Identifiable, Equatable {
         case .markSpam:           kind = .markSpam
         case .markRead:           kind = .markRead
         case .flag:               kind = .flag
-        case .tag(let add, let remove):
+        case .tag(let add, let remove, let freeform):
             kind = .tag
             tagAdd = add.joined(separator: " ")
             tagRemove = remove.joined(separator: " ")
+            tagFreeform = freeform
         case .notify(let p, let b, let s):
             kind = .notify
             priority = p
@@ -796,6 +837,17 @@ struct WorkflowActionDraft: Identifiable, Equatable {
         case .webhook(let u, let m, let b, let h):
             kind = .webhook
             url = u; method = m; body = b ?? ""; preservedHeaders = h
+        case .llm(let prompt, let fields, let output, let gate, let model, let scope):
+            kind = .llm
+            llmPrompt = prompt
+            llmFields = fields.map {
+                LLMFieldDraft(name: $0.name, instruction: $0.instruction,
+                              choices: ($0.oneOf ?? []).joined(separator: ", "))
+            }
+            llmGate = gate ?? ""
+            llmOutput = output
+            llmModel = model
+            llmScope = scope
         case .unknown(let type):
             kind = .archive   // placeholder; never used while unknownType is set
             unknownType = type
@@ -813,7 +865,8 @@ struct WorkflowActionDraft: Identifiable, Equatable {
         case .markSpam: return .markSpam
         case .markRead: return .markRead
         case .flag:     return .flag
-        case .tag:      return .tag(add: splitTags(tagAdd), remove: splitTags(tagRemove))
+        case .tag:      return .tag(add: splitTags(tagAdd), remove: splitTags(tagRemove),
+                                    freeform: tagFreeform)
         case .notify:   return .notify(priority: priority,
                                        body: notifyBody.isEmpty ? nil : notifyBody,
                                        sound: notifySound)
@@ -824,6 +877,13 @@ struct WorkflowActionDraft: Identifiable, Equatable {
         case .webhook:
             return .webhook(url: url, method: method,
                             body: body.isEmpty ? nil : body, headers: preservedHeaders)
+        case .llm:
+            return .llm(prompt: llmPrompt,
+                        fields: llmFields.map(\.field),
+                        output: llmOutput.trimmingCharacters(in: .whitespaces),
+                        gate: llmGate.isEmpty ? nil : llmGate,
+                        model: llmModel.trimmingCharacters(in: .whitespaces),
+                        scope: llmScope)
         }
     }
 
@@ -845,6 +905,12 @@ struct WorkflowActionDraft: Identifiable, Equatable {
                 return "webhook needs a full https:// URL"
             }
             return nil
+        case .llm:
+            return WorkflowLLM.validationProblem(prompt: llmPrompt,
+                                                 fields: llmFields.map(\.field),
+                                                 output: llmOutput.trimmingCharacters(in: .whitespaces),
+                                                 gate: llmGate.isEmpty ? nil : llmGate,
+                                                 scope: llmScope)
         default:
             return nil
         }
@@ -1048,8 +1114,16 @@ struct WorkflowActionDraftRow: View {
             }
             LabeledField(label: "Body", text: $draft.body,
                          help: "Optional. Variables: {{subject}} {{from}} {{fromAddress}} {{to}} {{date}} {{messageID}} {{snippet}} {{summary}} {{body}} (full plain text, capped ~8,000 chars) — {{sender}}/{{recipient}} work too, and {{summary|snippet}} falls back when no summary exists ({{summary}} waits for the assistant, up to 45s). When the content type is JSON (the default), values are JSON-escaped automatically — quotes and newlines in mail can't corrupt the payload. Single braces stay literal.")
+        case .llm:
+            llmParams
         case .archive, .trash, .markSpam, .markRead, .flag:
             EmptyView()
         }
+    }
+
+    /// The "Ask model" row's parameter stack (full UI lands with the consent
+    /// step of this feature).
+    @ViewBuilder private var llmParams: some View {
+        EmptyView()
     }
 }

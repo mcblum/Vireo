@@ -332,7 +332,7 @@ extension AppState {
             case .flag:
                 setFlag(true, messageID: messageID)
                 taken.append(action.summary)
-            case .tag(let add, let remove):
+            case .tag(let add, let remove, _):
                 setWorkflowTags(add: add, remove: remove, messageID: messageID)
                 taken.append(action.summary)
             case .notify(let priority, let body, let sound):
@@ -371,6 +371,10 @@ extension AppState {
                 case .deferred:            taken.append(action.summary + " (awaiting summary)")
                 case .failed(let why):     failures.append("\(action.summary): \(why)")
                 }
+            case .llm:
+                // Executor lands with WorkflowEngineLLM.swift; until then the
+                // action fails closed like an unapproved call would.
+                failures.append("llm: not approved — re-enable the workflow to approve model use")
             case .unknown(let type):
                 failures.append("\(type): needs a newer Vireo")
             }

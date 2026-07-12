@@ -29,7 +29,7 @@ final class WorkflowTests: XCTestCase {
                                        method: "POST", body: "School mail: {{subject}} — {{from}}",
                                        headers: ["X-Custom": "1"]),
                               .markRead,
-                              .tag(add: ["school"], remove: ["inbox"]),
+                              .tag(add: ["school"], remove: ["inbox"], freeform: false),
                               .notify(priority: .timeSensitive, body: nil, sound: true),
                               .setReminder(after: "2h", at: nil),
                           ])
@@ -492,7 +492,7 @@ final class WorkflowActionDraftTests: XCTestCase {
         let actions: [WorkflowAction] = [
             .move(folder: "School"),
             .archive, .trash, .markSpam, .markRead, .flag,
-            .tag(add: ["school", "kids"], remove: ["inbox"]),
+            .tag(add: ["school", "kids"], remove: ["inbox"], freeform: false),
             .notify(priority: .timeSensitive, body: "{{subject}}", sound: true),
             .setReminder(after: "2h", at: nil),
             .setReminder(after: nil, at: "18:00"),
@@ -535,7 +535,7 @@ final class WorkflowActionDraftTests: XCTestCase {
     func test_tagDraft_splitsOnSpacesAndCommas() {
         var draft = WorkflowActionDraft(kind: .tag)
         draft.tagAdd = "school, kids important"
-        XCTAssertEqual(draft.action, .tag(add: ["school", "kids", "important"], remove: []))
+        XCTAssertEqual(draft.action, .tag(add: ["school", "kids", "important"], remove: [], freeform: false))
     }
 }
 
