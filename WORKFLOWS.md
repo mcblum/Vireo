@@ -309,6 +309,18 @@ model, and the preview pane never simulates one.
 
 ## 6. MCP surface
 
+**Connecting an agent (0.0.37+):** Settings ▸ MCP ▸ "Connect an agent"
+has a harness picker — Claude Code, Codex CLI, OpenCode, Cursor, Gemini CLI,
+or a generic `mcpServers`-shaped JSON for anything else — each rendering a
+copy-paste connect snippet (a CLI one-liner for harnesses that have one; a
+config.toml/JSON block + "paste into ~/..." caption otherwise). Every
+snippet is a pure function of (port, auth token) — `Backend/MCP/
+MCPConnectSnippet.swift`, `MCPHarness.snippet(port:token:)`, unit-tested per
+harness × auth-on/off — and stays live as the port or "Require
+authentication" changes. The picker choice persists via `@AppStorage`
+(`MCPHarness.storageKey`). This section covers the tool surface those agents
+talk to once connected.
+
 New tools (all behind the existing opt-in server + its auth token):
 
 | Tool | Does |

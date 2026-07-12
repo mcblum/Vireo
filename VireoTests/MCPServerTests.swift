@@ -1,4 +1,5 @@
 import XCTest
+import Network
 @testable import Vireo
 
 /// The MCP server's pure pieces: HTTP request framing and the tool metadata.
@@ -76,6 +77,51 @@ final class MCPServerTests: XCTestCase {
         XCTAssertTrue(cfg.enabled)
         XCTAssertEqual(cfg.port, 9001)
         XCTAssertFalse(cfg.isAuthRequired)
+    }
+
+    // MARK: rebind-decision logic (Settings ▸ MCP ▸ Require authentication
+    // toggle must NOT restart the listener — the "port already in use" bug)
+
+    func test_needsRebind_authOnlyChange_whileRunning_isFalse() {
+        let running = MCPConfig(enabled: true, port: 8765, requireAuth: false)
+        let authOn = MCPConfig(enabled: true, port: 8765, requireAuth: true)
+        XCTAssertFalse(authOn.needsRebind(from: running, isRunning: true),
+                        "toggling auth must not rebind the socket — that's the race that caused the bug")
+    }
+
+    func test_needsRebind_regenerateToken_sameConfig_whileRunning_isFalse() {
+        let config = MCPConfig(enabled: true, port: 8765, requireAuth: true)
+        XCTAssertFalse(config.needsRebind(from: config, isRunning: true))
+    }
+
+    func test_needsRebind_portChange_whileRunning_isTrue() {
+        let before = MCPConfig(enabled: true, port: 8765, requireAuth: false)
+        let after = MCPConfig(enabled: true, port: 9001, requireAuth: false)
+        XCTAssertTrue(after.needsRebind(from: before, isRunning: true))
+    }
+
+    func test_needsRebind_notRunning_isAlwaysTrue_evenWithIdenticalConfig() {
+        // Covers first launch (nothing bound yet) and recovering from a prior
+        // bind failure — always worth trying to bind, config diff or not.
+        let config = MCPConfig(enabled: true, port: 8765, requireAuth: true)
+        XCTAssertTrue(config.needsRebind(from: config, isRunning: false))
+        XCTAssertTrue(config.needsRebind(from: nil, isRunning: false))
+    }
+
+    // MARK: bind-retry policy (EADDRINUSE close/TIME_WAIT race after our own
+    // cancel — retry briefly instead of reporting a false failure)
+
+    func test_bindRetryPolicy_isSaneAndBounded() {
+        XCTAssertGreaterThan(MCPServer.bindRetryAttempts, 0)
+        XCTAssertLessThanOrEqual(MCPServer.bindRetryAttempts, 10, "too many retries would hang the UI in \"Restarting…\"")
+        XCTAssertGreaterThan(MCPServer.bindRetryDelay, 0)
+        XCTAssertLessThan(MCPServer.bindRetryDelay, 2, "a multi-second per-retry delay would feel broken")
+    }
+
+    func test_isAddressInUse_detectsEADDRINUSE_notOtherPosixErrors() {
+        XCTAssertTrue(MCPServer.isAddressInUse(.posix(.EADDRINUSE)))
+        XCTAssertFalse(MCPServer.isAddressInUse(.posix(.EACCES)))
+        XCTAssertFalse(MCPServer.isAddressInUse(.dns(0)))
     }
 
     // MARK: tool metadata
