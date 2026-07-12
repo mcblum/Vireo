@@ -498,12 +498,55 @@ final class WorkflowActionDraftTests: XCTestCase {
             .setReminder(after: nil, at: "18:00"),
             .webhook(url: "https://hooks.slack.com/x", method: "POST",
                      body: "{{from}}", headers: ["X-A": "1"]),
+            .tag(add: ["{{llm.label}}"], remove: [], freeform: true),
+            .llm(prompt: "From: {{from}}\n\n{{body}}",
+                 fields: [WorkflowLLMField(name: "category", instruction: "kind of mail",
+                                           oneOf: ["receipts", "other"]),
+                          WorkflowLLMField(name: "needsReply", instruction: "reply expected?")],
+                 output: "sorter", gate: "needsReply", model: "qwen2.5:7b", scope: .message),
+            .llm(prompt: "Summarize:\n{{body}}", fields: [], output: "llm",
+                 gate: nil, model: "", scope: .run),
         ]
         for action in actions {
             let draft = WorkflowActionDraft(action: action)
             XCTAssertNil(draft.problem, "\(action.summary) draft should be valid")
             XCTAssertEqual(draft.action, action, "\(action.summary) must round-trip")
         }
+    }
+
+    func test_llmDraft_problems_blockConversion() {
+        var empty = WorkflowActionDraft(kind: .llm)
+        empty.llmPrompt = "   "
+        XCTAssertNotNil(empty.problem)
+        XCTAssertNil(empty.action)
+
+        var badGate = WorkflowActionDraft(kind: .llm)   // prompt prefilled by init
+        badGate.llmFields = [.init(name: "supplier", instruction: "i")]
+        badGate.llmGate = "vendor"   // a gate naming an undeclared field
+        XCTAssertNotNil(badGate.problem, "gate must name a declared field")
+
+        var shadow = WorkflowActionDraft(kind: .llm)
+        shadow.llmOutput = "subject"
+        XCTAssertNotNil(shadow.problem, "output can't shadow a built-in variable")
+
+        var gateAtRunScope = WorkflowActionDraft(kind: .llm)
+        gateAtRunScope.llmFields = [.init(name: "ok", instruction: "i")]
+        gateAtRunScope.llmGate = "ok"
+        gateAtRunScope.llmScope = .run
+        XCTAssertNotNil(gateAtRunScope.problem)
+    }
+
+    func test_llmDraft_prefillsPromptForNewActions() {
+        let draft = WorkflowActionDraft(kind: .llm)
+        XCTAssertEqual(draft.llmPrompt, WorkflowActionDraft.llmPromptPrefill)
+        XCTAssertNil(draft.problem, "the prefilled draft is immediately valid")
+    }
+
+    func test_llmFieldDraft_choicesParseFromCSV() {
+        let field = WorkflowActionDraft.LLMFieldDraft(name: "category", instruction: "i",
+                                                      choices: " receipts, travel ,, other ")
+        XCTAssertEqual(field.field.oneOf, ["receipts", "travel", "other"])
+        XCTAssertNil(WorkflowActionDraft.LLMFieldDraft(name: "x", instruction: "i").field.oneOf)
     }
 
     func test_unknownAction_passesThroughUneditable() {

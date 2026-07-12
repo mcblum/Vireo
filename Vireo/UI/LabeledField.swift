@@ -17,6 +17,9 @@ struct LabeledField: View {
     /// a popover; hover shows it as a tooltip too). For fields whose meaning
     /// isn't obvious from the label alone — e.g. which name recipients see.
     var help: String? = nil
+    /// Multi-line entry (vertical-axis TextField, left-aligned, grows to a few
+    /// lines) — for prose-shaped values like an llm prompt template.
+    var multiline: Bool = false
 
     @FocusState private var focused: Bool
     @State private var pushedCursor = false
@@ -31,10 +34,10 @@ struct LabeledField: View {
             Spacer(minLength: 12)
             input
                 .textFieldStyle(.plain)
-                .multilineTextAlignment(.trailing)
+                .multilineTextAlignment(multiline ? .leading : .trailing)
                 .focused($focused)
                 .padding(.horizontal, 8).padding(.vertical, 5)
-                .frame(minWidth: 150, maxWidth: 280)
+                .frame(minWidth: 150, maxWidth: multiline ? .infinity : 280)
                 .background(
                     RoundedRectangle(cornerRadius: Theme.controlRadius)
                         .fill(Color.secondary.opacity(focused ? 0.20 : 0.10))
@@ -55,6 +58,7 @@ struct LabeledField: View {
 
     @ViewBuilder private var input: some View {
         if secure { SecureField(placeholder, text: $text) }
+        else if multiline { TextField(placeholder, text: $text, axis: .vertical).lineLimit(3...10) }
         else { TextField(placeholder, text: $text) }
     }
 }

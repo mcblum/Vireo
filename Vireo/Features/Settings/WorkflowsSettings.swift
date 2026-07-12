@@ -22,19 +22,34 @@ struct WorkflowsSettings: View {
     @State private var stagedDrafts: [WorkflowActionDraft] = []
     @State private var preview: AppState.WorkflowPreview?
     @State private var previewTask: Task<Void, Never>?
-    @State private var consentRequest: WebhookConsentRequest?
+    @State private var consentRequest: WorkflowConsentRequest?
+    @State private var consentBudgetText = String(Workflow.defaultLLMBudget)
     @State private var deleting: Workflow?
     @State private var applying: Workflow?
     @State private var applyResult: String?
+    /// Staged model-call budget (calls/day) shown in the Workflow card when
+    /// the saved workflow already carries consent.
+    @State private var stagedLLMBudget = Workflow.defaultLLMBudget
     /// User-draggable list width (the splitter), persisted.
     @AppStorage("workflowListWidth") private var listWidth = 240.0
     @State private var splitterBaseWidth: CGFloat?
     @State private var splitterCursorPushed = false
 
-    struct WebhookConsentRequest: Identifiable {
+    /// One combined consent ask — webhook hosts and/or the model grant — so a
+    /// workflow needing both gets ONE alert (sequential alerts on one node
+    /// are the delete-confirm bug).
+    struct WorkflowConsentRequest: Identifiable {
         var id: UUID { workflow.id }
+        /// The workflow to enable — for the save-time flow this is the STAGED
+        /// definition, persisted on either button (enabled on Allow, disabled
+        /// on Cancel).
         let workflow: Workflow
         let hosts: [String]
+        /// Whether the model grant (llmBudget) is being asked for.
+        let llmAsk: Bool
+        /// Save-time flow: Cancel still saves, but toggled OFF (no path lets
+        /// an llm action run without this alert having been shown).
+        var isSave = false
     }
 
     private var selected: Workflow? { state.editorWorkflows.first { $0.id == selectedID } }
@@ -63,26 +78,79 @@ struct WorkflowsSettings: View {
         .onChange(of: stagedChips) { schedulePreview() }
         .onChange(of: stagedGroupOps) { schedulePreview() }
         .onChange(of: stagedDrafts) { schedulePreview() }
-        // The webhook-consent gate can open from the list (enable toggle) or
-        // the detail (pending-review Enable) — it lives up here, ALONE on this
-        // node: stacking alerts on one view is how the delete confirm silently
-        // stopped presenting.
-        .alert("Allow webhooks to \(consentRequest?.hosts.joined(separator: ", ") ?? "")?",
-               isPresented: Binding(
+        // The consent gate (webhook hosts and/or the model grant) can open
+        // from the list (enable toggle), the detail (pending-review Enable),
+        // or Save adding a first llm action to an enabled workflow — it lives
+        // up here, ALONE on this node: stacking alerts on one view is how the
+        // delete confirm silently stopped presenting.
+        .alert(consentTitle, isPresented: Binding(
                    get: { consentRequest != nil },
-                   set: { if !$0 { consentRequest = nil } }
+                   set: { if !$0 { cancelConsent() } }
                )) {
-            Button("Allow and Enable") {
-                if let request = consentRequest {
-                    state.authorizeWebhookHosts(request.hosts)
-                    enable(request.workflow)
-                }
-                consentRequest = nil
+            if consentRequest?.llmAsk == true {
+                TextField("Model calls per day", text: $consentBudgetText)
             }
-            Button("Cancel", role: .cancel) { consentRequest = nil }
+            Button("Allow and Enable") { confirmConsent() }
+            Button("Cancel", role: .cancel) { cancelConsent() }
         } message: {
-            Text("When “\(consentRequest?.workflow.name ?? "")” fires, Vireo sends an HTTPS request there with the message details its template names. Nothing else ever leaves your machine. Revocable any time under Webhook access.")
+            Text(consentMessage)
         }
+    }
+
+    private var consentTitle: String {
+        guard let request = consentRequest else { return "" }
+        if request.llmAsk && request.hosts.isEmpty {
+            return "Allow “\(request.workflow.name)” to use your assistant model?"
+        }
+        if request.llmAsk {
+            return "Allow “\(request.workflow.name)” to use your assistant model and webhooks?"
+        }
+        return "Allow webhooks to \(request.hosts.joined(separator: ", "))?"
+    }
+
+    /// One alert body listing every grant being made (§5). Plain about what
+    /// leaves, where it goes, how much, and how to revoke.
+    private var consentMessage: String {
+        guard let request = consentRequest else { return "" }
+        var parts: [String] = []
+        if request.llmAsk {
+            let host = URL(string: state.llm.baseURL)?.host ?? state.llm.baseURL
+            let usesBody = WorkflowTemplate.uses(request.workflow, anyOf: ["body"])
+            parts.append("When this workflow fires, Vireo sends the message details its prompt names\(usesBody ? " — including the full message text" : "") to your assistant server at \(host), up to \(consentBudgetText) model calls a day (change above).")
+        }
+        if !request.hosts.isEmpty {
+            parts.append("Its webhook actions send an HTTPS request to \(request.hosts.joined(separator: ", ")) with the message details their templates name.")
+        }
+        parts.append("Nothing goes anywhere else. Revocable any time by disabling the workflow\(request.hosts.isEmpty ? "" : " or revoking the host under Webhook access").")
+        return parts.joined(separator: " ")
+    }
+
+    private func confirmConsent() {
+        guard let request = consentRequest else { return }
+        consentRequest = nil
+        state.authorizeWebhookHosts(request.hosts)
+        var w = request.workflow
+        if request.llmAsk {
+            let raw = Int(consentBudgetText.filter(\.isNumber)) ?? Workflow.defaultLLMBudget
+            w.llmBudget = min(max(raw, Workflow.llmBudgetRange.lowerBound),
+                              Workflow.llmBudgetRange.upperBound)
+        }
+        w.enabled = true
+        w.pendingReview = false
+        state.updateWorkflow(w)
+        if request.isSave { stageSelection() }
+    }
+
+    private func cancelConsent() {
+        guard let request = consentRequest else { return }
+        consentRequest = nil
+        guard request.isSave else { return }
+        // The save-time flow still saves the edit — toggled OFF, so the new
+        // llm action can never run without the alert having been accepted.
+        var w = request.workflow
+        w.enabled = false
+        state.updateWorkflow(w)
+        stageSelection()
     }
 
     private func consumeRequestedWorkflow() {
@@ -179,6 +247,10 @@ struct WorkflowsSettings: View {
                 if workflow.pendingReview {
                     Text("Needs review")
                         .font(.caption2.weight(.semibold)).foregroundStyle(.orange)
+                } else if let budget = workflow.llmBudget, workflow.hasLLMActions,
+                          state.workflowState.llmCallsToday(workflow.id) >= budget {
+                    Text("Model budget reached today")
+                        .font(.caption2.weight(.semibold)).foregroundStyle(.orange)
                 } else if workflow.needsNewerVireo {
                     Text("Needs a newer Vireo")
                         .font(.caption2).foregroundStyle(.secondary)
@@ -233,7 +305,7 @@ struct WorkflowsSettings: View {
                 }
                 Button("Cancel", role: .cancel) { applying = nil }
             } message: {
-                Text("Runs every action on the messages shown in the preview — logged, undoable as one group (⌘Z). Webhook firings are capped at \(AppState.workflowApplyWebhookCap) per apply.")
+                Text("Runs every action on the messages shown in the preview — logged, undoable as one group (⌘Z). Webhook firings are capped at \(AppState.workflowApplyWebhookCap) per apply.\(applyLLMNote(workflow))")
             }
         } else {
             Text("Select a workflow")
@@ -275,6 +347,28 @@ struct WorkflowsSettings: View {
 
             LabeledField(label: "Name", text: $stagedName)
             Toggle("Stop later workflows on match", isOn: $stagedStop)
+
+            // Model budget (§5): shown whenever the staged actions ask the
+            // model. The stored budget IS the consent — while unapproved,
+            // the caption explains that enabling grants it.
+            if stagedDrafts.contains(where: { $0.kind == .llm }) {
+                if workflow.llmBudget != nil {
+                    HStack(spacing: 10) {
+                        Text("Model budget").foregroundStyle(.secondary)
+                        FieldHelpDot(text: "Model calls this workflow may make per day (\(Workflow.llmBudgetRange.lowerBound)–\(Workflow.llmBudgetRange.upperBound)). When it's spent, “Ask model” actions skip with a receipt until tomorrow — never a banner storm. The count survives disable/enable.")
+                        Spacer()
+                        Stepper(value: $stagedLLMBudget, in: Workflow.llmBudgetRange, step: 5) {
+                            Text("\(stagedLLMBudget) calls/day").monospacedDigit()
+                        }
+                        .fixedSize()
+                    }
+                    Text("\(state.workflowState.llmCallsToday(workflow.id)) of \(workflow.llmBudget ?? 0) model calls today")
+                        .font(.caption).foregroundStyle(.secondary)
+                } else {
+                    Text("Model use is approved when you enable the workflow — you'll set the daily call budget there.")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+            }
         }
     }
 
@@ -330,7 +424,9 @@ struct WorkflowsSettings: View {
     private var conditionEditor: some View {
         VStack(alignment: .leading, spacing: 6) {
             HStack(spacing: 5) {
-                Text("Conditions").foregroundStyle(.secondary)
+                // Query-voice for the scheduled trigger (Amendment 2): a
+                // daily run FINDS matching mail; nothing "arrives".
+                Text(stagedTrigger == .scheduled ? "Find" : "Conditions").foregroundStyle(.secondary)
                 FieldHelpDot(text: "Friendly search syntax — the same language as the search bar. Type a field like from: for suggestions, or use the slider button to browse filters.")
                 Spacer()
                 if !stagedChips.isEmpty {
@@ -339,6 +435,11 @@ struct WorkflowsSettings: View {
             }
             SearchConditionEditor(chips: $stagedChips, text: $stagedText,
                                   groupOps: $stagedGroupOps)
+            if stagedTrigger == .scheduled {
+                Text("Each day at \(stagedScheduleAt), finds every message matching this and runs the actions on the result. Notifications batch into one banner; no matches means no actions run.")
+                    .font(.caption).foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
         }
         .padding(.vertical, 2)
     }
@@ -385,6 +486,10 @@ struct WorkflowsSettings: View {
                                        knownFolders: knownFolderNames,
                                        accountFolders: accountFolders,
                                        onScopeToAccount: { scopeCondition(toAccount: $0) },
+                                       trigger: stagedTrigger,
+                                       models: state.availableModels,
+                                       showLLMOutputField: stagedDrafts.filter { $0.kind == .llm }.count > 1,
+                                       assistantConfigured: state.llm.isConfigured,
                                        onMoveUp: { move(draft, by: -1) },
                                        onMoveDown: { move(draft, by: 1) },
                                        onRemove: { stagedDrafts.removeAll { $0.id == draft.id } })
@@ -400,7 +505,26 @@ struct WorkflowsSettings: View {
                 .fixedSize()
                 Spacer()
             }
+            ForEach(draftWarnings, id: \.self) { warning in
+                Text(warning).font(.caption).foregroundStyle(.orange)
+            }
         }
+        .onChange(of: stagedDrafts.contains { $0.kind == .llm }) { _, hasLLM in
+            // Warm the model picker the first time an "Ask model" row appears.
+            if hasLLM, state.availableModels.isEmpty, state.llm.isConfigured {
+                Task { _ = await state.syncLLMModels() }
+            }
+        }
+    }
+
+    /// Non-blocking nudges under the actions card (design §8): reads above
+    /// the producer, unconfigured assistant.
+    private var draftWarnings: [String] {
+        var out = WorkflowLLM.orderingWarnings(actions: stagedActions)
+        if stagedDrafts.contains(where: { $0.kind == .llm }), !state.llm.isConfigured {
+            out.append("“Ask model” actions are skipped until Settings ▸ Assistant is set up.")
+        }
+        return out
     }
 
     @ViewBuilder
@@ -445,6 +569,10 @@ struct WorkflowsSettings: View {
                 }
                 if preview.items.count < preview.totalMatches {
                     Text("Showing the newest \(preview.items.count).")
+                        .font(.caption).foregroundStyle(.tertiary)
+                }
+                if stagedDrafts.contains(where: { $0.kind == .llm }) {
+                    Text("Model outputs aren't simulated in preview — templates that use them show their fallback.")
                         .font(.caption).foregroundStyle(.tertiary)
                 }
             } else {
@@ -607,6 +735,7 @@ struct WorkflowsSettings: View {
             ? workflow.condition : workflow.text
         stagedStop = workflow.stopProcessing
         stagedDrafts = workflow.actions.map(WorkflowActionDraft.init(action:))
+        stagedLLMBudget = workflow.llmBudget ?? Workflow.defaultLLMBudget
         applyResult = nil
         schedulePreview()
     }
@@ -623,6 +752,11 @@ struct WorkflowsSettings: View {
         }
         for (i, draft) in stagedDrafts.enumerated() {
             if let problem = draft.problem { out.append("Action \(i + 1): \(problem)") }
+        }
+        // Cross-action llm rules (the model-routing guard, duplicate output
+        // names) — only checkable over the whole array.
+        if out.isEmpty, let routing = WorkflowLLM.routingProblem(actions: stagedActions) {
+            out.append(routing)
         }
         return out
     }
@@ -652,6 +786,7 @@ struct WorkflowsSettings: View {
             || stagedChips != workflow.chips
             || stagedStop != workflow.stopProcessing
             || stagedActions != workflow.actions
+            || (workflow.llmBudget != nil && stagedLLMBudget != workflow.llmBudget)
             || !draftProblems.isEmpty   // invalid drafts are by definition unsaved work
     }
 
@@ -667,6 +802,21 @@ struct WorkflowsSettings: View {
         w.groupOps = stagedGroupOps
         w.stopProcessing = stagedStop
         w.actions = stagedActions
+        if !w.hasLLMActions {
+            // Removing the last llm action revokes the grant — re-adding one
+            // later must re-consent.
+            w.llmBudget = nil
+        } else if w.llmBudget != nil {
+            w.llmBudget = min(max(stagedLLMBudget, Workflow.llmBudgetRange.lowerBound),
+                              Workflow.llmBudgetRange.upperBound)
+        }
+        // Saving a FIRST llm action into an ENABLED workflow routes through
+        // the consent alert before persisting; Cancel saves it toggled off.
+        if w.enabled, w.hasLLMActions, w.llmBudget == nil {
+            consentBudgetText = String(Workflow.defaultLLMBudget)
+            consentRequest = WorkflowConsentRequest(workflow: w, hosts: [], llmAsk: true, isSave: true)
+            return
+        }
         state.updateWorkflow(w)
     }
 
@@ -695,8 +845,12 @@ struct WorkflowsSettings: View {
         }
         guard !workflow.actions.isEmpty else { return }
         let missing = workflow.webhookHosts.filter { !state.authorizedWebhookHosts.contains($0) }
-        guard missing.isEmpty else {
-            consentRequest = WebhookConsentRequest(workflow: workflow, hosts: missing)
+        // Budget presence IS consent: enabling a workflow with llm actions
+        // and no stored budget must pass the alert first.
+        let llmAsk = workflow.hasLLMActions && workflow.llmBudget == nil
+        guard missing.isEmpty, !llmAsk else {
+            consentBudgetText = String(Workflow.defaultLLMBudget)
+            consentRequest = WorkflowConsentRequest(workflow: workflow, hosts: missing, llmAsk: llmAsk)
             return
         }
         enable(workflow)
@@ -707,6 +861,18 @@ struct WorkflowsSettings: View {
         w.enabled = true
         w.pendingReview = false
         state.updateWorkflow(w)
+    }
+
+    /// The apply confirmation's model-call line (§5): states the real ceiling
+    /// — the per-run cap or what's left of today's budget, whichever is less.
+    private func applyLLMNote(_ workflow: Workflow) -> String {
+        guard workflow.hasLLMActions else { return "" }
+        guard let budget = workflow.llmBudget else {
+            return " “Ask model” actions skip — model use isn't approved."
+        }
+        let remaining = max(budget - state.workflowState.llmCallsToday(workflow.id), 0)
+        let allowed = min(AppState.workflowApplyLLMCap, remaining)
+        return " Includes up to \(allowed) model call\(allowed == 1 ? "" : "s"); further matches skip the model step."
     }
 
     private func runApply(_ workflow: Workflow) {
@@ -1008,6 +1174,15 @@ struct WorkflowActionDraftRow: View {
     let knownFolders: [String]
     var accountFolders: [(address: String, folders: [String])] = []
     var onScopeToAccount: (String) -> Void = { _ in }
+    // "Ask model" context from the hosting editor: the staged trigger (the
+    // scope picker only shows on `scheduled`), the assistant's model list,
+    // whether a SECOND llm action exists (the output-name field only shows
+    // then — keep the common case one-field simple), whether the assistant
+    // is configured at all, and whether any tag param references a template.
+    var trigger: WorkflowTrigger = .messageReceived
+    var models: [String] = []
+    var showLLMOutputField = false
+    var assistantConfigured = true
     let onMoveUp: () -> Void
     let onMoveDown: () -> Void
     let onRemove: () -> Void
@@ -1085,8 +1260,12 @@ struct WorkflowActionDraftRow: View {
             }
         case .tag:
             LabeledField(label: "Add tags", text: $draft.tagAdd,
-                         help: "Raw notmuch tags, space-separated — they feed Nests and queries.")
+                         help: "Raw notmuch tags, space-separated — they feed Nests and queries. Variables work here too ({{llm.category}} from an earlier “Ask model” action) — templated names need that field to carry allowed values unless you allow free-form below.")
             LabeledField(label: "Remove tags", text: $draft.tagRemove)
+            if draft.tagAdd.contains("{{") || draft.tagRemove.contains("{{") {
+                Toggle("Allow free-form tag names from the model", isOn: $draft.tagFreeform)
+                    .help("Off (default): a templated tag name must come from a field with allowed values, so the model can't invent tags. On: any model answer becomes a tag, sanitized to the tag charset — a stray tag is recoverable, so this is allowed where free-form folders are not.")
+            }
         case .notify:
             LabeledPicker(label: "Priority", selection: $draft.priority) {
                 ForEach(NotificationPipeline.Priority.allCases, id: \.self) {
@@ -1096,7 +1275,7 @@ struct WorkflowActionDraftRow: View {
             Toggle("Play a sound", isOn: $draft.notifySound)
                 .disabled(draft.priority == .quiet)   // quiet never sounds
             LabeledField(label: "Message", text: $draft.notifyBody,
-                         help: "Optional. Variables: {{subject}} {{from}} {{fromAddress}} {{to}} {{date}} {{snippet}} {{summary}} — {{sender}}/{{recipient}} work too, and {{summary|snippet}} falls back when no summary exists. Using {{summary}} waits for the assistant (up to 45s), so the banner lands a little later. E.g. “From Kess: {{subject}}”. Empty = “sender — subject”.")
+                         help: "Optional. Variables: {{subject}} {{from}} {{fromAddress}} {{to}} {{date}} {{snippet}} {{summary}} — {{sender}}/{{recipient}} work too, and {{summary|snippet}} falls back when no summary exists. {{llm}} / {{llm.field}} read an earlier “Ask model” action's answer (empty until it runs). {{count}} and {{matches}} only have values in batched/scheduled runs (empty otherwise; chains apply) — e.g. “{{count}} newsletters today:\\n{{matches}}”. Using {{summary}} waits for the assistant (up to 45s), so the banner lands a little later. Empty = “sender — subject”.")
         case .setReminder:
             LabeledPicker(label: "Remind", selection: $draft.reminderMode) {
                 ForEach(WorkflowActionDraft.ReminderMode.allCases) {
@@ -1113,7 +1292,7 @@ struct WorkflowActionDraftRow: View {
                 ForEach(["POST", "PUT", "GET"], id: \.self) { Text($0).tag($0) }
             }
             LabeledField(label: "Body", text: $draft.body,
-                         help: "Optional. Variables: {{subject}} {{from}} {{fromAddress}} {{to}} {{date}} {{messageID}} {{snippet}} {{summary}} {{body}} (full plain text, capped ~8,000 chars) — {{sender}}/{{recipient}} work too, and {{summary|snippet}} falls back when no summary exists ({{summary}} waits for the assistant, up to 45s). When the content type is JSON (the default), values are JSON-escaped automatically — quotes and newlines in mail can't corrupt the payload. Single braces stay literal.")
+                         help: "Optional. Variables: {{subject}} {{from}} {{fromAddress}} {{to}} {{date}} {{messageID}} {{snippet}} {{summary}} {{body}} (full plain text, capped ~8,000 chars) — {{sender}}/{{recipient}} work too, and {{summary|snippet}} falls back when no summary exists ({{summary}} waits for the assistant, up to 45s). {{llm}} / {{llm.field}} read an earlier “Ask model” action's answer; {{count}} and {{matches}} only have values in batched/scheduled runs (empty otherwise). When the content type is JSON (the default), values are JSON-escaped automatically — quotes and newlines in mail can't corrupt the payload. Single braces stay literal.")
         case .llm:
             llmParams
         case .archive, .trash, .markSpam, .markRead, .flag:
@@ -1121,9 +1300,79 @@ struct WorkflowActionDraftRow: View {
         }
     }
 
-    /// The "Ask model" row's parameter stack (full UI lands with the consent
-    /// step of this feature).
+    /// The "Ask model" row's parameter stack: prompt, declared fields
+    /// (name + instruction + optional allowed values), gate, model, scope
+    /// (scheduled only), output name (only when a second llm action exists).
     @ViewBuilder private var llmParams: some View {
-        EmptyView()
+        if !assistantConfigured {
+            Text("This action is skipped until Settings ▸ Assistant is set up.")
+                .font(.caption).foregroundStyle(.orange)
+        }
+        LabeledField(label: "Prompt", text: $draft.llmPrompt,
+                     help: "What the model is asked, rendered per message. Variables: {{subject}} {{from}} {{fromAddress}} {{to}} {{date}} {{snippet}} {{summary}} {{body}} — chains like {{summary|snippet}} fall back. Using {{body}} sends the full message text (≈8,000 chars) to your assistant server; nothing the prompt doesn't name ever leaves.",
+                     multiline: true)
+        ForEach($draft.llmFields) { $field in
+            VStack(alignment: .leading, spacing: 4) {
+                HStack(spacing: 6) {
+                    TextField("field name", text: $field.name)
+                        .textFieldStyle(.roundedBorder)
+                        .frame(width: 120)
+                    TextField("what the model should extract or decide", text: $field.instruction)
+                        .textFieldStyle(.roundedBorder)
+                    HoverIconButton(size: CGSize(width: 20, height: 20),
+                                    action: { draft.llmFields.removeAll { $0.id == field.id } }) {
+                        Image(systemName: "xmark").font(.caption2).foregroundStyle(.red)
+                    }
+                }
+                TextField("allowed values, comma-separated (optional — required to route a move)",
+                          text: $field.choices)
+                    .textFieldStyle(.roundedBorder)
+                    .font(.caption)
+                    .padding(.leading, 126)
+            }
+        }
+        HStack {
+            Button {
+                draft.llmFields.append(WorkflowActionDraft.LLMFieldDraft())
+            } label: { Label("Add Field", systemImage: "plus").font(.caption) }
+            .buttonStyle(.borderless)
+            Spacer()
+            if draft.llmFields.isEmpty {
+                Text("No fields = one free-text answer; later actions read it with {{\(draft.llmOutput.isEmpty ? "llm" : draft.llmOutput)}}.")
+                    .font(.caption).foregroundStyle(.secondary)
+            } else {
+                Text("Later actions read {{\(draft.llmOutput.isEmpty ? "llm" : draft.llmOutput).\(draft.llmFields.first?.field.name.isEmpty == false ? draft.llmFields[0].field.name : "field")}} etc.")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+        }
+        if !draft.llmFields.isEmpty {
+            LabeledPicker(label: "Gate", selection: $draft.llmGate,
+                          help: "Name ONE field the model answers true/false. When it answers false — or the call fails, times out, or the budget is spent — the workflow's REMAINING actions are skipped for that message. Fail closed: an unreachable model never degrades into “route everything”.") {
+                Text("Off").tag("")
+                ForEach(draft.llmFields.map(\.field.name).filter { !$0.isEmpty }, id: \.self) {
+                    Text("\($0)").tag($0)
+                }
+            }
+        }
+        LabeledPicker(label: "Model",
+                      selection: $draft.llmModel,
+                      help: "Runs on the assistant server from Settings ▸ Assistant — never a different server. Pick a different installed model, or keep the assistant's default.") {
+            Text("Assistant model (default)").tag("")
+            if !draft.llmModel.isEmpty, !models.contains(draft.llmModel) {
+                Text(draft.llmModel).tag(draft.llmModel)
+            }
+            ForEach(models, id: \.self) { Text($0).tag($0) }
+        }
+        if trigger == .scheduled {
+            LabeledPicker(label: "Scope", selection: $draft.llmScope,
+                          help: "Per message: one model call for each match. Per run: ONE call over the whole run's matches — the digest shape; the answer binds into the batched notification body ({{\(draft.llmOutput.isEmpty ? "llm" : draft.llmOutput)}}).") {
+                Text("Each message").tag(WorkflowLLMScope.message)
+                Text("Once per run (digest)").tag(WorkflowLLMScope.run)
+            }
+        }
+        if showLLMOutputField || draft.llmOutput != "llm" {
+            LabeledField(label: "Output name", text: $draft.llmOutput,
+                         help: "The namespace later actions read this answer under ({{name}} / {{name.field}}). Only needs changing when a workflow has two “Ask model” actions.")
+        }
     }
 }
