@@ -9,19 +9,29 @@ import Foundation
 /// Only harnesses whose remote/HTTP-with-headers support was verified
 /// against their OWN current official docs (checked July 2026, not recalled
 /// from training data) are listed here:
-///   • Claude Code  — `claude mcp add --transport http` (docs.claude.com)
-///   • Codex CLI     — config.toml `[mcp_servers.<name>]` + `http_headers`
-///                     (learn.chatgpt.com/docs/extend/mcp)
-///   • OpenCode      — opencode.json `"mcp"` object, `type: "remote"`
-///                     (opencode.ai/docs/mcp-servers, opencode.ai/docs/config)
-///   • Cursor        — mcp.json `"mcpServers"` object, `url` + `headers`
-///                     (cursor.com/docs/mcp)
-///   • Gemini CLI    — settings.json `"mcpServers"` object, `httpUrl` + `headers`
-///                     (github.com/google-gemini/gemini-cli docs/tools/mcp-server.md)
+///   • Claude Code    — `claude mcp add --transport http` (docs.claude.com)
+///   • Claude Desktop — NOT covered by the generic JSON: its
+///                      claude_desktop_config.json is stdio-only (no url/
+///                      headers keys), and its cloud-side custom connectors
+///                      dial out from Anthropic's infrastructure so they can
+///                      never reach 127.0.0.1. The snippet bridges via
+///                      `npx mcp-remote` — the route modelcontextprotocol.io
+///                      itself recommends; flags verified against
+///                      github.com/geelen/mcp-remote (README + source:
+///                      `--header "Authorization: Bearer …"`, and localhost
+///                      http:// URLs are whitelisted without --allow-http)
+///   • Codex CLI      — config.toml `[mcp_servers.<name>]` + `http_headers`
+///                      (learn.chatgpt.com/docs/extend/mcp)
+///   • OpenCode       — opencode.json `"mcp"` object, `type: "remote"`
+///                      (opencode.ai/docs/mcp-servers, opencode.ai/docs/config)
+///   • Cursor         — mcp.json `"mcpServers"` object, `url` + `headers`
+///                      (cursor.com/docs/mcp)
+///   • Gemini CLI     — settings.json `"mcpServers"` object, `httpUrl` + `headers`
+///                      (github.com/google-gemini/gemini-cli docs/tools/mcp-server.md)
 /// Plus a generic `mcpServers`-shaped JSON block for any other client that
-/// follows the same de-facto convention (Claude Desktop and most others do).
+/// follows the same de-facto url+headers convention.
 enum MCPHarness: String, CaseIterable, Identifiable {
-    case claudeCode, codexCLI, openCode, cursor, geminiCLI, generic
+    case claudeCode, claudeDesktop, codexCLI, openCode, cursor, geminiCLI, generic
 
     /// Persisted as `@AppStorage(MCPHarness.storageKey)` on Settings ▸ MCP —
     /// same pattern as AppearanceMode / TextSize (a UI pref, not app state).
@@ -31,12 +41,13 @@ enum MCPHarness: String, CaseIterable, Identifiable {
 
     var label: String {
         switch self {
-        case .claudeCode: return "Claude Code"
-        case .codexCLI:   return "Codex CLI"
-        case .openCode:   return "OpenCode"
-        case .cursor:     return "Cursor"
-        case .geminiCLI:  return "Gemini CLI"
-        case .generic:    return "Other (generic JSON)"
+        case .claudeCode:    return "Claude Code"
+        case .claudeDesktop: return "Claude Desktop"
+        case .codexCLI:      return "Codex CLI"
+        case .openCode:      return "OpenCode"
+        case .cursor:        return "Cursor"
+        case .geminiCLI:     return "Gemini CLI"
+        case .generic:       return "Other (generic JSON)"
         }
     }
 
@@ -46,6 +57,8 @@ enum MCPHarness: String, CaseIterable, Identifiable {
         switch self {
         case .claudeCode:
             return nil
+        case .claudeDesktop:
+            return "Claude Desktop can't reach a local HTTP server directly (its config file is stdio-only, and cloud-side custom connectors can't see 127.0.0.1) — this bridges through mcp-remote, which needs Node (npx). Merge into the \"mcpServers\" object in ~/Library/Application Support/Claude/claude_desktop_config.json, then restart Claude Desktop."
         case .codexCLI:
             return "No CLI flag for HTTP headers yet — paste into ~/.codex/config.toml."
         case .openCode:
@@ -70,6 +83,45 @@ enum MCPHarness: String, CaseIterable, Identifiable {
             var cmd = "claude mcp add --transport http vireo \(endpoint)"
             if let token { cmd += " --header \"Authorization: Bearer \(Self.shellEscape(token))\"" }
             return cmd
+
+        case .claudeDesktop:
+            // stdio bridge via mcp-remote (github.com/geelen/mcp-remote):
+            // Claude Desktop launches `npx mcp-remote <url> [--header ...]`
+            // and speaks stdio to it; mcp-remote speaks streamable HTTP to
+            // Vireo. localhost http:// is allowed without --allow-http
+            // (verified in mcp-remote's URL check). The documented
+            // space-in-args mangling bug is Windows-only — Vireo is a macOS
+            // app, so the plain `Authorization: Bearer …` arg is safe.
+            guard let token else {
+                return """
+                {
+                  "mcpServers": {
+                    "vireo": {
+                      "command": "npx",
+                      "args": [
+                        "mcp-remote",
+                        "\(endpoint)"
+                      ]
+                    }
+                  }
+                }
+                """
+            }
+            return """
+            {
+              "mcpServers": {
+                "vireo": {
+                  "command": "npx",
+                  "args": [
+                    "mcp-remote",
+                    "\(endpoint)",
+                    "--header",
+                    "Authorization: Bearer \(Self.jsonEscape(token))"
+                  ]
+                }
+              }
+            }
+            """
 
         case .codexCLI:
             var lines = ["[mcp_servers.vireo]", "url = \"\(endpoint)\""]

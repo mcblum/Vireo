@@ -33,6 +33,58 @@ final class MCPConnectSnippetTests: XCTestCase {
         XCTAssertNil(MCPHarness.claudeCode.caption)
     }
 
+    // MARK: Claude Desktop (claude_desktop_config.json via mcp-remote —
+    // the config file is stdio-only and cloud connectors can't reach
+    // 127.0.0.1, so the snippet must bridge, not emit a bare url object)
+
+    func test_claudeDesktop_authOff_bridgesThroughMcpRemote() {
+        let snippet = MCPHarness.claudeDesktop.snippet(port: port, token: nil)
+        XCTAssertTrue(isValidJSON(snippet), "malformed JSON:\n\(snippet)")
+        XCTAssertTrue(snippet.contains("\"command\": \"npx\""))
+        XCTAssertTrue(snippet.contains("\"mcp-remote\""))
+        XCTAssertTrue(snippet.contains("\"http://127.0.0.1:8765/mcp\""))
+        XCTAssertFalse(snippet.contains("--header"))
+        // A bare url key would silently not work in Claude Desktop's config.
+        XCTAssertFalse(snippet.contains("\"url\""))
+    }
+
+    func test_claudeDesktop_authOn_passesHeaderFlagArg() {
+        let snippet = MCPHarness.claudeDesktop.snippet(port: port, token: token)
+        XCTAssertTrue(isValidJSON(snippet), "malformed JSON:\n\(snippet)")
+        XCTAssertTrue(snippet.contains("\"--header\""))
+        XCTAssertTrue(snippet.contains("\"Authorization: Bearer vireo-abc123\""))
+    }
+
+    func test_claudeDesktop_authOn_headerIsOneArgsElement() throws {
+        // The header must be a single element of the args array (mcp-remote
+        // reads the value after --header), not split or inlined elsewhere.
+        let snippet = MCPHarness.claudeDesktop.snippet(port: port, token: token)
+        let root = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(snippet.utf8)) as? [String: Any])
+        let servers = try XCTUnwrap(root["mcpServers"] as? [String: Any])
+        let vireo = try XCTUnwrap(servers["vireo"] as? [String: Any])
+        let args = try XCTUnwrap(vireo["args"] as? [String])
+        XCTAssertEqual(args, ["mcp-remote", "http://127.0.0.1:8765/mcp",
+                              "--header", "Authorization: Bearer vireo-abc123"])
+        XCTAssertEqual(vireo["command"] as? String, "npx")
+    }
+
+    func test_claudeDesktop_customPort_flowsIntoBridgeURL() {
+        let snippet = MCPHarness.claudeDesktop.snippet(port: customPort, token: token)
+        XCTAssertTrue(snippet.contains("\"http://127.0.0.1:9001/mcp\""))
+    }
+
+    func test_claudeDesktop_tokenWithQuote_producesValidJSON() {
+        let snippet = MCPHarness.claudeDesktop.snippet(port: port, token: #"weird"token"#)
+        XCTAssertTrue(isValidJSON(snippet), "malformed JSON:\n\(snippet)")
+        XCTAssertTrue(snippet.contains(#"Bearer weird\"token"#))
+    }
+
+    func test_claudeDesktop_captionNamesConfigPathAndBridge() {
+        let caption = MCPHarness.claudeDesktop.caption
+        XCTAssertTrue(caption?.contains("claude_desktop_config.json") == true)
+        XCTAssertTrue(caption?.contains("mcp-remote") == true)
+    }
+
     // MARK: Codex CLI (config.toml)
 
     func test_codexCLI_authOff_omitsHttpHeaders() {

@@ -318,10 +318,13 @@ model, and the preview pane never simulates one.
 ## 6. MCP surface
 
 **Connecting an agent (0.0.37+):** Settings ▸ MCP ▸ "Connect an agent"
-has a harness picker — Claude Code, Codex CLI, OpenCode, Cursor, Gemini CLI,
-or a generic `mcpServers`-shaped JSON for anything else — each rendering a
-copy-paste connect snippet (a CLI one-liner for harnesses that have one; a
-config.toml/JSON block + "paste into ~/..." caption otherwise). Every
+has a harness picker — Claude Code, Claude Desktop, Codex CLI, OpenCode,
+Cursor, Gemini CLI, or a generic `mcpServers`-shaped JSON for anything else
+— each rendering a copy-paste connect snippet (a CLI one-liner for harnesses
+that have one; a config.toml/JSON block + "paste into ~/..." caption
+otherwise). Claude Desktop is special-cased: its config file is stdio-only
+and its cloud-side custom connectors can't reach 127.0.0.1, so its snippet
+bridges through `npx mcp-remote` (needs Node). Every
 snippet is a pure function of (port, auth token) — `Backend/MCP/
 MCPConnectSnippet.swift`, `MCPHarness.snippet(port:token:)`, unit-tested per
 harness × auth-on/off — and stays live as the port or "Require
