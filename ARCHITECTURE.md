@@ -102,9 +102,14 @@ The other half of the fix (commit `0754ccf`), for READS: every `NotmuchClient`
 call carries a lane. `.interactive` (default — reader `show`, list reload,
 triage reconcile, user tag writes) takes right-of-way; `.background` (sync
 retag pass, screening tag-storms, classifier, catch-up, reconcile queries,
-splice probes, sent-dates) **parks in `InteractiveGate` until no interactive
-call is in flight**. Background tag writes park *before* the write gate, never
-while holding it (priority inversion otherwise).
+splice probes, the splice path's sent-dates) **parks in `InteractiveGate` until
+no interactive call is in flight**. Background tag writes park *before* the
+write gate, never while holding it (priority inversion otherwise). Corollary:
+an interactive path must never AWAIT a background-lane call — the full
+reload's own sent-dates query is interactive because it gates the user's first
+paint (awaited on the background lane it parked every typing-pause reload
+behind the assistant's re-classification passes — the 2026-07-12
+search-latency inversion).
 
 ## One process per mail store (SingleInstanceLock)
 

@@ -2565,6 +2565,11 @@ final class AppState: ObservableObject {
         return MailSender.address(file: file)
     }
 
+    /// Memoized suggestion counts (see SuggestionCountCache): typing reshuffles
+    /// the dropdown constantly, and identical projected queries must not
+    /// re-spawn `notmuch count` subprocesses on the interactive lane.
+    private var suggestionCounts = SuggestionCountCache()
+
     /// The message count a dropdown suggestion would yield if accepted — the
     /// sidebar scope AND the projected search terms. nil on any failure (a count
     /// is decoration; it never blocks the dropdown).
@@ -2572,7 +2577,13 @@ final class AppState: ObservableObject {
         let terms = SearchSuggestionEngine.projectedQueryTerms(
             accepting: chip, currentChips: searchChips, typedText: searchText,
             newsletterSenders: newsletterSenders, groupOperators: searchGroupOps)
-        return try? await notmuch.count(selectedQuery.and(.freeText(terms)), includeSnoozed: isExplicitSearch)
+        let key = SuggestionCountCache.key(terms: terms, scope: selectedQuery.string,
+                                           includeSnoozed: isExplicitSearch)
+        if let cached = suggestionCounts.value(for: key) { return cached }
+        guard let n = try? await notmuch.count(selectedQuery.and(.freeText(terms)),
+                                               includeSnoozed: isExplicitSearch) else { return nil }
+        suggestionCounts.set(n, for: key)
+        return n
     }
 
     /// Suggestion count against an ARBITRARY definition (the workflow condition
@@ -2585,7 +2596,11 @@ final class AppState: ObservableObject {
                                                    newsletterSenders: newsletterSenders,
                                                    groupOperators: groupOps)
         guard !terms.isEmpty else { return nil }
-        return try? await notmuch.count(.freeText(terms), lane: .background)
+        let key = SuggestionCountCache.key(terms: terms, scope: "workflow", includeSnoozed: false)
+        if let cached = suggestionCounts.value(for: key) { return cached }
+        guard let n = try? await notmuch.count(.freeText(terms), lane: .background) else { return nil }
+        suggestionCounts.set(n, for: key)
+        return n
     }
 
     /// The message count the current search would yield with `chip` REMOVED —

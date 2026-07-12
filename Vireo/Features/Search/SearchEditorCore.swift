@@ -60,6 +60,10 @@ struct SearchEditorCore<Chrome: View>: View {
     @State private var highlighted = 0
     @State private var anchorHeight: CGFloat = 0
     @FocusState private var focused: Bool
+    // Debounced suggestion recompute (see `scheduleRecompute`): the keystroke
+    // itself does zero suggestion work; this task carries it after a beat.
+    @State private var recomputeTask: Task<Void, Never>?
+    @State private var recomputePending = false
 
     var body: some View {
         chrome(SearchEditorProxy(field: AnyView(field),
@@ -89,25 +93,42 @@ struct SearchEditorCore<Chrome: View>: View {
         TextField(placeholder, text: $text)
             .accessibilityIdentifier(accessibilityID)
             .focused($focused)
-            .onChange(of: text) { recompute()
-                if !text.isEmpty { armedChip = nil } }   // typing disarms
-            .onChange(of: focused) { _, f in f ? recompute() : (suggestions = [])
-                if !f { armedChip = nil } }
+            // THE TYPING-LATENCY INVARIANT (the recurring "characters lag in
+            // the search field" regression): a keystroke pays for NOTHING but
+            // its own echo. Suggestions recompute after a short cancellable
+            // pause; the disarm publishes only when a chip is actually armed —
+            // in the bar `armedChip` is AppState's `selectedSearchChip`, and a
+            // @Published assignment fires objectWillChange even when nil
+            // overwrites nil, which invalidated the WHOLE window (sidebar,
+            // list, reader) on every character — the exact failure
+            // SearchFieldModel was built to prevent, defeated one line
+            // downstream of it.
+            .onChange(of: text) { scheduleRecompute()
+                if !text.isEmpty, armedChip != nil { armedChip = nil } }   // typing disarms
+            .onChange(of: focused) { _, f in
+                if f { recompute() } else { cancelPendingRecompute(); suggestions = [] }
+                if !f, armedChip != nil { armedChip = nil } }
             // Contacts/tags load async at startup — typing "from:lake" in the
             // first seconds otherwise computed sender suggestions against an
             // EMPTY contact list and the dropdown stayed blank until the next
-            // keystroke. Recompute when the data lands.
-            .onChange(of: state.contacts.count) { recompute() }
-            .onChange(of: state.knownTags) { recompute() }
+            // keystroke. Recompute when the data lands (debounced — the
+            // contact indexer publishes in bursts).
+            .onChange(of: state.contacts.count) { scheduleRecompute() }
+            .onChange(of: state.knownTags) { scheduleRecompute() }
             .onKeyPress(.downArrow) {
+                flushPendingRecompute()
                 guard !suggestions.isEmpty else { return .ignored }
                 highlighted = min(highlighted + 1, suggestions.count - 1); return .handled
             }
             .onKeyPress(.upArrow) {
+                flushPendingRecompute()
                 guard !suggestions.isEmpty else { return .ignored }
                 highlighted = max(highlighted - 1, 0); return .handled
             }
             .onKeyPress(.return) {
+                // Acting on `suggestions` one keystroke stale would accept the
+                // wrong row — flush the pending recompute first.
+                flushPendingRecompute()
                 if !suggestions.isEmpty, suggestions.indices.contains(highlighted) {
                     accept(suggestions[highlighted]); return .handled
                 }
@@ -117,7 +138,8 @@ struct SearchEditorCore<Chrome: View>: View {
             // the token visibly "becomes a pill" as you keep typing.
             .onKeyPress(.space) { promoteTrailingToken() ? .handled : .ignored }
             .onKeyPress(.escape) {
-                guard !suggestions.isEmpty else { return .ignored }
+                guard !suggestions.isEmpty || recomputePending else { return .ignored }
+                cancelPendingRecompute()   // or the dropdown pops back a beat after Esc
                 suggestions = []; return .handled
             }
             // Backspace on an empty field walks the chips, two-step like compose's
@@ -185,9 +207,13 @@ struct SearchEditorCore<Chrome: View>: View {
         // pass stops costing anything. The debounce waits for a real typing
         // pause: typing after `from:` reshuffles the sender suggestions on
         // every letter, and each pass is up to ~10 regex counts against the
-        // whole index.
+        // whole index. AppState memoizes the answers (SuggestionCountCache),
+        // so a set that settles back to already-priced rows costs nothing.
         .task(id: suggestions.map(\.id).joined(separator: "|")) {
-            counts = [:]
+            // Carry last-known counts for rows that survived the reshuffle —
+            // stale decoration beats a blank flash; fresh values overwrite
+            // below. (Counts NEVER gate the dropdown or the keystroke.)
+            counts = SearchEditing.prunedCounts(counts, keeping: suggestions.map(\.id))
             try? await Task.sleep(for: .milliseconds(350))
             guard !Task.isCancelled else { return }
             for suggestion in suggestions {
@@ -202,6 +228,7 @@ struct SearchEditorCore<Chrome: View>: View {
     // MARK: - Logic
 
     private func browseFilters() {
+        cancelPendingRecompute()   // an explicit menu must not be clobbered a beat later
         guard suggestions.isEmpty else { suggestions = []; return }
         focused = true
         suggestions = SearchSuggestionEngine.suggest(text: text + " ",
@@ -210,12 +237,45 @@ struct SearchEditorCore<Chrome: View>: View {
         highlighted = 0
     }
 
+    /// Defer `recompute()` past the keystroke (cancellable — the next
+    /// keystroke replaces it), so echoing the character is the only
+    /// synchronous work typing ever does here.
+    private func scheduleRecompute() {
+        recomputePending = true
+        recomputeTask?.cancel()
+        recomputeTask = Task { @MainActor in
+            try? await Task.sleep(for: SearchEditing.recomputeDelay)
+            guard !Task.isCancelled else { return }
+            recompute()
+        }
+    }
+
+    /// Run a pending recompute NOW — for keyboard paths that act on
+    /// `suggestions` and must not see a list one keystroke stale.
+    private func flushPendingRecompute() {
+        guard recomputePending else { return }
+        recomputeTask?.cancel()
+        recompute()
+    }
+
+    private func cancelPendingRecompute() {
+        recomputeTask?.cancel()
+        recomputePending = false
+    }
+
     private func recompute() {
+        recomputePending = false
         guard focused else { return }
+        let t0 = Date()
         suggestions = SearchSuggestionEngine.suggest(text: text,
                                                      contacts: state.contacts,
                                                      tags: state.knownTags)
         highlighted = 0
+        // Tripwire (ARCHITECTURE.md style): suggestion math is pure in-memory
+        // and should stay well under a frame — if it ever grows main-thread
+        // teeth, the log names it before "typing feels slow" does.
+        let ms = Int(Date().timeIntervalSince(t0) * 1000)
+        if ms > 8 { DebugLog.warn("search: suggestion recompute took \(ms)ms") }
     }
 
     /// Turn a fully-typed trailing `field:value` token into a chip (Enter or
@@ -272,6 +332,22 @@ enum SearchEditing {
         let token = SearchSuggestionEngine.lastToken(of: text)
         guard let chip = SearchSuggestionEngine.chip(fromToken: token) else { return nil }
         return (SearchSuggestionEngine.head(of: text).trimmingCharacters(in: .whitespaces), chip)
+    }
+
+    /// How long a keystroke's suggestion recompute waits — long enough to
+    /// batch burst typing off the input path, short enough that the dropdown
+    /// still feels live (the query layer's own debounce is 0.6s; this is not
+    /// that). Lives here, not on the generic `SearchEditorCore`, which can't
+    /// hold static stored properties.
+    static let recomputeDelay: Duration = .milliseconds(80)
+
+    /// Live-count carry-over across a suggestion reshuffle: keep the last-known
+    /// count for ids still shown (stale decoration beats a blank flash while
+    /// the fresh pass runs), drop the rest so the dict can't grow across a
+    /// long typing session.
+    static func prunedCounts(_ counts: [String: Int], keeping ids: [String]) -> [String: Int] {
+        let keep = Set(ids)
+        return counts.filter { keep.contains($0.key) }
     }
 
     private static let dayFormat: DateFormatter = {

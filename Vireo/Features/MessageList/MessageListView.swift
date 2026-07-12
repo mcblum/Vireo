@@ -549,7 +549,10 @@ struct MessageListView: View {
 
     /// Load the sent-activity map when this view can use it (any query scoped to
     /// the inbox — the plain inbox and group inboxes both render `tag:inbox`).
-    private func refreshSentDates(for query: String) async {
+    /// The LANE is the caller's: the full reload awaits this on its critical
+    /// path (a user is waiting — interactive), the new-mail splice is a
+    /// background tick (background).
+    private func refreshSentDates(for query: String, lane: NotmuchClient.Lane) async {
         guard query.contains("tag:inbox") else {
             if !sentThreadDates.isEmpty { sentThreadDates = [:] }
             return
@@ -558,7 +561,7 @@ struct MessageListView: View {
         guard !clause.isEmpty else { return }
         let sent = (try? await state.notmuch.search(.freeText("(\(clause))"),
                                                     limit: Self.sentBumpLimit,
-                                                    lane: .background)) ?? []
+                                                    lane: lane)) ?? []
         sentThreadDates = Dictionary(sent.map { ($0.threadID, $0.date) },
                                      uniquingKeysWith: max)
     }
@@ -608,8 +611,14 @@ struct MessageListView: View {
         dirty = []   // a full re-query supersedes any pending scoped work
         // Reply-bump data first — it's a fast capped query, and preparing rows
         // below needs it (a bump-less first paint would visibly re-order rows a
-        // beat later when the full results land).
-        await refreshSentDates(for: query)
+        // beat later when the full results land). INTERACTIVE lane, because
+        // this await sits on the reload's critical path — the user is waiting
+        // on the list. On the background lane it parked behind every
+        // interactive call AND the assistant's long re-classification passes,
+        // so each typing-pause reload queued behind the slowest background
+        // query before painting anything (the 2026-07-12 "typing feels slow /
+        // search never commits" priority inversion).
+        await refreshSentDates(for: query, lane: .interactive)
         if Task.isCancelled { return }
         // Cache folder/account views (not per-keystroke searches) for instant switch-back.
         let cacheable = state.searchText.isEmpty
@@ -737,8 +746,9 @@ struct MessageListView: View {
 
         // Reply-bump data, same as the full path — a fresh reply must lift its
         // thread when the Sent copy is what changed. One cheap capped query,
-        // paid only when there is actually something to splice.
-        await refreshSentDates(for: query)
+        // paid only when there is actually something to splice. Background
+        // lane: the splice is a new-mail tick, not something a user awaits.
+        await refreshSentDates(for: query, lane: .background)
 
         let base = state.effectiveQuery
         var touched = 0
