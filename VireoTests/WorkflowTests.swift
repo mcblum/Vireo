@@ -218,19 +218,6 @@ final class WorkflowTests: XCTestCase {
         XCTAssertTrue(cfg.workflows[1].needsNewerVireo)
     }
 
-    // MARK: - Plan hash (the apply_workflow handshake)
-
-    func test_planHash_isStable_andOrderInsensitive() {
-        let id = UUID()
-        let actions: [WorkflowAction] = [.archive, .markRead]
-        let a = AppState.workflowPlanHash(workflowID: id, actions: actions, messageIDs: ["m1", "m2"])
-        let b = AppState.workflowPlanHash(workflowID: id, actions: actions, messageIDs: ["m2", "m1"])
-        XCTAssertEqual(a, b, "same plan, any discovery order — same hash")
-        let c = AppState.workflowPlanHash(workflowID: id, actions: actions, messageIDs: ["m1", "m3"])
-        XCTAssertNotEqual(a, c, "a changed mailbox must invalidate the staged plan")
-        let d = AppState.workflowPlanHash(workflowID: id, actions: [.trash], messageIDs: ["m1", "m2"])
-        XCTAssertNotEqual(a, d, "changed actions must invalidate the staged plan")
-    }
 }
 
 /// The trigger dispatch seam (pure): which slice of the store each trigger

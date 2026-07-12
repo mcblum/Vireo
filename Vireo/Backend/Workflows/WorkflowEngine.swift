@@ -1,5 +1,4 @@
 import Foundation
-import CryptoKit
 
 /// The Workflows engine (WORKFLOWS.md): evaluates the index-driven triggers
 /// (`messageReceived`, `messageSent` — same tick, different store slice)
@@ -830,40 +829,46 @@ extension AppState {
         return WorkflowPreview(totalMatches: total, items: items, displayLimit: displayLimit)
     }
 
-    /// Stable fingerprint of "this workflow over these messages" — the MCP
-    /// apply handshake: the count the user approved is the count that runs.
-    nonisolated static func workflowPlanHash(workflowID: UUID, actions: [WorkflowAction],
-                                             messageIDs: [String]) -> String {
-        let actionPart = actions.map(\.summary).joined(separator: "|")
-        let idPart = messageIDs.sorted().joined(separator: "\n")
-        let digest = SHA256.hash(data: Data("\(workflowID)#\(actionPart)#\(idPart)".utf8))
-        return digest.prefix(16).map { String(format: "%02x", $0) }.joined()
-    }
-
     struct WorkflowApplyOutcome {
         var applied = 0
         var failures = 0
         var webhooksCapped = false
         var truncated = false
+        /// The scope-narrowed selector's TRUE match count, before the apply
+        /// cap trims it to `applied` — MCP `apply_workflow`'s "matched 3,412,
+        /// acting on first 2,000" disclosure (silent truncation is forbidden).
+        /// 0 when the workflow was disabled (the guard below returns early).
+        var matched = 0
+        /// Per-action-summary tallies across the whole run ("move to
+        /// School": 12, "webhook hooks.slack.com": 10, …) — the same strings
+        /// `taken` feeds into `workflowActivity`, just summed over the run.
+        /// MCP `apply_workflow`'s per-action breakdown.
+        var actionTallies: [String: Int] = [:]
+        /// Failure reasons tallied the same way ("move: no folder…": 2,
+        /// "webhook hooks.slack.com: host not authorized…": 1, …) — MCP
+        /// `apply_workflow`'s "skipped counts with reasons".
+        var failureTallies: [String: Int] = [:]
     }
 
-    /// Retroactive apply (§9.2): run the workflow over its EXISTING matches,
-    /// after explicit confirmation upstream (the preview pane's button / the
-    /// MCP confirm handshake). Same engine path — logged, grouped-undoable,
-    /// seen-set marked so arrival processing never double-fires. Webhooks are
-    /// capped per run.
-    func applyWorkflowRetroactively(_ workflow: Workflow) async -> WorkflowApplyOutcome {
+    /// Retroactive apply (§9.2): run the workflow over its EXISTING matches —
+    /// optionally narrowed by an MCP `scope` (WORKFLOWS.md §MCP; `nil` is the
+    /// preview pane's "everything the condition matches" button). Same engine
+    /// path — logged, grouped-undoable, seen-set marked so arrival processing
+    /// never double-fires. Webhooks are capped per run.
+    func applyWorkflowRetroactively(_ workflow: Workflow,
+                                    scope: WorkflowApplyScope? = nil) async -> WorkflowApplyOutcome {
         var outcome = WorkflowApplyOutcome()
         guard workflow.enabled else { return outcome }
-        let selector = workflowMatchSelector(workflow)
-        let ids = (try? await notmuch.messageIDs(matching: selector,
-                                                 limit: Self.workflowApplyCap + 1,
-                                                 lane: .background)) ?? []
-        outcome.truncated = ids.count > Self.workflowApplyCap
+        let selector = workflowScopedMatchSelector(workflow, scope: scope)
+        let cap = min(scope?.maxMessages ?? Self.workflowApplyCap, Self.workflowApplyCap)
+        outcome.matched = (try? await notmuch.count(.freeText(selector), output: .messages,
+                                                     lane: .background)) ?? 0
+        outcome.truncated = outcome.matched > cap
         if outcome.truncated {
-            DebugLog.log("workflow: retroactive apply capped at \(Self.workflowApplyCap) of \(ids.count)+ matches")
+            DebugLog.log("workflow: retroactive apply capped at \(cap) of \(outcome.matched) matches")
         }
-        let run = Array(ids.prefix(Self.workflowApplyCap))
+        let run = (try? await notmuch.messageIDs(matching: selector, limit: cap,
+                                                 lane: .background)) ?? []
         guard !run.isEmpty else { return outcome }
 
         // The apply must never race arrival processing on the same ids: make
@@ -888,6 +893,8 @@ extension AppState {
                                                origin: .apply, budget: budget, notify: notify)
             outcome.applied += 1
             if !report.failures.isEmpty { outcome.failures += 1 }
+            for taken in report.taken { outcome.actionTallies[taken, default: 0] += 1 }
+            for failure in report.failures { outcome.failureTallies[failure, default: 0] += 1 }
         }
         let runOutputs = await finishWorkflowRunLLM(budget: budget, origin: .apply)
         await flushNotifyBatch(notify, runOutputs: runOutputs)

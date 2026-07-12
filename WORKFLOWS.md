@@ -301,11 +301,56 @@ New tools (all behind the existing opt-in server + its auth token):
 | `list_workflows`   | Full definitions + enabled/pending state + recent activity counts |
 | `upsert_workflow`  | Create/update. Validates schema, compiles the condition, resolves folder names, rejects unknown actions. **Created/updated workflows are DISABLED + pending-review** — the response says so and tells the agent to direct the user to Settings ▸ Workflows |
 | `delete_workflow`  | Only workflows with `source: "mcp"`; user-created ones refuse |
-| `test_workflow`    | Dry-run: evaluates the condition over the last N days and returns what WOULD have matched + a per-message action plan. No side effects. The agent's self-check loop — same evaluation the UI preview pane (§7) renders |
-| `apply_workflow`   | v1.5: retroactive apply over existing matches (§9.2). Requires the workflow to be USER-ENABLED already; returns the plan + requires an explicit `confirm: true` second call with the returned plan hash — an agent can stage it, but the count the user approved is the count that runs |
+| `test_workflow`    | Dry-run: evaluates the SAME condition × trigger slice a real firing sees (`workflowMatchSelector`) and returns the true total match count, a daily histogram (last 7 days + older), a small sample (date/from/subject), and the static action plan. No side effects. The agent's self-check loop — same evaluation the UI preview pane (§7) renders. Works on enabled AND disabled workflows |
+| `apply_workflow`   | v1.5, rescoped 0.0.38: retroactive apply over a scoped slice of existing matches (§9.2, §MCP below). Requires the workflow to be USER-ENABLED already, and requires an explicit `scope` (max_messages / newer_than_days / message_ids) — no confirm handshake; naming the scope IS the confirmation |
 
 Authoring flow Claude follows: `test_workflow` the condition → refine →
-`upsert_workflow` → tell Matt "review and enable in Settings ▸ Workflows".
+`upsert_workflow` → tell Matt "review and enable in Settings ▸ Workflows" →
+once enabled, `test_workflow` again (now scoped) to confirm impact →
+`apply_workflow` with that same scope.
+
+### 6.1 MCP three-step flow (SHIPPED 0.0.38)
+
+Matt's ruling, verbatim: "I would want to ask Claude what would be affected
+if I ran the workflow it made, and then if it says '23 messages over the
+last 4 days' then I want to ask it for a preview (dry run) and then allow it
+to run the workflow." The three MCP calls that answer that, in order:
+
+1. **`test_workflow`** (no `scope`, or a broad one) — "what would be
+   affected?" Returns `total_matches` plus a `histogram` (`recent_days`: one
+   `{date, count}` per of the last 7 calendar days, newest first; `older`:
+   everything before that) — the numbers behind "23 messages over the last 4
+   days". Also a `sample` (date/from/subject, no bodies, `limit` capped 50)
+   and the static `plan` (the workflow's action summary lines, unrendered —
+   a model-directed value like `move to {{llm.folder}}` stays a literal
+   template; `llm_note` says so explicitly, mirroring the Settings preview
+   pane's caption). Read-only, no llm calls, works whether or not the
+   workflow is enabled yet.
+2. **`test_workflow`** again, this time WITH the `scope` the agent intends
+   to apply (`max_messages` / `newer_than_days` / `message_ids` — e.g. the
+   ids from step 1's `sample`) — "here's the dry run for exactly what I'm
+   about to run." Same read-only contract; the selector is the identical one
+   `apply_workflow` would use with that same scope object.
+3. **`apply_workflow`**, id + that same `scope` — runs it for real, through
+   `AppState.applyWorkflowRetroactively` (`origin: .apply`), the same
+   executor the Settings ▸ Workflows "Apply" button and the retroactive-apply
+   caps use (§9.2): 2,000 messages / 20 webhooks / 20 llm calls per apply,
+   daily llm budget respected, every firing logged. **Requires the workflow
+   to be enabled** — a disabled workflow gets a structured `refused` reply
+   naming Settings ▸ Workflows, never a way to apply around the enable
+   gate (that's also where webhook-host and model-call consent live). The
+   response states the true `matched_in_scope` count, `applied` (post-cap),
+   per-action `action_tallies`, and `skipped` reasons — silent truncation is
+   forbidden: a scope matching more than the cap says so explicitly
+   ("matched N in scope, acting on the newest 2000").
+
+`scope` composes with the workflow's condition via **AND only** — it can
+narrow what runs, never widen it. `message_ids` still has to pass the
+condition (an id that no longer matches is dropped, not force-run).
+`max_messages` is a ceiling on the query's `limit`, not a match filter, so
+`test_workflow`'s `total_matches` (unbounded by `max_messages`) and
+`apply_workflow`'s `matched_in_scope` can legitimately exceed what actually
+ran — that gap is always disclosed, never silent.
 
 ## 7. UI (Settings ▸ Workflows)
 

@@ -116,10 +116,13 @@ tools (`list/upsert/delete/test/apply_workflow`) — an agent can PROPOSE a
 standing automation, but every MCP-created/updated workflow is saved
 **disabled + pending review** and cannot run until a human enables it in
 Settings ▸ Workflows (same posture as "no tool sends mail"); retroactive
-applies additionally require the workflow to be user-enabled and a two-step
-plan-hash confirmation. MCP-proposed workflows that add or change `llm`
-actions additionally lose their model-call approval — the human re-grants it
-at enable.
+applies (`apply_workflow`) additionally require the workflow to be
+user-enabled — a disabled workflow gets a structured refusal, never a path
+around the enable gate — and a required, explicit `scope` (a message-count/
+age bound or an explicit id list) that composes with the condition via AND
+only, so an apply can never silently widen to "everything that matches".
+MCP-proposed workflows that add or change `llm` actions additionally lose
+their model-call approval — the human re-grants it at enable.
 
 **Not in the app at all:** no analytics, no ad SDKs, no favicon or avatar
 fetching (contact photos come from your local macOS Contacts, with the

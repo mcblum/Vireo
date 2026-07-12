@@ -15,6 +15,26 @@ enum MCPTools {
 
     // MARK: - Definitions (tools/list)
 
+    /// Shared by `test_workflow` and `apply_workflow` (WORKFLOWS.md §MCP):
+    /// composes with the workflow's condition via AND, so it can only narrow
+    /// what a real firing would see, never widen it — the same `scope`
+    /// object either tool takes, so Claude can dry-run exactly what it's
+    /// about to apply.
+    private static let workflowScopeSchema: [String: Any] = [
+        "type": "object",
+        "description": """
+        Narrows the workflow's condition × trigger slice — composes AND with \
+        the condition, never widens it. At least one of the three.
+        """,
+        "properties": [
+            "max_messages": ["type": "integer",
+                             "description": "cap how many matches run/are shown, newest first (hard-capped at 2000)"],
+            "newer_than_days": ["type": "integer", "description": "only messages from the last N days"],
+            "message_ids": ["type": "array", "items": ["type": "string"],
+                            "description": "an explicit list (e.g. from test_workflow's sample) — still ANDed with the condition, so an id that no longer matches is dropped"],
+        ],
+    ]
+
     static let definitions: [[String: Any]] = [
         [
             "name": "search_mail",
@@ -107,7 +127,13 @@ enum MCPTools {
         ],
         [
             "name": "list_workflows",
-            "description": "The user's mail workflows (trigger → condition → actions): full definitions, enabled/pending-review state, and recent firing counts.",
+            "description": """
+            The user's mail workflows (trigger → condition → actions): full definitions, \
+            enabled/pending-review state, and recent firing counts. The flow: upsert_workflow \
+            proposes → test_workflow previews the impact ("23 messages over the last 4 days") → \
+            the user reviews and enables it in Settings ▸ Workflows → apply_workflow runs it \
+            retroactively over a scoped slice of the existing matches.
+            """,
             "inputSchema": ["type": "object", "properties": [String: Any]()],
         ],
         [
@@ -150,7 +176,10 @@ enum MCPTools {
             The workflow is saved DISABLED and pending review — the user must enable it in Vireo's \
             Settings ▸ Workflows; webhook hosts are authorized there too, and llm actions run only after \
             the user grants a per-workflow daily model-call budget at enable (any upsert that adds or \
-            changes llm actions clears an existing grant). Use test_workflow first to check the condition.
+            changes llm actions clears an existing grant). Use test_workflow first to check the \
+            condition and see its impact; once the user enables the workflow, apply_workflow can run it \
+            retroactively over a scoped slice of the existing matches — propose → test → user enables → \
+            apply.
             """,
             "inputSchema": [
                 "type": "object",
@@ -174,37 +203,57 @@ enum MCPTools {
         [
             "name": "test_workflow",
             "description": """
-            Dry-run a workflow: evaluate its condition over the last N days and return what WOULD \
-            have matched plus a per-message action plan. No side effects — this is your self-check \
-            loop before upsert_workflow. Pass either an existing workflow's id or an inline \
-            {condition, actions, name?} definition.
+            Dry-run a workflow — Claude's self-check loop, and the "what would be affected" step \
+            of the flow (propose with upsert_workflow → test_workflow to see the impact → the user \
+            enables it in Settings ▸ Workflows → apply_workflow to run it retroactively). Evaluates \
+            the SAME condition × trigger slice a real firing would (workflowMatchSelector) and \
+            returns: the true total match count; a compact daily histogram (count per day for the \
+            last 7 days, plus everything older) so you can phrase it as "23 messages over the last 4 \
+            days"; a small sample of matches (date, from, subject — no bodies); and the workflow's \
+            action plan (static summary lines, e.g. "move to {{llm.folder}}" — a templated value \
+            stays a literal template here; llm outputs are NEVER simulated, same as the Settings \
+            preview pane). Pass either an existing workflow's id, or an inline {condition, actions, \
+            name?} definition to check a condition before upsert_workflow. Optionally narrow with a \
+            `scope` — the same object apply_workflow takes — to dry-run exactly the slice you're \
+            about to apply. Zero side effects: no tags, no seen-ring, no llm calls, no receipts. \
+            Works on enabled AND disabled workflows — it's read-only.
             """,
             "inputSchema": [
                 "type": "object",
                 "properties": [
                     "id": ["type": "string", "description": "an existing workflow's id"],
                     "workflow": ["type": "object", "description": "or an inline definition to test"],
-                    "days": ["type": "integer", "description": "window in days (default 7)"],
+                    "limit": ["type": "integer", "description": "sample size (default 10, max 50)"],
+                    "scope": workflowScopeSchema,
                 ],
             ],
         ],
         [
             "name": "apply_workflow",
             "description": """
-            Retroactively run an ALREADY-ENABLED workflow over its existing matches. Two-step: \
-            the first call returns the plan (match count + a plan_hash); call again with \
-            confirm=true and that plan_hash to run it. The count staged is the count that runs — \
-            if mail changed in between, the hash mismatches and you re-stage. Refuses workflows \
-            the user hasn't enabled.
+            Retroactively run an ALREADY-ENABLED workflow over a scoped slice of its matches — the \
+            last step of the flow (propose → test_workflow → the user enables in Settings ▸ \
+            Workflows → apply_workflow). Requires `scope`: at least one of max_messages (hard-capped \
+            at 2,000), newer_than_days, or message_ids (e.g. straight from a test_workflow sample) — \
+            scope composes with the workflow's condition via AND and can only narrow it, never widen \
+            it; an apply never silently means "everything that matches, forever". Refuses a workflow \
+            the user hasn't enabled with a structured refusal — Settings ▸ Workflows is also where \
+            webhook-host and model-call consent are granted at enable time, and there is no path \
+            around that alert from here. Runs through the SAME engine path a live arrival does \
+            (logged, undoable as one group with ⌘Z, seen-set marked so a later arrival never \
+            double-fires). The response reports: the true matched count in scope, how many actually \
+            ran (capped at 2,000 per apply — disclosed explicitly as "matched N, acting on the newest \
+            2000" if it truncated, never silent), per-action tallies, and skipped counts with reasons \
+            (webhook/llm caps, unauthorized host, budget exhausted) — the same numbers the activity \
+            log records.
             """,
             "inputSchema": [
                 "type": "object",
                 "properties": [
                     "id": ["type": "string", "description": "the workflow's id (from list_workflows)"],
-                    "confirm": ["type": "boolean", "description": "true to execute a previously staged plan"],
-                    "plan_hash": ["type": "string", "description": "the hash returned by the staging call"],
+                    "scope": workflowScopeSchema,
                 ],
-                "required": ["id"],
+                "required": ["id", "scope"],
             ],
         ],
     ]
@@ -569,24 +618,54 @@ enum MCPTools {
         } else {
             throw MCPToolError("pass an existing workflow's id or an inline workflow definition")
         }
-        let days = max(1, min(args["days"] as? Int ?? 7, 365))
-        let preview = await state.workflowPreview(for: workflow, withinDays: days, displayLimit: 30)
-        let rows: [[String: Any]] = preview.items.map { item in
-            [
-                "message_id": item.thread.topMessageID,
-                "date": iso.string(from: item.thread.date),
-                "from": item.thread.authors,
-                "subject": item.thread.subject,
-                "plan": item.planLines,
-            ]
+        let scope = try parseWorkflowScope(args["scope"], requireBound: false)
+        let limit = min(max(args["limit"] as? Int ?? 10, 1), 50)
+
+        // Same slice a real firing sees (workflowMatchSelector), narrowed by
+        // the optional scope — the exact selector apply_workflow would use
+        // with this same scope object.
+        let selector = state.workflowScopedMatchSelector(workflow, scope: scope)
+        let matched = (try? await state.notmuch.count(.freeText(selector), output: .messages,
+                                                       lane: .background)) ?? 0
+        let histogram = await state.workflowHistogram(selector: selector, total: matched)
+        let threads = (try? await state.notmuch.search(.freeText(selector), limit: limit,
+                                                        lane: .background)) ?? []
+        let sample: [[String: Any]] = threads.map { t in
+            ["message_id": t.topMessageID, "date": iso.string(from: t.date),
+             "from": t.authors, "subject": t.subject]
         }
-        return json([
-            "window_days": days,
-            "total_matches": preview.totalMatches,
-            "shown": rows.count,
-            "matches": rows,
-            "note": "Dry run — nothing was changed.",
-        ])
+
+        var result: [String: Any] = [
+            "workflow": workflow.name,
+            "trigger": workflow.trigger.rawValue,
+            "enabled": workflow.enabled,
+            "total_matches": matched,
+            "histogram": [
+                "recent_days": histogram.recentDays.map { ["date": $0.date, "count": $0.count] },
+                "older": histogram.olderCount,
+            ],
+            "sample": sample,
+            "sample_shown": sample.count,
+            // The static plan — action summary lines, never rendered per
+            // message. A move/tag/notify/webhook/setReminder value templated
+            // from an llm output (e.g. "move to {{llm.folder}}") stays a
+            // literal template string here, exactly like it does in
+            // upsert_workflow's response and the Settings preview pane.
+            "plan": workflow.actions.map(\.summary),
+            "note": "Dry run — nothing was changed: no tags, no seen-ring updates, no llm calls, no receipts.",
+        ]
+        let cap = Self.effectiveApplyCap(scope: scope)
+        if let note = Self.capDisclosureNote(matched: matched, cap: cap) {
+            result["would_apply_to"] = min(matched, cap)
+            result["apply_note"] = "apply_workflow with this scope would " + note
+        }
+        if workflow.hasLLMActions {
+            result["llm_note"] = "Model outputs aren't simulated in preview — templates that use them show their fallback."
+        }
+        if !workflow.enabled {
+            result["apply_requires"] = "apply_workflow needs this workflow enabled first — tell the user to review and enable it in Settings ▸ Workflows."
+        }
+        return json(result)
     }
 
     private static func applyWorkflow(_ args: [String: Any], state: AppState) async throws -> String {
@@ -596,38 +675,97 @@ enum MCPTools {
         guard let workflow = state.workflows.first(where: { $0.id == id }) else {
             throw MCPToolError("no workflow with id \(idString)")
         }
-        guard workflow.enabled else {
-            throw MCPToolError("\"\(workflow.name)\" is not enabled — the user must enable it in Settings ▸ Workflows before a retroactive apply")
+        // Consent ruling (WORKFLOWS.md §MCP): apply REQUIRES the workflow be
+        // user-enabled — that's where webhook-host and model-call consent
+        // are granted. A structured refusal, never a path around that alert.
+        if let refusal = Self.applyWorkflowRefusal(for: workflow) { return json(refusal) }
+        guard let scope = try parseWorkflowScope(args["scope"], requireBound: true) else {
+            throw MCPToolError("scope is required — set at least one of max_messages, newer_than_days, message_ids")
         }
-        let selector = state.workflowMatchSelector(workflow)
-        let ids = (try? await state.notmuch.messageIDs(matching: selector,
-                                                       limit: AppState.workflowApplyCap,
-                                                       lane: .background)) ?? []
-        let hash = AppState.workflowPlanHash(workflowID: workflow.id,
-                                             actions: workflow.actions, messageIDs: ids)
 
-        let confirmed = args["confirm"] as? Bool ?? false
-        guard confirmed else {
-            return json([
-                "staged": true,
-                "workflow": workflow.name,
-                "message_count": ids.count,
-                "plan": workflow.actions.map(\.summary),
-                "plan_hash": hash,
-                "next_step": "Show the user this count. To run it, call apply_workflow again with confirm=true and this plan_hash.",
-            ])
-        }
-        guard (args["plan_hash"] as? String) == hash else {
-            throw MCPToolError("plan_hash mismatch — the mailbox changed since staging. Re-stage (call without confirm) and confirm the new count.")
-        }
-        let outcome = await state.applyWorkflowRetroactively(workflow)
+        let outcome = await state.applyWorkflowRetroactively(workflow, scope: scope)
         var result: [String: Any] = [
+            "workflow": workflow.name,
+            "matched_in_scope": outcome.matched,
             "applied": outcome.applied,
             "with_failures": outcome.failures,
+            "action_tallies": outcome.actionTallies,
+            "skipped": outcome.failureTallies,
             "undo": "The user can undo the whole batch with ⌘Z in Vireo.",
         ]
+        if let note = Self.capDisclosureNote(matched: outcome.matched, cap: Self.effectiveApplyCap(scope: scope)) {
+            result["note"] = note
+        }
         if outcome.webhooksCapped { result["webhooks_capped_at"] = AppState.workflowApplyWebhookCap }
         return json(result)
+    }
+
+    /// Whether `apply_workflow` refuses a workflow outright (WORKFLOWS.md
+    /// §MCP consent ruling): apply requires the workflow be user-enabled,
+    /// full stop — a structured reply an agent can relay verbatim, never a
+    /// thrown error to parse. `nil` = not refused. Pure, so the decision
+    /// itself is unit-tested without a live AppState/notmuch harness.
+    static func applyWorkflowRefusal(for workflow: Workflow) -> [String: Any]? {
+        guard !workflow.enabled else { return nil }
+        return [
+            "refused": true,
+            "reason": "\"\(workflow.name)\" isn't enabled yet.",
+            "next_step": "Tell the user to review and enable it in Vireo → Settings → Workflows — that's also where webhook-host and model-call consent are granted. apply_workflow can't run a workflow the user hasn't enabled.",
+        ]
+    }
+
+    /// The effective per-run ceiling a scope leaves in place: a narrower
+    /// `max_messages` if given, else the standing apply cap — always clamped
+    /// to it. Shared by `test_workflow`'s "would apply to" preview and
+    /// `applyWorkflowRetroactively`'s own cap math, so the two never drift.
+    static func effectiveApplyCap(scope: WorkflowApplyScope?) -> Int {
+        min(scope?.maxMessages ?? AppState.workflowApplyCap, AppState.workflowApplyCap)
+    }
+
+    /// The "silent truncation is forbidden" disclosure (WORKFLOWS.md §MCP):
+    /// shared wording for `test_workflow`'s `apply_note` and
+    /// `apply_workflow`'s `note` — a scope matching more than the effective
+    /// cap always says so explicitly, in the same words, never silently.
+    /// `nil` when nothing was truncated (no note needed).
+    static func capDisclosureNote(matched: Int, cap: Int) -> String? {
+        guard matched > cap else { return nil }
+        return "matched \(matched), acting on the newest \(cap) (the \(cap)-message apply cap)."
+    }
+
+    /// Parse an MCP `scope` argument into a `WorkflowApplyScope` — shared by
+    /// `test_workflow` (optional: an omitted scope means "the whole
+    /// condition × trigger slice") and `apply_workflow` (`requireBound`:
+    /// Matt's ruling that an apply always names its scope explicitly, never
+    /// "everything that matches" silently). Caps CLAMP rather than reject —
+    /// an agent naming max_messages: 50000 gets the real ceiling back in the
+    /// response, not an error. `static` (not `private`) — the parsing rules
+    /// are unit-tested directly (`MCPToolsWorkflowScopeTests`).
+    static func parseWorkflowScope(_ raw: Any?, requireBound: Bool) throws -> WorkflowApplyScope? {
+        guard let dict = raw as? [String: Any] else {
+            if requireBound {
+                throw MCPToolError("scope is required — set at least one of max_messages, newer_than_days, message_ids")
+            }
+            return nil
+        }
+        var scope = WorkflowApplyScope()
+        if let raw = dict["max_messages"] {
+            guard let n = raw as? Int, n > 0 else { throw MCPToolError("scope.max_messages must be a positive integer") }
+            scope.maxMessages = min(n, AppState.workflowApplyCap)
+        }
+        if let raw = dict["newer_than_days"] {
+            guard let d = raw as? Int, d > 0 else { throw MCPToolError("scope.newer_than_days must be a positive integer") }
+            scope.newerThanDays = d
+        }
+        if let raw = dict["message_ids"] {
+            guard let ids = raw as? [String] else { throw MCPToolError("scope.message_ids must be an array of strings") }
+            let clean = ids.filter { !$0.isEmpty }
+            guard !clean.isEmpty else { throw MCPToolError("scope.message_ids must not be empty") }
+            scope.messageIDs = clean
+        }
+        guard !scope.isEmpty else {
+            throw MCPToolError("scope needs at least one of max_messages, newer_than_days, message_ids")
+        }
+        return scope
     }
 
     /// The model grant an MCP upsert may carry forward (pure, tested): the
