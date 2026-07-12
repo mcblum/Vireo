@@ -1,5 +1,16 @@
 import SwiftUI
 
+/// Payload for a standalone reader window ("Open in New Window"): the thread
+/// containing `messageID`, or — when `solo` — just that message. The toolbar
+/// button follows acting-message semantics: with a conversation block selected
+/// (the accent-outline highlight) it opens THAT message alone; otherwise the
+/// whole thread. Hashable so the WindowGroup keys windows by it — re-opening
+/// the same request fronts the existing window.
+struct MessageWindowRequest: Codable, Hashable {
+    let messageID: String
+    var solo = false
+}
+
 /// Anchor module 1. Shows the selected message. **Reader** mode restyles the
 /// body into our typography (reader.css) with remote content blocked; **Original**
 /// mode shows the sender's own markup. Images stay blocked until "Load images".
@@ -19,6 +30,9 @@ struct ReaderView: View {
     /// following the main window's selection. Such windows show the conversation
     /// (they don't follow the global single-message focus).
     var overrideMessageID: String? = nil
+    /// Standalone window opened on ONE message (a selected conversation block's
+    /// "Open Message in New Window") — the thread is scoped to just that message.
+    var soloMessage: Bool = false
     private var sourceID: Message.ID? { overrideMessageID ?? state.selectedMessageID }
     private var isWindow: Bool { overrideMessageID != nil }
 
@@ -31,8 +45,13 @@ struct ReaderView: View {
     // (the index update is async; we don't reload the message to see it).
     @State private var flagged = false
     @State private var unread = false
-    // Toolbar "Discard Draft" pending confirmation (destructive → always confirm).
-    @State private var confirmingDraftDiscard = false
+    // "Discard Draft" pending confirmation (destructive → always confirm) —
+    // one item-based dialog for every reader discard path: the toolbar button,
+    // the Delete key, and the web-view body menu.
+    @State private var draftToDiscard: ParsedMessage?
+    // This reader's window + Delete-key monitor (see installDeleteMonitor).
+    @State private var hostWindow: NSWindow?
+    @State private var deleteMonitor: Any?
 
     enum Mode: String, CaseIterable { case reader = "Reader", original = "Original" }
 
@@ -154,6 +173,68 @@ struct ReaderView: View {
             flagged = activeMessage?.isFlagged ?? false
             unread = activeMessage?.isUnread ?? false
         }
+        // One dialog for every reader discard path (toolbar / Delete key /
+        // web-view body menu) — its own node, per the one-alert-per-node rule.
+        .modifier(DraftDiscardConfirm(item: $draftToDiscard, discard: { discardDraft($0) }))
+        // The hosting window, to scope the Delete-key monitor to THIS reader.
+        .background(WindowReader { hostWindow = $0 })
+        .onAppear { installDeleteMonitor() }
+        .onDisappear {
+            if let m = deleteMonitor { NSEvent.removeMonitor(m); deleteMonitor = nil }
+        }
+    }
+
+    // MARK: - Delete key (conversation selection)
+
+    /// What Delete should do in the reader, given the acting selection. Pure
+    /// decision seam for tests; the AppKit routing around it is manual-tested.
+    enum DeleteKeyAction: Equatable { case none, confirmDiscardDraft, trashMessage }
+    nonisolated static func deleteKeyAction(selected: ParsedMessage?,
+                                            typingActive: Bool,
+                                            composeOpen: Bool) -> DeleteKeyAction {
+        guard !typingActive, !composeOpen, let m = selected else { return .none }
+        return m.isDraft ? .confirmDiscardDraft : .trashMessage
+    }
+
+    /// Delete/forward-delete acts on the message singled out in the reader (the
+    /// accent-highlighted conversation block, or a collapsed sub-message focus) —
+    /// the same target the toolbar verbs act on: a draft asks to be discarded,
+    /// anything else trashes message-scoped. A LOCAL key monitor because nothing
+    /// in the reader pane is reliably first responder: clicking a block moves
+    /// focus off the message list's NSTableView (which owns the list's keyboard
+    /// triage) into the hosting view / WKWebView, where key events previously
+    /// died. Scoped hard — only this reader's window, only bare delete keys,
+    /// never while a text field or the composer is up, and only when a message
+    /// is singled out; otherwise the event passes through untouched, so the
+    /// list's Delete/triage behavior is unchanged.
+    private func installDeleteMonitor() {
+        guard deleteMonitor == nil else { return }
+        deleteMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { event in
+            handleDeleteKey(event)
+        }
+    }
+
+    private func handleDeleteKey(_ event: NSEvent) -> NSEvent? {
+        let code = Int(event.keyCode)
+        guard code == 51 || code == 117 else { return event }   // delete / forward-delete
+        guard event.modifierFlags.intersection([.command, .option, .control]).isEmpty else { return event }
+        guard let window = hostWindow, event.window === window else { return event }
+        let target = focusedSingle ?? selectedMessage           // toolbar's single-message target
+        switch Self.deleteKeyAction(selected: target,
+                                    typingActive: window.firstResponder is NSText,
+                                    composeOpen: state.composeDraft != nil) {
+        case .none:
+            return event
+        case .confirmDiscardDraft:
+            draftToDiscard = target
+        case .trashMessage:
+            if let m = target {
+                // Mirror the toolbar's message-scoped trash exactly.
+                state.trash(messageID: m.id)
+                advancePastCurrent()
+            }
+        }
+        return nil   // handled — don't let it fall through to the list
     }
 
     /// Re-fetch the currently-open thread in place — used when a sync indexes new
@@ -162,7 +243,17 @@ struct ReaderView: View {
         guard let id = sourceID, !messages.isEmpty else { return }
         guard let thread = try? await state.notmuch.showThread(messageID: id),
               !thread.isEmpty else { return }
-        messages = thread
+        messages = scopedToSolo(thread)
+    }
+
+    /// A standalone window opened on ONE message ("Open Message in New Window"
+    /// with a conversation block selected) shows just that message; everything
+    /// else gets the whole thread. Falls back to the full thread if the message
+    /// vanished (e.g. a discarded draft) rather than going blank.
+    private func scopedToSolo(_ thread: [ParsedMessage]) -> [ParsedMessage] {
+        guard isWindow, soloMessage, let id = overrideMessageID else { return thread }
+        let solo = thread.filter { $0.id == id }
+        return solo.isEmpty ? thread : solo
     }
 
     @ViewBuilder
@@ -230,6 +321,13 @@ struct ReaderView: View {
             archive:      { state.archive(messageID: m.id); leaveView() },
             trash:        { state.trash(messageID: m.id); leaveView() },
             spam:         { inSpam ? state.markNotSpam(messageID: m.id) : state.markSpam(messageID: m.id); leaveView() },
+            viewRawSource: { openWindow(id: "raw-source",
+                                        value: RawSourceRequest(messageID: m.id, subject: m.subject)) },
+            // A draft body's right-click collapses to the draft verbs (see
+            // PMWebView.willOpenMenu); discard confirms via the reader's
+            // shared dialog.
+            editDraft:    m.isDraft ? { openDraftEditor(m) } : nil,
+            discardDraft: m.isDraft ? { draftToDiscard = m } : nil,
             isFlagged: m.isFlagged,
             isUnread: m.isUnread,
             inSpam: inSpam)
@@ -282,23 +380,15 @@ struct ReaderView: View {
                 .tint(Theme.accent)
                 .font(.callout)
                 // Discard = the composer's discard semantics (server copy +
-                // local files + any live compose session), always behind a
-                // confirmation. The dialog hangs off THIS button — one
-                // alert-family modifier per node, or macOS drops one silently.
-                Button { confirmingDraftDiscard = true } label: {
+                // local files + any live compose session), always behind the
+                // reader's shared confirmation (see the DraftDiscardConfirm
+                // modifier on the body).
+                Button { draftToDiscard = m } label: {
                     Label("Discard Draft", systemImage: "trash")
                 }
                 .buttonStyle(.borderless)
                 .font(.callout)
                 .tint(.red)
-                .confirmationDialog("Discard this draft?",
-                                    isPresented: $confirmingDraftDiscard,
-                                    titleVisibility: .visible) {
-                    Button("Discard Draft", role: .destructive) { discardDraft(m) }
-                    Button("Keep Draft", role: .cancel) {}
-                } message: {
-                    Text("The draft will be deleted from the Drafts folder. This can't be undone.")
-                }
             } else {
                 Group {
                     Button { if let m = replyTarget { state.reply(to: m, all: false) } } label: { Label("Reply", systemImage: "arrowshape.turn.up.left") }
@@ -314,8 +404,14 @@ struct ReaderView: View {
             }
             Spacer()
             if !isWindow, let m {
-                TriageButton(systemName: "macwindow.on.rectangle", help: "Open in New Window") {
-                    openWindow(id: "message", value: m.id)
+                // Acting-message semantics, like every other toolbar verb: a
+                // selected conversation block (or collapsed sub-message focus)
+                // opens THAT message solo; otherwise the whole thread.
+                TriageButton(systemName: "macwindow.on.rectangle",
+                             help: actsOnSingleMessage ? "Open Message in New Window"
+                                                       : "Open Thread in New Window") {
+                    openWindow(id: "message",
+                               value: MessageWindowRequest(messageID: m.id, solo: actsOnSingleMessage))
                 }
             }
             // Triage (flag/unread/snooze/move/archive/trash) is for RECEIVED
@@ -674,7 +770,7 @@ struct ReaderView: View {
         DebugLog.log("reader: load thread for id=\(id)")
         loadFailed = false
         do {
-            let thread = try await loadThreadResilient(id)
+            let thread = scopedToSolo(try await loadThreadResilient(id))
             // The awaits above can run for SECONDS on a stale-path reconcile; if the selection
             // moved meanwhile, don't clobber the reader (or mark the wrong thread read).
             guard sourceID == id else { return }
@@ -824,5 +920,23 @@ enum ReaderHTML {
             }
             return stripQuotes ? HTMLSanitizer.stripQuotesHTML(m.body) : m.body
         }
+    }
+}
+
+/// Reports the hosting NSWindow via a zero-size background view — used to scope
+/// the reader's Delete-key monitor to ITS window (the main window and each
+/// standalone reader window install their own monitor; only the one whose
+/// window received the event handles it).
+private struct WindowReader: NSViewRepresentable {
+    let onWindow: (NSWindow?) -> Void
+
+    func makeNSView(context: Context) -> NSView {
+        let view = NSView()
+        DispatchQueue.main.async { [weak view] in onWindow(view?.window) }
+        return view
+    }
+
+    func updateNSView(_ view: NSView, context: Context) {
+        DispatchQueue.main.async { [weak view] in onWindow(view?.window) }
     }
 }

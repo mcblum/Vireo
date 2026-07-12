@@ -12,6 +12,14 @@ struct MailContextActions {
     let archive: () -> Void
     let trash: () -> Void
     let spam: () -> Void
+    /// Open the message's raw RFC822 source (inspection — shown on drafts too).
+    let viewRawSource: () -> Void
+    /// Set (both) when the message is an UNSENT DRAFT: the body menu then
+    /// collapses to the draft verbs + inspection, mirroring the block menu —
+    /// reply/triage verbs are meaningless on unsent mail. `discardDraft` only
+    /// signals intent; the owning view presents the confirmation.
+    var editDraft: (() -> Void)? = nil
+    var discardDraft: (() -> Void)? = nil
     let isFlagged: Bool
     let isUnread: Bool
     let inSpam: Bool   // in the Spam view the spam action rescues (Not Spam) instead of filing
@@ -81,21 +89,37 @@ final class PMWebView: WKWebView {
     override func willOpenMenu(_ menu: NSMenu, with event: NSEvent) {
         super.willOpenMenu(menu, with: event)
         guard let a = contextActions else { return }
-        var items: [NSMenuItem] = [
-            ClosureMenuItem("Reply", symbol: "arrowshape.turn.up.left", handler: a.reply),
-            ClosureMenuItem("Reply All", symbol: "arrowshape.turn.up.left.2", handler: a.replyAll),
-            ClosureMenuItem("Forward", symbol: "arrowshape.turn.up.right", handler: a.forward),
-            .separator(),
-            ClosureMenuItem(a.isFlagged ? "Unflag" : "Flag",
-                            symbol: a.isFlagged ? "star.slash" : "star", handler: a.toggleFlag),
-            ClosureMenuItem(a.isUnread ? "Mark as Read" : "Mark as Unread",
-                            symbol: a.isUnread ? "envelope.open" : "envelope.badge", handler: a.toggleUnread),
-            .separator(),
-            ClosureMenuItem("Archive", symbol: "archivebox", handler: a.archive),
-            ClosureMenuItem(a.inSpam ? "Not Spam" : "Mark as Spam",
-                            symbol: a.inSpam ? "checkmark.shield" : "xmark.bin", handler: a.spam),
-            ClosureMenuItem("Trash", symbol: "trash", handler: a.trash),
-        ]
+        var items: [NSMenuItem]
+        if let edit = a.editDraft, let discard = a.discardDraft {
+            // Unsent draft — the body menu collapses to the draft verbs +
+            // inspection, exactly like the block/list menus (reply/triage
+            // verbs are meaningless on unsent mail).
+            items = [
+                ClosureMenuItem("Edit Draft", symbol: "square.and.pencil", handler: edit),
+                .separator(),
+                ClosureMenuItem("Discard Draft…", symbol: "trash", handler: discard),
+                .separator(),
+                ClosureMenuItem("View Raw Source", symbol: "doc.plaintext", handler: a.viewRawSource),
+            ]
+        } else {
+            items = [
+                ClosureMenuItem("Reply", symbol: "arrowshape.turn.up.left", handler: a.reply),
+                ClosureMenuItem("Reply All", symbol: "arrowshape.turn.up.left.2", handler: a.replyAll),
+                ClosureMenuItem("Forward", symbol: "arrowshape.turn.up.right", handler: a.forward),
+                .separator(),
+                ClosureMenuItem(a.isFlagged ? "Unflag" : "Flag",
+                                symbol: a.isFlagged ? "star.slash" : "star", handler: a.toggleFlag),
+                ClosureMenuItem(a.isUnread ? "Mark as Read" : "Mark as Unread",
+                                symbol: a.isUnread ? "envelope.open" : "envelope.badge", handler: a.toggleUnread),
+                .separator(),
+                ClosureMenuItem("Archive", symbol: "archivebox", handler: a.archive),
+                ClosureMenuItem(a.inSpam ? "Not Spam" : "Mark as Spam",
+                                symbol: a.inSpam ? "checkmark.shield" : "xmark.bin", handler: a.spam),
+                ClosureMenuItem("Trash", symbol: "trash", handler: a.trash),
+                .separator(),
+                ClosureMenuItem("View Raw Source", symbol: "doc.plaintext", handler: a.viewRawSource),
+            ]
+        }
         if menu.numberOfItems > 0 { items.append(.separator()) }   // divide ours from WebKit's Copy / Look Up
         for (i, item) in items.enumerated() { menu.insertItem(item, at: i) }
     }
