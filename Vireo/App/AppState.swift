@@ -691,8 +691,12 @@ final class AppState: ObservableObject {
     private func fullContactScan() async {
         syncActivity.backgroundWork = "Updating contacts…"
         defer { syncActivity.backgroundWork = nil }
-        async let emailedRaw = (try? await notmuch.recipients(of: sentQuery)) ?? []
-        async let allRaw = (try? await notmuch.addresses()) ?? []
+        // lane: .background — a whole-store `notmuch address` pass takes tens of
+        // seconds; on the interactive lane it kept the gate busy and parked every
+        // background read (the list reload's sent-dates query included), leaving
+        // freshly-launched lists without summaries/badges for the whole pass.
+        async let emailedRaw = (try? await notmuch.recipients(of: sentQuery, lane: .background)) ?? []
+        async let allRaw = (try? await notmuch.addresses(lane: .background)) ?? []
         let emailed = Set((await emailedRaw).map { $0.address.lowercased() })
         var seen = Set<String>()
         var out: [Contact] = []
@@ -717,8 +721,8 @@ final class AppState: ObservableObject {
         // the merge dedups.
         let since = watermark.addingTimeInterval(-3600)
         let dateTerm = NotmuchQuery.freeText("date:@\(Int(since.timeIntervalSince1970))..")
-        async let emailedRaw = (try? await notmuch.recipients(of: sentQuery.and(dateTerm))) ?? []
-        async let foundRaw = (try? await notmuch.addresses(dateTerm)) ?? []
+        async let emailedRaw = (try? await notmuch.recipients(of: sentQuery.and(dateTerm), lane: .background)) ?? []
+        async let foundRaw = (try? await notmuch.addresses(dateTerm, lane: .background)) ?? []
         let emailed = Set((await emailedRaw).map { $0.address.lowercased() })
         let found = await foundRaw
         UserDefaults.standard.set(Date(), forKey: Self.contactsWatermarkKey)

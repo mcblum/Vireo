@@ -166,10 +166,17 @@ actor NotmuchClient {
     }
 
     /// `notmuch address` → deduped correspondents for the contacts index.
-    func addresses(_ query: NotmuchQuery = .anyOf([])) async throws -> [EmailAddress] {
+    /// A whole-store pass costs tens of seconds on a big index — periodic
+    /// indexing callers (the contact scans) MUST pass `lane: .background`, or
+    /// the InteractiveGate stays busy for the whole pass and every background-
+    /// lane read (e.g. the list reload's sent-dates query) parks behind it —
+    /// the 2026-07-12 "rows missing summaries/badges for ~2 min at launch" stall.
+    func addresses(_ query: NotmuchQuery = .anyOf([]),
+                   lane: Lane = .interactive) async throws -> [EmailAddress] {
         let q = query.string.isEmpty ? "*" : query.string
         let data = try await run(["address", "--format=json",
-                                  "--output=sender", "--output=recipients", q])
+                                  "--output=sender", "--output=recipients", q],
+                                 lane: lane)
         return try decodeAddresses(data)
     }
 
@@ -182,9 +189,11 @@ actor NotmuchClient {
 
     /// The recipients of mail matching `query` — scoped to mail *you* sent, this is the
     /// set of people you actually correspond with, used to rank To: autocomplete.
-    func recipients(of query: NotmuchQuery) async throws -> [EmailAddress] {
+    func recipients(of query: NotmuchQuery,
+                    lane: Lane = .interactive) async throws -> [EmailAddress] {
         let q = query.string.isEmpty ? "*" : query.string
-        let data = try await run(["address", "--format=json", "--output=recipients", q])
+        let data = try await run(["address", "--format=json", "--output=recipients", q],
+                                 lane: lane)
         return try decodeAddresses(data)
     }
 
