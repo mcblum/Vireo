@@ -531,6 +531,10 @@ struct WorkflowsSettings: View {
     private func previewSection(_ workflow: Workflow) -> some View {
         card("Preview — what would happen") {
             if let preview {
+                if stagedTrigger == .scheduled {
+                    Text("What today's \(stagedScheduleAt) run would find and act on.")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
                 HStack {
                     Text("\(preview.totalMatches) matching message\(preview.totalMatches == 1 ? "" : "s") in the store")
                         .font(.caption).foregroundStyle(.secondary)
