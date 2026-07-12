@@ -23,6 +23,36 @@ extension AppState {
         return userDecided ? base : "\(base) and not tag:llm-user"
     }
 
+    // MARK: - One classification per MESSAGE, not per file
+
+    /// Pair canonical message-ids with their single backing file, preserving the
+    /// ids' (newest-first) order. `notmuch --output=files` returns EVERY file of
+    /// every match — Gmail keeps 2+ copies (INBOX + All Mail) and a re-saved
+    /// draft is a new file per autosave — so iterating files classified the same
+    /// logical message repeatedly, and a nondeterministic model then flipped its
+    /// own verdict on the second call. One id → one file → one review.
+    nonisolated static func orderedPairs(ids: [String],
+                                         pairs: [(id: String, file: String)]) -> [(id: String, file: String)] {
+        let byID = Dictionary(pairs.map { ($0.id, $0.file) }, uniquingKeysWith: { first, _ in first })
+        return ids.compactMap { id in byID[id].map { (id: id, file: $0) } }
+    }
+
+    // MARK: - The persisted verdict store is the durable watermark
+
+    /// The verdict to re-apply as tags WITHOUT a model call, or nil = genuinely
+    /// needs review. Reviewed state lives as notmuch tags, and a maildir
+    /// re-download erases them — but llm-verdicts.json survives. A message whose
+    /// id already has a real persisted verdict is never re-classified (a user
+    /// retry goes through retryAssistant, not this gate). "error" and
+    /// summary-only entries don't count as reviewed.
+    nonisolated static func persistedVerdict(_ entry: LLMActivity?) -> Bool? {
+        switch entry?.verdict {
+        case "spam":           return true
+        case "ham", "trusted": return false
+        default:               return nil
+        }
+    }
+
     // MARK: - Drafts + own mail stay out of the assistant (ruled)
 
     /// Query-suffix exclusion for every assistant pass: no classification, no

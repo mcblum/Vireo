@@ -20,6 +20,50 @@ final class AssistantGuardTests: XCTestCase {
         XCTAssertEqual(AppState.llmTagSelector(messageID: "m@x", userDecided: true), "id:\"m@x\"")
     }
 
+    // MARK: - One classification per message (Gmail keeps 2+ files per message)
+
+    func test_orderedPairs_followsCanonicalIDOrder() {
+        let pairs = [(id: "b@x", file: "/f/b"), (id: "a@x", file: "/f/a")]
+        let out = AppState.orderedPairs(ids: ["a@x", "b@x"], pairs: pairs)
+        XCTAssertEqual(out.map(\.id), ["a@x", "b@x"])
+        XCTAssertEqual(out.map(\.file), ["/f/a", "/f/b"])
+    }
+
+    func test_orderedPairs_oneFilePerMessage() {
+        // Duplicate files for one id (INBOX + All Mail; a re-saved draft) → first wins.
+        let pairs = [(id: "a@x", file: "/gmail/INBOX/cur/1"),
+                     (id: "a@x", file: "/gmail/[Gmail]/All Mail/cur/1")]
+        let out = AppState.orderedPairs(ids: ["a@x"], pairs: pairs)
+        XCTAssertEqual(out.count, 1)
+        XCTAssertEqual(out.first?.file, "/gmail/INBOX/cur/1")
+    }
+
+    func test_orderedPairs_dropsIDsWithoutFiles() {
+        let out = AppState.orderedPairs(ids: ["gone@x", "a@x"], pairs: [(id: "a@x", file: "/f/a")])
+        XCTAssertEqual(out.map(\.id), ["a@x"])
+    }
+
+    // MARK: - Persisted-verdict watermark (survives a maildir tag wipe)
+
+    func test_persistedVerdict_realVerdictsSkipTheModel() {
+        XCTAssertEqual(AppState.persistedVerdict(verdict("spam")), true)
+        XCTAssertEqual(AppState.persistedVerdict(verdict("ham")), false)
+        XCTAssertEqual(AppState.persistedVerdict(verdict("trusted")), false)
+    }
+
+    func test_persistedVerdict_nonVerdictsStillClassify() {
+        XCTAssertNil(AppState.persistedVerdict(nil))                    // never reviewed
+        XCTAssertNil(AppState.persistedVerdict(verdict("error")))      // failed review — retryable
+        XCTAssertNil(AppState.persistedVerdict(verdict("summary")))    // summary-only, never reviewed
+    }
+
+    func test_persistedVerdict_honorsUserDecisions() {
+        // A user decision persists as a real verdict → healed, never re-classified.
+        let log = LLMActivityLog()
+        log.setUserDecision(messageID: "m@x", spam: false)
+        XCTAssertEqual(AppState.persistedVerdict(log.byMessage["m@x"]), false)
+    }
+
     // MARK: - Draft / own-mail exclusion (ruled: no classification, no
     // spam processing, no summaries for drafts or the user's own mail)
 
