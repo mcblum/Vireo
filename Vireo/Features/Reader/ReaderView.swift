@@ -31,6 +31,8 @@ struct ReaderView: View {
     // (the index update is async; we don't reload the message to see it).
     @State private var flagged = false
     @State private var unread = false
+    // Toolbar "Discard Draft" pending confirmation (destructive → always confirm).
+    @State private var confirmingDraftDiscard = false
 
     enum Mode: String, CaseIterable { case reader = "Reader", original = "Original" }
 
@@ -233,6 +235,24 @@ struct ReaderView: View {
             inSpam: inSpam)
     }
 
+    /// Resume a draft in the composer. When the draft's compose session is
+    /// already open in its own window, `editDraft` hands back the window id and
+    /// we front THAT window — never a second editor on the same draft.
+    private func openDraftEditor(_ m: ParsedMessage) {
+        if let windowID = state.editDraft(m) {
+            openWindow(id: "compose", value: windowID)
+        }
+    }
+
+    /// Discard a confirmed draft. A draft-only thread leaves the view, so flow
+    /// to the next one (the triage convention); in a mixed thread the received
+    /// mail stays open — the reindex `discardDraftMessage` triggers refreshes
+    /// the thread without the draft (via inboxVersion → refreshOpenThread).
+    private func discardDraft(_ m: ParsedMessage) {
+        state.discardDraftMessage(m)
+        if messages.count == 1 { advancePastCurrent() }
+    }
+
     /// After triaging the open message, advance to the next one (updates both the list
     /// and this reader) instead of clearing the selection — so triage keeps flowing.
     /// A standalone message window has no list to advance, so it just clears.
@@ -250,24 +270,59 @@ struct ReaderView: View {
     /// optional message so it can render (disabled) before the first load lands.
     private func toolbar(_ m: ParsedMessage?) -> some View {
         HStack(spacing: 14) {
-            Group {
-                Button { if let m = replyTarget { state.reply(to: m, all: false) } } label: { Label("Reply", systemImage: "arrowshape.turn.up.left") }
-                Button { if let m = replyTarget { state.reply(to: m, all: true) } } label: { Label("Reply All", systemImage: "arrowshape.turn.up.left.2") }
-                Button { if let m = replyTarget { state.forward(m) } } label: { Label("Forward", systemImage: "arrowshape.turn.up.right") }
+            if let m, m.isDraft {
+                // The displayed message is an UNSENT draft — its action surface
+                // collapses to Edit / Open in New Window / Discard. Edit is the
+                // primary action (the Load Images pattern).
+                Button { openDraftEditor(m) } label: {
+                    Label("Edit Draft", systemImage: "square.and.pencil")
+                }
+                .buttonStyle(.borderedProminent)
+                .controlSize(.small)
+                .tint(Theme.accent)
+                .font(.callout)
+                // Discard = the composer's discard semantics (server copy +
+                // local files + any live compose session), always behind a
+                // confirmation. The dialog hangs off THIS button — one
+                // alert-family modifier per node, or macOS drops one silently.
+                Button { confirmingDraftDiscard = true } label: {
+                    Label("Discard Draft", systemImage: "trash")
+                }
+                .buttonStyle(.borderless)
+                .font(.callout)
+                .tint(.red)
+                .confirmationDialog("Discard this draft?",
+                                    isPresented: $confirmingDraftDiscard,
+                                    titleVisibility: .visible) {
+                    Button("Discard Draft", role: .destructive) { discardDraft(m) }
+                    Button("Keep Draft", role: .cancel) {}
+                } message: {
+                    Text("The draft will be deleted from the Drafts folder. This can't be undone.")
+                }
+            } else {
+                Group {
+                    Button { if let m = replyTarget { state.reply(to: m, all: false) } } label: { Label("Reply", systemImage: "arrowshape.turn.up.left") }
+                    Button { if let m = replyTarget { state.reply(to: m, all: true) } } label: { Label("Reply All", systemImage: "arrowshape.turn.up.left.2") }
+                    Button { if let m = replyTarget { state.forward(m) } } label: { Label("Forward", systemImage: "arrowshape.turn.up.right") }
+                }
+                .buttonStyle(.borderless)
+                .font(.callout)
+                // Borderless buttons render their label in the tint; the brand accent made
+                // these low-contrast. Force the primary label color so they stay readable.
+                .tint(.primary)
+                .disabled(m == nil)   // action buttons need a message; the Assistant toggle below doesn't
             }
-            .buttonStyle(.borderless)
-            .font(.callout)
-            // Borderless buttons render their label in the tint; the brand accent made
-            // these low-contrast. Force the primary label color so they stay readable.
-            .tint(.primary)
-            .disabled(m == nil)   // action buttons need a message; the Assistant toggle below doesn't
             Spacer()
             if !isWindow, let m {
                 TriageButton(systemName: "macwindow.on.rectangle", help: "Open in New Window") {
                     openWindow(id: "message", value: m.id)
                 }
             }
-            if let m { triageBar(m) }
+            // Triage (flag/unread/snooze/move/archive/trash) is for RECEIVED
+            // mail — on a draft the surface is Edit / Open in New Window /
+            // Discard only (trash folds into Discard, which also cleans up the
+            // server copy).
+            if let m, !m.isDraft { triageBar(m) }
             // Unsubscribe — shown only when the message advertises a List-Unsubscribe.
             if let m, let info = m.unsubscribe {
                 TriageButton(systemName: "bell.slash", help: "Unsubscribe from this list") {
