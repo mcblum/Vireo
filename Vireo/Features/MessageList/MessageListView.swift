@@ -19,6 +19,7 @@ struct MessageListView: View {
     @State private var previews: [String: [ParsedMessage]] = [:]   // threadID → messages (newest first)
     @State private var threadsByQuery: [String: [ThreadSummary]] = [:]  // last results per folder/search (instant switch-back)
     @State private var scrollTarget: String?                       // row to scroll into view (query change / keyboard nav)
+    @State private var draftToDiscard: ThreadSummary?               // pending Discard Draft confirmation (menu / Delete key)
     @State private var optimisticallyHidden: Set<String> = []      // trashed/archived/moved rows, dropped instantly; cleared on reload
     @State private var dirty: [ThreadSummary] = []                 // threads touched by triage → reconcile just these, not the whole mailbox
     @State private var lastMailArrived = 0                         // mirrors state.mailArrived to tell new mail from triage
@@ -173,7 +174,7 @@ struct MessageListView: View {
                     menu: { AnyView(contextMenu(for: $0)) },
                     onMove: { moveSelection(by: $0) },
                     onChar: { handleTriageChar($0) },
-                    onDelete: { let t = selectedThreads; if !t.isEmpty { perform(.trash, on: t) } },
+                    onDelete: { deleteKeyPressed() },
                     onSelectAll: { state.selectedMessageIDs = Set(displayedThreads.map(\.id)) }
                 )
             }
@@ -211,6 +212,8 @@ struct MessageListView: View {
         // (A ViewModifier, not two inline onChange — the body chain is at the
         // type-checker's limit, the SidebarView lesson.)
         .modifier(ChildBadgeRefresh(expanded: expanded, previews: previews, refresh: rebuildVerdicts))
+        // "Discard Draft…" (context menu / Delete key) confirmation.
+        .modifier(DraftDiscardConfirm(thread: $draftToDiscard, discard: discardDraft))
         // Trusting/untrusting a sender ("Not Spam", Settings) re-badges rows right away,
         // so the list's pill always agrees with the activity pane's "Trusted". The Task
         // defers past objectWillChange so we read the store AFTER the mutation lands.
@@ -928,6 +931,35 @@ struct MessageListView: View {
     @ViewBuilder private func contextMenu(for thread: ThreadSummary) -> some View {
         let targets = contextTargets(thread)
         let n = targets.count
+        if n == 1, thread.isDraftOnly {
+            draftOnlyContextMenu(for: thread)
+        } else {
+            standardContextMenu(for: thread, targets: targets, n: n)
+        }
+    }
+
+    /// The menu for a lone unsent draft: thread triage (flag/snooze/archive/
+    /// spam/trash) would act on the draft itself, so the surface collapses to
+    /// the draft verbs — exactly the reader toolbar's (Edit / Open in New
+    /// Window / Discard). Mixed threads keep `standardContextMenu` for their
+    /// received mail.
+    @ViewBuilder private func draftOnlyContextMenu(for thread: ThreadSummary) -> some View {
+        Button { openDraftEditor(thread) } label: {
+            Label("Edit Draft", systemImage: "square.and.pencil")
+        }
+        Button { openWindow(id: "message", value: thread.topMessageID) } label: {
+            Label("Open in New Window", systemImage: "macwindow.on.rectangle")
+        }
+        Divider()
+        // Confirmed via the list's DraftDiscardConfirm dialog — never delete
+        // without confirming.
+        Button(role: .destructive) { draftToDiscard = thread } label: {
+            Label("Discard Draft…", systemImage: "trash")
+        }
+    }
+
+    @ViewBuilder private func standardContextMenu(for thread: ThreadSummary,
+                                                  targets: [ThreadSummary], n: Int) -> some View {
         Button { perform(.toggleFlag, on: targets) } label: {
             Label(thread.isFlagged ? "Unflag" : "Flag", systemImage: thread.isFlagged ? "star.slash" : "star")
         }
@@ -985,11 +1017,16 @@ struct MessageListView: View {
             }
             Divider()
             if thread.hasDraft {
-                // The thread holds an unsent draft — offer resuming it instead
-                // of reply verbs (which are meaningless on unsent mail; on a
-                // mixed thread the reader toolbar still offers them per message).
+                // The thread holds an unsent draft — offer the draft verbs
+                // instead of reply verbs (which are meaningless on unsent
+                // mail; on a mixed thread the reader toolbar still offers
+                // them per received message). Discard confirms via the list's
+                // DraftDiscardConfirm dialog.
                 Button { openDraftEditor(thread) } label: {
                     Label("Edit Draft", systemImage: "square.and.pencil")
+                }
+                Button(role: .destructive) { draftToDiscard = thread } label: {
+                    Label("Discard Draft…", systemImage: "trash")
                 }
             } else {
                 Button { perform(.reply, on: targets) } label: { Label("Reply", systemImage: "arrowshape.turn.up.left") }
@@ -1124,6 +1161,29 @@ struct MessageListView: View {
                 openWindow(id: "compose", value: windowID)
             }
         }
+    }
+
+    /// Delete / forward-delete on the selection. A LONE selected draft asks to
+    /// discard it instead (unsent mail shouldn't silently land in Trash — and
+    /// Discard also cleans up the server copy); everything else trashes as before.
+    private func deleteKeyPressed() {
+        let t = selectedThreads
+        guard !t.isEmpty else { return }
+        if t.count == 1, let only = t.first, only.isDraftOnly {
+            draftToDiscard = only
+            return
+        }
+        perform(.trash, on: t)
+    }
+
+    /// Discard a CONFIRMED draft: a draft-only thread leaves every view, so hide
+    /// its row now (the triage convention); a mixed thread's row stays — only
+    /// the draft message disappears on the reindex. The deletion itself is the
+    /// composer's discard path (`AppState.discardDraft(inThread:)`).
+    private func discardDraft(_ thread: ThreadSummary) {
+        dirty.append(thread)
+        if thread.isDraftOnly { dismiss([thread]) }
+        Task { await state.discardDraft(inThread: thread.topMessageID) }
     }
 
     private func openReply(_ action: Action, for thread: ThreadSummary) {
@@ -1342,6 +1402,32 @@ struct SkeletonRow: View {
 /// Refresh the verdict/summary badge map when thread expansion or the loaded
 /// previews change — extracted so MessageListView's body chain stays inside
 /// the type-checker's budget.
+/// Confirm-then-discard for a draft selected in the list (context menu or the
+/// Delete key). Destructive → always behind a confirmation, and extracted as
+/// its own ViewModifier for the same type-checker-budget reason as
+/// `ChildBadgeRefresh` (it also keeps the alert-family modifier on its own
+/// node — macOS silently drops a second one on the same node).
+private struct DraftDiscardConfirm: ViewModifier {
+    @Binding var thread: ThreadSummary?
+    let discard: (ThreadSummary) -> Void
+    func body(content: Content) -> some View {
+        content.confirmationDialog(
+            "Discard this draft?",
+            isPresented: Binding(get: { thread != nil },
+                                 set: { if !$0 { thread = nil } }),
+            titleVisibility: .visible
+        ) {
+            Button("Discard Draft", role: .destructive) {
+                if let t = thread { discard(t) }
+                thread = nil
+            }
+            Button("Keep Draft", role: .cancel) { thread = nil }
+        } message: {
+            Text("The draft will be deleted from the Drafts folder. This can't be undone.")
+        }
+    }
+}
+
 private struct ChildBadgeRefresh: ViewModifier {
     let expanded: Set<String>
     let previews: [String: [ParsedMessage]]

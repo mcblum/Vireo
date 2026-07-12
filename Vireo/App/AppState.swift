@@ -4892,6 +4892,38 @@ final class AppState: ObservableObject {
         return editDraft(draft)
     }
 
+    /// Discard a draft *message* from the reader / message list — the same
+    /// cleanup the composer's Discard does, via the SAME path (never a second
+    /// delete implementation): if a live compose session owns this draft it is
+    /// discarded (panel/pill closes, a window auto-dismisses via
+    /// ComposeWindowView); otherwise the message maps through `DraftOpener`
+    /// into a session-shaped stand-in so `discard(_:)` targets the right
+    /// identities — the embedded Vireo UUID (server copy + DraftStore
+    /// snapshot) or the foreign original via `origin`. Callers confirm BEFORE
+    /// calling this (DESIGN.md: destructive actions always confirm).
+    func discardDraftMessage(_ m: ParsedMessage) {
+        if let live = liveComposeSession(forDraftMessageID: m.id) {
+            discard(live)
+            return
+        }
+        let file = m.filenames.first
+        let headers = file.flatMap { Self.rawHeaders(atPath: $0) } ?? [:]
+        discard(DraftOpener.compose(
+            from: m,
+            headers: headers,
+            accounts: accounts,
+            accountMaildir: file.flatMap(Self.folderLocation)?.accountMaildir,
+            defaultAccount: sendingAccount))
+    }
+
+    /// Message-list path: resolve the thread and discard its draft message
+    /// (the newest, if several).
+    func discardDraft(inThread topMessageID: String) async {
+        guard let messages = try? await notmuch.showThread(messageID: topMessageID),
+              let draft = messages.last(where: { $0.isDraft }) else { return }
+        discardDraftMessage(draft)
+    }
+
     /// The live compose session that owns a draft message, if any: matched by
     /// the UUID a Vireo-authored Message-ID embeds, or by the foreign original
     /// a session was opened from.

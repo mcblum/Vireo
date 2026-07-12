@@ -136,6 +136,26 @@ final class DraftOpenerTests: XCTestCase {
                        "matt@example.com")
     }
 
+    // MARK: - List action-surface decisioning
+
+    private func thread(tags: [String], total: Int) -> ThreadSummary {
+        ThreadSummary(threadID: "t", topMessageID: "m", authors: "Me", subject: "s",
+                      date: Date(timeIntervalSince1970: 1_700_000_000),
+                      dateRelative: "now", tags: tags, matched: 1, total: total)
+    }
+
+    func testDraftOnlyThreadsCollapseToDraftVerbs() {
+        // A lone unsent draft → the list menu / Delete key use Edit/Discard.
+        XCTAssertTrue(thread(tags: ["draft"], total: 1).isDraftOnly)
+        // Mixed thread (draft + received mail) → normal thread actions stay;
+        // only the draft-scoped entries change.
+        XCTAssertFalse(thread(tags: ["draft", "inbox"], total: 3).isDraftOnly)
+        XCTAssertTrue(thread(tags: ["draft", "inbox"], total: 3).hasDraft)
+        // No draft at all → nothing draft-flavored.
+        XCTAssertFalse(thread(tags: ["inbox"], total: 1).isDraftOnly)
+        XCTAssertFalse(thread(tags: ["inbox"], total: 1).hasDraft)
+    }
+
     // MARK: - Body fallback
 
     func testPlainBodyIsKeptVerbatimWithEditorAttributes() {

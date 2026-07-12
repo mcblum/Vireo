@@ -24,6 +24,12 @@ struct ThreadSummary: Identifiable, Hashable {
     /// The thread contains an unsent draft (notmuch mirrors the maildir `D`
     /// flag as `draft`) — the row/menu should offer "Edit Draft", not reply verbs.
     var hasDraft: Bool { tags.contains("draft") }
+    /// The thread IS just an unsent draft — no received mail — so thread-level
+    /// triage (archive/spam/snooze/trash) would act on the draft alone. The
+    /// list menu and the Delete key then use the draft verbs (Edit / Discard)
+    /// instead. A mixed thread (draft + received mail) keeps normal thread
+    /// actions for its received mail.
+    var isDraftOnly: Bool { hasDraft && total == 1 }
 
     /// List identity AND selection key. SwiftUI `List(selection:)` keys off the
     /// element `id` (NOT `.tag`), so this must be the message we want to open.
