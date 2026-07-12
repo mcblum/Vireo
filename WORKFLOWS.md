@@ -149,6 +149,43 @@ executor, never the index tick):
   caps (2,000 messages, 20 webhooks) and never wait on `{{summary}}`; activity
   receipts carry `origin: "scheduled"`.
 
+**Manual run-on-selection (SHIPPED 0.0.38) — a run ORIGIN, not a trigger:**
+`trigger` stays whatever the workflow was authored with; running it from the
+message list's context menu ("Run Workflow ▸") is orthogonal, the same way
+`apply`/`scheduled` are executor origins layered on top of a workflow's own
+trigger. `AppState.runWorkflowOnSelection` is `applyWorkflowRetroactively`
+pointed at a selection instead of the condition's matches
+(`WorkflowManualRun.swift`):
+- **The selection IS the scope — the condition is never re-evaluated.** The
+  user explicitly chose these messages; a workflow whose condition wouldn't
+  match still runs its actions on them. This is macro semantics, not search
+  semantics — the opposite of every other trigger/origin, all of which ask
+  the condition first.
+- **Eligibility: every non-parked workflow with at least one action, enabled
+  or not** (`AppState.eligibleForManualRun`). A disabled workflow with actions
+  is exactly "a macro that never auto-fires" — the trust on-ramp this trigger
+  exists for. Parked (`needsNewerVireo`) and zero-action workflows never
+  appear in the menu.
+- **Selection resolution:** a thread selection expands to every message in
+  that thread (`AppState.manualRunSelector` — the same `thread:<id>` scope the
+  other context-menu triage verbs use), not just the row's `topMessageID`.
+- **Repeatable BY DESIGN — no seen-ring or watermark touch.** Unlike arrival
+  (watermark+ring), apply (one-shot mark), and scheduled (per-window ring),
+  origin `.manual` never calls into `WorkflowStateStore`
+  (`WorkflowRunOrigin.marksSeenRing` is false only for `.manual`). The click
+  is the authority: running the same workflow twice on the same selection
+  acts twice, and a manual run can never suppress a later arrival firing.
+- **Caps, consent, budget: identical to retroactive apply.** Same
+  `workflowApplyCap`/`workflowApplyWebhookCap`, same per-host webhook consent
+  (an unauthorized host still fails closed with a receipt — no new consent
+  UI), one coalesced notify banner per run (§8 batching). `origin: .manual` is
+  never a live arrival, so it never waits on `{{summary}}` — a context-menu
+  click is a synchronous gesture, not a background sweep.
+- **Feedback is the existing machinery, no new UI:** affected rows update via
+  the normal mail-events reload, and triage actions land on the normal
+  grouped-undo toast ("Undo workflow '<name>'") exactly like a live arrival's
+  — `MailEventSource.workflow(name:runID:)` is origin-agnostic.
+
 ## 4. Actions
 
 v1 — all local, all built on existing verbs, plus one gated egress:
@@ -318,10 +355,16 @@ priority order.
    run-on-selection adds `.manual` to the same enum and reuses
    `executeWorkflow` + `WorkflowNotifyBatch` exactly like
    `runScheduledWorkflow` does.
-3. **Manual trigger ("Run on selection")** — a workflow invoked from the
-   message list's context menu; workflows as reusable triage macros and the
-   trust on-ramp for automation. Cheap: the retroactive-apply executor
-   pointed at a selection.
+3. **Manual "Run on selection" — SHIPPED (2026-07-12)** — a workflow invoked
+   from the message list's context menu ("Run Workflow ▸"); workflows as
+   reusable triage macros and the trust on-ramp for automation. Shipped
+   semantics in §3: the retroactive-apply executor (`applyWorkflowRetroactively`)
+   pointed at a selection instead of the condition's matches
+   (`AppState.runWorkflowOnSelection`) — the selection IS the scope (condition
+   never re-evaluated), every non-parked workflow with actions is eligible
+   (enabled or not), thread selection expands to every message in the thread,
+   and runs are repeatable by design (no seen-ring touch —
+   `WorkflowRunOrigin.marksSeenRing`).
 4. **`reminderFired` trigger** — a snooze/reminder wake matching the
    condition escalates (banner/webhook).
 5. **`llm` action (v2 gate)** — summarize/extract-then-act INSIDE Vireo

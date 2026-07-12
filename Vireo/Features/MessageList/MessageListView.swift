@@ -1069,6 +1069,27 @@ struct MessageListView: View {
             }
         }
         Button(role: .destructive) { perform(.trash, on: targets) } label: { Label(n > 1 ? "Trash \(n)" : "Trash", systemImage: "trash") }
+        // Manual "run on selection" (WORKFLOWS.md §3 "manual"): every eligible
+        // workflow — including disabled ones, the "macro that never
+        // auto-fires" pattern — runs its actions on the selection as-is; the
+        // condition is never re-evaluated. Built fresh off `state.workflows`
+        // each time the menu opens (the eager-menu-rebuild-on-right-click rule).
+        let runnableWorkflows = AppState.eligibleForManualRun(state.workflows)
+        if !runnableWorkflows.isEmpty {
+            Menu {
+                ForEach(runnableWorkflows) { workflow in
+                    Button {
+                        let ids = targets.map(\.threadID)
+                        Task { await state.runWorkflowOnSelection(workflow, threadIDs: ids) }
+                    } label: {
+                        Text(workflow.name)
+                    }
+                    .help(workflow.summary)
+                }
+            } label: {
+                Label("Run Workflow", systemImage: "bolt")
+            }
+        }
         // Unsubscribe — shown when this sender is a known mailing list (recorded from
         // a List-Unsubscribe header when the mail was opened).
         if let sub = subscription(for: thread) {

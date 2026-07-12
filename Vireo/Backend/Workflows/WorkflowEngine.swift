@@ -28,14 +28,23 @@ extension AppState {
     static let workflowApplyWebhookCap = 20
 
     /// Why the executor is running a workflow on a message: a live arrival
-    /// (index tick), an explicit retroactive apply, or a scheduled run. Only
-    /// live arrivals ever wait on `{{summary}}` — batch origins act on mail
-    /// the assistant never scanned, and N × 45s is not a plan. The origin is
-    /// stamped on every activity receipt. (Future: `.manual` for
-    /// run-on-selection rides this same seam.)
+    /// (index tick), an explicit retroactive apply, a scheduled run, or a
+    /// manual run-on-selection. Only live arrivals ever wait on `{{summary}}`
+    /// — batch origins act on mail the assistant never scanned, and N × 45s
+    /// is not a plan. The origin is stamped on every activity receipt.
     enum WorkflowRunOrigin: String {
-        case arrival, apply, scheduled
+        case arrival, apply, scheduled, manual
         var isLiveArrival: Bool { self == .arrival }
+        /// Whether this origin consults/writes the per-workflow seen-ring.
+        /// Arrival, apply, and scheduled all guarantee at-most-once (each in
+        /// their own way — the watermark+ring, a one-shot mark, the
+        /// per-window ring). `manual` is the deliberate exception
+        /// (WORKFLOWS.md §3): a run-on-selection is a macro, not an arrival
+        /// guard — the user's click is the authority, and running the same
+        /// workflow twice on the same selection must act twice. Runs never
+        /// touch the ring, so nothing about a manual run can ever suppress a
+        /// later arrival/apply/scheduled firing either.
+        var marksSeenRing: Bool { self != .manual }
     }
 
     /// Mutable spend-tracking for one engine run (class so the per-message
