@@ -74,6 +74,7 @@ private struct MessageBlock: View {
     @EnvironmentObject var state: AppState
     /// Effective scheme (the conversation pins this to .light in Original mode).
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.openWindow) private var openWindow
     /// Text Size setting — a change rebuilds this block's document with the new
     /// `--body-size`, re-typesetting the open conversation live.
     @AppStorage(TextSize.storageKey) private var textSizeRaw = TextSize.standard.rawValue
@@ -185,6 +186,12 @@ private struct MessageBlock: View {
             // Export THIS message as a raw .eml (a copy of its maildir file).
             Button { state.exportMessage(message) } label: {
                 Label("Save As…", systemImage: "square.and.arrow.down")
+            }
+            // Headers, body, MIME structure exactly as stored — see RawSourceView.
+            Button {
+                openWindow(id: "raw-source", value: RawSourceRequest(messageID: message.id, subject: message.subject))
+            } label: {
+                Label("View Raw Source", systemImage: "doc.plaintext")
             }
             Divider()
             Menu {

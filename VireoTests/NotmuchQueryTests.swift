@@ -54,4 +54,20 @@ final class NotmuchQueryTests: XCTestCase {
         let q = NotmuchClient.excluding(.freeText("tag:spam-checked"))
         XCTAssertTrue(q.contains("not tag:spam"))
     }
+
+    // MARK: - unexcludedSelector (View Raw Source must reach spam/trash too)
+
+    func test_unexcludedSelector_namesBothExcludeTags() {
+        // notmuch lifts a tag's default exclusion only when the tag is named
+        // literally in the query text — mentioning both here (in an always-true
+        // clause) is what makes the id lookup reach a trashed or spam message.
+        let q = NotmuchClient.unexcludedSelector(forMessageID: "abc@example.com")
+        XCTAssertTrue(q.contains("tag:deleted"))
+        XCTAssertTrue(q.contains("tag:spam"))
+    }
+
+    func test_unexcludedSelector_containsTheIdTerm() {
+        let q = NotmuchClient.unexcludedSelector(forMessageID: "a.\"b\"@c")
+        XCTAssertTrue(q.contains(NotmuchClient.idTerm("a.\"b\"@c")))
+    }
 }

@@ -4622,6 +4622,18 @@ final class AppState: ObservableObject {
         return (name.isEmpty ? "Message" : name) + ".eml"
     }
 
+    /// The message's maildir file, verbatim — backs "View Raw Source" (message-list
+    /// and reader context menus). `unexcludedSelector` names notmuch's exclude tags so
+    /// this works on spam and trashed mail too, not just what's currently visible. Like
+    /// `exportMessage`, a message can have more than one indexed file (a flag-rename
+    /// left a stale path); take the first that still exists on disk. nil when nothing
+    /// resolves (not yet synced, or the file was removed).
+    func rawSource(forMessageID id: String) async -> RawMessageSource.Content? {
+        let paths = (try? await notmuch.files(matching: NotmuchClient.unexcludedSelector(forMessageID: id))) ?? []
+        guard let path = paths.first(where: { FileManager.default.fileExists(atPath: $0) }) else { return nil }
+        return RawMessageSource.load(path: path)
+    }
+
     // MARK: - Compose
 
     func newDraft() {

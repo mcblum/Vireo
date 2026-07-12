@@ -71,6 +71,17 @@ actor NotmuchClient {
         "id:\"\(messageID.replacingOccurrences(of: "\"", with: "\"\""))\""
     }
 
+    /// A `files`/`show` selector for one message that finds it regardless of trash
+    /// or spam status. A bare `id:` term is still subject to notmuch's default
+    /// `deleted`/`spam` exclusion (`files()` "is also subject to this" — see
+    /// HANDOFF.md), so this names both tags in an always-true clause, the same
+    /// trick `strandedTrashSelector` uses for the spam direction: naming a tag
+    /// lifts its exclusion without narrowing the match. Used by "View Raw Source",
+    /// which must work on a trashed or spam message, not just what's visible.
+    nonisolated static func unexcludedSelector(forMessageID messageID: String) -> String {
+        "(\(idTerm(messageID))) and (tag:deleted or not tag:deleted) and (tag:spam or not tag:spam)"
+    }
+
     /// Apply tag changes to every message matching `query` (a `thread:…` or
     /// `id:…` selector). This is Vireo's one write path into the index —
     /// read/unread, flag, archive, and trash are all just tag edits:

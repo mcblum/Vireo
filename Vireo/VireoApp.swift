@@ -152,6 +152,18 @@ struct VireoApp: App {
         }
         .defaultSize(width: 780, height: 700)
 
+        // "View Raw Source" windows — the maildir file verbatim (see RawSourceView).
+        // Keyed by message id like the "message" window above, so re-opening the
+        // same message's raw source focuses the existing window instead of stacking.
+        WindowGroup(id: "raw-source", for: RawSourceRequest.self) { $request in
+            if let request {
+                RawSourceView(messageID: request.messageID, subject: request.subject)
+                    .environmentObject(state)
+                    .frame(minWidth: 480, minHeight: 360)
+            }
+        }
+        .defaultSize(width: 720, height: 640)
+
         // Popped-out compose windows — "Open in separate window" on the compose panel.
         WindowGroup(id: "compose", for: UUID.self) { $draftID in
             if let draftID {
