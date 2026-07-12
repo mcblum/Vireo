@@ -53,6 +53,28 @@ final class PMWebView: WKWebView {
     /// unaffected — as is wheel scroll and text selection.)
     override func scrollToVisible(_ rect: NSRect) -> Bool { false }
 
+    /// Whether hover events at this window location should reach WebKit. WebKit
+    /// re-asserts the web content's cursor (arrow over text, hand over links) from
+    /// its own mouse-moved tracking area — and tracking areas fire GEOMETRICALLY,
+    /// ignoring occlusion. So with the compose panel slid over the reader, the
+    /// cursor kept mirroring the covered web content underneath. SwiftUI overlays
+    /// do block clicks via hit-testing, so gate hover on the same oracle: forward
+    /// only when this view (or a descendant) is what the pointer is actually over.
+    func shouldForwardHover(at locationInWindow: NSPoint) -> Bool {
+        guard let content = window?.contentView else { return false }
+        return content.hitTest(locationInWindow)?.isDescendant(of: self) == true
+    }
+
+    override func mouseMoved(with event: NSEvent) {
+        guard shouldForwardHover(at: event.locationInWindow) else { return }
+        super.mouseMoved(with: event)
+    }
+
+    override func mouseEntered(with event: NSEvent) {
+        guard shouldForwardHover(at: event.locationInWindow) else { return }
+        super.mouseEntered(with: event)
+    }
+
     /// Prepend the message's reply/triage actions to WebKit's context menu, so a
     /// right-click on the message body offers the same actions as a right-click in the
     /// list (WebKit's own Copy / Look Up items follow, after a separator).
