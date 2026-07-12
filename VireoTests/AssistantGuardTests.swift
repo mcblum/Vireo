@@ -185,39 +185,88 @@ final class AssistantGuardTests: XCTestCase {
 
 /// Who a spam decision's SOURCE lets react (MailEventSource) — the seam where
 /// a workflow `markSpam` action meets the assistant's "user decisions are
-/// inviolable" contract. Pinning 0.0.38's split deliberately:
+/// inviolable" contract. RULED 2026-07-12: the user's explicit not-spam
+/// decision outranks a workflow rule —
 ///
-///  - a workflow decision TRAINS classifiers like a click (WORKFLOWS.md §4 —
-///    the user authored the rule); only the app's own `.automatic` verdicts
-///    skip (training on them is a feedback loop);
-///  - but a workflow markSpam does NOT ride the `llm-user` guard — the spam
-///    tag write in `applySpamLabel` is unconditional, so a workflow CAN
-///    re-spam a message the user explicitly marked "not spam" (the guard only
-///    binds AUTOMATIC assistant verdicts, `llmTagSelector`), and since
-///    `source != .user` it never stamps `llm-user`/reconciles the assistant —
-///    the activity log keeps saying "ham (user)" about mail now in Spam.
+///  - a workflow decision still TRAINS classifiers like a click (WORKFLOWS.md
+///    §4 — the user authored the rule); only the app's own `.automatic`
+///    verdicts skip (training on them is a feedback loop);
+///  - but a workflow markSpam SKIPS any message carrying the user's explicit
+///    not-spam decision, checked against BOTH the live `llm-user`/`llm-ham`
+///    tags and the durable llm-verdicts.json record (either blocks — a tag
+///    wipe or a lost store must not reopen the hole), leaving the receipt
+///    below and training nothing (markSpam is never called for a skip, so no
+///    spamDecision event ever publishes).
 ///
-/// Whether workflows should honor user spam decisions is an open product
-/// ruling; until it's made, this pins what ships so a change is conscious.
+/// The guard lives at markSpam EXECUTION (`executeWorkflow`'s action case +
+/// `workflowMarkSpamBlocked`), not per-origin — live arrival, scheduled
+/// sweeps, reminder wakes, retroactive apply, and manual runs all inherit it.
+/// The reverse direction needs no guard: there is no workflow un-spam action.
 @MainActor
 final class SpamDecisionSourceTests: XCTestCase {
+
+    private func entry(_ verdict: String, userDecided: Bool? = nil) -> LLMActivity {
+        LLMActivity(date: Date(), from: "a@b.com", subject: "s", messageID: "m@x",
+                    model: "test", verdict: verdict, confidence: nil, category: nil,
+                    reason: nil, latencyMs: nil, applied: true, userDecided: userDecided)
+    }
 
     func test_workflowDecisionsTrainClassifiers_automaticOnesDont() {
         XCTAssertTrue(MailEventSource.user.trainsClassifiers)
         XCTAssertTrue(MailEventSource.workflow(name: "w", runID: UUID()).trainsClassifiers,
-                      "a workflow's robot click trains bogofilter like the user's own")
+                      "a workflow's robot click trains bogofilter like the user's own — for the messages the guard lets through")
         XCTAssertFalse(MailEventSource.automatic.trainsClassifiers,
                        "the app's own verdicts never train — feedback loop")
     }
 
-    func test_llmUserGuard_bindsOnlyAutomaticVerdicts() {
-        // The inviolability mechanism is the `and not tag:llm-user` suffix on
-        // AUTOMATIC llm-tag writes — nothing in the workflow spam path builds
-        // its selector through this, which is exactly why a workflow markSpam
-        // wins over a user ham decision today (see the class doc).
+    func test_llmUserGuard_stillBindsOnlyAutomaticVerdicts() {
+        // The `and not tag:llm-user` suffix guards AUTOMATIC llm-tag writes;
+        // the workflow spam path never rode it and still doesn't — its own
+        // guard is `userMarkedNotSpam` below (ruled 2026-07-12). This pins
+        // that the tag-write mechanism stays scoped to assistant verdicts.
         XCTAssertTrue(AppState.llmTagSelector(messageID: "m@x", userDecided: false)
             .hasSuffix("and not tag:llm-user"))
         XCTAssertFalse(AppState.llmTagSelector(messageID: "m@x", userDecided: true)
             .contains("llm-user"))
+    }
+
+    func test_workflowMarkSpam_blockedByUserHam_storeRecordAlone() {
+        // The durable llm-verdicts.json record blocks by itself — a notmuch
+        // tag wipe (maildir re-download, 2026-07-10) must not reopen the hole.
+        XCTAssertTrue(AppState.userMarkedNotSpam(entry: entry("ham", userDecided: true),
+                                                 hasUserHamTag: false))
+    }
+
+    func test_workflowMarkSpam_blockedByUserHam_tagAlone() {
+        // The live `llm-user`+`llm-ham` tags block by themselves — a lost or
+        // never-synced verdict store must not reopen the hole either.
+        XCTAssertTrue(AppState.userMarkedNotSpam(entry: nil, hasUserHamTag: true))
+    }
+
+    func test_workflowMarkSpam_proceedsWithoutAUserNotSpamDecision() {
+        // Never reviewed → the workflow's markSpam applies.
+        XCTAssertFalse(AppState.userMarkedNotSpam(entry: nil, hasUserHamTag: false))
+        // The user said SPAM → the workflow's markSpam is redundant, not blocked.
+        XCTAssertFalse(AppState.userMarkedNotSpam(entry: entry("spam", userDecided: true),
+                                                  hasUserHamTag: false))
+        // The assistant's own ham verdict is NOT a user decision — only the
+        // user's explicit click outranks the rule.
+        XCTAssertFalse(AppState.userMarkedNotSpam(entry: entry("ham"),
+                                                  hasUserHamTag: false))
+        XCTAssertFalse(AppState.userMarkedNotSpam(entry: entry("trusted"),
+                                                  hasUserHamTag: false))
+    }
+
+    func test_userNotSpamTagProbe_demandsTheUserHamPair() {
+        // Both tags, ANDed: `llm-user` alone could be a user SPAM decision,
+        // `llm-ham` alone is the assistant's own verdict.
+        XCTAssertEqual(AppState.userNotSpamTagSelector(messageID: "m@x"),
+                       "id:\"m@x\" and tag:llm-user and tag:llm-ham")
+    }
+
+    func test_skippedMarkSpamReceipt_namesTheReason() {
+        // The exact activity-log line the ruling specifies.
+        XCTAssertEqual(AppState.workflowMarkSpamSkippedReceipt,
+                       "markSpam: skipped — user marked not spam")
     }
 }

@@ -259,7 +259,7 @@ v1 — all local, all built on existing verbs, plus one gated egress:
 | `move`       | `folder` | Account-relative folder name; real server-side move, undoable |
 | `archive`    | — | |
 | `trash`      | — | |
-| `markSpam`   | — | Trains bogofilter like a click |
+| `markSpam`   | — | Trains bogofilter like a click. RULED 2026-07-12: a message the user explicitly marked NOT spam is skipped — receipt "markSpam: skipped — user marked not spam", no training — checked against both the `llm-user` tags and the durable verdict store; the guard lives at markSpam execution, so arrival, scheduled, reminder, retroactive apply, and manual runs all inherit it |
 | `markRead`   | — | |
 | `flag`       | — | |
 | `tag`        | `add: [..], remove: [..]` | Raw notmuch tags — power users; feeds nests/queries |

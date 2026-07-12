@@ -4,6 +4,8 @@ import Foundation
 /// the rules that keep the spam-feedback loop closed:
 ///
 ///  - a USER decision is inviolable (no automatic verdict may overwrite it),
+///  - a user's not-spam decision outranks a workflow `markSpam` (RULED
+///    2026-07-12 — the workflow-side half of the same inviolability),
 ///  - one classification per MESSAGE, not per file (Gmail keeps 2+ copies),
 ///  - the persisted verdict store is the durable watermark (notmuch tags die
 ///    with a maildir re-download).
@@ -22,6 +24,32 @@ extension AppState {
         let base = NotmuchClient.idTerm(mid)
         return userDecided ? base : "\(base) and not tag:llm-user"
     }
+
+    // MARK: - User decision outranks a workflow markSpam (RULED 2026-07-12)
+
+    /// True when the user has explicitly marked this message NOT spam — the
+    /// decision a workflow `markSpam` action must honor (skip + receipt, no
+    /// bogofilter training). Checks BOTH truths deliberately: `entry` is the
+    /// durable llm-verdicts.json record, `hasUserHamTag` the live notmuch
+    /// `llm-user`+`llm-ham` pair — a maildir tag wipe must not reopen the
+    /// hole, and a lost verdict store shouldn't either. Either one blocks.
+    /// A user SPAM decision never blocks (the workflow's markSpam is merely
+    /// redundant), and the assistant's own ham verdict is not a user decision.
+    nonisolated static func userMarkedNotSpam(entry: LLMActivity?, hasUserHamTag: Bool) -> Bool {
+        if hasUserHamTag { return true }
+        guard let entry, entry.userDecided == true else { return false }
+        return entry.verdict == "ham"
+    }
+
+    /// The notmuch-side probe for `userMarkedNotSpam`: matches iff the message
+    /// carries the user's own not-spam decision (`llm-user` marks the decision
+    /// as the USER's; `llm-ham` is its direction).
+    nonisolated static func userNotSpamTagSelector(messageID mid: String) -> String {
+        "\(NotmuchClient.idTerm(mid)) and tag:llm-user and tag:llm-ham"
+    }
+
+    /// The workflow-activity receipt a guard-skipped `markSpam` leaves.
+    nonisolated static let workflowMarkSpamSkippedReceipt = "markSpam: skipped — user marked not spam"
 
     // MARK: - One classification per MESSAGE, not per file
 

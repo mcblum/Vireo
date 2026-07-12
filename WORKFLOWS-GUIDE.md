@@ -17,7 +17,8 @@ plain-English summary and flip it on — same as "an agent can never send mail
 on your behalf." Once a workflow can reach outside your Mac (a webhook, or the
 assistant model), turning it on asks you, once, exactly what leaves, where it
 goes, and how much — and you can revoke that at any time by disabling the
-workflow.
+workflow. And your explicit not-spam click always outranks a workflow rule:
+a workflow's Mark spam quietly skips any message you've rescued yourself.
 
 ## Triggers — when a workflow fires
 

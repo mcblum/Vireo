@@ -415,8 +415,18 @@ extension AppState {
                 trash(messageID: messageID, source: source)
                 taken.append(action.summary)
             case .markSpam:
-                markSpam(messageID: messageID, reason: "workflow “\(workflow.name)”", source: source)
-                taken.append(action.summary)
+                // RULED 2026-07-12: the user's explicit not-spam decision
+                // outranks a workflow rule. The guard lives HERE — markSpam
+                // execution — not per-origin, so live arrival, scheduled
+                // sweeps, reminder wakes, retroactive apply, and manual runs
+                // all inherit it. A skipped message trains nothing (markSpam
+                // is never called, so no spamDecision event ever publishes).
+                if await workflowMarkSpamBlocked(messageID: messageID) {
+                    taken.append(Self.workflowMarkSpamSkippedReceipt)
+                } else {
+                    markSpam(messageID: messageID, reason: "workflow “\(workflow.name)”", source: source)
+                    taken.append(action.summary)
+                }
             case .markRead:
                 setUnread(false, messageID: messageID)
                 taken.append(action.summary)
@@ -518,6 +528,21 @@ extension AppState {
             DebugLog.log("workflow: “\(workflow.name)” on \(messageID): \(failures.joined(separator: "; "))")
         }
         return (taken, failures)
+    }
+
+    /// RULED 2026-07-12: does the user's explicit not-spam decision block a
+    /// workflow `markSpam` on this message? Consults BOTH truths — the durable
+    /// llm-verdicts.json record and the live `llm-user`+`llm-ham` notmuch tags
+    /// (either blocks; see `AssistantGuards.userMarkedNotSpam`) — so neither a
+    /// maildir tag wipe nor a lost verdict store reopens the hole. The store
+    /// check is free; the tag probe only runs when the store didn't decide.
+    func workflowMarkSpamBlocked(messageID mid: String) async -> Bool {
+        let entry = llmActivity.byMessage[mid]
+        if Self.userMarkedNotSpam(entry: entry, hasUserHamTag: false) { return true }
+        let selector = Self.userNotSpamTagSelector(messageID: mid)
+        let tagged = ((try? await notmuch.count(.freeText(selector), output: .messages,
+                                                lane: .background)) ?? 0) > 0
+        return Self.userMarkedNotSpam(entry: entry, hasUserHamTag: tagged)
     }
 
     // MARK: - Notify batching (§8)
