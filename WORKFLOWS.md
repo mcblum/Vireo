@@ -225,9 +225,10 @@ How it landed (`PipelineWorkflowMigration`):
 3. **Per-account scoping** (open): condition can express it (`path:` clauses),
    but a first-class `account:` field might read better in the UI.
    Lean: condition-only.
-4. **Where does `scheduled` rank?** (open) The newsletter-digest trigger is
-   the most requested non-arrival shape; it drags in timer infra +
-   dedupe-by-window. Propose v2.
+4. **Where does `scheduled` rank?** RULED — 0.0.38, second in the Wave 2 order
+   (§10). The newsletter-digest trigger is the most requested non-arrival shape;
+   it drags in timer infra + dedupe-by-window, and reuses the batched-notify path
+   shipped in 0.0.37 (§8).
 
 ## 10. Sequencing
 
@@ -237,8 +238,17 @@ How it landed (`PipelineWorkflowMigration`):
   fallback chains, JSON auto-escaping), the full Settings editor (trigger
   section, chip conditions via SearchConditionEditor, hybrid move picker w/
   folder auto-create), create-from-Search/Nest, MCP tools, grouped undo.
+- **0.0.37 (SHIPPED 2026-07-10):** §8 pipelines-as-workflows — batched notify
+  (`WorkflowNotifyBatch`) landed first, then the one-time tolerant migration
+  (see §8), so digest-shaped `scheduled` workflows can reuse the batched-notify
+  path. Also the SearchBarView/SearchConditionEditor unification onto
+  `SearchEditorCore` (the editing-glue housekeeping below — now DONE). No new
+  triggers shipped in 0.0.37: `messageReceived` is still the only live trigger.
 
-### 0.0.37 plan (ruled with Matt, 2026-07-08)
+### 0.0.38 plan — Wave 2 triggers (ruled with Matt, 2026-07-08; carried into 0.0.38)
+
+The trigger enum (§3) already reserves these as `v2`; this wave builds them, in
+priority order.
 
 1. **`messageSent` trigger** — fires when the user's sent copy lands.
    Auto-file sent mail by recipient; with `setReminder` it's follow-up
@@ -246,19 +256,17 @@ How it landed (`PipelineWorkflowMigration`):
 2. **`scheduled` trigger, sweeps first** — cron-ish re-evaluation for
    per-message retention rules ("nightly: archive read newsletters older
    than 7d"). Digest-shaped scheduled workflows (ONE notify for N matches)
-   need batched notify — same work item as §8, do together.
-3. **§8 pipelines-as-workflows** — SHIPPED 0.0.37. Batched notify landed
-   first, then the one-time tolerant migration (see §8). Digest-shaped
-   `scheduled` workflows (item 2) can now reuse the same batched-notify path.
-4. **Manual trigger ("Run on selection")** — a workflow invoked from the
+   reuse the batched-notify path shipped in 0.0.37 (§8).
+3. **Manual trigger ("Run on selection")** — a workflow invoked from the
    message list's context menu; workflows as reusable triage macros and the
    trust on-ramp for automation. Cheap: the retroactive-apply executor
    pointed at a selection.
-5. **`reminderFired` trigger** — a snooze/reminder wake matching the
+4. **`reminderFired` trigger** — a snooze/reminder wake matching the
    condition escalates (banner/webhook).
-6. **`llm` action (v2 gate)** — summarize/extract-then-act INSIDE Vireo
+5. **`llm` action (v2 gate)** — summarize/extract-then-act INSIDE Vireo
    (closes the loop the `webhook`+`{{body}}`→Ollama pattern only half
    closes). Needs its own consent design: per-workflow model-call budget.
-7. **Housekeeping:** migrate SearchBarView onto SearchConditionEditor (one
-   implementation of the editing glue); rejected for good: read-state
-   triggers (fuzzy semantics, race-prone).
+
+Rejected for good: read-state triggers (fuzzy semantics, race-prone).
+Done in 0.0.37: SearchBarView migrated onto SearchConditionEditor (one
+implementation of the editing glue).

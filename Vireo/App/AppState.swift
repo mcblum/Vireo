@@ -1005,9 +1005,9 @@ final class AppState: ObservableObject {
     // MARK: - Sync
 
     /// Sync once on launch, then on a steady interval. Idempotent — safe to call
-    /// from `.task` (runs once per launch).
+    /// from `.task` (runs once per launch). The interval is user-configurable
+    /// (Settings ▸ Appearance → Checking for mail); see `SyncInterval`.
     private var autoSyncTimer: Timer?
-    private static let autoSyncInterval: TimeInterval = 300   // 5 minutes
 
     func startAutoSync() {
         guard autoSyncTimer == nil else { return }
@@ -1022,9 +1022,7 @@ final class AppState: ObservableObject {
         if SmokeTest.isActive { return }
         restoreDrafts()                 // bring back any drafts left from last session
         refreshMail()   // first sync as soon as the client opens
-        autoSyncTimer = Timer.scheduledTimer(withTimeInterval: Self.autoSyncInterval, repeats: true) { [weak self] _ in
-            Task { @MainActor in self?.refreshMail() }
-        }
+        scheduleAutoSyncTimer()
         draftSaveTimer = Timer.scheduledTimer(withTimeInterval: Self.draftSaveInterval, repeats: true) { [weak self] _ in
             Task { @MainActor in self?.saveAllDrafts() }
         }
@@ -1049,6 +1047,26 @@ final class AppState: ObservableObject {
             .store(in: &eventCancellables)
     }
     private var reminderTimer: Timer?
+
+    /// (Re)arm the background sync timer at the currently-configured interval,
+    /// replacing any existing one. Called once at startup and again whenever the
+    /// user changes the interval in Settings.
+    private func scheduleAutoSyncTimer() {
+        autoSyncTimer?.invalidate()
+        autoSyncTimer = Timer.scheduledTimer(withTimeInterval: SyncInterval.seconds(), repeats: true) { [weak self] _ in
+            Task { @MainActor in self?.refreshMail() }
+        }
+    }
+
+    /// React to the user changing the sync interval in Settings. No-op unless the
+    /// timer is already running (so tests/`--smoke`, which skip `startAutoSync`,
+    /// never spin up a live sync loop). Re-arming restarts the cadence from now;
+    /// it deliberately doesn't trigger an immediate sync, so nudging the stepper
+    /// doesn't hammer the server.
+    func rescheduleAutoSync() {
+        guard autoSyncTimer != nil else { return }
+        scheduleAutoSyncTimer()
+    }
 
     // MARK: - Draft persistence (local; survives quit/crash)
 
