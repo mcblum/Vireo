@@ -119,7 +119,10 @@ final class WorkflowRunOriginTests: XCTestCase {
         XCTAssertFalse(AppState.WorkflowRunOrigin.manual.isLiveArrival)
     }
 
-    func test_manual_isTheOnlyOriginThatSkipsTheSeenRing() {
+    func test_manual_skipsTheSeenRing_arrivalStyleOriginsMark() {
+        // (No longer the ONLY skipper — `.reminder` skips too, for its own
+        // reason; the full origin × property table lives in
+        // WorkflowOriginMatrixTests.)
         XCTAssertFalse(AppState.WorkflowRunOrigin.manual.marksSeenRing,
                        "manual runs are repeatable by design — the click is the authority")
         XCTAssertTrue(AppState.WorkflowRunOrigin.arrival.marksSeenRing)

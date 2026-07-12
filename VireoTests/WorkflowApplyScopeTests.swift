@@ -181,3 +181,83 @@ final class MCPToolsWorkflowScopeTests: XCTestCase {
                      "matched == cap is not truncation")
     }
 }
+
+/// How an MCP scope composes with each TRIGGER's store slice — the algebra
+/// `workflowScopedMatchSelector` chains for `test_workflow`/`apply_workflow`:
+/// fold `newer_than_days` into the condition, apply the trigger scope, AND
+/// the id list onto the WHOLE result. Order is the guarantee: a scope can
+/// only ever narrow the slice a real firing would see, never widen it —
+/// for every trigger, not just `messageReceived`.
+@MainActor
+final class WorkflowScopeTriggerCompositionTests: XCTestCase {
+
+    private let sent = #"folder:"acct/Sent""#
+
+    func test_idScope_narrowsEveryTriggerSlice_neverWidens() {
+        let scope = WorkflowApplyScope(messageIDs: ["m1@x.com", "m2@y.com"])
+        let idClause = #"(id:"m1@x.com" or id:"m2@y.com")"#
+        // trigger → its scoped slice for condition "q" (pinned individually
+        // in WorkflowTriggerScopeTests; composed with the id clause here).
+        let cases: [(WorkflowTrigger, String)] = [
+            (.messageReceived, "(q) and not (\(sent))"),
+            (.messageSent,     "(q) and (\(sent))"),
+            (.scheduled,       "q"),
+            (.reminderFired,   "q"),
+            (.unknown("moonPhase"), AppState.workflowMatchNothing),
+        ]
+        for (trigger, slice) in cases {
+            let scoped = AppState.workflowScopedSelector(compiledCondition: "q",
+                                                         trigger: trigger, sentClause: sent)
+            XCTAssertEqual(WorkflowApplyScope.narrowed(scoped, scope: scope),
+                           "(\(slice)) and \(idClause)",
+                           "\(trigger.rawValue): ids AND onto the whole trigger slice — an id the condition or slice excludes still can't act")
+        }
+    }
+
+    func test_idScope_cannotResurrect_aSentTriggerWithNoSentFolder() {
+        // Before any sent folder has synced, messageSent matches NOTHING —
+        // an explicit id list must not widen that back open (fail-closed
+        // survives scoping).
+        let scoped = AppState.workflowScopedSelector(compiledCondition: "q",
+                                                     trigger: .messageSent, sentClause: "")
+        XCTAssertEqual(WorkflowApplyScope.narrowed(scoped, scope: .init(messageIDs: ["m1"])),
+                       "(\(AppState.workflowMatchNothing)) and (id:\"m1\")")
+    }
+
+    func test_newerThanDays_foldsIntoTheCondition_insideTheTriggerScope() {
+        // conditionedCondition runs FIRST (it rides the translator like any
+        // other condition term), so the day bound lands inside the trigger
+        // scope's parens — the sent clause still applies to the whole thing.
+        let conditioned = WorkflowApplyScope.conditionedCondition("q", scope: .init(newerThanDays: 7))
+        XCTAssertEqual(AppState.workflowScopedSelector(compiledCondition: conditioned,
+                                                       trigger: .messageSent, sentClause: sent),
+                       "((q) newer:7d) and (\(sent))")
+    }
+
+    func test_applyRefusal_isTriggerIndependent() {
+        // The enabled-only consent gate (WORKFLOWS.md §MCP) holds for every
+        // trigger type — no wake source is a path around the enable alert.
+        let triggers: [WorkflowTrigger] = [.messageReceived, .messageSent,
+                                           .scheduled, .reminderFired, .unknown("moonPhase")]
+        for trigger in triggers {
+            let disabled = Workflow(name: "w", enabled: false, trigger: trigger,
+                                    condition: "q", actions: [.archive])
+            XCTAssertNotNil(MCPTools.applyWorkflowRefusal(for: disabled),
+                            "\(trigger.rawValue): apply requires user-enable, full stop")
+            let enabled = Workflow(name: "w", enabled: true, trigger: trigger,
+                                   condition: "q", actions: [.archive])
+            XCTAssertNil(MCPTools.applyWorkflowRefusal(for: enabled))
+        }
+    }
+
+    func test_scopeCeilings_messageCapAndModelCap_areIndependentKnobs() {
+        // A scope's max_messages narrows only the MESSAGE ceiling; the
+        // model-call ceiling of any batch run stays the fixed per-run cap —
+        // "an apply over 2,000 messages runs 20 model calls, the rest skip"
+        // (design §5). No scope field can raise or lower it.
+        XCTAssertEqual(MCPTools.effectiveApplyCap(scope: .init(maxMessages: 10)), 10)
+        XCTAssertEqual(AppState.workflowApplyLLMCap, 20)
+        XCTAssertLessThan(AppState.workflowApplyLLMCap, AppState.workflowApplyCap,
+                          "the model cap binds long before the message cap by design")
+    }
+}

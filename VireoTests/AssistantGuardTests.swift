@@ -182,3 +182,42 @@ final class AssistantGuardTests: XCTestCase {
         XCTAssertEqual(log.byMessage["m@x"]?.verdict, "spam")
     }
 }
+
+/// Who a spam decision's SOURCE lets react (MailEventSource) — the seam where
+/// a workflow `markSpam` action meets the assistant's "user decisions are
+/// inviolable" contract. Pinning 0.0.38's split deliberately:
+///
+///  - a workflow decision TRAINS classifiers like a click (WORKFLOWS.md §4 —
+///    the user authored the rule); only the app's own `.automatic` verdicts
+///    skip (training on them is a feedback loop);
+///  - but a workflow markSpam does NOT ride the `llm-user` guard — the spam
+///    tag write in `applySpamLabel` is unconditional, so a workflow CAN
+///    re-spam a message the user explicitly marked "not spam" (the guard only
+///    binds AUTOMATIC assistant verdicts, `llmTagSelector`), and since
+///    `source != .user` it never stamps `llm-user`/reconciles the assistant —
+///    the activity log keeps saying "ham (user)" about mail now in Spam.
+///
+/// Whether workflows should honor user spam decisions is an open product
+/// ruling; until it's made, this pins what ships so a change is conscious.
+@MainActor
+final class SpamDecisionSourceTests: XCTestCase {
+
+    func test_workflowDecisionsTrainClassifiers_automaticOnesDont() {
+        XCTAssertTrue(MailEventSource.user.trainsClassifiers)
+        XCTAssertTrue(MailEventSource.workflow(name: "w", runID: UUID()).trainsClassifiers,
+                      "a workflow's robot click trains bogofilter like the user's own")
+        XCTAssertFalse(MailEventSource.automatic.trainsClassifiers,
+                       "the app's own verdicts never train — feedback loop")
+    }
+
+    func test_llmUserGuard_bindsOnlyAutomaticVerdicts() {
+        // The inviolability mechanism is the `and not tag:llm-user` suffix on
+        // AUTOMATIC llm-tag writes — nothing in the workflow spam path builds
+        // its selector through this, which is exactly why a workflow markSpam
+        // wins over a user ham decision today (see the class doc).
+        XCTAssertTrue(AppState.llmTagSelector(messageID: "m@x", userDecided: false)
+            .hasSuffix("and not tag:llm-user"))
+        XCTAssertFalse(AppState.llmTagSelector(messageID: "m@x", userDecided: true)
+            .contains("llm-user"))
+    }
+}

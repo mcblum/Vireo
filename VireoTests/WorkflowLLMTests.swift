@@ -207,6 +207,56 @@ final class WorkflowTemplateLLMTests: XCTestCase {
         XCTAssertTrue(list.hasSuffix("… and 2 more"))
         XCTAssertEqual(WorkflowTemplate.matchesList(subjects: ["One", ""]), "One\n(no subject)")
     }
+
+    func test_references_chainComposition_dottedNamesDontShadowBuiltins() {
+        // The uses() lookaround under COMPOSITION: a chain link that IS the
+        // built-in claims it, whichever side of the pipe it sits on; a dotted
+        // llm output merely ENDING in the built-in's name never does. This is
+        // what keeps {{llm.body|body}} triggering the full-text fetch (and the
+        // SECURITY.md egress claim) while {{llm.body}} alone stays free.
+        XCTAssertTrue(WorkflowTemplate.references("{{llm.body|body}}", anyOf: ["body"]))
+        XCTAssertTrue(WorkflowTemplate.references("{{body||llm.body}}", anyOf: ["body"]))
+        XCTAssertFalse(WorkflowTemplate.references("{{llm.body|llm.summary}}", anyOf: ["body", "summary"]),
+                       "two dotted links, no bare built-in — no claim")
+        XCTAssertTrue(WorkflowTemplate.references("{{summary|llm.note}}", anyOf: ["summary"]))
+        XCTAssertFalse(WorkflowTemplate.references("{{llm.summary}}", anyOf: ["summary"]),
+                       "a dotted *.summary output is NOT a {{summary}} reference — it must not arm the deferred-summary wait")
+    }
+
+    func test_render_chain_dottedField_andRunLevel_inOneTemplate() {
+        // The digest banner's natural shape — run-level {{count}}/{{matches}},
+        // a dotted llm field with a chain fallback, and a built-in — all in
+        // one pass. Seeded-empty (model never answered) falls through the
+        // chain; a bound output wins.
+        let template = "{{count}} unread — {{digest.headline|subject}}\n{{matches}}"
+        var seeded = WorkflowTemplate.Context(subject: "Fallback subject")
+        seeded.count = "3"
+        seeded.matches = "A\nB\nC"
+        seeded.outputs = ["digest": "", "digest.headline": ""]
+        XCTAssertEqual(WorkflowTemplate.render(template, context: seeded),
+                       "3 unread — Fallback subject\nA\nB\nC")
+
+        var answered = seeded
+        answered.outputs["digest.headline"] = "Storms tonight"
+        XCTAssertEqual(WorkflowTemplate.render(template, context: answered),
+                       "3 unread — Storms tonight\nA\nB\nC")
+    }
+
+    func test_jsonEscaping_appliesToChainResolvedModelOutput() throws {
+        // A webhook body pulling a model output through a CHAIN still escapes
+        // whatever value the chain resolves to — quotes/newlines in the
+        // model's answer can't corrupt the JSON payload, and the fallback
+        // value is escaped the same way when the chain falls through.
+        var ctx = WorkflowTemplate.Context(snippet: "plain \"quoted\" snippet")
+        ctx.outputs = ["llm.note": "line one\nsays \"done\"", "llm.empty": ""]
+        let rendered = WorkflowTemplate.render(
+            #"{"note": "{{llm.note|snippet}}", "fallback": "{{llm.empty|snippet}}"}"#,
+            context: ctx, escaping: .json)
+        let obj = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(rendered.utf8)) as? [String: String])
+        XCTAssertEqual(obj["note"], "line one\nsays \"done\"")
+        XCTAssertEqual(obj["fallback"], "plain \"quoted\" snippet",
+                       "the chain's FALLBACK value is escaped too — escaping follows the resolved value, not the first link")
+    }
 }
 
 /// The pure llm helpers: validation, routing guard, schema, parse, outputs,
