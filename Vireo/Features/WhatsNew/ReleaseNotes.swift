@@ -20,6 +20,19 @@ struct ReleaseNote: Identifiable {
 enum ReleaseNotes {
     static let all: [ReleaseNote] = [
         ReleaseNote(
+            version: "0.0.38",
+            date: "July 2026",
+            headline: "Workflows that know what day it is \u{2014} and an assistant that remembers your no",
+            changes: [
+                "Workflows can fire on more than \u{201C}mail arrives\u{201D} now: run one every day at a set time, when a reminder wakes, when you send mail (not just receive it), or on demand \u{2014} right-click any selection and run a workflow like a macro. The preview pane shows exactly what a scheduled run would find and do before it ever runs.",
+                "New \u{201C}Ask model\u{201D} workflow action: point a step at your assistant to read a message and hand back something later steps can use \u{2014} an invoice\u{2019}s due date, a one-line take, whatever you ask for. Each workflow gets its own daily call budget you set once when you enable it; running out just skips quietly until tomorrow, never a flood.",
+                "Your spam corrections are permanent now. Mark something not-spam (or spam) and Vireo will never flip that verdict back on its own \u{2014} not on retry, not after a resync, not ever, until you say otherwise.",
+                "Drafts finally act like drafts: reopen one straight back into the composer, discard it with a click or the Delete key, and it shows up labeled correctly everywhere instead of masquerading as sent mail.",
+                "\u{201C}View Raw Source\u{201D} is available everywhere now \u{2014} the message list, the reader, even trashed and spam mail \u{2014} for the exact bytes that arrived.",
+                "Faster where it matters: typing in search never lags behind you anymore, and the blank-summaries stall right after a cold launch is gone.",
+                "Compose fixes: long quoted replies scroll all the way now, and the pointer stops showing the wrong cursor over content hidden behind the compose panel.",
+            ]),
+        ReleaseNote(
             version: "0.0.37",
             date: "July 2026",
             headline: "The assistant panel grows up \u{2014} and your mail always loads",
