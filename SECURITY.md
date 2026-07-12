@@ -270,6 +270,6 @@ would be worse.
 
 ---
 
-*This document describes the code as of version 0.0.36. If you find any claim
+*This document describes the code as of version 0.0.38. If you find any claim
 here that the code contradicts, that's a bug in one of the two — report it
 either way: matt@mattblum.com.*

@@ -1,14 +1,23 @@
-# Workflows — spec (SHIPPED in 0.0.36)
+# Workflows — spec (SHIPPED, 0.0.36 → 0.0.38)
 
-Status: IMPLEMENTED 2026-07-08 (0.0.36) · Owner: Matt · Written 2026-07-08
+> **New to workflows?** Start with [WORKFLOWS-GUIDE.md](WORKFLOWS-GUIDE.md) —
+> triggers/actions/template variables in plain language plus worked examples.
+> This file is the implementation spec: data model, exact semantics, decision
+> log, and sequencing.
+
+Status: IMPLEMENTED · Owner: Matt · Written 2026-07-08, updated 2026-07-12 (0.0.38)
 
 > Implementation notes: engine = `Backend/Workflows/` (WorkflowEngine +
-> WorkflowStateStore + WorkflowActivityLog + WorkflowTemplate +
-> WorkflowWebhook + PipelineWorkflowMigration), model = `Models/Workflow.swift`,
-> UI = `Features/Settings/WorkflowsSettings.swift`, MCP tools in
-> `Backend/MCP/MCPTools.swift`. §8 (pipelines stored/executed as workflows)
-> SHIPPED in 0.0.37 — see below. Everything else shipped in 0.0.36, including
-> `webhook` (originally slated for the release after the engine).
+> WorkflowStateStore + WorkflowActivityLog + WorkflowTemplate + WorkflowWebhook
+> + PipelineWorkflowMigration + WorkflowScheduler + WorkflowReminderTrigger +
+> WorkflowManualRun + WorkflowEngineLLM + WorkflowLLM + WorkflowApplyScope +
+> WorkflowHistogram), model = `Models/Workflow.swift`, UI =
+> `Features/Settings/WorkflowsSettings.swift`, MCP tools in
+> `Backend/MCP/MCPTools.swift`. The v1 engine + all v1 actions incl. `webhook`
+> shipped in 0.0.36; §8 (pipelines stored/executed as workflows) shipped in
+> 0.0.37; the Wave 2 triggers (`messageSent`, `scheduled`, `reminderFired`,
+> manual run-on-selection), the `llm` action, and the MCP three-step
+> test/apply flow all shipped in 0.0.38 — see §10 for the full sequencing.
 
 Mail automation: **trigger → condition → actions**, n8n-shaped but Vireo-flavored.
 The headline use case is LLM authorship — you tell Claude:
@@ -71,14 +80,20 @@ Decode tolerantly (the NotificationPipeline pattern): unknown keys ignored,
 missing optionals defaulted, an unknown action type disables the workflow with
 a visible "needs a newer Vireo" note rather than failing the whole config.
 
-**Template variables** in string fields: `{{subject}}`, `{{from}}`,
-`{{fromAddress}}`, `{{date}}`, `{{messageID}}`, `{{snippet}}` (first ~200
-chars, plain-text). `{{llm}}` / `{{llm.field}}` — outputs of an earlier `llm`
-action in the same workflow (empty until it runs; fallback chains apply).
-`{{count}}` / `{{matches}}` — run-level variables with values in
-batched/scheduled runs: how many messages the run matched, and their subjects
-one per line (capped at 10, "… and N more"); empty on a plain single arrival.
-No arbitrary code, no shell.
+**Template variables** in string fields: `{{subject}}`, `{{from}}` (alias
+`{{sender}}`), `{{fromAddress}}`, `{{to}}` (alias `{{recipient}}`), `{{date}}`,
+`{{messageID}}`, `{{snippet}}` (first ~200 chars, plain-text), `{{summary}}`
+(the assistant's one-liner — single-match renders wait up to 45s for it; a
+batch never does, see §4's `notify` row), `{{body}}` (the full message text,
+plain-text, capped ~8,000 chars — the one variable that pulls the whole
+message into a template; see the egress note on `webhook`/`llm` in §4).
+`{{llm}}` / `{{llm.field}}` — outputs of an earlier `llm` action in the same
+workflow (empty until it runs; fallback chains apply, e.g.
+`{{summary|snippet}}`). `{{count}}` / `{{matches}}` — run-level variables with
+values in batched/scheduled runs: how many messages the run matched, and
+their subjects one per line (capped at 10, "… and N more"); empty on a plain
+single arrival. No arbitrary code, no shell. (Full canonical list:
+`WorkflowTemplate.variableNames`/`reservedNames`.)
 
 ## 3. Triggers
 
@@ -302,7 +317,7 @@ New tools (all behind the existing opt-in server + its auth token):
 | `upsert_workflow`  | Create/update. Validates schema, compiles the condition, resolves folder names, rejects unknown actions. **Created/updated workflows are DISABLED + pending-review** — the response says so and tells the agent to direct the user to Settings ▸ Workflows |
 | `delete_workflow`  | Only workflows with `source: "mcp"`; user-created ones refuse |
 | `test_workflow`    | Dry-run: evaluates the SAME condition × trigger slice a real firing sees (`workflowMatchSelector`) and returns the true total match count, a daily histogram (last 7 days + older), a small sample (date/from/subject), and the static action plan. No side effects. The agent's self-check loop — same evaluation the UI preview pane (§7) renders. Works on enabled AND disabled workflows |
-| `apply_workflow`   | v1.5, rescoped 0.0.38: retroactive apply over a scoped slice of existing matches (§9.2, §MCP below). Requires the workflow to be USER-ENABLED already, and requires an explicit `scope` (max_messages / newer_than_days / message_ids) — no confirm handshake; naming the scope IS the confirmation |
+| `apply_workflow`   | v1.5, rescoped 0.0.38: retroactive apply over a scoped slice of existing matches (§9 item 2, §6.1 below). Requires the workflow to be USER-ENABLED already, and requires an explicit `scope` (max_messages / newer_than_days / message_ids) — no confirm handshake; naming the scope IS the confirmation |
 
 Authoring flow Claude follows: `test_workflow` the condition → refine →
 `upsert_workflow` → tell Matt "review and enable in Settings ▸ Workflows" →
@@ -334,7 +349,7 @@ to run the workflow." The three MCP calls that answer that, in order:
 3. **`apply_workflow`**, id + that same `scope` — runs it for real, through
    `AppState.applyWorkflowRetroactively` (`origin: .apply`), the same
    executor the Settings ▸ Workflows "Apply" button and the retroactive-apply
-   caps use (§9.2): 2,000 messages / 20 webhooks / 20 llm calls per apply,
+   caps use (§9 item 2): 2,000 messages / 20 webhooks / 20 llm calls per apply,
    daily llm budget respected, every firing logged. **Requires the workflow
    to be enabled** — a disabled workflow gets a structured `refused` reply
    naming Settings ▸ Workflows, never a way to apply around the enable
@@ -368,7 +383,7 @@ JSON editor):
   - updating live as the condition/actions are edited (600ms debounce, the
     search bar's own discipline; queries are millisecond-cheap).
   This pane IS the review step for a pending MCP-created workflow, the Test
-  button, and the gateway to retroactive apply (§9.2) — one surface, three jobs.
+  button, and the gateway to retroactive apply (§9 item 2) — one surface, three jobs.
 - A visual builder for conditions is explicitly v2+ — the spec's bet is that
   query-as-condition + LLM authoring + the preview pane make hand-built rule
   UIs less urgent.
@@ -442,10 +457,10 @@ How it landed (`PipelineWorkflowMigration`):
   `SearchEditorCore` (the editing-glue housekeeping below — now DONE). No new
   triggers shipped in 0.0.37: `messageReceived` is still the only live trigger.
 
-### 0.0.38 plan — Wave 2 triggers (ruled with Matt, 2026-07-08; carried into 0.0.38)
+### 0.0.38 — Wave 2 triggers, SHIPPED (ruled with Matt, 2026-07-08; all 5 landed 2026-07-12)
 
-The trigger enum (§3) already reserves these as `v2`; this wave builds them, in
-priority order.
+The trigger enum (§3) reserved these as `v2`; this wave built all five, in the
+ruled priority order below — the whole wave shipped in a single release.
 
 1. **`messageSent` trigger — SHIPPED (2026-07-12)** — fires when the user's
    sent copy lands. Auto-file sent mail by recipient; with `setReminder` it's
