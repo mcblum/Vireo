@@ -3201,6 +3201,10 @@ final class AppState: ObservableObject {
     /// The single wake implementation. `cancelBanner: false` = the pre-fire
     /// path (mail restores now, macOS announces it seconds later); `true` = the
     /// sweep path (overdue — the banner already fired or should be dropped).
+    /// This is also the `reminderFired` workflow trigger's wake source
+    /// (WorkflowReminderTrigger.swift): both branches below kick off the
+    /// evaluation AFTER their own tag writes land, so a condition like
+    /// `is:unread` sees the post-wake state, not the pre-wake one.
     private func wake(_ reminder: MailReminder, cancelBanner: Bool) {
         guard reminders.items.contains(where: { $0.id == reminder.id }) else { return }   // already woken
         // Both kinds: remember the wake so the list bumps the thread to the top
@@ -3217,6 +3221,7 @@ final class AppState: ObservableObject {
                 await notmuch.clearThreadCache()
                 inboxVersion += 1
                 refreshUnreadCounts()
+                await runReminderFiredWorkflows(for: reminder)
             }
         }
         if reminder.kind == .snooze {
@@ -3235,6 +3240,7 @@ final class AppState: ObservableObject {
                 await notmuch.clearThreadCache()
                 inboxVersion += 1
                 refreshUnreadCounts()
+                await runReminderFiredWorkflows(for: reminder)
             }
         }
         reminders.remove(reminder.id, cancelNotification: cancelBanner)

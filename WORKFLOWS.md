@@ -82,7 +82,7 @@ v1 shipped ONE trigger; the enum exists so more slot in without migration.
 | Trigger | v | Fires |
 |---|---|---|
 | `messageReceived` | 1 | A message NEW to the store matches the condition after a sync/index pass |
-| `reminderFired`   | 2 | A reminder/snooze wake matches the condition |
+| `reminderFired`   | 2 — SHIPPED 0.0.38 | A reminder/snooze wake matches the condition |
 | `messageSent`     | 2 — SHIPPED 0.0.38 | A sent copy lands matching the condition |
 | `scheduled`       | 2 — SHIPPED 0.0.38 | Re-evaluate the condition daily at a set time ("digest unread newsletters at 5pm") |
 
@@ -148,6 +148,50 @@ executor, never the index tick):
   into ONE "<subject> (+N more)" banner per workflow. Runs use the retroactive
   caps (2,000 messages, 20 webhooks) and never wait on `{{summary}}`; activity
   receipts carry `origin: "scheduled"`.
+
+`reminderFired` semantics (SHIPPED 0.0.38 — the escalation trigger, "a
+reminder on mail from the client fires → also hit the webhook that pages
+me"):
+- **Wake source: the reminder store's wake, never the index tick.** Both
+  kinds — a plain "Remind Me" and a snooze coming back — go through the SAME
+  single wake implementation (`AppState.wake(_:cancelBanner:)`), whether it
+  fires via the precise pre-banner timer or the launch/sweep catch-up, so a
+  `reminderFired` workflow escalates regardless of which path woke it.
+  Evaluation runs AFTER that function's own tag writes land (the message is
+  re-tagged unread, a snooze's tags restore), so a condition like `is:unread`
+  sees the post-wake state.
+- **Scope is the ONE fired message, and the condition IS evaluated** — unlike
+  a manual run, which never re-asks the condition at all
+  (`AppState.reminderFiredMatchSelector` ANDs the compiled, scoped condition
+  with that single message's id). The trigger's own scope composition
+  (`workflowScopedSelector`'s `.reminderFired` case) is unscoped like
+  `scheduled` — full store shape — because the real selectivity comes from
+  being anded with one message id at the call site, not from the scope
+  itself; the preview pane and MCP `test_workflow`, which have no single
+  message to scope to, show that unscoped form store-wide as a sanity check
+  on the condition, not a forecast of which reminder wakes next.
+- **Mail.app rules semantics on that one message.** Every enabled,
+  non-parked `reminderFired` workflow is checked against the fired message in
+  config order; `stopProcessing` short-circuits later workflows the same way
+  an arrival tick does (`AppState.reminderFiredRunList` — a pure decision seam
+  over a caller-supplied match set, tested without a notmuch harness).
+- **Repeatable BY FIRING, not by message — an intentional escalation
+  semantic.** A reminder-fired run never touches `WorkflowStateStore` (the
+  arrival watermark/seen-ring) — `origin: .reminder` joins `.manual` as the
+  two origins where `WorkflowRunOrigin.marksSeenRing` is false. One firing
+  runs each matching workflow at most once, but if the SAME reminder is
+  re-snoozed and wakes again later, its workflows can run again: re-paging on
+  a second snooze is the point, not a bug. A reminder-fired run can never
+  suppress — or be suppressed by — a later arrival/apply/scheduled/manual
+  firing either.
+- **Never a live arrival:** `origin: .reminder`'s `isLiveArrival` is false —
+  the reminded mail is old, so a `notify`/`webhook` action never waits on the
+  45s `{{summary}}` transport; it renders whatever fallback chain the
+  template carries, immediately.
+- **Caps, consent, budget: identical to retroactive apply** (`workflowApplyWebhookCap`
+  per firing; the same per-host webhook consent, failing closed on an
+  unauthorized host). One coalesced notify batch per firing (§8 machinery,
+  kept for consistency though one message rarely needs it).
 
 **Manual run-on-selection (SHIPPED 0.0.38) — a run ORIGIN, not a trigger:**
 `trigger` stays whatever the workflow was authored with; running it from the
@@ -365,8 +409,16 @@ priority order.
    (enabled or not), thread selection expands to every message in the thread,
    and runs are repeatable by design (no seen-ring touch —
    `WorkflowRunOrigin.marksSeenRing`).
-4. **`reminderFired` trigger** — a snooze/reminder wake matching the
-   condition escalates (banner/webhook).
+4. **`reminderFired` trigger — SHIPPED (2026-07-12)** — a snooze/reminder wake
+   matching the condition escalates (banner/webhook). Shipped semantics in
+   §3: wake source is the reminder store's single `wake(_:cancelBanner:)`
+   implementation (both the precise timer and the sweep/catch-up path), scope
+   is the ONE fired message with the condition re-evaluated against it
+   (unlike a manual run), `stopProcessing` short-circuits later workflows on
+   that message (`AppState.reminderFiredRunList`), and runs are repeatable BY
+   FIRING — `origin: .reminder` never touches the arrival watermark/seen-ring
+   (joins `.manual` on `WorkflowRunOrigin.marksSeenRing == false`), so a
+   re-snoozed reminder that wakes again can escalate again.
 5. **`llm` action (v2 gate)** — summarize/extract-then-act INSIDE Vireo
    (closes the loop the `webhook`+`{{body}}`→Ollama pattern only half
    closes). Needs its own consent design: per-workflow model-call budget.

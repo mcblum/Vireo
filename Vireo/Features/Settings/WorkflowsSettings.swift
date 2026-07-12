@@ -280,10 +280,11 @@ struct WorkflowsSettings: View {
 
     /// Trigger = when the workflow wakes: mail is received, your own sent copy
     /// lands (auto-file by recipient; with a reminder action, follow-up
-    /// tracking), or a daily schedule re-checks the condition (retention
-    /// sweeps, digests). Future triggers (reminder fired) slot in here without
-    /// redesign. Conditions narrow WHICH mail fires it. A parked trigger from
-    /// a newer Vireo shows as its own choice so an open/save cycle never
+    /// tracking), a daily schedule re-checks the condition (retention sweeps,
+    /// digests), or a reminder/snooze you already set wakes on a message that
+    /// matches (escalation — a banner or webhook on top of the reminder that
+    /// already fired). Conditions narrow WHICH mail fires it. A parked trigger
+    /// from a newer Vireo shows as its own choice so an open/save cycle never
     /// rewrites it.
     private var triggerSection: some View {
         card("Trigger") {
@@ -291,6 +292,7 @@ struct WorkflowsSettings: View {
                 Text("Email is received").tag(WorkflowTrigger.messageReceived)
                 Text("Email is sent").tag(WorkflowTrigger.messageSent)
                 Text("Every day at a time").tag(WorkflowTrigger.scheduled)
+                Text("A reminder fires").tag(WorkflowTrigger.reminderFired)
                 if case .unknown(let raw) = stagedTrigger {
                     Text("\(raw) (needs a newer Vireo)").tag(stagedTrigger)
                 }
@@ -305,6 +307,10 @@ struct WorkflowsSettings: View {
                     LabeledField(label: "At", text: $stagedScheduleAt,
                                  help: "24-hour clock, e.g. 17:00. Every day at this time the conditions are re-checked against your whole mailbox and the actions run on every match — notifications arrive as one batched banner. A time missed while Vireo was closed still runs at the next launch if it's less than 12 hours stale.")
                 }
+            }
+            if stagedTrigger == .reminderFired {
+                Text("Fires only when a reminder or snooze you set wakes on a message matching this condition — never on a schedule or on arrival. The preview below shows everything the condition matches in the store today, as a sanity check; it isn't a forecast of which reminder will wake next.")
+                    .font(.caption).foregroundStyle(.secondary)
             }
             conditionEditor
         }

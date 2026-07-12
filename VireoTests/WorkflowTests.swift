@@ -63,13 +63,23 @@ final class WorkflowTests: XCTestCase {
     }
 
     func test_unknownTrigger_parksTheWorkflow_andRoundTripsRaw() throws {
-        let json = #"{"name": "Later", "trigger": "reminderFired", "condition": "is:newsletter", "actions": [{"type": "archive"}]}"#
+        let json = #"{"name": "Later", "trigger": "moonPhase", "condition": "is:newsletter", "actions": [{"type": "archive"}]}"#
         let wf = try JSONDecoder().decode(Workflow.self, from: Data(json.utf8))
-        XCTAssertEqual(wf.trigger, .unknown("reminderFired"))
+        XCTAssertEqual(wf.trigger, .unknown("moonPhase"))
         XCTAssertTrue(wf.needsNewerVireo)
         // A newer Vireo's trigger survives an open/save cycle in this one.
         let back = try JSONDecoder().decode(Workflow.self, from: try JSONEncoder().encode(wf))
-        XCTAssertEqual(back.trigger, .unknown("reminderFired"))
+        XCTAssertEqual(back.trigger, .unknown("moonPhase"))
+    }
+
+    func test_reminderFiredTrigger_decodes_roundTrips_andIsKnown() throws {
+        let json = #"{"name": "Client escalation", "trigger": "reminderFired", "condition": "from:*@client.example.com", "actions": [{"type": "webhook", "url": "https://hooks.slack.com/services/X", "method": "POST"}]}"#
+        let wf = try JSONDecoder().decode(Workflow.self, from: Data(json.utf8))
+        XCTAssertEqual(wf.trigger, .reminderFired)
+        XCTAssertFalse(wf.needsNewerVireo, "reminderFired is a KNOWN trigger now — never parked")
+        let back = try JSONDecoder().decode(Workflow.self, from: try JSONEncoder().encode(wf))
+        XCTAssertEqual(back.trigger, .reminderFired)
+        XCTAssertEqual(back, wf)
     }
 
     func test_scheduledTrigger_decodes_roundTrips_andIsKnown() throws {
@@ -150,6 +160,15 @@ final class WorkflowTests: XCTestCase {
                           condition: "is:unread is:newsletter",
                           actions: [.notify(priority: .standard, body: nil, sound: true)])
         XCTAssertEqual(wf.summary, "Every day at 17:00, for mail matching “is:unread is:newsletter” → notify")
+    }
+
+    func test_summary_reminderFired_readsAsWakeEscalation() {
+        let wf = Workflow(name: "Client escalation", trigger: .reminderFired,
+                          condition: "from:*@client.example.com",
+                          actions: [.webhook(url: "https://hooks.slack.com/x", method: "POST",
+                                             body: nil, headers: nil)])
+        XCTAssertEqual(wf.summary,
+                       "When a reminder or snooze wakes on mail matching “from:*@client.example.com” → webhook hooks.slack.com")
     }
 
     func test_structuredDefinition_roundTrips_andStaysOptional() throws {
@@ -273,9 +292,23 @@ final class WorkflowTriggerScopeTests: XCTestCase {
 
     func test_unknownTrigger_matchesNothing() {
         XCTAssertEqual(AppState.workflowScopedSelector(compiledCondition: "q",
-                                                       trigger: .unknown("reminderFired"), sentClause: sent),
+                                                       trigger: .unknown("moonPhase"), sentClause: sent),
                        AppState.workflowMatchNothing,
                        "parked upstream by needsNewerVireo; the selector fails closed too")
+    }
+
+    func test_reminderFired_seesTheFullStore_unscoped() {
+        // Like `scheduled`: no arrival scoping here — reminderFired's actual
+        // selectivity comes from WHERE this selector is used
+        // (WorkflowReminderTrigger.swift ANDs it with one fired message's id).
+        // The preview pane / MCP test_workflow, with no single message to
+        // scope to, evaluate this unscoped form as a store-wide sanity check.
+        XCTAssertEqual(AppState.workflowScopedSelector(compiledCondition: "from:*@client.example.com",
+                                                       trigger: .reminderFired, sentClause: sent),
+                       "from:*@client.example.com")
+        XCTAssertEqual(AppState.workflowScopedSelector(compiledCondition: "q",
+                                                       trigger: .reminderFired, sentClause: ""),
+                       "q", "no sent folder yet changes nothing — the scope never involved it")
     }
 
     func test_isIndexDriven_marksTheArrivalTriggers() {
@@ -283,7 +316,9 @@ final class WorkflowTriggerScopeTests: XCTestCase {
         XCTAssertTrue(WorkflowTrigger.messageSent.isIndexDriven)
         XCTAssertFalse(WorkflowTrigger.scheduled.isIndexDriven,
                        "scheduled wakes on the engine timer, never the index tick")
-        XCTAssertFalse(WorkflowTrigger.unknown("reminderFired").isIndexDriven,
+        XCTAssertFalse(WorkflowTrigger.reminderFired.isIndexDriven,
+                       "reminderFired wakes on the reminder store, never the index tick")
+        XCTAssertFalse(WorkflowTrigger.unknown("moonPhase").isIndexDriven,
                        "future triggers get their own wake sources, never the index tick")
     }
 }

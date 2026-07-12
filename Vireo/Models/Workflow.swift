@@ -170,6 +170,7 @@ struct Workflow: Identifiable, Codable, Hashable {
         case .messageReceived:   verb = "When mail matching “\(condition)” arrives"
         case .messageSent:       verb = "When you send mail matching “\(condition)”"
         case .scheduled:         verb = "Every day at \(effectiveSchedule.timeLabel), for mail matching “\(condition)”"
+        case .reminderFired:     verb = "When a reminder or snooze wakes on mail matching “\(condition)”"
         case .unknown(let raw):  verb = "On \(raw) (needs a newer Vireo)"
         }
         guard !actions.isEmpty else { return verb }
@@ -192,6 +193,17 @@ enum WorkflowTrigger: Hashable {
     /// wake source is the engine's timer (WorkflowScheduler.swift), never the
     /// index tick.
     case scheduled
+    /// A reminder or snooze WAKES on a message matching the condition — the
+    /// escalation trigger ("a reminder on mail from the client fires → also
+    /// hit the webhook that pages me"). Wake source: `AppState.wake(_:
+    /// cancelBanner:)` (WorkflowReminderTrigger.swift), the single
+    /// implementation both the precise pre-banner timer and the launch/sweep
+    /// catch-up share — never the index tick. Scope is the ONE fired message;
+    /// the condition IS evaluated (unlike a manual run, which never re-asks
+    /// it). Repeatable-by-firing: a re-snoozed reminder that fires again later
+    /// can run its workflows again — an intentional escalation semantic, not a
+    /// duplicate-suppression bug (WORKFLOWS.md §3).
+    case reminderFired
     case unknown(String)
 
     init(rawValue: String) {
@@ -199,6 +211,7 @@ enum WorkflowTrigger: Hashable {
         case "messageReceived": self = .messageReceived
         case "messageSent":     self = .messageSent
         case "scheduled":       self = .scheduled
+        case "reminderFired":   self = .reminderFired
         default:                self = .unknown(rawValue)
         }
     }
@@ -208,6 +221,7 @@ enum WorkflowTrigger: Hashable {
         case .messageReceived:  return "messageReceived"
         case .messageSent:      return "messageSent"
         case .scheduled:        return "scheduled"
+        case .reminderFired:    return "reminderFired"
         case .unknown(let raw): return raw
         }
     }
@@ -217,12 +231,12 @@ enum WorkflowTrigger: Hashable {
     /// store they see (`AppState.workflowScopedSelector`): received mail vs.
     /// the user's own sent copies. Triggers with their own wake sources return
     /// false and enter the shared executor elsewhere — `scheduled` through the
-    /// engine timer (WorkflowScheduler.swift), `reminderFired` (future)
-    /// through the reminder store's wake.
+    /// engine timer (WorkflowScheduler.swift), `reminderFired` through the
+    /// reminder store's wake (WorkflowReminderTrigger.swift).
     var isIndexDriven: Bool {
         switch self {
-        case .messageReceived, .messageSent: return true
-        case .scheduled, .unknown:           return false
+        case .messageReceived, .messageSent:  return true
+        case .scheduled, .reminderFired, .unknown: return false
         }
     }
 }

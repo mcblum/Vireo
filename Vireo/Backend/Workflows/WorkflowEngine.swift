@@ -28,23 +28,28 @@ extension AppState {
     static let workflowApplyWebhookCap = 20
 
     /// Why the executor is running a workflow on a message: a live arrival
-    /// (index tick), an explicit retroactive apply, a scheduled run, or a
-    /// manual run-on-selection. Only live arrivals ever wait on `{{summary}}`
-    /// — batch origins act on mail the assistant never scanned, and N × 45s
-    /// is not a plan. The origin is stamped on every activity receipt.
+    /// (index tick), an explicit retroactive apply, a scheduled run, a manual
+    /// run-on-selection, or a reminder/snooze wake. Only live arrivals ever
+    /// wait on `{{summary}}` — batch origins act on mail the assistant never
+    /// scanned, and N × 45s is not a plan. The origin is stamped on every
+    /// activity receipt.
     enum WorkflowRunOrigin: String {
-        case arrival, apply, scheduled, manual
+        case arrival, apply, scheduled, manual, reminder
         var isLiveArrival: Bool { self == .arrival }
         /// Whether this origin consults/writes the per-workflow seen-ring.
         /// Arrival, apply, and scheduled all guarantee at-most-once (each in
         /// their own way — the watermark+ring, a one-shot mark, the
-        /// per-window ring). `manual` is the deliberate exception
-        /// (WORKFLOWS.md §3): a run-on-selection is a macro, not an arrival
-        /// guard — the user's click is the authority, and running the same
-        /// workflow twice on the same selection must act twice. Runs never
-        /// touch the ring, so nothing about a manual run can ever suppress a
-        /// later arrival/apply/scheduled firing either.
-        var marksSeenRing: Bool { self != .manual }
+        /// per-window ring). `manual` and `reminder` are the deliberate
+        /// exceptions (WORKFLOWS.md §3): a run-on-selection is a macro, not an
+        /// arrival guard — the user's click is the authority, and running the
+        /// same workflow twice on the same selection must act twice.
+        /// `reminder` is an escalation, not an arrival guard either — a
+        /// re-snoozed reminder that fires again later must be able to
+        /// escalate again, so a reminder-fired run never touches the arrival
+        /// watermark/ring at all (WorkflowReminderTrigger.swift). Runs never
+        /// touch the ring, so nothing about a manual or reminder run can ever
+        /// suppress a later arrival/apply/scheduled firing either.
+        var marksSeenRing: Bool { self != .manual && self != .reminder }
     }
 
     /// Mutable spend-tracking for one engine run (class so the per-message
@@ -231,6 +236,18 @@ extension AppState {
             // constraints (is:unread, date:..7d) — a retention sweep's whole
             // point is matching mail that arrived long ago. The standard
             // exclusions (deleted/spam) still apply via excluding() upstream.
+            return compiledCondition
+        case .reminderFired:
+            // Same shape as `scheduled`: no arrival scoping (a reminder can
+            // wake on mail from any time), the condition alone decides.
+            // reminderFired's actual selectivity comes from WHERE this is
+            // used — WorkflowReminderTrigger.swift ANDs the compiled
+            // condition with the one fired message's id, never evaluating it
+            // over the whole store like a scheduled sweep does. The preview
+            // pane and MCP test_workflow, which have no single message to
+            // scope to, show this unscoped store-wide result instead — a
+            // sanity check on the condition, not a forecast of every future
+            // firing (WorkflowsSettings.swift explains this in the UI).
             return compiledCondition
         case .unknown:
             // Parked upstream (needsNewerVireo) — belt and suspenders here.

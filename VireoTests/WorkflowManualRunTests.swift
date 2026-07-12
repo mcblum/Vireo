@@ -37,7 +37,7 @@ final class WorkflowManualRunEligibilityTests: XCTestCase {
 
     func test_parkedWorkflow_isExcluded() {
         // needsNewerVireo via an unknown trigger...
-        let unknownTrigger = workflow(name: "Future trigger", trigger: .unknown("reminderFired"))
+        let unknownTrigger = workflow(name: "Future trigger", trigger: .unknown("moonPhase"))
         XCTAssertTrue(unknownTrigger.needsNewerVireo)
         // ...and via an unknown action type — either parks it, either way it's
         // never offered (running what we can't faithfully execute is the one
@@ -49,12 +49,13 @@ final class WorkflowManualRunEligibilityTests: XCTestCase {
 
     func test_scheduledAndSentWorkflows_areEligibleToo() {
         // Manual run is orthogonal to trigger (WORKFLOWS.md: "it's a run
-        // origin, not a trigger") — a scheduled or messageSent workflow is
-        // just as runnable as a manual click as messageReceived is.
+        // origin, not a trigger") — a scheduled, messageSent, or reminderFired
+        // workflow is just as runnable as a manual click as messageReceived is.
         let scheduled = workflow(name: "Nightly sweep", trigger: .scheduled)
         let sent = workflow(name: "Follow-up", trigger: .messageSent)
-        XCTAssertEqual(AppState.eligibleForManualRun([scheduled, sent]).map(\.name),
-                       ["Nightly sweep", "Follow-up"])
+        let reminder = workflow(name: "Escalation", trigger: .reminderFired)
+        XCTAssertEqual(AppState.eligibleForManualRun([scheduled, sent, reminder]).map(\.name),
+                       ["Nightly sweep", "Follow-up", "Escalation"])
     }
 
     func test_mixedList_filtersAndPreservesOrder() {
