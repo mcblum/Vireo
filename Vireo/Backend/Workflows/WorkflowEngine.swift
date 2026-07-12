@@ -27,6 +27,17 @@ extension AppState {
     static let workflowApplyCap = 2000
     static let workflowApplyWebhookCap = 20
 
+    /// Why the executor is running a workflow on a message: a live arrival
+    /// (index tick), an explicit retroactive apply, or a scheduled run. Only
+    /// live arrivals ever wait on `{{summary}}` — batch origins act on mail
+    /// the assistant never scanned, and N × 45s is not a plan. The origin is
+    /// stamped on every activity receipt. (Future: `.manual` for
+    /// run-on-selection rides this same seam.)
+    enum WorkflowRunOrigin: String {
+        case arrival, apply, scheduled
+        var isLiveArrival: Bool { self == .arrival }
+    }
+
     /// Mutable spend-tracking for one engine run (class so the per-message
     /// execution loop can decrement it without inout-across-await).
     final class WorkflowRunBudget {
@@ -156,11 +167,11 @@ extension AppState {
                     workflowState.markSeen([mid], workflow: wf.id)
                     if stopped { continue }
                     await executeWorkflow(wf, on: mid, runID: runIDs[wf.id] ?? UUID(),
-                                          retroactive: false, budget: budget, notify: notify)
+                                          origin: .arrival, budget: budget, notify: notify)
                     if wf.stopProcessing { stopped = true }
                 }
             }
-            await flushNotifyBatch(notify, retroactive: false)
+            await flushNotifyBatch(notify)
         }
 
         for wf in active where workflowState.watermark(for: wf.id)?.dbUUID == rev.uuid {
@@ -205,6 +216,13 @@ extension AppState {
         case .messageSent:
             guard !sentClause.isEmpty else { return workflowMatchNothing }
             return "(\(compiledCondition)) and (\(sentClause))"
+        case .scheduled:
+            // The FULL store slice, no arrival scoping: a scheduled evaluation
+            // re-asks the condition, and the condition carries its own
+            // constraints (is:unread, date:..7d) — a retention sweep's whole
+            // point is matching mail that arrived long ago. The standard
+            // exclusions (deleted/spam) still apply via excluding() upstream.
+            return compiledCondition
         case .unknown:
             // Parked upstream (needsNewerVireo) — belt and suspenders here.
             return workflowMatchNothing
@@ -231,7 +249,7 @@ extension AppState {
     /// still train, and appends the activity receipt.
     @discardableResult
     func executeWorkflow(_ workflow: Workflow, on messageID: String, runID: UUID,
-                         retroactive: Bool, budget: WorkflowRunBudget,
+                         origin: WorkflowRunOrigin, budget: WorkflowRunBudget,
                          notify: WorkflowNotifyBatch) async -> (taken: [String], failures: [String]) {
         let meta = await workflowMessageMeta(messageID: messageID,
                                              wantSnippet: WorkflowTemplate.usesSnippet(workflow),
@@ -305,7 +323,7 @@ extension AppState {
                                  messageID: messageID, subject: meta.subject, from: meta.from,
                                  context: meta.templateContext,
                                  summaryPending: workflowSummaryPending(templates: [template],
-                                                                        meta: meta, retroactive: retroactive)))
+                                                                        meta: meta, origin: origin)))
                 taken.append(action.summary)
             case .setReminder(let after, let at):
                 if let fire = WorkflowReminderTime.fireDate(after: after, at: at) {
@@ -321,7 +339,7 @@ extension AppState {
                                                 headers: headers, meta: meta, budget: budget,
                                                 awaitSummary: workflowSummaryPending(templates: templated,
                                                                                      meta: meta,
-                                                                                     retroactive: retroactive))
+                                                                                     origin: origin))
                 switch outcome {
                 case .sent:                taken.append(action.summary)
                 case .deferred:            taken.append(action.summary + " (awaiting summary)")
@@ -336,7 +354,7 @@ extension AppState {
                                       workflowName: workflow.name, messageID: messageID,
                                       subject: meta.subject, from: meta.from,
                                       actions: taken, failures: failures,
-                                      retroactive: retroactive))
+                                      origin: origin.rawValue))
         if !failures.isEmpty {
             DebugLog.log("workflow: “\(workflow.name)” on \(messageID): \(failures.joined(separator: "; "))")
         }
@@ -352,7 +370,7 @@ extension AppState {
     /// summaries). N>1 pendings collapse to the pipeline shape: the first
     /// message's subject + "(+N more)", carrying every id so Mark Read clears
     /// the lot.
-    func flushNotifyBatch(_ batch: WorkflowNotifyBatch, retroactive: Bool) async {
+    func flushNotifyBatch(_ batch: WorkflowNotifyBatch) async {
         for workflowID in batch.order {
             guard let group = batch.groups[workflowID] else { continue }
             for banner in WorkflowNotifyBatch.banners(for: group.pendings) {
@@ -537,11 +555,11 @@ extension AppState {
 
     /// A notify/webhook should wait when its template asks for the summary,
     /// none exists yet, the assistant can actually produce one, and this is a
-    /// LIVE arrival (retroactive applies never wait — old mail was never
-    /// scanned, and 2,000 × 45s is not a plan).
+    /// LIVE arrival (batch origins — retroactive apply, scheduled runs — never
+    /// wait: old mail was never scanned, and 2,000 × 45s is not a plan).
     func workflowSummaryPending(templates: [String], meta: WorkflowMessageMeta,
-                                retroactive: Bool) -> Bool {
-        guard !retroactive, meta.summary.isEmpty,
+                                origin: WorkflowRunOrigin) -> Bool {
+        guard origin.isLiveArrival, meta.summary.isEmpty,
               llm.isConfigured, llm.summaries else { return false }
         return templates.contains { WorkflowTemplate.references($0, anyOf: ["summary"]) }
     }
@@ -680,11 +698,11 @@ extension AppState {
         for mid in run {
             workflowState.markSeen([mid], workflow: workflow.id)
             let report = await executeWorkflow(workflow, on: mid, runID: runID,
-                                               retroactive: true, budget: budget, notify: notify)
+                                               origin: .apply, budget: budget, notify: notify)
             outcome.applied += 1
             if !report.failures.isEmpty { outcome.failures += 1 }
         }
-        await flushNotifyBatch(notify, retroactive: true)
+        await flushNotifyBatch(notify)
         outcome.webhooksCapped = budget.webhookCapHit
         DebugLog.log("workflow: retroactive apply “\(workflow.name)” → \(outcome.applied) message(s), \(outcome.failures) with failures")
         return outcome

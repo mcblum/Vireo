@@ -850,6 +850,10 @@ final class AppState: ObservableObject {
         mcpConfig = cfg.mcp ?? .default   // didSet restarts the MCP listener
         diagnostics = cfg.diagnostics ?? .default   // didSet starts/stops the reporter
         saveConfig()
+        // Pasted JSON can add/edit scheduled workflows wholesale — same
+        // prime + re-arm the intent-level saves do.
+        primeScheduledWorkflowState()
+        rescheduleWorkflowTimer()
     }
 
     // MARK: - Config store (single source of truth)
@@ -1037,6 +1041,11 @@ final class AppState: ObservableObject {
         reminderTimer = Timer.scheduledTimer(withTimeInterval: 60, repeats: true) { [weak self] _ in
             Task { @MainActor in self?.processDueReminders() }
         }
+        // The `scheduled` workflow trigger's wake source: catch up anything
+        // missed while the app was closed (≤ the grace window), then arm one
+        // timer for the earliest next fire. Behind the same test/`--smoke`
+        // guards above — tests never tick it.
+        startWorkflowScheduler()
         reminderCount = reminders.reminderMessageIDs.count
         reminders.$items
             .receive(on: DispatchQueue.main)
@@ -2288,6 +2297,10 @@ final class AppState: ObservableObject {
         workflows.append(workflow)
         saveConfig()
         if workflow.enabled { Task { await runWorkflows() } }   // prime the watermark now
+        // Scheduled workflows prime their window stamp at save (first fire =
+        // the NEXT scheduled time, never a storm now) and re-arm the timer.
+        primeScheduledWorkflowState()
+        rescheduleWorkflowTimer()
     }
 
     func updateWorkflow(_ workflow: Workflow) {
@@ -2304,12 +2317,18 @@ final class AppState: ObservableObject {
             // so the disabled stretch never fires retroactively.
             workflowState.drop(workflow.id)
         }
+        // Covers enable AND a trigger/fire-time edit while enabled: stamp any
+        // unstamped scheduled workflow (first fire = next scheduled time) and
+        // re-arm for the new landscape.
+        primeScheduledWorkflowState()
+        rescheduleWorkflowTimer()
     }
 
     func removeWorkflow(_ id: UUID) {
         workflows.removeAll { $0.id == id }
         workflowState.drop(id)
         saveConfig()
+        rescheduleWorkflowTimer()
     }
 
     /// Grant the `webhook` egress for these hosts — called from the enable
@@ -3034,6 +3053,13 @@ final class AppState: ObservableObject {
     let workflowActivity = WorkflowActivityLog()
     /// Engine overlap guard — one evaluation pass at a time.
     var workflowRunInFlight = false
+    /// The `scheduled` trigger's wake source (WorkflowScheduler.swift): one
+    /// shot armed for the earliest next fire across enabled scheduled
+    /// workflows; each tick re-arms.
+    var workflowScheduleTimer: Timer?
+    /// Set once by `startWorkflowScheduler()` — never in tests/`--smoke`, so
+    /// the save-path reschedules can't arm a live timer under the test host.
+    var workflowSchedulerActive = false
     /// Snoozed-conversation count — drives the conditional sidebar row.
     @Published var snoozedCount = 0
     /// Pending "Remind Me" count — drives the conditional Reminders sidebar row.

@@ -110,7 +110,7 @@ final class WorkflowStoreTests: XCTestCase {
         for i in 0..<(WorkflowActivityLog.entryLimit + 5) {
             log.append(.init(date: Date(), workflowID: wid, workflowName: "w",
                              messageID: "m\(i)", subject: "s\(i)", from: "f",
-                             actions: ["archive"], failures: [], retroactive: false))
+                             actions: ["archive"], failures: []))
         }
         XCTAssertEqual(log.entries.count, WorkflowActivityLog.entryLimit)
         XCTAssertEqual(log.entries.first?.messageID, "m\(WorkflowActivityLog.entryLimit + 4)")
@@ -125,7 +125,7 @@ final class WorkflowStoreTests: XCTestCase {
             log.append(.init(date: Date(), workflowID: wid, workflowName: "w",
                              messageID: "m1", subject: "s", from: "f",
                              actions: ["move to School"], failures: ["webhook x: HTTP 500"],
-                             retroactive: true))
+                             origin: "apply"))
         }
         let reloaded = WorkflowActivityLog()
         XCTAssertEqual(reloaded.entries.count, 1)
@@ -133,6 +133,71 @@ final class WorkflowStoreTests: XCTestCase {
         XCTAssertEqual(entry.workflowID, wid)
         XCTAssertEqual(entry.actions, ["move to School"])
         XCTAssertEqual(entry.failures, ["webhook x: HTTP 500"])
-        XCTAssertTrue(entry.retroactive)
+        XCTAssertEqual(entry.origin, "apply")
+        XCTAssertTrue(entry.isBatchRun)
+    }
+
+    func test_activity_legacyRetroactiveEntries_decodeIntoOrigin() throws {
+        // Receipts written before 0.0.38 carried `retroactive: Bool`, no origin.
+        let legacy = #"[{"date":"2026-07-01T12:00:00Z","workflowID":"\#(UUID().uuidString)","workflowName":"w","messageID":"m1","subject":"s","from":"f","actions":["archive"],"failures":[],"retroactive":true},{"date":"2026-07-01T12:00:00Z","workflowID":"\#(UUID().uuidString)","workflowName":"w","messageID":"m2","subject":"s","from":"f","actions":["archive"],"failures":[],"retroactive":false}]"#
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+        let entries = try decoder.decode([WorkflowActivityLog.Entry].self, from: Data(legacy.utf8))
+        XCTAssertEqual(entries.map(\.origin), ["apply", "arrival"])
+        XCTAssertEqual(entries.map(\.isBatchRun), [true, false])
+    }
+
+    // MARK: - Scheduled trigger state (window stamp + per-window ring)
+
+    func test_primeSchedule_stampsWithoutRunning_andPersists() {
+        let id = UUID()
+        let stamp = Date(timeIntervalSince1970: 1_800_000_000)
+        do {
+            let store = WorkflowStateStore()
+            XCTAssertNil(store.lastScheduledFire(for: id))
+            store.primeSchedule(id, at: stamp)
+        }
+        let reloaded = WorkflowStateStore()
+        XCTAssertEqual(reloaded.lastScheduledFire(for: id)?.timeIntervalSince1970 ?? -1,
+                       stamp.timeIntervalSince1970, accuracy: 0.001)
+    }
+
+    func test_primeSchedule_keepsExistingArrivalState() {
+        // A workflow switched to `scheduled` while enabled keeps its mark; the
+        // stamp rides alongside without clobbering watermark or ring.
+        let store = WorkflowStateStore()
+        let id = UUID()
+        store.prime(id, revision: 42, dbUUID: "db")
+        store.markSeen(["m1"], workflow: id)
+        store.primeSchedule(id, at: Date())
+        XCTAssertEqual(store.watermark(for: id)?.lastmod, 42)
+        XCTAssertTrue(store.hasSeen("m1", workflow: id))
+    }
+
+    func test_beginScheduledRun_recordsWindow_andResetsRing() {
+        // Dedupe is BY WINDOW: within one run a message acts at most once, but
+        // the next window starts clean — a sweep can re-act on a message it
+        // acted on yesterday if it still matches (still unread, still old).
+        let store = WorkflowStateStore()
+        let id = UUID()
+        let slot1 = Date(timeIntervalSince1970: 1_800_000_000)
+        store.beginScheduledRun(id, at: slot1)
+        store.markSeen(["m1"], workflow: id)
+        XCTAssertTrue(store.hasSeen("m1", workflow: id), "acted this window — never twice")
+        XCTAssertEqual(store.lastScheduledFire(for: id), slot1)
+
+        let slot2 = slot1.addingTimeInterval(86_400)
+        store.beginScheduledRun(id, at: slot2)
+        XCTAssertEqual(store.lastScheduledFire(for: id), slot2)
+        XCTAssertFalse(store.hasSeen("m1", workflow: id),
+                       "new window, clean ring — yesterday's match can fire again")
+    }
+
+    func test_mark_withoutScheduledFields_decodesTolerantly() throws {
+        // Pre-0.0.38 workflow-state.json has no lastScheduledFire key.
+        let mark = try JSONDecoder().decode(WorkflowStateStore.Mark.self, from: Data(
+            #"{"dbUUID": "db", "lastmod": 7, "seen": ["m1"]}"#.utf8))
+        XCTAssertEqual(mark.lastmod, 7)
+        XCTAssertNil(mark.lastScheduledFire)
     }
 }

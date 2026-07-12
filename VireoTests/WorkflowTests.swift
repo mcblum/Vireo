@@ -63,13 +63,56 @@ final class WorkflowTests: XCTestCase {
     }
 
     func test_unknownTrigger_parksTheWorkflow_andRoundTripsRaw() throws {
-        let json = #"{"name": "Later", "trigger": "scheduled", "condition": "is:newsletter", "actions": [{"type": "archive"}]}"#
+        let json = #"{"name": "Later", "trigger": "reminderFired", "condition": "is:newsletter", "actions": [{"type": "archive"}]}"#
         let wf = try JSONDecoder().decode(Workflow.self, from: Data(json.utf8))
-        XCTAssertEqual(wf.trigger, .unknown("scheduled"))
+        XCTAssertEqual(wf.trigger, .unknown("reminderFired"))
         XCTAssertTrue(wf.needsNewerVireo)
         // A newer Vireo's trigger survives an open/save cycle in this one.
         let back = try JSONDecoder().decode(Workflow.self, from: try JSONEncoder().encode(wf))
-        XCTAssertEqual(back.trigger, .unknown("scheduled"))
+        XCTAssertEqual(back.trigger, .unknown("reminderFired"))
+    }
+
+    func test_scheduledTrigger_decodes_roundTrips_andIsKnown() throws {
+        let json = #"{"name": "Nightly sweep", "trigger": "scheduled", "schedule": {"kind": "daily", "at": "02:30"}, "condition": "is:newsletter is:read date:..7d", "actions": [{"type": "archive"}]}"#
+        let wf = try JSONDecoder().decode(Workflow.self, from: Data(json.utf8))
+        XCTAssertEqual(wf.trigger, .scheduled)
+        XCTAssertEqual(wf.schedule, .daily(at: "02:30"))
+        XCTAssertFalse(wf.needsNewerVireo, "scheduled is a KNOWN trigger now — never parked")
+        let back = try JSONDecoder().decode(Workflow.self, from: try JSONEncoder().encode(wf))
+        XCTAssertEqual(back, wf)
+    }
+
+    func test_scheduledTrigger_missingSchedule_fallsBackDeterministically() throws {
+        // A hand-written config (or an LLM omitting the key) still behaves —
+        // the fallback time, never a parked workflow, never a random one.
+        let wf = try JSONDecoder().decode(Workflow.self, from: Data(
+            #"{"name": "Digest", "trigger": "scheduled", "condition": "is:unread is:newsletter", "actions": [{"type": "notify"}]}"#.utf8))
+        XCTAssertNil(wf.schedule)
+        XCTAssertEqual(wf.effectiveSchedule, WorkflowSchedule.fallback)
+        XCTAssertFalse(wf.needsNewerVireo)
+    }
+
+    func test_schedule_missingKind_meansDaily() throws {
+        // LLM-friendliness: {"at": "17:00"} does the obvious thing.
+        let schedule = try JSONDecoder().decode(WorkflowSchedule.self, from: Data(
+            #"{"at": "17:00"}"#.utf8))
+        XCTAssertEqual(schedule, .daily(at: "17:00"))
+    }
+
+    func test_unknownScheduleShape_parksTheWorkflow_andRoundTripsKind() throws {
+        // A newer Vireo's weekly/cron shape must park, not silently run daily.
+        let json = #"{"name": "Weekly", "trigger": "scheduled", "schedule": {"kind": "weekly", "at": "09:00"}, "condition": "is:unread", "actions": [{"type": "archive"}]}"#
+        let wf = try JSONDecoder().decode(Workflow.self, from: Data(json.utf8))
+        XCTAssertEqual(wf.schedule, .unknown(kind: "weekly"))
+        XCTAssertTrue(wf.needsNewerVireo)
+        let back = try JSONDecoder().decode(Workflow.self, from: try JSONEncoder().encode(wf))
+        XCTAssertEqual(back.schedule, .unknown(kind: "weekly"), "the kind survives an open/save cycle")
+    }
+
+    func test_nonScheduledWorkflow_omitsScheduleKey() throws {
+        let wf = Workflow(name: "w", condition: "is:unread", actions: [.archive])
+        let text = String(decoding: try JSONEncoder().encode(wf), as: UTF8.self)
+        XCTAssertFalse(text.contains("schedule"), "no stray key on arrival-triggered workflows")
     }
 
     func test_actionEncoding_usesHumanReadableTypeStrings() throws {
@@ -99,6 +142,14 @@ final class WorkflowTests: XCTestCase {
                           condition: "to:client@example.com",
                           actions: [.setReminder(after: "4d", at: nil)])
         XCTAssertEqual(wf.summary, "When you send mail matching “to:client@example.com” → remind after 4d")
+    }
+
+    func test_summary_scheduled_readsAsDailyTime() {
+        let wf = Workflow(name: "Digest", trigger: .scheduled,
+                          schedule: .daily(at: "17:00"),
+                          condition: "is:unread is:newsletter",
+                          actions: [.notify(priority: .standard, body: nil, sound: true)])
+        XCTAssertEqual(wf.summary, "Every day at 17:00, for mail matching “is:unread is:newsletter” → notify")
     }
 
     func test_structuredDefinition_roundTrips_andStaysOptional() throws {
@@ -208,9 +259,21 @@ final class WorkflowTriggerScopeTests: XCTestCase {
                        "q")
     }
 
+    func test_scheduled_seesTheFullStore_unscoped() {
+        // A scheduled evaluation re-asks the CONDITION over the whole store —
+        // no arrival scoping (a retention sweep's whole point is matching mail
+        // that arrived long ago); the condition carries its own constraints.
+        XCTAssertEqual(AppState.workflowScopedSelector(compiledCondition: "is:unread is:newsletter",
+                                                       trigger: .scheduled, sentClause: sent),
+                       "is:unread is:newsletter")
+        XCTAssertEqual(AppState.workflowScopedSelector(compiledCondition: "q",
+                                                       trigger: .scheduled, sentClause: ""),
+                       "q", "no sent folder yet changes nothing — the scope never involved it")
+    }
+
     func test_unknownTrigger_matchesNothing() {
         XCTAssertEqual(AppState.workflowScopedSelector(compiledCondition: "q",
-                                                       trigger: .unknown("scheduled"), sentClause: sent),
+                                                       trigger: .unknown("reminderFired"), sentClause: sent),
                        AppState.workflowMatchNothing,
                        "parked upstream by needsNewerVireo; the selector fails closed too")
     }
@@ -218,7 +281,9 @@ final class WorkflowTriggerScopeTests: XCTestCase {
     func test_isIndexDriven_marksTheArrivalTriggers() {
         XCTAssertTrue(WorkflowTrigger.messageReceived.isIndexDriven)
         XCTAssertTrue(WorkflowTrigger.messageSent.isIndexDriven)
-        XCTAssertFalse(WorkflowTrigger.unknown("scheduled").isIndexDriven,
+        XCTAssertFalse(WorkflowTrigger.scheduled.isIndexDriven,
+                       "scheduled wakes on the engine timer, never the index tick")
+        XCTAssertFalse(WorkflowTrigger.unknown("reminderFired").isIndexDriven,
                        "future triggers get their own wake sources, never the index tick")
     }
 }

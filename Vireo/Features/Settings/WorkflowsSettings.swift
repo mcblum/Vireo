@@ -14,6 +14,7 @@ struct WorkflowsSettings: View {
     @State private var selectedID: UUID?
     @State private var stagedName = ""
     @State private var stagedTrigger: WorkflowTrigger = .messageReceived
+    @State private var stagedScheduleAt = "17:00"
     @State private var stagedChips: [SearchChip] = []
     @State private var stagedText = ""
     @State private var stagedGroupOps: [String: String] = [:]
@@ -277,23 +278,41 @@ struct WorkflowsSettings: View {
         }
     }
 
-    /// Trigger = when the workflow wakes: mail is received, or your own sent
-    /// copy lands (auto-file by recipient; with a reminder action, follow-up
-    /// tracking). Future triggers (scheduled, reminder fired) slot in here
-    /// without redesign. Conditions narrow WHICH mail fires it. A parked
-    /// trigger from a newer Vireo shows as its own choice so an open/save
-    /// cycle never rewrites it.
+    /// Trigger = when the workflow wakes: mail is received, your own sent copy
+    /// lands (auto-file by recipient; with a reminder action, follow-up
+    /// tracking), or a daily schedule re-checks the condition (retention
+    /// sweeps, digests). Future triggers (reminder fired) slot in here without
+    /// redesign. Conditions narrow WHICH mail fires it. A parked trigger from
+    /// a newer Vireo shows as its own choice so an open/save cycle never
+    /// rewrites it.
     private var triggerSection: some View {
         card("Trigger") {
             LabeledPicker(label: "When", selection: $stagedTrigger) {
                 Text("Email is received").tag(WorkflowTrigger.messageReceived)
                 Text("Email is sent").tag(WorkflowTrigger.messageSent)
+                Text("Every day at a time").tag(WorkflowTrigger.scheduled)
                 if case .unknown(let raw) = stagedTrigger {
                     Text("\(raw) (needs a newer Vireo)").tag(stagedTrigger)
                 }
             }
+            if stagedTrigger == .scheduled {
+                if hasUnknownScheduleShape {
+                    // A newer Vireo's schedule shape (weekly, cron): parked,
+                    // shown, never rewritten by an open/save cycle here.
+                    Text("This workflow's schedule shape needs a newer Vireo — saving keeps it unchanged.")
+                        .font(.caption).foregroundStyle(.secondary)
+                } else {
+                    LabeledField(label: "At", text: $stagedScheduleAt,
+                                 help: "24-hour clock, e.g. 17:00. Every day at this time the conditions are re-checked against your whole mailbox and the actions run on every match — notifications arrive as one batched banner. A time missed while Vireo was closed still runs at the next launch if it's less than 12 hours stale.")
+                }
+            }
             conditionEditor
         }
+    }
+
+    /// The selected workflow carries a schedule shape this Vireo can't edit.
+    private var hasUnknownScheduleShape: Bool {
+        selected?.schedule?.isUnknown == true
     }
 
     /// Full-width condition editor — the search bar's editing core re-hosted
@@ -442,8 +461,8 @@ struct WorkflowsSettings: View {
                         HStack {
                             Text(entry.subject.isEmpty ? entry.messageID : entry.subject)
                                 .font(.callout).lineLimit(1)
-                            if entry.retroactive {
-                                Text("apply")
+                            if entry.isBatchRun {
+                                Text(entry.origin)
                                     .font(.caption2.weight(.semibold))
                                     .padding(.horizontal, 6).padding(.vertical, 1)
                                     .background(Capsule().fill(Color.secondary.opacity(0.15)))
@@ -572,6 +591,8 @@ struct WorkflowsSettings: View {
         guard let workflow = selected else { preview = nil; return }
         stagedName = workflow.name
         stagedTrigger = workflow.trigger
+        if case .daily(let at) = workflow.effectiveSchedule { stagedScheduleAt = at }
+        else { stagedScheduleAt = "17:00" }
         stagedChips = workflow.chips
         stagedGroupOps = workflow.groupOps
         // Raw workflows (MCP/JSON, or melted) carry no structured definition —
@@ -590,15 +611,37 @@ struct WorkflowsSettings: View {
     /// list blocks Save.
     private var draftProblems: [String] {
         var out: [String] = []
+        if stagedTrigger == .scheduled, !hasUnknownScheduleShape,
+           WorkflowSchedule.parseTime(stagedScheduleAt) == nil {
+            out.append("Schedule: time looks like 17:00 (24-hour clock)")
+        }
         for (i, draft) in stagedDrafts.enumerated() {
             if let problem = draft.problem { out.append("Action \(i + 1): \(problem)") }
         }
         return out
     }
 
+    /// What Save would store in `schedule` — nil off the scheduled trigger; a
+    /// parked unknown shape passes through untouched (never rewritten).
+    private func stagedSchedule(for workflow: Workflow) -> WorkflowSchedule? {
+        switch stagedTrigger {
+        case .scheduled:
+            return hasUnknownScheduleShape ? workflow.schedule : .daily(at: stagedScheduleAt)
+        case .unknown:
+            return workflow.schedule   // parked trigger — keep whatever rode with it
+        default:
+            return nil
+        }
+    }
+
     private func isDirty(_ workflow: Workflow) -> Bool {
-        stagedName != workflow.name
+        // A scheduled workflow saved without a schedule key means the fallback
+        // time — compare against that, so opening it isn't instantly "dirty".
+        let savedSchedule = workflow.trigger == .scheduled ? workflow.effectiveSchedule
+                                                           : workflow.schedule
+        return stagedName != workflow.name
             || stagedTrigger != workflow.trigger
+            || stagedSchedule(for: workflow) != savedSchedule
             || stagedConditionCompiled != workflow.condition
             || stagedChips != workflow.chips
             || stagedStop != workflow.stopProcessing
@@ -611,6 +654,7 @@ struct WorkflowsSettings: View {
         var w = workflow
         w.name = stagedName
         w.trigger = stagedTrigger
+        w.schedule = stagedSchedule(for: workflow)
         w.condition = stagedConditionCompiled
         w.chips = stagedChips
         w.text = stagedChips.isEmpty ? "" : stagedText

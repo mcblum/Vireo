@@ -18,16 +18,22 @@ final class WorkflowActivityLog: ObservableObject {
         let actions: [String]
         /// Actions that failed, with why ("webhook hooks.slack.com: timed out").
         let failures: [String]
-        /// True when this firing came from an explicit "Apply to these N
-        /// messages" retroactive run, not a live arrival.
-        let retroactive: Bool
+        /// Where the firing came from — `AppState.WorkflowRunOrigin` raw:
+        /// "arrival" (a live index tick), "apply" (an explicit retroactive
+        /// apply), "scheduled" (a timer run). Receipts written before 0.0.38
+        /// carried `retroactive: Bool` instead — decoded into apply/arrival.
+        let origin: String
+
+        /// Anything that wasn't a live arrival — drives the batch badge in
+        /// the Settings viewer.
+        var isBatchRun: Bool { origin != AppState.WorkflowRunOrigin.arrival.rawValue }
 
         enum CodingKeys: String, CodingKey {
-            case id, date, workflowID, workflowName, messageID, subject, from, actions, failures, retroactive
+            case id, date, workflowID, workflowName, messageID, subject, from, actions, failures, retroactive, origin
         }
         init(id: UUID = UUID(), date: Date, workflowID: UUID, workflowName: String,
              messageID: String, subject: String, from: String,
-             actions: [String], failures: [String], retroactive: Bool) {
+             actions: [String], failures: [String], origin: String = "arrival") {
             self.id = id
             self.date = date
             self.workflowID = workflowID
@@ -37,7 +43,7 @@ final class WorkflowActivityLog: ObservableObject {
             self.from = from
             self.actions = actions
             self.failures = failures
-            self.retroactive = retroactive
+            self.origin = origin
         }
         init(from decoder: Decoder) throws {
             let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -50,7 +56,21 @@ final class WorkflowActivityLog: ObservableObject {
             from = try c.decodeIfPresent(String.self, forKey: .from) ?? ""
             actions = try c.decodeIfPresent([String].self, forKey: .actions) ?? []
             failures = try c.decodeIfPresent([String].self, forKey: .failures) ?? []
-            retroactive = try c.decodeIfPresent(Bool.self, forKey: .retroactive) ?? false
+            origin = try c.decodeIfPresent(String.self, forKey: .origin)
+                ?? ((try c.decodeIfPresent(Bool.self, forKey: .retroactive) ?? false) ? "apply" : "arrival")
+        }
+        func encode(to encoder: Encoder) throws {
+            var c = encoder.container(keyedBy: CodingKeys.self)
+            try c.encode(id, forKey: .id)
+            try c.encode(date, forKey: .date)
+            try c.encode(workflowID, forKey: .workflowID)
+            try c.encode(workflowName, forKey: .workflowName)
+            try c.encode(messageID, forKey: .messageID)
+            try c.encode(subject, forKey: .subject)
+            try c.encode(from, forKey: .from)
+            try c.encode(actions, forKey: .actions)
+            try c.encode(failures, forKey: .failures)
+            try c.encode(origin, forKey: .origin)
         }
     }
 
@@ -79,7 +99,7 @@ final class WorkflowActivityLog: ObservableObject {
     func appendFailure(workflowID: UUID, workflowName: String, messageID: String, note: String) {
         append(Entry(date: Date(), workflowID: workflowID, workflowName: workflowName,
                      messageID: messageID, subject: "", from: "",
-                     actions: [], failures: [note], retroactive: false))
+                     actions: [], failures: [note]))
     }
 
     func count(for workflowID: UUID) -> Int {

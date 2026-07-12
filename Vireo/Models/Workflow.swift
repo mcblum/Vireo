@@ -32,6 +32,10 @@ struct Workflow: Identifiable, Codable, Hashable {
     /// dismisses) in Settings ▸ Workflows.
     var pendingReview: Bool = false
     var trigger: WorkflowTrigger = .messageReceived
+    /// When a `scheduled` workflow fires (nil for every other trigger). Absent
+    /// on a scheduled workflow ⇒ `WorkflowSchedule.fallback`, so a hand-written
+    /// config without the key still behaves deterministically.
+    var schedule: WorkflowSchedule?
     /// Friendly search syntax (`from:*@school.org is:unread`) — same language,
     /// same translator as the search bar and the MCP tools. Paste it into the
     /// search bar to SEE what it matches. When `chips` is non-empty this is
@@ -55,7 +59,8 @@ struct Workflow: Identifiable, Codable, Hashable {
     init(id: UUID = UUID(), name: String, enabled: Bool = false,
          source: Source = .user, presentation: Presentation = .workflow,
          pendingReview: Bool = false,
-         trigger: WorkflowTrigger = .messageReceived, condition: String,
+         trigger: WorkflowTrigger = .messageReceived,
+         schedule: WorkflowSchedule? = nil, condition: String,
          chips: [SearchChip] = [], text: String = "", groupOps: [String: String] = [:],
          stopProcessing: Bool = false, actions: [WorkflowAction]) {
         self.id = id
@@ -65,6 +70,7 @@ struct Workflow: Identifiable, Codable, Hashable {
         self.presentation = presentation
         self.pendingReview = pendingReview
         self.trigger = trigger
+        self.schedule = schedule
         self.condition = condition
         self.chips = chips
         self.text = text
@@ -78,7 +84,7 @@ struct Workflow: Identifiable, Codable, Hashable {
     // fail the whole config — it decodes as `.unknown`, and `needsNewerVireo`
     // disables the workflow with a visible note instead.
     enum CodingKeys: String, CodingKey {
-        case id, name, enabled, source, presentation, pendingReview, trigger, condition, chips, text, groupOps, stopProcessing, actions
+        case id, name, enabled, source, presentation, pendingReview, trigger, schedule, condition, chips, text, groupOps, stopProcessing, actions
     }
 
     init(from decoder: Decoder) throws {
@@ -90,6 +96,7 @@ struct Workflow: Identifiable, Codable, Hashable {
         presentation = try c.decodeIfPresent(Presentation.self, forKey: .presentation) ?? .workflow
         pendingReview = try c.decodeIfPresent(Bool.self, forKey: .pendingReview) ?? false
         trigger = WorkflowTrigger(rawValue: try c.decodeIfPresent(String.self, forKey: .trigger) ?? "messageReceived")
+        schedule = try c.decodeIfPresent(WorkflowSchedule.self, forKey: .schedule)
         condition = try c.decode(String.self, forKey: .condition)
         chips = try c.decodeIfPresent([SearchChip].self, forKey: .chips) ?? []
         text = try c.decodeIfPresent(String.self, forKey: .text) ?? ""
@@ -107,6 +114,7 @@ struct Workflow: Identifiable, Codable, Hashable {
         if presentation != .workflow { try c.encode(presentation, forKey: .presentation) }
         if pendingReview { try c.encode(pendingReview, forKey: .pendingReview) }
         try c.encode(trigger.rawValue, forKey: .trigger)
+        try c.encodeIfPresent(schedule, forKey: .schedule)
         try c.encode(condition, forKey: .condition)
         if !chips.isEmpty { try c.encode(chips, forKey: .chips) }
         if !text.isEmpty { try c.encode(text, forKey: .text) }
@@ -120,8 +128,16 @@ struct Workflow: Identifiable, Codable, Hashable {
     /// a "needs a newer Vireo" note instead of the enable toggle.
     var needsNewerVireo: Bool {
         if case .unknown = trigger { return true }
+        // A scheduled workflow whose schedule SHAPE we don't recognize (a newer
+        // Vireo's weekly/cron form) parks too — running it daily would misfire.
+        if trigger == .scheduled, effectiveSchedule.isUnknown { return true }
         return actions.contains { if case .unknown = $0 { return true } else { return false } }
     }
+
+    /// What a `scheduled` workflow's timing means, config key or not — the
+    /// engine, summary, and UI all read this so a missing key can never
+    /// diverge between them.
+    var effectiveSchedule: WorkflowSchedule { schedule ?? .fallback }
 
     /// A notify-only rule that belongs in the pipelines lens (§8): marked
     /// `.pipeline`, a single `notify` action, arrival-triggered. The extra
@@ -153,6 +169,7 @@ struct Workflow: Identifiable, Codable, Hashable {
         switch trigger {
         case .messageReceived:   verb = "When mail matching “\(condition)” arrives"
         case .messageSent:       verb = "When you send mail matching “\(condition)”"
+        case .scheduled:         verb = "Every day at \(effectiveSchedule.timeLabel), for mail matching “\(condition)”"
         case .unknown(let raw):  verb = "On \(raw) (needs a newer Vireo)"
         }
         guard !actions.isEmpty else { return verb }
@@ -169,12 +186,19 @@ enum WorkflowTrigger: Hashable {
     /// sync — both funnel through the same index tick). Auto-file sent mail
     /// by recipient; with `setReminder`, follow-up tracking.
     case messageSent
+    /// Re-evaluate the condition on a timer (`Workflow.schedule`): retention
+    /// sweeps ("nightly: archive read newsletters older than 7d") and digests
+    /// ("unread newsletters at 5pm" — ONE batched banner for N matches). The
+    /// wake source is the engine's timer (WorkflowScheduler.swift), never the
+    /// index tick.
+    case scheduled
     case unknown(String)
 
     init(rawValue: String) {
         switch rawValue {
         case "messageReceived": self = .messageReceived
         case "messageSent":     self = .messageSent
+        case "scheduled":       self = .scheduled
         default:                self = .unknown(rawValue)
         }
     }
@@ -183,21 +207,76 @@ enum WorkflowTrigger: Hashable {
         switch self {
         case .messageReceived:  return "messageReceived"
         case .messageSent:      return "messageSent"
+        case .scheduled:        return "scheduled"
         case .unknown(let raw): return raw
         }
     }
 
     /// Triggers evaluated per index tick over the lastmod window — the ONE
     /// engine pass in `runWorkflows()`. They differ only in which slice of the
-    /// store they see (`AppState.workflowTriggerScope`): received mail vs. the
-    /// user's own sent copies. Future triggers with their own wake sources
-    /// (`scheduled`, `reminderFired`) return false and get their own entry
-    /// points into the shared executor.
+    /// store they see (`AppState.workflowScopedSelector`): received mail vs.
+    /// the user's own sent copies. Triggers with their own wake sources return
+    /// false and enter the shared executor elsewhere — `scheduled` through the
+    /// engine timer (WorkflowScheduler.swift), `reminderFired` (future)
+    /// through the reminder store's wake.
     var isIndexDriven: Bool {
         switch self {
         case .messageReceived, .messageSent: return true
-        case .unknown:                       return false
+        case .scheduled, .unknown:           return false
         }
+    }
+}
+
+/// When a `scheduled` workflow fires. v1 is ONE shape — daily at a time of day
+/// (the spec's canonical cases: "nightly", "at 5pm") — but it decodes
+/// tolerantly by `kind`, so a future Vireo's shape (weekly, cron) parks the
+/// workflow with "needs a newer Vireo" instead of silently misfiring daily.
+/// Encoded `{"kind": "daily", "at": "17:00"}`; a missing kind means daily, so
+/// an LLM emitting just `{"at": "17:00"}` does the obvious thing.
+enum WorkflowSchedule: Hashable, Codable {
+    /// Every day at `at` — a 24-hour clock time like "17:00", local time.
+    case daily(at: String)
+    case unknown(kind: String)
+
+    /// What a scheduled workflow with NO schedule key means. Deterministic and
+    /// boring by design — never a reason to park a workflow.
+    static let fallback = WorkflowSchedule.daily(at: "09:00")
+
+    enum CodingKeys: String, CodingKey { case kind, at }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        let kind = try c.decodeIfPresent(String.self, forKey: .kind) ?? "daily"
+        switch kind {
+        case "daily":
+            self = .daily(at: try c.decodeIfPresent(String.self, forKey: .at) ?? "09:00")
+        default:
+            self = .unknown(kind: kind)
+        }
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        switch self {
+        case .daily(let at):
+            try c.encode("daily", forKey: .kind)
+            try c.encode(at, forKey: .at)
+        case .unknown(let kind):
+            try c.encode(kind, forKey: .kind)
+        }
+    }
+
+    /// "17:00" for the daily shape — the summary/UI label.
+    var timeLabel: String {
+        switch self {
+        case .daily(let at):     return at
+        case .unknown(let kind): return kind
+        }
+    }
+
+    var isUnknown: Bool {
+        if case .unknown = self { return true }
+        return false
     }
 }
 

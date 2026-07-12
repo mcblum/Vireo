@@ -84,7 +84,7 @@ v1 shipped ONE trigger; the enum exists so more slot in without migration.
 | `messageReceived` | 1 | A message NEW to the store matches the condition after a sync/index pass |
 | `reminderFired`   | 2 | A reminder/snooze wake matches the condition |
 | `messageSent`     | 2 — SHIPPED 0.0.38 | A sent copy lands matching the condition |
-| `scheduled`       | 2 | Cron-ish: re-evaluate condition on a timer ("digest unread newsletters at 5pm") |
+| `scheduled`       | 2 — SHIPPED 0.0.38 | Re-evaluate the condition daily at a set time ("digest unread newsletters at 5pm") |
 
 `messageReceived` semantics (the NestNotifier/pipeline machinery, generalized):
 - Evaluated once per index tick over the lastmod window (the splice pipeline
@@ -112,6 +112,42 @@ different store slice):
   `messageSent` workflow matches NOTHING (fails closed, never the whole store).
 - Preview pane, MCP `test_workflow`, and retroactive apply all evaluate the
   same scoped selector — what you see is the slice that fires.
+
+`scheduled` semantics (SHIPPED 0.0.38 — its own timer wake into the shared
+executor, never the index tick):
+- **Schedule shape (v1): daily at a time of day** — `"schedule": {"kind":
+  "daily", "at": "17:00"}` (24-hour, local time) on the workflow. No cron
+  grammar; the spec's canonical cases are "nightly" and "at 5pm". The shape
+  decodes tolerantly by `kind`, so a future Vireo's weekly/cron form parks the
+  workflow ("needs a newer Vireo") instead of misfiring daily; a missing
+  `schedule` key means the deterministic fallback (daily 09:00), and a missing
+  `kind` means daily. UI: the trigger picker's "Every day at a time" + an At
+  field; MCP `upsert_workflow` validates kind and time.
+- **Store slice: the whole store.** A scheduled evaluation re-asks the
+  CONDITION (which carries its own constraints — `is:unread`, `date:..7d`);
+  no arrival scoping, because a retention sweep's whole point is matching mail
+  that arrived long ago. Standard exclusions (deleted/spam) still apply.
+- **At-most-once per window, dedupe BY window.** Each run covers one slot
+  (that day's fire time). The slot is recorded — and the per-window acted ring
+  reset — BEFORE acting (`WorkflowStateStore.beginScheduledRun`), so a
+  relaunch/refire inside the window skips (never double-acts), while the next
+  window starts clean: a nightly sweep re-acts on a message it acted on
+  yesterday if it still matches. State is the same durable
+  `workflow-state.json` mark, extended tolerantly (`lastScheduledFire`).
+- **Priming: enabling never storms the store.** Enable/save stamps
+  "considered up to now"; the first run is the NEXT scheduled time. (Want it
+  now? Retroactive apply through the preview pane is the explicit path.)
+- **Missed-fire rule (v1): catch up within 12h, else skip.** One timer is
+  armed for the earliest next fire; a fire missed while the app was closed or
+  the Mac asleep still runs on launch/wake if it's ≤ 12h stale, otherwise it's
+  skipped and the next scheduled time fires normally. At most ONE catch-up per
+  workflow — only the latest slot is considered, windows never stack. Live
+  wake and catch-up share one predicate (`WorkflowScheduleRule.dueSlot`,
+  injected-clock tested).
+- **Digests ride the §8 batched-notify path**: one run collects every match
+  into ONE "<subject> (+N more)" banner per workflow. Runs use the retroactive
+  caps (2,000 messages, 20 webhooks) and never wait on `{{summary}}`; activity
+  receipts carry `origin: "scheduled"`.
 
 ## 4. Actions
 
@@ -244,7 +280,7 @@ How it landed (`PipelineWorkflowMigration`):
 4. **Where does `scheduled` rank?** RULED — 0.0.38, second in the Wave 2 order
    (§10). The newsletter-digest trigger is the most requested non-arrival shape;
    it drags in timer infra + dedupe-by-window, and reuses the batched-notify path
-   shipped in 0.0.37 (§8).
+   shipped in 0.0.37 (§8). SHIPPED 0.0.38 — semantics in §3.
 
 ## 10. Sequencing
 
@@ -272,10 +308,16 @@ priority order.
    for the shipped semantics; the trigger picker in Settings ▸ Workflows now
    persists ("Email is received" / "Email is sent"), and later triggers reuse
    the same seam (`WorkflowTrigger.isIndexDriven` + the scoped selector).
-2. **`scheduled` trigger, sweeps first** — cron-ish re-evaluation for
+2. **`scheduled` trigger — SHIPPED (2026-07-12)** — daily re-evaluation for
    per-message retention rules ("nightly: archive read newsletters older
-   than 7d"). Digest-shaped scheduled workflows (ONE notify for N matches)
-   reuse the batched-notify path shipped in 0.0.37 (§8).
+   than 7d") and digests (ONE notify for N matches, the 0.0.37 batched-notify
+   path). Shipped semantics in §3: daily-at-a-time shape (tolerant by kind),
+   full-store slice, at-most-once per window with dedupe-by-window,
+   prime-at-enable, 12h missed-fire grace. The executor seam it generalized:
+   `AppState.WorkflowRunOrigin` (arrival/apply/scheduled) — manual
+   run-on-selection adds `.manual` to the same enum and reuses
+   `executeWorkflow` + `WorkflowNotifyBatch` exactly like
+   `runScheduledWorkflow` does.
 3. **Manual trigger ("Run on selection")** — a workflow invoked from the
    message list's context menu; workflows as reusable triage macros and the
    trust on-ramp for automation. Cheap: the retroactive-apply executor

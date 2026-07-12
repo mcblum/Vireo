@@ -21,18 +21,26 @@ final class WorkflowStateStore: ObservableObject {
         var dbUUID: String
         var lastmod: Int
         var seen: [String] = []
+        /// `scheduled` trigger only: the slot the last run covered (or the
+        /// priming stamp at enable). For scheduled workflows `seen` is the
+        /// per-WINDOW acted ring — reset each run by `beginScheduledRun` — not
+        /// the forever-ring the arrival triggers keep.
+        var lastScheduledFire: Date?
 
-        enum CodingKeys: String, CodingKey { case dbUUID, lastmod, seen }
-        init(dbUUID: String, lastmod: Int, seen: [String] = []) {
+        enum CodingKeys: String, CodingKey { case dbUUID, lastmod, seen, lastScheduledFire }
+        init(dbUUID: String, lastmod: Int, seen: [String] = [],
+             lastScheduledFire: Date? = nil) {
             self.dbUUID = dbUUID
             self.lastmod = lastmod
             self.seen = seen
+            self.lastScheduledFire = lastScheduledFire
         }
         init(from decoder: Decoder) throws {
             let c = try decoder.container(keyedBy: CodingKeys.self)
             dbUUID = try c.decodeIfPresent(String.self, forKey: .dbUUID) ?? ""
             lastmod = try c.decodeIfPresent(Int.self, forKey: .lastmod) ?? 0
             seen = try c.decodeIfPresent([String].self, forKey: .seen) ?? []
+            lastScheduledFire = try c.decodeIfPresent(Date.self, forKey: .lastScheduledFire)
         }
     }
 
@@ -89,6 +97,39 @@ final class WorkflowStateStore: ObservableObject {
         guard var mark = marks[id], revision > mark.lastmod else { return }
         mark.lastmod = revision
         marks[id] = mark
+        persist()
+    }
+
+    // MARK: - Scheduled trigger (window stamp + per-window ring)
+
+    /// The slot the last scheduled run covered, or the priming stamp — nil
+    /// means "never primed" (the scheduler primes before ever firing).
+    func lastScheduledFire(for id: UUID) -> Date? { marks[id]?.lastScheduledFire }
+
+    /// Enabling a scheduled workflow stamps "considered up to now" WITHOUT
+    /// running — the first real run is the NEXT scheduled time (no storm at
+    /// enable; the arrival prime's twin). Existing mark fields are kept.
+    func primeSchedule(_ id: UUID, at date: Date) {
+        var mark = marks[id] ?? Mark(dbUUID: "", lastmod: 0)
+        mark.lastScheduledFire = date
+        marks[id] = mark
+        if seenSets[id] == nil { seenSets[id] = Set(mark.seen) }
+        persist()
+    }
+
+    /// A scheduled run begins: record the window and reset the acted ring,
+    /// BEFORE any action runs. Recording the slot first is what makes the run
+    /// at-most-once per window even across a mid-run crash + relaunch (skip,
+    /// never double-act — the arrival bias). Resetting the ring is the
+    /// dedupe-BY-WINDOW semantics: a sweep must be able to act on a message it
+    /// acted on yesterday (still unread ⇒ still matches), never twice in one
+    /// window.
+    func beginScheduledRun(_ id: UUID, at slot: Date) {
+        var mark = marks[id] ?? Mark(dbUUID: "", lastmod: 0)
+        mark.lastScheduledFire = slot
+        mark.seen = []
+        marks[id] = mark
+        seenSets[id] = []
         persist()
     }
 

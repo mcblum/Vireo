@@ -114,9 +114,13 @@ enum MCPTools {
             "name": "upsert_workflow",
             "description": """
             Create or update a mail workflow. `workflow` is the full definition: \
-            {name, condition, actions, trigger?, stopProcessing?, id? (update)}. The trigger is \
-            "messageReceived" (default — new incoming mail) or "messageSent" (the user's own sent \
-            copy lands: auto-file by recipient, or setReminder for follow-up tracking). The condition is \
+            {name, condition, actions, trigger?, schedule?, stopProcessing?, id? (update)}. The trigger is \
+            "messageReceived" (default — new incoming mail), "messageSent" (the user's own sent \
+            copy lands: auto-file by recipient, or setReminder for follow-up tracking), or "scheduled" \
+            (re-evaluate the condition daily at schedule: {"kind": "daily", "at": "17:00"} — 24-hour local \
+            time; retention sweeps like "archive read newsletters older than 7d" or digests, where notify \
+            posts ONE batched banner for all matches; put the constraints in the condition, e.g. \
+            is:unread date:..7d — a scheduled run sees the whole store). The condition is \
             search_mail's friendly syntax; actions run in order, each \
             {"type": "move"|"archive"|"trash"|"markSpam"|"markRead"|"flag"|"tag"|"notify"|"setReminder"|"webhook", …} \
             (move: folder; tag: add/remove arrays; notify: priority timeSensitive/standard/quiet + \
@@ -410,7 +414,17 @@ enum MCPTools {
         }
         guard !workflow.actions.isEmpty else { throw MCPToolError("workflow.actions must not be empty") }
         if case .unknown(let raw) = workflow.trigger {
-            throw MCPToolError("unknown trigger \"\(raw)\" — this Vireo supports: messageReceived, messageSent")
+            throw MCPToolError("unknown trigger \"\(raw)\" — this Vireo supports: messageReceived, messageSent, scheduled")
+        }
+        if workflow.trigger == .scheduled {
+            switch workflow.effectiveSchedule {
+            case .unknown(let kind):
+                throw MCPToolError("unknown schedule kind \"\(kind)\" — this Vireo supports: daily")
+            case .daily(let at):
+                guard WorkflowSchedule.parseTime(at) != nil else {
+                    throw MCPToolError("schedule.at must be a 24-hour time like \"17:00\", got \"\(at)\"")
+                }
+            }
         }
         for action in workflow.actions {
             if case .unknown(let type) = action {
