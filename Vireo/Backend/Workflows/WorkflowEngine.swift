@@ -289,20 +289,33 @@ extension AppState {
     nonisolated static func workflowScopedSelector(compiledCondition: String,
                                                    trigger: WorkflowTrigger,
                                                    sentClause: String) -> String {
+        // RULED 2026-07-12: DRAFTS NEVER FIRE WORKFLOWS from any automatic
+        // wake source — every trigger's slice carries `and not tag:draft`.
+        // A draft autosave is a new file for the same logical message, so
+        // without this an arrival workflow could template {{body}} from a
+        // half-written draft into a webhook or model call; a scheduled sweep
+        // or reminder wake spamming/moving a draft would be equally wrong
+        // (messageSent keeps it as belt and suspenders — sent-role folders
+        // shouldn't hold drafts). Manual "Run Workflow ▸" is EXEMPT by
+        // construction: it never evaluates this selector (manualRunSelector —
+        // the user's explicit selection is the authority, consistent with its
+        // condition-skip semantics).
+        let noDrafts = " and not tag:draft"
         switch trigger {
         case .messageReceived:
-            guard !sentClause.isEmpty else { return compiledCondition }
-            return "(\(compiledCondition)) and not (\(sentClause))"
+            guard !sentClause.isEmpty else { return "(\(compiledCondition))" + noDrafts }
+            return "(\(compiledCondition)) and not (\(sentClause))" + noDrafts
         case .messageSent:
             guard !sentClause.isEmpty else { return workflowMatchNothing }
-            return "(\(compiledCondition)) and (\(sentClause))"
+            return "(\(compiledCondition)) and (\(sentClause))" + noDrafts
         case .scheduled:
-            // The FULL store slice, no arrival scoping: a scheduled evaluation
-            // re-asks the condition, and the condition carries its own
-            // constraints (is:unread, date:..7d) — a retention sweep's whole
-            // point is matching mail that arrived long ago. The standard
-            // exclusions (deleted/spam) still apply via excluding() upstream.
-            return compiledCondition
+            // The FULL store slice (minus drafts), no arrival scoping: a
+            // scheduled evaluation re-asks the condition, and the condition
+            // carries its own constraints (is:unread, date:..7d) — a retention
+            // sweep's whole point is matching mail that arrived long ago. The
+            // standard exclusions (deleted/spam) still apply via excluding()
+            // upstream.
+            return "(\(compiledCondition))" + noDrafts
         case .reminderFired:
             // Same shape as `scheduled`: no arrival scoping (a reminder can
             // wake on mail from any time), the condition alone decides.
@@ -314,7 +327,7 @@ extension AppState {
             // scope to, show this unscoped store-wide result instead — a
             // sanity check on the condition, not a forecast of every future
             // firing (WorkflowsSettings.swift explains this in the UI).
-            return compiledCondition
+            return "(\(compiledCondition))" + noDrafts
         case .unknown:
             // Parked upstream (needsNewerVireo) — belt and suspenders here.
             return workflowMatchNothing

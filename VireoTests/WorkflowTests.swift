@@ -224,21 +224,26 @@ final class WorkflowTests: XCTestCase {
 /// sees. `messageSent` = the user's own sent copies (sent-role folders);
 /// `messageReceived` = everything else. The scopes PARTITION arrivals — the
 /// cross-trigger half of at-most-once (the per-workflow seen-watermark, tested
-/// in WorkflowStoreTests, is the other half).
+/// in WorkflowStoreTests, is the other half). RULED 2026-07-12: every
+/// automatic trigger's slice also excludes DRAFTS (`and not tag:draft`) — a
+/// draft autosave must never fire a workflow (templating `{{body}}` from a
+/// half-written draft into a webhook was the hole); manual "Run Workflow ▸"
+/// is exempt (the user's selection is the authority — see the exemption test).
 final class WorkflowTriggerScopeTests: XCTestCase {
     private let sent = #"folder:"acct/Sent" or folder:"acct/[Gmail]/Sent Mail""#
 
-    func test_messageSent_scopesToSentFolders_only() {
+    func test_messageSent_scopesToSentFolders_draftsExcluded() {
         let selector = AppState.workflowScopedSelector(compiledCondition: "to:client@example.com",
                                                        trigger: .messageSent, sentClause: sent)
-        XCTAssertEqual(selector, "(to:client@example.com) and (\(sent))")
+        XCTAssertEqual(selector, "(to:client@example.com) and (\(sent)) and not tag:draft",
+                       "belt and suspenders — sent-role folders shouldn't hold drafts, but the slice refuses them anyway")
     }
 
-    func test_messageReceived_excludesSentFolders() {
+    func test_messageReceived_excludesSentFoldersAndDrafts() {
         let selector = AppState.workflowScopedSelector(compiledCondition: "from:kess@example.com",
                                                        trigger: .messageReceived, sentClause: sent)
-        XCTAssertEqual(selector, "(from:kess@example.com) and not (\(sent))",
-                       "a received workflow must never fire on the user's own sent copies")
+        XCTAssertEqual(selector, "(from:kess@example.com) and not (\(sent)) and not tag:draft",
+                       "a received workflow must never fire on the user's own sent copies or drafts")
     }
 
     func test_scopes_partitionTheStore() {
@@ -249,32 +254,35 @@ final class WorkflowTriggerScopeTests: XCTestCase {
                                                        trigger: .messageReceived, sentClause: sent)
         let sentSel = AppState.workflowScopedSelector(compiledCondition: "q",
                                                       trigger: .messageSent, sentClause: sent)
-        XCTAssertEqual(received, "(q) and not (\(sent))")
-        XCTAssertEqual(sentSel, "(q) and (\(sent))")
+        XCTAssertEqual(received, "(q) and not (\(sent)) and not tag:draft")
+        XCTAssertEqual(sentSel, "(q) and (\(sent)) and not tag:draft")
     }
 
     func test_noSentFolderYet_sentMatchesNothing_receivedUnscoped() {
         // Before any sent folder has synced, no sent copies exist: a sent
         // workflow must fire on NOTHING (never fall back to the whole store),
-        // and a received workflow sees the store as before.
+        // and a received workflow sees the store as before (minus drafts).
         XCTAssertEqual(AppState.workflowScopedSelector(compiledCondition: "q",
                                                        trigger: .messageSent, sentClause: ""),
                        AppState.workflowMatchNothing)
         XCTAssertEqual(AppState.workflowScopedSelector(compiledCondition: "q",
                                                        trigger: .messageReceived, sentClause: ""),
-                       "q")
+                       "(q) and not tag:draft")
     }
 
-    func test_scheduled_seesTheFullStore_unscoped() {
+    func test_scheduled_seesTheFullStore_exceptDrafts() {
         // A scheduled evaluation re-asks the CONDITION over the whole store —
         // no arrival scoping (a retention sweep's whole point is matching mail
         // that arrived long ago); the condition carries its own constraints.
+        // Drafts are still out: a sweep spamming/moving a draft is as wrong as
+        // an arrival firing on one (ruled 2026-07-12).
         XCTAssertEqual(AppState.workflowScopedSelector(compiledCondition: "is:unread is:newsletter",
                                                        trigger: .scheduled, sentClause: sent),
-                       "is:unread is:newsletter")
+                       "(is:unread is:newsletter) and not tag:draft")
         XCTAssertEqual(AppState.workflowScopedSelector(compiledCondition: "q",
                                                        trigger: .scheduled, sentClause: ""),
-                       "q", "no sent folder yet changes nothing — the scope never involved it")
+                       "(q) and not tag:draft",
+                       "no sent folder yet changes nothing — the scope never involved it")
     }
 
     func test_unknownTrigger_matchesNothing() {
@@ -284,18 +292,45 @@ final class WorkflowTriggerScopeTests: XCTestCase {
                        "parked upstream by needsNewerVireo; the selector fails closed too")
     }
 
-    func test_reminderFired_seesTheFullStore_unscoped() {
+    func test_reminderFired_seesTheFullStore_exceptDrafts() {
         // Like `scheduled`: no arrival scoping here — reminderFired's actual
         // selectivity comes from WHERE this selector is used
         // (WorkflowReminderTrigger.swift ANDs it with one fired message's id).
         // The preview pane / MCP test_workflow, with no single message to
         // scope to, evaluate this unscoped form as a store-wide sanity check.
+        // Drafts are still out — a reminder wake on a draft's thread must not
+        // let a workflow act on the draft (ruled 2026-07-12).
         XCTAssertEqual(AppState.workflowScopedSelector(compiledCondition: "from:*@client.example.com",
                                                        trigger: .reminderFired, sentClause: sent),
-                       "from:*@client.example.com")
+                       "(from:*@client.example.com) and not tag:draft")
         XCTAssertEqual(AppState.workflowScopedSelector(compiledCondition: "q",
                                                        trigger: .reminderFired, sentClause: ""),
-                       "q", "no sent folder yet changes nothing — the scope never involved it")
+                       "(q) and not tag:draft",
+                       "no sent folder yet changes nothing — the scope never involved it")
+    }
+
+    func test_everyAutomaticTriggerSlice_excludesDrafts() {
+        // The ruling as a table: every trigger that ever EVALUATES a selector
+        // refuses drafts (unknown never evaluates one — it matches nothing).
+        // A sixth trigger added to the enum must consciously join this table.
+        let evaluating: [WorkflowTrigger] = [.messageReceived, .messageSent,
+                                             .scheduled, .reminderFired]
+        for trigger in evaluating {
+            let selector = AppState.workflowScopedSelector(compiledCondition: "q",
+                                                           trigger: trigger, sentClause: sent)
+            XCTAssertTrue(selector.hasSuffix(" and not tag:draft"),
+                          "\(trigger.rawValue): a draft autosave must never fire a workflow")
+        }
+    }
+
+    func test_manualRunSelection_isExemptFromTheDraftExclusion() {
+        // Manual "Run Workflow ▸" never rides workflowScopedSelector — the
+        // selection IS the scope (WORKFLOWS.md §3 manual), and the user's
+        // click is the authority, consistent with its condition-skip
+        // semantics. So its selector carries NO draft clause (a lone-draft
+        // selection already gets the collapsed menu upstream).
+        XCTAssertEqual(AppState.manualRunSelector(threadIDs: ["t1", "t2"]),
+                       "(thread:t1 or thread:t2)")
     }
 
     func test_isIndexDriven_marksTheArrivalTriggers() {

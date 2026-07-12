@@ -116,6 +116,14 @@ v1 shipped ONE trigger; the enum exists so more slot in without migration.
   lesson).
 - A message can match several workflows: they run in array order;
   `stopProcessing` short-circuits (Mail.app rules semantics).
+- **Drafts never fire workflows** (RULED 2026-07-12): both index-driven
+  slices — and the `scheduled`/`reminderFired` slices too — carry
+  `and not tag:draft` (`workflowScopedSelector`). A draft autosave is a new
+  file for the same logical message; without the exclusion an arrival
+  workflow could template `{{body}}` from a half-written draft into a
+  webhook or model call, and a sweep could spam/move a draft. Manual
+  "Run Workflow ▸" is exempt — the selection is the user's explicit
+  authority (it never evaluates this selector).
 
 `messageSent` semantics (SHIPPED 0.0.38 — the same index-tick machinery,
 different store slice):

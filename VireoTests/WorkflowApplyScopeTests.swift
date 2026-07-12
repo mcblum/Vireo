@@ -198,11 +198,13 @@ final class WorkflowScopeTriggerCompositionTests: XCTestCase {
         let idClause = #"(id:"m1@x.com" or id:"m2@y.com")"#
         // trigger → its scoped slice for condition "q" (pinned individually
         // in WorkflowTriggerScopeTests; composed with the id clause here).
+        // Every automatic slice refuses drafts (ruled 2026-07-12) — an id
+        // scope naming a draft still can't act on it.
         let cases: [(WorkflowTrigger, String)] = [
-            (.messageReceived, "(q) and not (\(sent))"),
-            (.messageSent,     "(q) and (\(sent))"),
-            (.scheduled,       "q"),
-            (.reminderFired,   "q"),
+            (.messageReceived, "(q) and not (\(sent)) and not tag:draft"),
+            (.messageSent,     "(q) and (\(sent)) and not tag:draft"),
+            (.scheduled,       "(q) and not tag:draft"),
+            (.reminderFired,   "(q) and not tag:draft"),
             (.unknown("moonPhase"), AppState.workflowMatchNothing),
         ]
         for (trigger, slice) in cases {
@@ -231,7 +233,7 @@ final class WorkflowScopeTriggerCompositionTests: XCTestCase {
         let conditioned = WorkflowApplyScope.conditionedCondition("q", scope: .init(newerThanDays: 7))
         XCTAssertEqual(AppState.workflowScopedSelector(compiledCondition: conditioned,
                                                        trigger: .messageSent, sentClause: sent),
-                       "((q) newer:7d) and (\(sent))")
+                       "((q) newer:7d) and (\(sent)) and not tag:draft")
     }
 
     func test_applyRefusal_isTriggerIndependent() {
