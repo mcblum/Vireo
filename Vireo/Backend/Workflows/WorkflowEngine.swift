@@ -1,7 +1,8 @@
 import Foundation
 import CryptoKit
 
-/// The Workflows engine (WORKFLOWS.md): evaluates `messageReceived` workflows
+/// The Workflows engine (WORKFLOWS.md): evaluates the index-driven triggers
+/// (`messageReceived`, `messageSent` — same tick, different store slice)
 /// once per index tick over the lastmod window, and executes their actions
 /// through AppState's existing triage verbs — the ARCHITECTURE.md contract
 /// holds because a workflow action IS a user action minus the click: one L1
@@ -102,18 +103,21 @@ extension AppState {
         }
     }
 
-    // MARK: - Arrival evaluation (the messageReceived trigger)
+    // MARK: - Arrival evaluation (the index-driven triggers)
 
-    /// One pass over the lastmod window for every enabled workflow. Called from
-    /// `indexNewMail()` on changed passes (the NestNotifier cadence) and after
-    /// a workflow is enabled (to prime its watermark). Self-guards overlap.
+    /// One pass over the lastmod window for every enabled index-driven
+    /// workflow — `messageReceived` AND `messageSent` ride the same tick; the
+    /// trigger only changes which slice of the store the selector sees
+    /// (`workflowTriggerScope`). Called from `indexNewMail()` on changed
+    /// passes (the NestNotifier cadence) and after a workflow is enabled (to
+    /// prime its watermark). Self-guards overlap.
     func runWorkflows() async {
         guard !workflowRunInFlight else { return }
         workflowRunInFlight = true
         defer { workflowRunInFlight = false }
 
         workflowState.retain(ids: workflows.map(\.id))
-        let active = workflows.filter { $0.enabled && !$0.needsNewerVireo && $0.trigger == .messageReceived }
+        let active = workflows.filter { $0.enabled && !$0.needsNewerVireo && $0.trigger.isIndexDriven }
         guard !active.isEmpty else { return }
         guard let rev = (try? await notmuch.databaseRevision()) ?? nil else { return }
 
@@ -166,11 +170,45 @@ extension AppState {
 
     /// The workflow's condition compiled to notmuch with the SEARCH BAR's
     /// semantics — same translator, same standard exclusions — so "paste the
-    /// condition into the search bar and SEE what matches" stays literally true.
+    /// condition into the search bar and SEE what matches" stays literally
+    /// true, then ANDed with the trigger's scope (received vs. sent). One
+    /// selector for everything: arrival evaluation, the preview pane, MCP
+    /// test_workflow, and retroactive apply all see the same slice.
     func workflowMatchSelector(_ workflow: Workflow) -> String {
         let compiled = SearchQueryTranslator.translate(workflow.condition,
                                                        newsletterSenders: newsletterSenders)
-        return NotmuchClient.excluding(.freeText(compiled))
+        let scoped = Self.workflowScopedSelector(compiledCondition: compiled,
+                                                 trigger: workflow.trigger,
+                                                 sentClause: sentFolderClause())
+        return NotmuchClient.excluding(.freeText(scoped))
+    }
+
+    /// A query term that matches no message — how a trigger whose scope can't
+    /// exist yet (messageSent before any sent folder synced) fires on nothing
+    /// instead of falling back to the whole store.
+    nonisolated static let workflowMatchNothing = "tag:vireo-workflow-never"
+
+    /// The trigger's slice of the store, composed with the compiled condition
+    /// (pure, tested). `messageSent` = the user's own sent copies — mail
+    /// physically in a sent-role folder, the same `MailFolder` classification
+    /// the Sent view uses. `messageReceived` = everything else. The two scopes
+    /// PARTITION arrivals, so a message can never fire both trigger kinds —
+    /// the cross-trigger half of the at-most-once guarantee (the per-workflow
+    /// seen-watermark is the other half).
+    nonisolated static func workflowScopedSelector(compiledCondition: String,
+                                                   trigger: WorkflowTrigger,
+                                                   sentClause: String) -> String {
+        switch trigger {
+        case .messageReceived:
+            guard !sentClause.isEmpty else { return compiledCondition }
+            return "(\(compiledCondition)) and not (\(sentClause))"
+        case .messageSent:
+            guard !sentClause.isEmpty else { return workflowMatchNothing }
+            return "(\(compiledCondition)) and (\(sentClause))"
+        case .unknown:
+            // Parked upstream (needsNewerVireo) — belt and suspenders here.
+            return workflowMatchNothing
+        }
     }
 
     private func orderedUnion(_ lists: [[String]]) -> [String] {
@@ -560,7 +598,8 @@ extension AppState {
     func workflowPreview(for workflow: Workflow, withinDays days: Int? = nil,
                          displayLimit: Int = 50) async -> WorkflowPreview {
         let condition = days.map { "(\(workflow.condition)) newer:\($0)d" } ?? workflow.condition
-        let scoped = Workflow(id: workflow.id, name: workflow.name, condition: condition,
+        let scoped = Workflow(id: workflow.id, name: workflow.name,
+                              trigger: workflow.trigger, condition: condition,
                               actions: workflow.actions)
         let selector = workflowMatchSelector(scoped)
         let total = (try? await notmuch.count(.freeText(selector), output: .messages,

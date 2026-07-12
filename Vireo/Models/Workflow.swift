@@ -152,6 +152,7 @@ struct Workflow: Identifiable, Codable, Hashable {
         let verb: String
         switch trigger {
         case .messageReceived:   verb = "When mail matching “\(condition)” arrives"
+        case .messageSent:       verb = "When you send mail matching “\(condition)”"
         case .unknown(let raw):  verb = "On \(raw) (needs a newer Vireo)"
         }
         guard !actions.isEmpty else { return verb }
@@ -159,21 +160,43 @@ struct Workflow: Identifiable, Codable, Hashable {
     }
 }
 
-/// v1 ships ONE trigger; the enum exists so more slot in without migration.
-/// Anything unrecognized (a v2 trigger from a newer Vireo) parks the workflow
-/// with a "needs a newer Vireo" note rather than misfiring.
+/// The trigger enum exists so new triggers slot in without migration.
+/// Anything unrecognized (a newer Vireo's trigger) parks the workflow with a
+/// "needs a newer Vireo" note rather than misfiring.
 enum WorkflowTrigger: Hashable {
     case messageReceived
+    /// The user's own SENT copy lands (local Sent APPEND or a Sent-folder
+    /// sync — both funnel through the same index tick). Auto-file sent mail
+    /// by recipient; with `setReminder`, follow-up tracking.
+    case messageSent
     case unknown(String)
 
     init(rawValue: String) {
-        self = rawValue == "messageReceived" ? .messageReceived : .unknown(rawValue)
+        switch rawValue {
+        case "messageReceived": self = .messageReceived
+        case "messageSent":     self = .messageSent
+        default:                self = .unknown(rawValue)
+        }
     }
 
     var rawValue: String {
         switch self {
         case .messageReceived:  return "messageReceived"
+        case .messageSent:      return "messageSent"
         case .unknown(let raw): return raw
+        }
+    }
+
+    /// Triggers evaluated per index tick over the lastmod window — the ONE
+    /// engine pass in `runWorkflows()`. They differ only in which slice of the
+    /// store they see (`AppState.workflowTriggerScope`): received mail vs. the
+    /// user's own sent copies. Future triggers with their own wake sources
+    /// (`scheduled`, `reminderFired`) return false and get their own entry
+    /// points into the shared executor.
+    var isIndexDriven: Bool {
+        switch self {
+        case .messageReceived, .messageSent: return true
+        case .unknown:                       return false
         }
     }
 }

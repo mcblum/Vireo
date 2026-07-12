@@ -54,6 +54,16 @@ struct RichTextView: NSViewRepresentable {
         tv.isAutomaticLinkDetectionEnabled = false
         tv.isVerticallyResizable = true
         tv.isHorizontallyResizable = false
+        // The zero-frame init leaves maxSize at .zero, and the scroll view's
+        // first layout then pins it at exactly the clip height (setFrameSize
+        // grows maxSize to match). sizeToFit clamps growth there, so a long
+        // body (e.g. a reply's quoted text) laid out past the visible area
+        // never grew the document view — the scroller believed everything fit
+        // and the tail was unreachable. Unbound the height (same recipe as
+        // NSTextView.scrollableTextView()).
+        tv.minSize = NSSize(width: 0, height: 0)
+        tv.maxSize = NSSize(width: CGFloat.greatestFiniteMagnitude,
+                            height: CGFloat.greatestFiniteMagnitude)
         tv.autoresizingMask = [.width]
         tv.textContainer?.widthTracksTextView = true
         tv.typingAttributes = [

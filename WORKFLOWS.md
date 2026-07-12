@@ -77,13 +77,13 @@ chars, plain-text). No arbitrary code, no shell.
 
 ## 3. Triggers
 
-v1 ships ONE trigger; the enum exists so more slot in without migration.
+v1 shipped ONE trigger; the enum exists so more slot in without migration.
 
 | Trigger | v | Fires |
 |---|---|---|
 | `messageReceived` | 1 | A message NEW to the store matches the condition after a sync/index pass |
 | `reminderFired`   | 2 | A reminder/snooze wake matches the condition |
-| `messageSent`     | 2 | A sent copy lands matching the condition |
+| `messageSent`     | 2 — SHIPPED 0.0.38 | A sent copy lands matching the condition |
 | `scheduled`       | 2 | Cron-ish: re-evaluate condition on a timer ("digest unread newsletters at 5pm") |
 
 `messageReceived` semantics (the NestNotifier/pipeline machinery, generalized):
@@ -96,6 +96,22 @@ v1 ships ONE trigger; the enum exists so more slot in without migration.
   lesson).
 - A message can match several workflows: they run in array order;
   `stopProcessing` short-circuits (Mail.app rules semantics).
+
+`messageSent` semantics (SHIPPED 0.0.38 — the same index-tick machinery,
+different store slice):
+- Rides the SAME engine pass as `messageReceived` — a sent copy lands via the
+  local Sent APPEND + index or via a Sent-folder sync, and both funnel through
+  the index tick. Same lastmod window, same per-workflow watermark + seen-ring,
+  same silent priming on enable (no storm over historical sent mail).
+- **The trigger scopes the selector, not a new evaluator**
+  (`AppState.workflowScopedSelector`): `messageSent` = condition AND the
+  sent-role folder clause (the Sent view's own `MailFolder` classification);
+  `messageReceived` = condition AND NOT that clause. The scopes PARTITION
+  arrivals, so a message can never fire both trigger kinds — sent workflows
+  never see received mail and vice versa. Before any sent folder has synced, a
+  `messageSent` workflow matches NOTHING (fails closed, never the whole store).
+- Preview pane, MCP `test_workflow`, and retroactive apply all evaluate the
+  same scoped selector — what you see is the slice that fires.
 
 ## 4. Actions
 
@@ -250,9 +266,12 @@ How it landed (`PipelineWorkflowMigration`):
 The trigger enum (§3) already reserves these as `v2`; this wave builds them, in
 priority order.
 
-1. **`messageSent` trigger** — fires when the user's sent copy lands.
-   Auto-file sent mail by recipient; with `setReminder` it's follow-up
-   tracking ("mail to the client → remind me in 4 days").
+1. **`messageSent` trigger — SHIPPED (2026-07-12)** — fires when the user's
+   sent copy lands. Auto-file sent mail by recipient; with `setReminder` it's
+   follow-up tracking ("mail to the client → remind me in 4 days"). See §3
+   for the shipped semantics; the trigger picker in Settings ▸ Workflows now
+   persists ("Email is received" / "Email is sent"), and later triggers reuse
+   the same seam (`WorkflowTrigger.isIndexDriven` + the scoped selector).
 2. **`scheduled` trigger, sweeps first** — cron-ish re-evaluation for
    per-message retention rules ("nightly: archive read newsletters older
    than 7d"). Digest-shaped scheduled workflows (ONE notify for N matches)
