@@ -73,7 +73,12 @@ a visible "needs a newer Vireo" note rather than failing the whole config.
 
 **Template variables** in string fields: `{{subject}}`, `{{from}}`,
 `{{fromAddress}}`, `{{date}}`, `{{messageID}}`, `{{snippet}}` (first ~200
-chars, plain-text). No arbitrary code, no shell.
+chars, plain-text). `{{llm}}` / `{{llm.field}}` — outputs of an earlier `llm`
+action in the same workflow (empty until it runs; fallback chains apply).
+`{{count}}` / `{{matches}}` — run-level variables with values in
+batched/scheduled runs: how many messages the run matched, and their subjects
+one per line (capped at 10, "… and N more"); empty on a plain single arrival.
+No arbitrary code, no shell.
 
 ## 3. Triggers
 
@@ -246,14 +251,28 @@ v1 — all local, all built on existing verbs, plus one gated egress:
 | `notify`     | `priority: timeSensitive/standard/quiet`, `sound` (default true) | The existing pipeline banner, templated body. One arrival tick that fires the same workflow's notify for N>1 messages posts ONE banner ("<subject> (+N more)", the pipeline shape); a lone match keeps full template rendering incl. the deferred `{{summary}}`. `sound` is the pipeline's independent toggle (§8 fidelity). |
 | `setReminder`| `after: "2h" / at: "18:00"` | Rides the reminder store |
 | `webhook`    | `url`, `method` (POST), `body` (templated), `headers?` | THE bridge to Slack/HA/ntfy/n8n itself. Per-host consent at enable; 10s timeout; failures logged, never retried into a storm (3 attempts, exponential, then drop + log) |
+| `llm` | `prompt` (templated), `fields?` (name → instruction, or `{instruction, oneOf: [allowed values]}`), `output?` (default `llm`), `gate?`, `model?`, `scope?` (`message`/`run`) | ONE call to the configured assistant server (Settings ▸ Assistant — no other endpoint, ever). Outputs bind as `{{llm}}` / `{{llm.field}}` for LATER actions in the array — so move folders, tag names, notify/webhook bodies, and setReminder times can be model-directed; failure/timeout/budget-skip ⇒ empty outputs (fallback chains apply) and, with `gate`, remaining actions skip — fail closed. HARD RULE: a `move` folder templated from an llm output must name a `oneOf` (choice) field — the model cannot invent folders; same for `tag` names unless that action sets `freeform: true` (values sanitized to the tag charset). `scope: "run"` = digest synthesis: per-message prompt blocks collect (1,000 chars each, 25 max) and ONE call fires at end of run, binding into the batched notify body. 30s timeout. Consent + per-workflow daily call budget at enable time (§4.1); 25 calls/arrival tick, 20/retroactive apply. Every call audited (`llm-calls.jsonl` + activity log) |
+
+**4.1 `llm` consent & budget.** Approval is per workflow: enabling a workflow
+with llm actions asks once, plainly — what leaves (the fields the prompt
+names; `{{body}}` = full text ≈8,000 chars), where (the assistant host), and
+how much (`llmBudget`, default 50 model calls per local day, editable 1–500).
+The stored budget IS the consent: `llmBudget` absent ⇒ the action fails
+closed, exactly like an unauthorized webhook host. Spend persists across
+enable/disable toggles (`workflow-state.json` — a toggle must not be a budget
+bypass), resets daily, and is dropped with the workflow. Exhaustion = skip +
+receipt + a badge on the Settings row; never a banner storm. MCP upserts that
+add or change llm actions clear the budget — any change to what the model
+would see routes back through human consent. Retroactive apply,
+run-on-selection, and reminder-fired runs spend the same budget, capped 20
+calls per run, stated in the apply confirmation. Priming never calls the
+model, and the preview pane never simulates one.
 
 **Deliberately NOT in v1** (each needs its own consent design):
 - `forward` / `autoReply` / anything that SENDS mail (the "agents can never
   send mail" line holds for robots too; a compose-draft-for-review action is
   the acceptable future shape)
 - `runShortcut` (macOS Shortcuts — tempting, arbitrary-execution surface)
-- `llm` actions (summarize-then-notify etc. — natural v2 once the base engine
-  is trusted; the assistant plumbing is ready)
 
 ## 5. Execution semantics
 
@@ -419,9 +438,17 @@ priority order.
    FIRING — `origin: .reminder` never touches the arrival watermark/seen-ring
    (joins `.manual` on `WorkflowRunOrigin.marksSeenRing == false`), so a
    re-snoozed reminder that wakes again can escalate again.
-5. **`llm` action (v2 gate)** — summarize/extract-then-act INSIDE Vireo
-   (closes the loop the `webhook`+`{{body}}`→Ollama pattern only half
-   closes). Needs its own consent design: per-workflow model-call budget.
+5. **`llm` action — SHIPPED (2026-07-12)** — summarize/extract-then-act
+   INSIDE Vireo (closes the loop the `webhook`+`{{body}}`→Ollama pattern only
+   half closed). Shipped semantics in §4 (the action row) and §4.1 (the
+   consent design it needed: per-workflow daily model-call budget, budget
+   presence IS consent, fail-closed guard chain, 25/tick + 20/apply run
+   caps). One call to the assistant server only; outputs re-enter the
+   template system (`{{llm.field}}`, pre-seeded empty, dotted tokens);
+   `gate` fails closed; choice fields (`oneOf`) are the hard rule for
+   model-directed `move` targets; `scope: "run"` is the scheduled-digest
+   shape. Engine in `Backend/Workflows/WorkflowEngineLLM.swift`, pure helpers
+   in `WorkflowLLM.swift`.
 
 Rejected for good: read-state triggers (fuzzy semantics, race-prone).
 Done in 0.0.37: SearchBarView migrated onto SearchConditionEditor (one
