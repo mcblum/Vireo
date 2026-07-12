@@ -68,6 +68,28 @@ final class SearchEditingTests: XCTestCase {
         XCTAssertNil(SearchEditing.promotion(of: ""))
     }
 
+    // MARK: live-count carry-over on a suggestion reshuffle
+
+    func test_prunedCounts_keepsSurvivingIDs_dropsTheRest() {
+        // Arrange — two priced rows; the reshuffle keeps one and adds a new one.
+        let counts = ["from:|sender contains": 12, "to:|recipient contains": 3]
+
+        // Act
+        let pruned = SearchEditing.prunedCounts(counts,
+                                                keeping: ["from:|sender contains", "is:unread|unread mail"])
+
+        // Assert — the surviving row keeps its last-known count (renders while
+        // the fresh pass runs); the departed row's count is gone; the new row
+        // starts blank (no entry).
+        XCTAssertEqual(pruned, ["from:|sender contains": 12])
+    }
+
+    func test_prunedCounts_emptySuggestionSet_clearsEverything() {
+        let pruned = SearchEditing.prunedCounts(["a": 1, "b": 2], keeping: [])
+
+        XCTAssertTrue(pruned.isEmpty)
+    }
+
     // MARK: before:/after: calendar day → chip
 
     func test_dateChip_formatsDayAndCarriesField() {
