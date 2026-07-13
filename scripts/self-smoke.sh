@@ -35,8 +35,13 @@ trap 'rm -rf "$TMPD"' EXIT
 # focusing an already-running Vireo. Hard cap in case something wedges launch.
 # --demo-update-pill stages a fake ready-update so the smoke can assert the
 # sidebar update pill actually renders (the UI that historically never showed).
+# -ApplePersistenceIgnoreState YES: smoke ends in exit() (or the kill -9 below),
+# which macOS records as abnormal termination — after a couple of runs every
+# launch blocks on the "reopen windows?" crash-history modal BEFORE
+# applicationDidFinishLaunching, so no window appears and the smoke fails/hangs.
+# The flag skips saved-state restoration (and that prompt) entirely.
 set +e
-VIREO_DATA_DIR="$TMPD" "$BIN" --smoke --demo-update-pill > "$TMPD/out.txt" 2>&1 &
+VIREO_DATA_DIR="$TMPD" "$BIN" --smoke --demo-update-pill -ApplePersistenceIgnoreState YES > "$TMPD/out.txt" 2>&1 &
 PID=$!
 for _ in $(seq 1 25); do kill -0 "$PID" 2>/dev/null || break; sleep 1; done
 kill -9 "$PID" 2>/dev/null
