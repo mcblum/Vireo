@@ -367,6 +367,28 @@ struct ReaderView: View {
     /// the right. Stays mounted across message switches (it sits above the veil),
     /// so its layout never re-flows — only the button state updates. Takes an
     /// optional message so it can render (disabled) before the first load lands.
+    /// Below this reader-column width the Reply / Reply All / Forward labels
+    /// wrapped onto a second toolbar line (field report: a smaller display).
+    /// The buttons drop to icon-only (with .help tooltips, per the hover
+    /// standard) instead of ever wrapping.
+    private static let compactActionThreshold: CGFloat = 640
+    @State private var toolbarWidth: CGFloat = .infinity
+    private var compactActions: Bool { toolbarWidth < Self.compactActionThreshold }
+
+    /// One reader action: full label when there's room, icon-only when the
+    /// column is narrow. The tooltip always names the action.
+    private func actionButton(_ title: String, systemImage: String,
+                              action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            if compactActions {
+                Label(title, systemImage: systemImage).labelStyle(.iconOnly)
+            } else {
+                Label(title, systemImage: systemImage)
+            }
+        }
+        .help(title)
+    }
+
     private func toolbar(_ m: ParsedMessage?) -> some View {
         HStack(spacing: 14) {
             if let m, m.isDraft {
@@ -392,9 +414,15 @@ struct ReaderView: View {
                 .tint(.red)
             } else {
                 Group {
-                    Button { if let m = replyTarget { state.reply(to: m, all: false) } } label: { Label("Reply", systemImage: "arrowshape.turn.up.left") }
-                    Button { if let m = replyTarget { state.reply(to: m, all: true) } } label: { Label("Reply All", systemImage: "arrowshape.turn.up.left.2") }
-                    Button { if let m = replyTarget { state.forward(m) } } label: { Label("Forward", systemImage: "arrowshape.turn.up.right") }
+                    actionButton("Reply", systemImage: "arrowshape.turn.up.left") {
+                        if let m = replyTarget { state.reply(to: m, all: false) }
+                    }
+                    actionButton("Reply All", systemImage: "arrowshape.turn.up.left.2") {
+                        if let m = replyTarget { state.reply(to: m, all: true) }
+                    }
+                    actionButton("Forward", systemImage: "arrowshape.turn.up.right") {
+                        if let m = replyTarget { state.forward(m) }
+                    }
                 }
                 .buttonStyle(.borderless)
                 .font(.callout)
@@ -451,6 +479,12 @@ struct ReaderView: View {
         }
         .padding(.horizontal, Theme.gutter)
         .frame(height: Theme.toolbarHeight)
+        // Width feed for the compact-action switch (see compactActions).
+        .background(GeometryReader { g in
+            Color.clear.onChange(of: g.size.width, initial: true) { _, w in
+                if abs(w - toolbarWidth) > 0.5 { toolbarWidth = w }
+            }
+        })
     }
 
     /// Message metadata box — subject + mode toggle on top; then a bar with

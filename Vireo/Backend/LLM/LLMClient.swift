@@ -44,6 +44,12 @@ struct LLMClient: Sendable {
         var body: [String: Any] = [
             "model": model,
             "stream": false,
+            // Keep the model RESIDENT between assistant passes. Ollama's
+            // default unloads after ~5 idle minutes; every next pass then paid
+            // a cold load (measured live: 24s cold vs 1.3s warm on the same
+            // box), calls queued behind it, and bursts blew the request
+            // timeout — on a second machine that read as 100% error verdicts.
+            "keep_alive": "30m",
             "messages": [
                 ["role": "system", "content": system],
                 ["role": "user", "content": user],
