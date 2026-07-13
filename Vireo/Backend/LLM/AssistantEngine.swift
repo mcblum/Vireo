@@ -57,6 +57,10 @@ final class AssistantEngine: ObservableObject {
     private let senderRules: SenderRuleStore
     private let folders: FolderStore
     private let hooks: Hooks
+    /// See catchUpAssistant: errored mail re-queues once per launch.
+    private var requeuedErrorsThisLaunch = false
+    /// Test seam: lets the E2E suite simulate "next launch" without a relaunch.
+    func resetErrorRequeueForTesting() { requeuedErrorsThisLaunch = false }
     private var llm: LLMConfig { hooks.llm() }
 
     init(notmuch: NotmuchClient, llmActivity: LLMActivityLog,
@@ -369,6 +373,19 @@ final class AssistantEngine: ObservableObject {
         // the guard and interleave with this pass.
         llmPreviewing = true
         defer { llmPreviewing = false }
+        // ONE automatic second chance per launch for errored mail (0.0.39,
+        // field finding): `llm-error` mostly marks TIMEOUT-class failures
+        // against a busy model box, and the catch-up window excluding the tag
+        // forever meant they never self-healed — two errors sat for days with
+        // Retry as the only door. Clearing the tag once per launch re-queues
+        // them through the normal bounded pass (backlog cap, 25/pass,
+        // reachability probe), so a chronically unparseable message costs at
+        // most one extra call per launch, while a bad-afternoon timeout heals
+        // on the next restart. The per-row Retry button is unchanged.
+        if !requeuedErrorsThisLaunch {
+            requeuedErrorsThisLaunch = true
+            try? await notmuch.tag(remove: ["llm-error"], matching: "tag:llm-error", lane: .background)
+        }
         let inboxClause = folders.inboxFolderClause()
         guard !inboxClause.isEmpty else { return }
         let since = Int(Date().addingTimeInterval(-30 * 24 * 3600).timeIntervalSince1970)   // last 30 days

@@ -223,6 +223,53 @@ final class AssistantE2ETests: XCTestCase {
         XCTAssertTrue(call.system.contains("not a real vendor"))
     }
 
+    // MARK: - Errored mail heals on the next launch
+
+    /// A call that fails with the model REACHABLE earns `llm-error` (never
+    /// re-scanned within a session — a chronically failing message must not
+    /// burn a call every sync tick). But timeouts against a busy box looked
+    /// the same and never self-healed (field finding: two errors sat for
+    /// days). The rule now: errored mail gets ONE automatic second chance per
+    /// launch, through the normal bounded pass.
+    @MainActor
+    func test_llmError_requeuesOncePerLaunch() async throws {
+        // A stateful handler: garbage first, valid verdicts after.
+        final class Mode: @unchecked Sendable {
+            private let lock = NSLock()
+            private var garbage = true
+            func heal() { lock.lock(); garbage = false; lock.unlock() }
+            var isGarbage: Bool { lock.lock(); defer { lock.unlock() }; return garbage }
+        }
+        let mode = Mode()
+        harness = try E2EHarness(chatHandler: { _ in
+            mode.isGarbage ? "not json at all" : FakeOllama.verdict(spam: false)
+        })
+        let token = IMAPFixture.uniqueID("e2e-heal")
+        let mid = "\(token)@vireo.test"
+        try harness.seed(messageID: mid, subject: "Heal me \(token)")
+        await harness.syncAndWait()
+
+        // The unparseable response earns llm-error…
+        try await harness.poll("the llm-error tag") {
+            await self.harness.count("id:\(mid) and tag:llm-error") == 1
+        }
+        // …and further passes THIS "launch" skip it (no new calls).
+        let callsBefore = harness.ollama.requests.filter { $0.user.contains(token) }.count
+        await harness.state.assistant.catchUpAssistant()
+        let callsAfter = harness.ollama.requests.filter { $0.user.contains(token) }.count
+        XCTAssertEqual(callsAfter, callsBefore, "errored mail must not re-scan within a launch")
+
+        // "Next launch" (test seam) with a healthy model → requeued and classified.
+        mode.heal()
+        harness.state.assistant.resetErrorRequeueForTesting()
+        await harness.state.assistant.catchUpAssistant()
+        try await harness.poll("the healed verdict") {
+            await self.harness.count("id:\(mid) and tag:llm-ham") == 1
+        }
+        let errored = await harness.count("id:\(mid) and tag:llm-error")
+        XCTAssertEqual(errored, 0)
+    }
+
     // MARK: - The spam-learning baseline (what 0.0.39 headline (a) changes)
 
     /// Corrections ride into the SYSTEM prompt. Today the injection is the
