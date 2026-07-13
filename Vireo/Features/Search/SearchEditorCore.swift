@@ -29,6 +29,7 @@ struct SearchEditorProxy {
 /// hand-built section cards + zIndex).
 struct SearchEditorCore<Chrome: View>: View {
     @EnvironmentObject var state: AppState
+    @EnvironmentObject var contactStore: ContactStore
 
     /// The definition under edit, host-owned.
     @Binding var text: String
@@ -113,7 +114,7 @@ struct SearchEditorCore<Chrome: View>: View {
             // EMPTY contact list and the dropdown stayed blank until the next
             // keystroke. Recompute when the data lands (debounced — the
             // contact indexer publishes in bursts).
-            .onChange(of: state.contacts.count) { scheduleRecompute() }
+            .onChange(of: contactStore.contacts.count) { scheduleRecompute() }
             .onChange(of: state.knownTags) { scheduleRecompute() }
             .onKeyPress(.downArrow) {
                 flushPendingRecompute()
@@ -162,7 +163,7 @@ struct SearchEditorCore<Chrome: View>: View {
     /// The user typed from:/to: but the contact list hasn't been built yet
     /// (first-ever launch — later launches warm-start from the disk cache).
     private var contactsPending: Bool {
-        state.contacts.isEmpty && SearchSuggestionEngine.wantsContacts(text)
+        contactStore.contacts.isEmpty && SearchSuggestionEngine.wantsContacts(text)
     }
 
     private var dateFieldWanted: (field: String, negated: Bool)? {
@@ -232,7 +233,7 @@ struct SearchEditorCore<Chrome: View>: View {
         guard suggestions.isEmpty else { suggestions = []; return }
         focused = true
         suggestions = SearchSuggestionEngine.suggest(text: text + " ",
-                                                     contacts: state.contacts,
+                                                     contacts: contactStore.contacts,
                                                      tags: state.knownTags)
         highlighted = 0
     }
@@ -268,7 +269,7 @@ struct SearchEditorCore<Chrome: View>: View {
         guard focused else { return }
         let t0 = Date()
         suggestions = SearchSuggestionEngine.suggest(text: text,
-                                                     contacts: state.contacts,
+                                                     contacts: contactStore.contacts,
                                                      tags: state.knownTags)
         highlighted = 0
         // Tripwire (ARCHITECTURE.md style): suggestion math is pure in-memory

@@ -5,6 +5,7 @@ import SwiftUI
 /// click to accept). Keyboard highlight and mouse hover share one highlighted
 /// index. Backspace on empty input removes the last pill.
 struct RecipientTokenField: View {
+    @EnvironmentObject var contactStore: ContactStore
     @EnvironmentObject var state: AppState
     let label: String
     @Binding var recipients: [EmailAddress]
@@ -135,7 +136,7 @@ struct RecipientTokenField: View {
 
     private func recompute(_ text: String) {
         let token = text.trimmingCharacters(in: .whitespaces)
-        suggestions = token.isEmpty ? [] : state.matchContacts(token)
+        suggestions = token.isEmpty ? [] : contactStore.match(token)
         highlighted = 0
     }
 

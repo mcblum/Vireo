@@ -30,6 +30,7 @@ struct VireoApp: App {
             RootView()
                 .environmentObject(state)
                 .environmentObject(state.llmActivity)   // so the list can show verdicts inline
+                .environmentObject(state.contactStore)  // harvested contacts, isolated from AppState
                 .environmentObject(state.folderStore)   // folder cache/hidden/order, isolated from AppState
                 .environmentObject(state.assistant)     // assistant busy/retry/models, isolated from AppState
                 .environmentObject(state.syncEngine)    // sync status/last-sync, isolated from AppState
