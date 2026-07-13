@@ -118,7 +118,7 @@ final class SyncEngine: ObservableObject {
             }
         }
         do {
-            try await attempt(servers: servers, accounts: accounts)
+            let report = try await attempt(servers: servers, accounts: accounts)
             indexer.cancel()
             _ = await indexer.value      // ensure no periodic reindex is mid-flight
             await hooks.indexNewMail()   // final pass catches the tail
@@ -128,13 +128,26 @@ final class SyncEngine: ObservableObject {
                 await SyncForensics.postWipeSuspicionBanner(journalCount: anomalies.count)
             }
             lastSyncDate = Date()
-            status = .idle
+            // Per-channel isolation (0.0.39): some accounts synced, some
+            // didn't → the healthy ones get the full cascade below, and the
+            // status line names exactly what failed instead of "all mail down".
+            if let failure = report.failures.first {
+                let others = report.failures.count > 1 ? " (+\(report.failures.count - 1) more)" : ""
+                status = .failed("\(failure.address): \(failure.message)\(others) — other accounts are up to date")
+                DebugLog.warn("sync: partial — \(report.succeeded.count) channel(s) OK, \(report.failures.count) failed")
+            } else {
+                status = .idle
+                DebugLog.log("sync: completed OK")
+            }
             activity.progress = nil
-            DebugLog.log("sync: completed OK")
             await hooks.afterSync()
         } catch {
             indexer.cancel()
-            status = .failed(error.localizedDescription)
+            let message = (error as? MbsyncRunner.SyncError).map { e -> String in
+                if case let .mbsync(stderr) = e { return MbsyncRunner.translate(stderr: stderr) }
+                return error.localizedDescription
+            } ?? error.localizedDescription
+            status = .failed(message)
             activity.progress = nil
             // Record the full mbsync stderr (not just the one-line footer) so a failed
             // sync is diagnosable from Settings ▸ Logs.
@@ -146,21 +159,21 @@ final class SyncEngine: ObservableObject {
     /// (the timer kicks before Wi-Fi associates), so a connection-level failure is
     /// retried a few times with backoff before it's reported. Real failures (auth,
     /// bad config) carry different errors and surface immediately.
-    private func attempt(servers: [MailServer], accounts: [Account]) async throws {
+    private func attempt(servers: [MailServer], accounts: [Account]) async throws -> MbsyncRunner.SyncReport {
         let maxAttempts = 3
         for attemptNumber in 1...maxAttempts {
             do {
                 try await hooks.prepareCredentials(servers, accounts)
-                try await runner.syncAll(servers: servers, accounts: accounts, onProgress: { done, total in
+                return try await runner.syncAll(servers: servers, accounts: accounts, onProgress: { done, total in
                     Task { @MainActor in self.activity.progress = .init(done: done, total: total) }
                 })
-                return
             } catch {
                 guard attemptNumber < maxAttempts, Self.isTransientNetworkError(error) else { throw error }
                 DebugLog.warn("sync: network not ready (attempt \(attemptNumber)/\(maxAttempts)), retrying — \(error.localizedDescription)")
                 try? await Task.sleep(for: .seconds(Double(attemptNumber) * 3))   // 3s, then 6s
             }
         }
+        return MbsyncRunner.SyncReport()   // unreachable: the loop returns or throws
     }
 
     /// True for connection-level errors that a moment's wait usually clears —

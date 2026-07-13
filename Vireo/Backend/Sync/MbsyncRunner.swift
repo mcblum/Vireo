@@ -16,12 +16,33 @@ actor MbsyncRunner {
     /// `onProgress(done, total)` reports near-side (local) message additions as
     /// mbsync streams them. Totals aren't known in advance — mbsync discovers
     /// them per mailbox — so `total` grows over the run.
+    /// One channel's failure, with the raw stderr and its human translation —
+    /// the status line shows `message`; Settings ▸ Logs has the raw.
+    struct ChannelFailure {
+        let channel: String        // account.maildir
+        let address: String        // for the status line
+        let message: String        // translated (see translate(stderr:))
+        let raw: String
+    }
+
+    /// The outcome of one sync pass, per channel (0.0.39 sync-failure
+    /// hardening): channels run INDEPENDENTLY, so one broken account no
+    /// longer reads as "all mail down" (the 2026-07-12 lesson — a missing
+    /// SASL plugin on one Gmail channel blocked everything for 80 minutes).
+    struct SyncReport {
+        var succeeded: [String] = []
+        var failures: [ChannelFailure] = []
+        var allFailed: Bool { succeeded.isEmpty && !failures.isEmpty }
+    }
+
+    @discardableResult
     func syncAll(servers: [MailServer], accounts: [Account],
-                 onProgress: (@Sendable (Int, Int) -> Void)? = nil) async throws {
-        guard !accounts.isEmpty else { return }
+                 onProgress: (@Sendable (Int, Int) -> Void)? = nil) async throws -> SyncReport {
+        guard !accounts.isEmpty else { return SyncReport() }
 
         // Make sure the bundled OpenSSL (mbsync) has a CA bundle to verify server certs.
         BundledTools.ensureCABundle()
+        Self.logEnvironmentFingerprint()
 
         let rcURL = BundledTools.supportDirectory.appendingPathComponent("mbsyncrc")
         for account in accounts {
@@ -32,28 +53,106 @@ actor MbsyncRunner {
         // Case-insensitive macOS FS can't hold two server folders differing only in
         // case (e.g. "Spam" and "spam"). Exclusions are PERSISTED and LEARNED from the
         // failure: mbsync names the box it couldn't open, so we exclude it, remember it
-        // forever, and retry. This replaces a fragile per-sync `mbsync --list` probe
-        // that dropped the exclusion whenever the LIST flaked and let the pull fail
-        // (and cost a network round-trip per account every sync).
+        // forever, and retry that channel.
         var exclusions = Self.persistedExclusions()
         try writeConfig(servers: servers, accounts: accounts, exclusions: exclusions, to: rcURL)
 
-        var attempts = 0
-        while true {
-            do {
-                try await runPull(rcURL: rcURL, onProgress: onProgress)
-                return   // indexing (`notmuch new`) is driven by the caller
-            } catch let SyncError.mbsync(stderr) {
-                attempts += 1
-                guard attempts <= 3, let (channel, box) = Self.caseCollision(in: stderr) else {
-                    throw SyncError.mbsync(stderr)
+        // Packaging self-check (the silent-fallback lesson): an OAuth account
+        // with no XOAUTH2 SASL plugin can only fail with the cryptic
+        // "Unable to find a callback: 18948" — fail those channels EARLY with
+        // a real message, and let the password channels sync on regardless.
+        let saslMissing = BundledTools.saslPluginDirectory == nil
+
+        var report = SyncReport()
+        for account in accounts {
+            if account.auth == .oauth, saslMissing {
+                report.failures.append(ChannelFailure(
+                    channel: account.maildir, address: account.address,
+                    message: "OAuth sign-in is unavailable — the bundled XOAUTH2 plugin is missing from this copy of Vireo (try reinstalling).",
+                    raw: "packaging self-check: saslPluginDirectory == nil"))
+                DebugLog.error("sync: \(account.address) skipped — XOAUTH2 SASL plugin missing (packaging)")
+                continue
+            }
+            var attempts = 0
+            while true {
+                do {
+                    try await runPull(rcURL: rcURL, channel: account.maildir, onProgress: onProgress)
+                    report.succeeded.append(account.maildir)
+                    break
+                } catch let SyncError.mbsync(stderr) {
+                    attempts += 1
+                    if attempts <= 3, let (channel, box) = Self.caseCollision(in: stderr) {
+                        exclusions[channel, default: []] = Array(Set(exclusions[channel, default: []]).union([box]))
+                        Self.savePersistedExclusions(exclusions)
+                        try writeConfig(servers: servers, accounts: accounts, exclusions: exclusions, to: rcURL)
+                        DebugLog.warn("sync: excluded case-collision box \"\(box)\" on \(channel); retrying")
+                        continue
+                    }
+                    let message = Self.translate(stderr: stderr)
+                    report.failures.append(ChannelFailure(channel: account.maildir,
+                                                          address: account.address,
+                                                          message: message, raw: stderr))
+                    DebugLog.error("sync: channel \(account.maildir) FAILED — \(message)")
+                    break
                 }
-                exclusions[channel, default: []] = Array(Set(exclusions[channel, default: []]).union([box]))
-                Self.savePersistedExclusions(exclusions)
-                try writeConfig(servers: servers, accounts: accounts, exclusions: exclusions, to: rcURL)
-                DebugLog.warn("sync: excluded case-collision box \"\(box)\" on \(channel); retrying")
             }
         }
+        // Nothing synced at all → the caller's existing failure path (incl. the
+        // transient-network retry) still applies; single-account setups and the
+        // integration tests keep their throw-on-failure contract.
+        if report.allFailed, let first = report.failures.first {
+            throw SyncError.mbsync(first.raw)
+        }
+        return report
+    }
+
+    // MARK: - Failure hardening (0.0.39)
+
+    /// mbsync/SASL stderr → a sentence a user can act on. The raw text stays
+    /// in the log; this is what the status line shows.
+    static func translate(stderr: String) -> String {
+        let s = stderr.lowercased()
+        if s.contains("unable to find a callback") {
+            // Apple's system XOAUTH2 plugin picked up instead of ours — the
+            // packaged-app silent-fallback failure (2026-07-12, 80 minutes).
+            return "Sign-in failed inside the mail engine — Vireo's XOAUTH2 plugin wasn't used (try reinstalling Vireo)."
+        }
+        if s.contains("authenticationfailed") || s.contains("invalid credentials")
+            || s.contains("login failed") || s.contains("authentication failed")
+            || (s.contains("authenticate") && s.contains("failed")) {
+            return "The server rejected the sign-in — check the account's password or re-authorize it in Settings ▸ Accounts."
+        }
+        if s.contains("uidvalidity") {
+            return "The server reset a folder's sync state — Vireo is re-downloading it (tags are backed up; see Settings ▸ Diagnostics if anything looks wrong)."
+        }
+        if s.contains("certificate") || s.contains("ssl") || s.contains("tls") {
+            return "Couldn't make a secure connection to the server (certificate/TLS problem)."
+        }
+        for phrase in ["no route to host", "network is unreachable", "connection refused",
+                       "could not resolve host", "name resolution", "timed out",
+                       "connection reset", "host is down", "network is down"]
+        where s.contains(phrase) {
+            return "Couldn't reach the mail server — the network or the server looks down."
+        }
+        // Fallback: mbsync's own last line, which at least names the operation.
+        let lastLine = stderr.split(separator: "\n").map(String.init)
+            .last { !$0.trimmingCharacters(in: .whitespaces).isEmpty }
+        return lastLine ?? "The mail engine reported an error (see Settings ▸ Logs)."
+    }
+
+    /// One line per CHANGE of the effective sync environment — which mbsync
+    /// binary runs and whether the SASL plugin resolved. This is the first
+    /// thing to check when a sync failure makes no sense; logging it every
+    /// sync would be noise at a 1-minute interval.
+    private static var lastEnvFingerprint: String?
+    static func logEnvironmentFingerprint() {
+        let mbsync = BundledTools.path(for: "mbsync")
+        let bundled = mbsync.contains("/Contents/Helpers/")
+        let sasl = BundledTools.saslPluginDirectory
+        let fingerprint = "engine=\(mbsync) bundled=\(bundled) sasl=\(sasl ?? "MISSING")"
+        guard fingerprint != lastEnvFingerprint else { return }
+        lastEnvFingerprint = fingerprint
+        DebugLog.log("sync: \(fingerprint)")
     }
 
     private func writeConfig(servers: [MailServer], accounts: [Account],
@@ -62,13 +161,14 @@ actor MbsyncRunner {
         try rc.write(to: rcURL, atomically: true, encoding: .utf8)
     }
 
-    /// `mbsync -a` for every channel, parsing near-side progress counters as they
-    /// stream (throttled to ~1%/total). Throws `SyncError.mbsync(stderr)` on failure.
-    private func runPull(rcURL: URL, onProgress: (@Sendable (Int, Int) -> Void)?) async throws {
+    /// `mbsync <channel>` for ONE channel (isolation: a broken account fails
+    /// alone), parsing near-side progress counters as they stream (throttled
+    /// to ~1%/total). Throws `SyncError.mbsync(stderr)` on failure.
+    private func runPull(rcURL: URL, channel: String, onProgress: (@Sendable (Int, Int) -> Void)?) async throws {
         let mbsync = BundledTools.path(for: "mbsync")
         let last = Reported()
         let pull = try await Subprocess.runWithProgress(
-            mbsync, ["-c", rcURL.path, "-a"], env: BundledTools.childEnvironment
+            mbsync, ["-c", rcURL.path, channel], env: BundledTools.childEnvironment
         ) { line in
             // Resync forensics: UIDVALIDITY complaints and sync-state notices are
             // the breadcrumbs for the tag-wiping full-re-download class of event
