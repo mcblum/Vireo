@@ -72,11 +72,17 @@ enum DraftOpener {
         return defaultAccount
     }
 
-    /// The editor body for a resumed draft. HTML degrades to plain text (see
-    /// the type comment); either way the text carries the editor's own body
-    /// attributes — a bare NSAttributedString renders default-BLACK ink,
+    /// The editor body for a resumed draft. HTML goes through the
+    /// deserializer (0.0.39: full-fidelity resume for synced-down drafts —
+    /// the serializer's own output round-trips exactly; foreign HTML maps
+    /// into the nearest allowed constructs). Plain text — and the fallback
+    /// when parsing yields nothing — carries the editor's own body
+    /// attributes: a bare NSAttributedString renders default-BLACK ink,
     /// unreadable in dark mode.
     static func body(from m: ParsedMessage) -> NSAttributedString {
+        if m.isHTML, let rich = RichTextDeserializer.attributedString(fromHTML: m.body) {
+            return rich
+        }
         let text = (m.isHTML ? HTMLSanitizer.plainText(from: m.body) : m.body)
             .trimmingCharacters(in: .whitespacesAndNewlines)
         return NSAttributedString(string: text, attributes: DraftBody.bodyAttributes)

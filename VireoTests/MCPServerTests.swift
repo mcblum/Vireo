@@ -144,6 +144,11 @@ final class MCPServerTests: XCTestCase {
         XCTAssertEqual(seen, ["search_mail", "read_thread", "triage",
                               "list_mailboxes", "save_nest", "compose_draft",
                               "list_workflows", "upsert_workflow", "delete_workflow",
-                              "test_workflow", "apply_workflow"])
+                              "test_workflow", "apply_workflow",
+                              // 0.0.39 surface completion:
+                              "raw_message", "manage_folder",
+                              "list_reminders", "set_reminder", "cancel_reminder",
+                              "list_drafts", "open_draft", "discard_draft",
+                              "run_workflow"])
     }
 }

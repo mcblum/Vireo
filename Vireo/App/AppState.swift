@@ -349,7 +349,9 @@ final class AppState: ObservableObject {
     }
 
     /// The compose draft currently shown in the panel (nil = panel closed).
-    @Published var composeDraft: ComposeDraft?
+    @Published var composeDraft: ComposeDraft? {
+        didSet { if let d = composeDraft { observeDraftForAutosave(d) } }
+    }
     /// Drafts the user minimized — kept intact so they can browse and reopen.
     @Published var minimizedDrafts: [ComposeDraft] = []
     /// Sends held for the undo window, oldest first (see `queueSend`). Each shows
@@ -1134,6 +1136,29 @@ final class AppState: ObservableObject {
 
     private var draftSaveTimer: Timer?
     private static let draftSaveInterval: TimeInterval = 15
+
+    /// 0.0.39 draft polish: continuous autosave. Every ComposeDraft is an
+    /// ObservableObject — subscribe to the LIVE ones and snapshot to the
+    /// DraftStore 2s after edits stop. Local-only on this path (the server
+    /// APPEND stays at the key moments: minimize/window/stash), so typing
+    /// never generates IMAP traffic. The 15s timer remains the backstop for
+    /// anything unobserved.
+    private var draftAutosaves: [UUID: AnyCancellable] = [:]
+    private static let draftAutosaveDebounce: TimeInterval = 2
+
+    func observeDraftForAutosave(_ draft: ComposeDraft) {
+        guard draftAutosaves[draft.id] == nil else { return }
+        draftAutosaves[draft.id] = draft.objectWillChange
+            .debounce(for: .seconds(Self.draftAutosaveDebounce), scheduler: DispatchQueue.main)
+            .sink { [weak self, weak draft] _ in
+                guard let draft, !draft.isEmpty else { return }
+                self?.draftStore.save(draft)
+            }
+    }
+
+    /// Stop observing a draft that was sent or discarded (its snapshot is
+    /// already deleted; a late debounce tick must not resurrect it).
+    func stopDraftAutosave(_ id: UUID) { draftAutosaves[id] = nil }
 
     /// Every open/minimized/windowed draft worth keeping.
     private var liveDrafts: [ComposeDraft] {
@@ -3321,13 +3346,32 @@ final class AppState: ObservableObject {
         stashCurrent()
         let file = m.filenames.first
         let headers = file.flatMap { Self.rawHeaders(atPath: $0) } ?? [:]
-        composeDraft = DraftOpener.compose(
+        let draft = DraftOpener.compose(
             from: m,
             headers: headers,
             accounts: accounts,
             accountMaildir: file.flatMap(Self.folderLocation)?.accountMaildir,
             defaultAccount: sendingAccount)
+        composeDraft = draft
+        rehydrateAttachments(into: draft, from: m)
         return nil
+    }
+
+    /// 0.0.39 draft polish: a resumed draft's attachments come back too. The
+    /// bytes live in the message's MIME parts — fetched async (they can be
+    /// big), appended as the fetches land; the composer's chips fill in live.
+    /// Best-effort per part: a missing/corrupt part is skipped, the rest and
+    /// the text still resume.
+    private func rehydrateAttachments(into draft: ComposeDraft, from m: ParsedMessage) {
+        guard !m.attachments.isEmpty, draft.attachments.isEmpty else { return }
+        Task {
+            for att in m.attachments {
+                guard let data = try? await notmuch.attachmentData(messageID: m.id, partID: att.partID),
+                      !data.isEmpty else { continue }
+                draft.attachments.append(ComposeAttachment(filename: att.filename,
+                                                           mimeType: att.mimeType, data: data))
+            }
+        }
     }
 
     /// Message-list path: resolve the thread and open its draft message (the
@@ -3391,7 +3435,9 @@ final class AppState: ObservableObject {
     /// Collapse the open draft to a pill (keeping it) so the user can browse.
     /// Empty drafts are dropped rather than cluttering the tray.
     /// Drafts that have been popped out into their own window (no pill while open).
-    @Published var windowedDrafts: [UUID: ComposeDraft] = [:]
+    @Published var windowedDrafts: [UUID: ComposeDraft] = [:] {
+        didSet { windowedDrafts.values.forEach(observeDraftForAutosave) }
+    }
 
     func minimizeCompose() {
         guard let d = composeDraft else { return }
@@ -3423,6 +3469,7 @@ final class AppState: ObservableObject {
         minimizedDrafts.removeAll { $0.id == draft.id }
         windowedDrafts[draft.id] = nil
         if composeDraft?.id == draft.id { composeDraft = nil }
+        stopDraftAutosave(draft.id)     // a late debounce tick must not resurrect it
         draftStore.delete(draft.id)     // sent or discarded → drop the saved copy
         serverDeleteDraft(draft)        // …and the server copy, if it was synced there
         purgeLocalDraftFiles(messageID: Self.draftMessageID(for: draft))   // …and any already-synced maildir copies, NOW
