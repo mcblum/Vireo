@@ -14,10 +14,9 @@ final class WorkflowE2ETests: XCTestCase {
     }
 
     @MainActor
-    override func tearDown() {
-        harness?.shutdown()
+    override func tearDown() async throws {
+        await harness?.shutdown()
         harness = nil
-        super.tearDown()
     }
 
     /// An enabled arrival workflow: condition matches one of two seeded

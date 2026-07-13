@@ -21,10 +21,9 @@ final class AssistantE2ETests: XCTestCase {
     }
 
     @MainActor
-    override func tearDown() {
-        harness?.shutdown()
+    override func tearDown() async throws {
+        await harness?.shutdown()
         harness = nil
-        super.tearDown()
     }
 
     @MainActor
@@ -137,6 +136,91 @@ final class AssistantE2ETests: XCTestCase {
             let files = await self.harness.files("id:\(mid) and tag:spam")
             return files.count == 1 && files[0].contains("/fixture/Spam/")
         }
+    }
+
+    // MARK: - Spam learning (0.0.39): the sender-rule gate
+
+    /// The full learning loop: the model calls a sender's mail ham; the user
+    /// overrules by marking it spam (writing a sender rule); the SAME sender's
+    /// NEXT arrival files to Spam with NO model call — even in confirm-first,
+    /// because it's the user's own prior decision replaying.
+    @MainActor
+    func test_senderRule_spamGate_nextArrivalFilesWithoutModelCall() async throws {
+        try makeHarness()   // confirm-first, handler says ham for unmarked mail
+        let sender = "rules@e2e-rulegate.example"
+        let tokenA = IMAPFixture.uniqueID("e2e-rule-a")
+        let tokenB = IMAPFixture.uniqueID("e2e-rule-b")
+        let aID = "\(tokenA)@vireo.test", bID = "\(tokenB)@vireo.test"
+
+        try harness.seed(messageID: aID, subject: "First contact \(tokenA)",
+                         from: "Rules <\(sender)>")
+        await harness.syncAndWait()
+        try await harness.poll("first message reviewed (model says ham)") {
+            await self.harness.count("id:\(aID) and tag:llm-ham") == 1
+        }
+
+        // The user overrules: mark spam → sender rule + structured correction.
+        harness.state.markSpam(messageID: aID, reason: "unwanted newsletter")
+        try await harness.poll("the spam ruling landing in the store") {
+            self.harness.state.senderRules.rule(for: sender)?.isSpam == true
+        }
+
+        // The correction was also recorded (the few-shot side of the same decision).
+        XCTAssertTrue(harness.state.llm.structuredCorrections.contains { $0.sender == sender && $0.isSpam },
+                      "overruling the model must record a structured correction")
+
+        // The sender's next arrival gates: the BLOCKLIST classifier (the mirror
+        // pass) tags it spam and pulls it from the inbox before the assistant
+        // pass even runs — the model is never asked.
+        try harness.seed(messageID: bID, subject: "Second contact \(tokenB)",
+                         from: "Rules <\(sender)>")
+        await harness.syncAndWait()
+        try await harness.poll("the gated arrival's spam tag") {
+            await self.harness.count("id:\(bID) and tag:spam") == 1
+        }
+        let modelCallsForB = harness.ollama.requests.filter { $0.user.contains(tokenB) }.count
+        XCTAssertEqual(modelCallsForB, 0, "a ruled sender's mail must never reach the model")
+
+        // …and it files to Spam server-side even though the mode is confirm-first
+        // (reconcileSpamRouting pushes stranded spam tags after each sync).
+        try await harness.poll("server-side filing of the gated arrival", timeout: 60) {
+            if (try? IMAPFixture.imapctl("uid-count", "Spam", bID)) == "1" { return true }
+            await self.harness.syncAndWait()
+            return (try? IMAPFixture.imapctl("uid-count", "Spam", bID)) == "1"
+        }
+
+        // ⌘Z of the mark-spam gesture retracts the rule it wrote — a mis-click
+        // must not leave a permanent auto-filing rule behind.
+        harness.state.undo()
+        try await harness.poll("the rule retracting on undo") {
+            self.harness.state.senderRules.rule(for: sender) == nil
+        }
+    }
+
+    /// The user's correction rides into the prompt for OTHER mail from the same
+    /// domain — the sender/domain-matched few-shot injection.
+    @MainActor
+    func test_structuredCorrection_injectedForSameDomainMail() async throws {
+        let correction = AssistantCorrection(sender: "billing@e2e-fewshot.example",
+                                             domain: "e2e-fewshot.example",
+                                             isSpam: true, subject: "Fake invoice",
+                                             reason: "not a real vendor", date: Date())
+        try makeHarness { cfg in
+            cfg.llm?.structuredCorrections = [correction]
+        }
+        let token = IMAPFixture.uniqueID("e2e-fewshot")
+        let mid = "\(token)@vireo.test"
+        try harness.seed(messageID: mid, subject: "Receipt \(token)",
+                         from: "Sales <sales@e2e-fewshot.example>")   // same domain, different address
+        await harness.syncAndWait()
+        try await harness.poll("classification of the same-domain mail") {
+            await self.harness.count("id:\(mid) and tag:llm-reviewed") == 1
+        }
+
+        let call = try XCTUnwrap(harness.ollama.requests.first { $0.user.contains(token) })
+        XCTAssertTrue(call.system.contains("billing@e2e-fewshot.example"),
+                      "the domain-matched correction must be injected")
+        XCTAssertTrue(call.system.contains("not a real vendor"))
     }
 
     // MARK: - The spam-learning baseline (what 0.0.39 headline (a) changes)

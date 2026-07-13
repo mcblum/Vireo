@@ -86,13 +86,30 @@ actor MbsyncRunner {
 
     private static let exclusionsKey = "mbsyncCaseExclusions"
 
+    /// Learned exclusions are PROFILE state. Under a test profile
+    /// (`supportDirectoryOverride`) they live in a file inside that profile —
+    /// never `UserDefaults.standard`, which the test host SHARES with the real
+    /// app: a transient mbsync failure inside one test run once "learned"
+    /// `fixture: [Archive, Drafts]` into the developer's real defaults, and
+    /// every later run (any commit) silently skipped those folders.
+    private static var exclusionsFileURL: URL? {
+        BundledTools.supportDirectoryOverride?.appendingPathComponent("mbsync-exclusions.json")
+    }
+
     static func persistedExclusions() -> [String: [String]] {
+        if let url = exclusionsFileURL {
+            guard let data = try? Data(contentsOf: url),
+                  let dict = try? JSONDecoder().decode([String: [String]].self, from: data) else { return [:] }
+            return dict
+        }
         guard let data = UserDefaults.standard.data(forKey: exclusionsKey),
               let dict = try? JSONDecoder().decode([String: [String]].self, from: data) else { return [:] }
         return dict
     }
     static func savePersistedExclusions(_ ex: [String: [String]]) {
-        if let data = try? JSONEncoder().encode(ex) { UserDefaults.standard.set(data, forKey: exclusionsKey) }
+        guard let data = try? JSONEncoder().encode(ex) else { return }
+        if let url = exclusionsFileURL { try? data.write(to: url) }
+        else { UserDefaults.standard.set(data, forKey: exclusionsKey) }
     }
 
     /// Parse mbsync's case-collision failure — "channel <ch>: near/far side box <box>

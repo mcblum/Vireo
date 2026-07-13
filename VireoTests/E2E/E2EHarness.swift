@@ -92,9 +92,18 @@ final class E2EHarness {
         state = AppState()
     }
 
-    /// Tear down: MUST be called from the test's tearDown. (Not deinit —
+    /// Tear down: MUST be awaited from the test's tearDown. (Not deinit —
     /// the process-global overrides need deterministic reset order.)
-    func shutdown() {
+    ///
+    /// QUIESCE FIRST: ops the test triggered (spam routing, undo's rescue)
+    /// ride the op queue, which schedules its own `syncMail()` — a sync that
+    /// would otherwise fire AFTER this harness releases the global overrides
+    /// and run mbsync against the NEXT test's profile (this corrupted the
+    /// sync-loop integration tests: 0 seeded messages + a crash). `syncMail`
+    /// chains serially, so awaiting one more sync drains anything queued.
+    func shutdown() async {
+        await state.mailOps.quiesce()      // ops + the drain's own sync, fully done
+        await state.syncMail().value       // anything else chained
         ollama.stop()
         BundledTools.supportDirectoryOverride = nil
         MbsyncConfig.maildirRootOverride = nil

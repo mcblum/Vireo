@@ -132,9 +132,23 @@ actor MailOpQueue {
             await executor(batch)
             executedBatches += 1
         }
-        draining = false
+        // `draining` stays true THROUGH the drain's sync: `quiesce()` must not
+        // report idle while onDrain is about to fire one (the E2E harness
+        // releases process-global profile overrides on idle — a sync scheduled
+        // after that ran against the wrong profile). Intents enqueued while
+        // onDrain's sync runs see draining=true, skip starting, and are picked
+        // up by the trailing drainIfNeeded.
         if executedBatches > 0 { await onDrain() }
-        // Intents enqueued while onDrain's sync ran start a fresh drain.
+        draining = false
         drainIfNeeded()
+    }
+
+    /// Wait until the queue is FULLY idle — nothing pending, no drain (or its
+    /// trailing sync) in flight. The E2E harness awaits this before tearing
+    /// down its profile overrides.
+    func quiesce() async {
+        while draining || !pending.isEmpty {
+            try? await Task.sleep(for: .milliseconds(25))
+        }
     }
 }
