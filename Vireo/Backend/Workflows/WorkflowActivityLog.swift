@@ -23,17 +23,23 @@ final class WorkflowActivityLog: ObservableObject {
         /// apply), "scheduled" (a timer run). Receipts written before 0.0.38
         /// carried `retroactive: Bool` instead — decoded into apply/arrival.
         let origin: String
+        /// The engine run this firing belonged to — ties a batch of receipts
+        /// (one apply/scheduled sweep) together and matches the undo group's
+        /// `MailEventSource.workflow(runID:)`. nil on receipts written before
+        /// it was recorded (0.0.38) — decoded tolerantly, rendered as absent.
+        let runID: UUID?
 
         /// Anything that wasn't a live arrival — drives the batch badge in
         /// the Settings viewer.
         var isBatchRun: Bool { origin != AppState.WorkflowRunOrigin.arrival.rawValue }
 
         enum CodingKeys: String, CodingKey {
-            case id, date, workflowID, workflowName, messageID, subject, from, actions, failures, retroactive, origin
+            case id, date, workflowID, workflowName, messageID, subject, from, actions, failures, retroactive, origin, runID
         }
         init(id: UUID = UUID(), date: Date, workflowID: UUID, workflowName: String,
              messageID: String, subject: String, from: String,
-             actions: [String], failures: [String], origin: String = "arrival") {
+             actions: [String], failures: [String], origin: String = "arrival",
+             runID: UUID? = nil) {
             self.id = id
             self.date = date
             self.workflowID = workflowID
@@ -44,6 +50,7 @@ final class WorkflowActivityLog: ObservableObject {
             self.actions = actions
             self.failures = failures
             self.origin = origin
+            self.runID = runID
         }
         init(from decoder: Decoder) throws {
             let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -58,6 +65,7 @@ final class WorkflowActivityLog: ObservableObject {
             failures = try c.decodeIfPresent([String].self, forKey: .failures) ?? []
             origin = try c.decodeIfPresent(String.self, forKey: .origin)
                 ?? ((try c.decodeIfPresent(Bool.self, forKey: .retroactive) ?? false) ? "apply" : "arrival")
+            runID = try c.decodeIfPresent(UUID.self, forKey: .runID)
         }
         func encode(to encoder: Encoder) throws {
             var c = encoder.container(keyedBy: CodingKeys.self)
@@ -71,6 +79,7 @@ final class WorkflowActivityLog: ObservableObject {
             try c.encode(actions, forKey: .actions)
             try c.encode(failures, forKey: .failures)
             try c.encode(origin, forKey: .origin)
+            try c.encodeIfPresent(runID, forKey: .runID)
         }
     }
 

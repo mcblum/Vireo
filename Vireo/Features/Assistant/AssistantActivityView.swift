@@ -7,11 +7,12 @@ import AppKit
 /// an interactive assistant later.
 /// The tabs in the assistant drawer.
 enum AssistantTab: String, CaseIterable, Identifiable {
-    case activity, subscriptions, logs, chat
+    case activity, workflows, subscriptions, logs, chat
     var id: String { rawValue }
     var icon: String {
         switch self {
         case .activity:      return "list.bullet.rectangle"
+        case .workflows:     return "arrow.trianglehead.branch"
         case .subscriptions: return "bell.slash"
         case .logs:          return "doc.text"
         case .chat:          return "bubble.left.and.bubble.right"
@@ -19,7 +20,8 @@ enum AssistantTab: String, CaseIterable, Identifiable {
     }
     var title: String {
         switch self {
-        case .activity:      return "Activity"
+        case .activity:      return "Assistant activity"
+        case .workflows:     return "Workflow activity"
         case .subscriptions: return "Subscriptions"
         case .logs:          return "Logs"
         case .chat:          return "Chat"
@@ -63,7 +65,7 @@ struct AssistantPanel: View {
             content
             // The mode/model footer is only meaningful for the LLM-backed tabs, and only
             // when the assistant is actually on.
-            if state.llm.isConfigured && tab != .subscriptions && tab != .logs {
+            if state.llm.isConfigured && tab != .subscriptions && tab != .logs && tab != .workflows {
                 Divider()
                 footer
             }
@@ -94,6 +96,16 @@ struct AssistantPanel: View {
         .onChange(of: state.llm.isConfigured) {
             if !state.llm.isConfigured && tab == .chat { tab = .activity }
         }
+        // Deep-link: land on a requested tab (Settings ▸ Workflows' "View all
+        // activity" jumps to the workflow traces here).
+        .onAppear(perform: consumeRequestedTab)
+        .onChange(of: state.requestedAssistantTab) { consumeRequestedTab() }
+    }
+
+    private func consumeRequestedTab() {
+        guard let requested = state.requestedAssistantTab else { return }
+        tab = requested
+        state.requestedAssistantTab = nil
     }
 
     /// The selected tab's content.
@@ -120,6 +132,10 @@ struct AssistantPanel: View {
             } else {
                 aiDisabledPrompt
             }
+        case .workflows:
+            // Workflow traces are NOT an AI feature — the tab works with the
+            // assistant off (workflows run regardless).
+            WorkflowActivityView(log: state.workflowActivity)
         case .subscriptions:
             SubscriptionsList(store: state.subscriptions) { sub in
                 state.unsubscribe(sub.info, from: EmailAddress(name: sub.senderName, address: sub.senderEmail))
@@ -327,8 +343,9 @@ private struct MenuRow: View {
 }
 
 /// Small search field at the top of the Activity / Subscriptions lists, styled like the
-/// message-list search bar.
-private struct AssistantSearchBar: View {
+/// message-list search bar. Shared with the Workflow activity tab
+/// (WorkflowActivityView) so the panel's filter fields all read the same.
+struct AssistantSearchBar: View {
     @Binding var text: String
     var prompt: String
     var body: some View {

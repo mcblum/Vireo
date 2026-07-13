@@ -594,6 +594,19 @@ struct WorkflowsSettings: View {
         let recent = state.workflowActivity.recent(for: workflow.id, limit: 10)
         if !recent.isEmpty {
             card("Recent activity") {
+                // The cross-workflow trace viewer lives in the main window's
+                // assistant panel (Workflow activity tab) — this jumps there.
+                HStack {
+                    Spacer()
+                    TextPillButton(title: "View all activity", tint: .secondary) {
+                        state.requestedAssistantTab = .workflows
+                        state.showAssistantDrawer = true
+                        // Settings is its own window; the panel is in the main one.
+                        NSApp.windows.first { $0.frameAutosaveName == "VireoMain" }?
+                            .makeKeyAndOrderFront(nil)
+                        NSApp.activate(ignoringOtherApps: true)
+                    }
+                }
                 ForEach(recent) { entry in
                     VStack(alignment: .leading, spacing: 2) {
                         HStack {

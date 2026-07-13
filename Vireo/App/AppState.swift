@@ -544,6 +544,10 @@ final class AppState: ObservableObject {
     /// Deep-link one level further: the workflow Settings ▸ Workflows should
     /// select on arrival (the "Create Workflow from Search/Nest" paths).
     @Published var requestedWorkflowID: UUID? = nil
+    /// Deep-link into the assistant panel: land on a specific tab next time it
+    /// shows (AssistantPanel consumes and clears it) — e.g. Settings ▸
+    /// Workflows' "View all activity" jumping to the Workflow activity tab.
+    @Published var requestedAssistantTab: AssistantTab? = nil
 
     init() {
         // Debounce live typing into the query layer. Synchronous didSet hook:

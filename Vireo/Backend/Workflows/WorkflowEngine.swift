@@ -536,7 +536,7 @@ extension AppState {
                                       workflowName: workflow.name, messageID: messageID,
                                       subject: meta.subject, from: meta.from,
                                       actions: taken, failures: failures,
-                                      origin: origin.rawValue))
+                                      origin: origin.rawValue, runID: runID))
         if !failures.isEmpty {
             DebugLog.log("workflow: “\(workflow.name)” on \(messageID): \(failures.joined(separator: "; "))")
         }
