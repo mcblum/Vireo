@@ -309,9 +309,18 @@ model, and the preview pane never simulates one.
   its own wake. A workflow whose action un-matches its own condition is fine;
   one that re-matches another workflow's condition runs that one ONCE (seen-set
   still guards per-message).
-- **Activity log:** every firing appends to `workflow-activity.json` (message,
-  workflow, actions taken/failed, timestamp) with a viewer in Settings ▸
-  Workflows — the same auditability contract as the assistant's verdict log.
+- **Activity log:** every firing appends to `workflow-activity.json` — message
+  identity (id + subject/from snapshot), workflow, actions taken/failed
+  (skip receipts verbatim), timestamp, `origin` (the `WorkflowRunOrigin` raw),
+  and since 0.0.38 the engine `runID` (ties a batch's receipts together and
+  matches the undo group's `MailEventSource.workflow(runID:)`; decoded
+  tolerantly — older receipts render without it). Capped at 500 entries,
+  oldest pruned. Two viewers: the per-workflow "Recent activity" card in
+  Settings ▸ Workflows, and the cross-workflow **Workflow activity** tab in
+  the assistant panel (`Features/Assistant/WorkflowActivityView.swift`) —
+  filterable (workflow / problems-only / free text), context-scoped to the
+  selected message, receipt detail with Open Message. The same auditability
+  contract as the assistant's verdict log.
   Undo: triage actions land on the normal undo stack, grouped ("Undo workflow
   'Kids' school mail'").
 

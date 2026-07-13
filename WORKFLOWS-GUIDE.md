@@ -107,6 +107,29 @@ workflow fires:
 otherwise falls back to the snippet — handy since summaries take up to 45
 seconds to generate and a chain never leaves you with a blank notification.
 
+## Seeing what your workflows did
+
+Every firing writes a receipt: which workflow, which message, what each action
+did, and what failed or skipped (a spent model budget, a closed gate, a
+message you'd marked not-spam). Two places to read them:
+
+- **The Workflow activity tab in the assistant panel** (the panel toggles from
+  the sidebar's Assistant row) — the full stream, every workflow, newest
+  first. **It's context-aware:** with a message selected in the list, the tab
+  shows just that conversation's receipts — "what touched this email" — with a
+  **Show All** button to widen back out. Filter by workflow, flip **Problems
+  only** to see just failures and skips, or type to search subjects, senders,
+  and action text. Click a receipt for the full record — every action line,
+  the run id, the origin (arrival, apply, scheduled, manual, reminder) — and
+  **Open Message** to jump to the mail itself (if it's since been deleted, the
+  receipt says so instead).
+- **Settings ▸ Workflows** — each workflow's editor shows its own last few
+  receipts inline ("Recent activity"), with a "View all activity" shortcut to
+  the panel tab.
+
+Receipts are a trail, not an archive: Vireo keeps the last 500 operations and
+prunes the oldest.
+
 ## Worked examples
 
 ### 1. The daily unread count
