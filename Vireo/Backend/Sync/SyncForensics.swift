@@ -1,4 +1,5 @@
 import Foundation
+import UserNotifications
 
 /// Instrumentation + protection for the 2026-07-10 class of failure: a Gmail
 /// maildir was silently re-downloaded in full (suspected server UIDVALIDITY
@@ -11,9 +12,10 @@ import Foundation
 ///   sync; a journal that VANISHES or resets across one pull is the smoking
 ///   gun, logged loudly with the folder it happened to.
 /// - **Tag backups** — `notmuch dump` (gzipped, rotated) before syncs, at most
-///   once per `backupInterval`. A wipe stops being data loss: tags are
-///   restorable with `notmuch restore` from Settings ▸ Logs guidance (an
-///   in-app restore flow needs its own ruling — the dump is the prerequisite).
+///   once per `backupInterval`. A wipe stops being data loss: detection posts
+///   a banner and Settings ▸ Diagnostics offers a one-click PROMPTED restore
+///   (ruled 2026-07-13: never automatic — a backup is up to 30 min old, and
+///   replaying it also reverts every legitimate change made since).
 enum SyncForensics {
 
     // MARK: - Sync-state journal watchdog
@@ -40,21 +42,72 @@ enum SyncForensics {
     /// After a sync, compare against the pre-sync snapshot and shout about
     /// anything that points at a discarded sync state. A journal legitimately
     /// GROWS (new messages) — vanishing or collapsing to near-empty does not
-    /// happen in normal operation.
-    static func compareJournals(before: [String: Int], accounts: [Account]) {
+    /// happen in normal operation. Returns the affected journals so the engine
+    /// can surface the PROMPTED restore flow (ruled 2026-07-13: never
+    /// auto-restore — backups are up to 30 min old, and replaying one would
+    /// also revert every legitimate change made since).
+    @discardableResult
+    static func compareJournals(before: [String: Int], accounts: [Account]) -> [String] {
         let after = journalSnapshot(accounts: accounts)
+        var anomalies: [String] = []
         for (journal, oldSize) in before {
             guard let newSize = after[journal] else {
                 DebugLog.error("sync-forensics: journal VANISHED across one sync — \(journal) " +
                                "(was \(oldSize) bytes). This is the UIDVALIDITY-reset / state-loss " +
                                "signature that wipes tags via a full re-download.")
+                anomalies.append(journal)
                 continue
             }
             if oldSize > journalResetFloor && newSize < oldSize / 4 {
                 DebugLog.error("sync-forensics: journal COLLAPSED \(oldSize)→\(newSize) bytes — \(journal). " +
                                "A rewritten sync state re-downloads the mailbox and wipes its tags.")
+                anomalies.append(journal)
             }
         }
+        return anomalies
+    }
+
+    /// The prompted recovery: replay the newest tag dump over the live index
+    /// (`notmuch restore` reads the gzipped dump directly). Restores every tag
+    /// to its backed-up state — which is exactly why it never runs
+    /// automatically: changes made SINCE the backup revert too. The caller
+    /// reindexes/bumps afterwards.
+    static func restoreTags() async throws {
+        guard let newest = backups().last else {
+            throw NSError(domain: "SyncForensics", code: 1,
+                          userInfo: [NSLocalizedDescriptionKey: "No tag backup exists yet."])
+        }
+        let result = try await Subprocess.run(BundledTools.path(for: "notmuch"),
+                                              ["restore", "--input=\(newest.path)"],
+                                              env: BundledTools.childEnvironment)
+        guard result.status == 0 else {
+            throw NSError(domain: "SyncForensics", code: Int(result.status),
+                          userInfo: [NSLocalizedDescriptionKey:
+                              "notmuch restore failed: \(String(decoding: result.stderr, as: UTF8.self))"])
+        }
+        DebugLog.log("sync-forensics: tags restored from \(newest.lastPathComponent)")
+    }
+
+    /// Detection banner (the prompted flow's ask). Same idiom as the nest
+    /// notifier's move-failed alert.
+    static func postWipeSuspicionBanner(journalCount: Int) async {
+        guard await ReminderStore.ensureAuthorized() else { return }
+        let content = UNMutableNotificationContent()
+        content.title = "Possible mail tag loss detected"
+        let noun = journalCount == 1 ? "folder" : "folders"
+        content.body = "A sync rewrote \(journalCount) \(noun)'s sync state — read/flag state may have been wiped. " +
+                       "Vireo keeps tag backups: restore from Settings ▸ Diagnostics."
+        content.interruptionLevel = .active
+        content.sound = .default
+        let request = UNNotificationRequest(identifier: "tag-wipe-\(UUID().uuidString)",
+                                            content: content, trigger: nil)
+        try? await UNUserNotificationCenter.current().add(request)
+    }
+
+    /// The newest backup's timestamp, for the Diagnostics row.
+    static var newestBackupDate: Date? {
+        guard let newest = backups().last else { return nil }
+        return (try? FileManager.default.attributesOfItem(atPath: newest.path))?[.modificationDate] as? Date
     }
 
     /// Journals under this size are too small for the shrink heuristic to mean

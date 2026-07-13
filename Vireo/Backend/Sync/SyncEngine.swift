@@ -19,6 +19,10 @@ final class SyncEngine: ObservableObject {
 
     @Published private(set) var status: Status = .idle
     @Published private(set) var lastSyncDate: Date?
+    /// A sync-state journal vanished/collapsed — the tag-wipe signature. The
+    /// PROMPTED restore flow keys off this (Settings ▸ Diagnostics); ruled:
+    /// never auto-restore. Cleared by a restore or by dismissing there.
+    @Published var tagWipeSuspectedAt: Date?
     /// High-frequency progress, its own object so ~100 ticks per big pull only
     /// re-render the footer views that declare it (see SyncActivity).
     let activity = SyncActivity()
@@ -118,7 +122,11 @@ final class SyncEngine: ObservableObject {
             indexer.cancel()
             _ = await indexer.value      // ensure no periodic reindex is mid-flight
             await hooks.indexNewMail()   // final pass catches the tail
-            SyncForensics.compareJournals(before: journals, accounts: accounts)
+            let anomalies = SyncForensics.compareJournals(before: journals, accounts: accounts)
+            if !anomalies.isEmpty {
+                tagWipeSuspectedAt = Date()
+                await SyncForensics.postWipeSuspicionBanner(journalCount: anomalies.count)
+            }
             lastSyncDate = Date()
             status = .idle
             activity.progress = nil

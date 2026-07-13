@@ -1343,11 +1343,32 @@ struct WorkflowActionDraftRow: View {
                         Image(systemName: "xmark").font(.caption2).foregroundStyle(.red)
                     }
                 }
-                TextField("allowed values, comma-separated (optional — required to route a move)",
-                          text: $field.choices)
-                    .textFieldStyle(.roundedBorder)
-                    .font(.caption)
-                    .padding(.leading, 126)
+                HStack(spacing: 6) {
+                    TextField("allowed values, comma-separated (optional — required to route a move)",
+                              text: $field.choices)
+                        .textFieldStyle(.roundedBorder)
+                        .font(.caption)
+                    // 0.0.39: seed the choice list from an account's REAL folders —
+                    // the hard rule says a model-routed move must pick from a
+                    // oneOf, and hand-typing folder paths invites typos the
+                    // engine then rejects to "".
+                    if !accountFolders.isEmpty {
+                        Menu {
+                            ForEach(accountFolders, id: \.address) { entry in
+                                Button("\(entry.address) (\(entry.folders.count) folders)") {
+                                    field.choices = entry.folders.joined(separator: ", ")
+                                }
+                            }
+                        } label: {
+                            Label("Seed from folders", systemImage: "folder.badge.plus")
+                                .font(.caption)
+                        }
+                        .menuStyle(.borderlessButton)
+                        .fixedSize()
+                        .help("Fill the allowed values with an account's scanned folders, so the model can only answer with a folder that exists.")
+                    }
+                }
+                .padding(.leading, 126)
             }
         }
         HStack {
