@@ -20,6 +20,7 @@ Commands (all print plain text, exit non-zero on failure):
   store <mailbox> <message-id> <+FLAGS|-FLAGS> <flag>
 """
 import argparse
+import email.utils
 import imaplib
 import os
 import sys
@@ -56,11 +57,17 @@ def connect():
     return conn
 
 
-def rfc822(message_id, subject, body, attachment=False):
-    date = "Tue, 03 Jun 2025 09:00:00 +0000"
+def rfc822(message_id, subject, body, attachment=False, sender=None, date=None):
+    # Default is the fixed corpus date. The E2E suite passes "now" — the
+    # assistant only scans mail from the last 30 days, so arrival-pipeline
+    # tests need a current Date header.
+    if date == "now":
+        date = email.utils.formatdate(usegmt=True)
+    date = date or "Tue, 03 Jun 2025 09:00:00 +0000"
+    sender = sender or "Fixture Sender <sender@vireo.test>"
     if not attachment:
         return (
-            f"From: Fixture Sender <sender@vireo.test>\r\n"
+            f"From: {sender}\r\n"
             f"To: vireo@vireo.test\r\n"
             f"Subject: {subject}\r\n"
             f"Date: {date}\r\n"
@@ -71,7 +78,7 @@ def rfc822(message_id, subject, body, attachment=False):
         ).encode()
     boundary = "vireo-fixture-boundary"
     return (
-        f"From: Fixture Sender <sender@vireo.test>\r\n"
+        f"From: {sender}\r\n"
         f"To: vireo@vireo.test\r\n"
         f"Subject: {subject}\r\n"
         f"Date: {date}\r\n"
@@ -209,11 +216,35 @@ def cmd_append(args):
     conn.create(f'"{args.mailbox}"')
     typ, _ = conn.append(f'"{args.mailbox}"', args.flags or None, None,
                          rfc822(args.message_id, args.subject, args.body + "\n",
-                                attachment=args.attachment))
+                                attachment=args.attachment,
+                                sender=args.sender, date=args.date))
     conn.logout()
     if typ != "OK":
         raise SystemExit("APPEND failed")
     print("appended")
+
+
+def cmd_purge(args):
+    # Delete every message whose Message-ID CONTAINS the substring (IMAP HEADER
+    # search is substring match). The E2E harness runs this at startup so one
+    # run's seeded mail never leaks into the next — the fixture container is
+    # shared across runs, hermeticity comes from cleanup + unique names.
+    conn = connect()
+    typ, _ = conn.select(f'"{args.mailbox}"')
+    if typ != "OK":
+        conn.logout()
+        print("0")          # mailbox doesn't exist — nothing to purge
+        return
+    typ, data = conn.uid("SEARCH", "HEADER", "Message-ID", f'"{args.substring}"')
+    if typ != "OK":
+        conn.logout()
+        raise SystemExit(f"UID SEARCH failed in {args.mailbox}")
+    uids = data[0].split() if data and data[0] else []
+    for uid in uids:
+        conn.uid("STORE", uid, "+FLAGS", r"(\Deleted)")
+    conn.expunge()
+    conn.logout()
+    print(len(uids))
 
 
 def cmd_store(args):
@@ -253,7 +284,15 @@ def main():
     s.add_argument("--body", default="integration test message body")
     s.add_argument("--flags", default=None, help=r"e.g. '\Seen' or '\Seen \Flagged'")
     s.add_argument("--attachment", action="store_true")
+    s.add_argument("--from", dest="sender", default=None,
+                   help='sender header, e.g. "Deals <promo@deals.example>"')
+    s.add_argument("--date", default=None,
+                   help='Date header; "now" = current time (the assistant only scans recent mail)')
     s.set_defaults(fn=cmd_append)
+    s = sub.add_parser("purge")
+    s.add_argument("mailbox")
+    s.add_argument("substring", help="delete messages whose Message-ID contains this")
+    s.set_defaults(fn=cmd_purge)
     s = sub.add_parser("store")
     s.add_argument("mailbox")
     s.add_argument("message_id")

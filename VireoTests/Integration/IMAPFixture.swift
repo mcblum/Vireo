@@ -52,7 +52,11 @@ enum IMAPFixture {
     /// Run `imapctl.py <args>`, returning trimmed stdout. Throws (failing the
     /// test) on a non-zero exit, with stderr in the message.
     @discardableResult
-    static func imapctl(_ args: String...) throws -> String {
+    static func imapctl(_ args: String...) throws -> String { try imapctl(args) }
+
+    /// Array-argument variant — for callers that build argument lists (E2EHarness).
+    @discardableResult
+    static func imapctl(_ args: [String]) throws -> String {
         let process = Process()
         process.executableURL = URL(fileURLWithPath: "/usr/bin/env")
         let script = repoRoot.appendingPathComponent("scripts/imap-fixture/imapctl.py").path
