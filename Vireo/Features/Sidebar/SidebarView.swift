@@ -6,6 +6,7 @@ import AppKit
 /// (Move to Group / New Group / Top Level) and are drag-and-droppable into
 /// groups or back to top.
 struct SidebarView: View {
+    @EnvironmentObject var folderStore: FolderStore
     @EnvironmentObject var state: AppState
     @EnvironmentObject var appUpdater: AppUpdater
     @Environment(\.openWindow) private var openWindow
@@ -620,7 +621,7 @@ struct SidebarView: View {
     @ViewBuilder private var folderRows: some View {
         switch folderContext {
         case .account(let account):
-            if let all = state.accountFolders[account.id] {
+            if let all = folderStore.accountFolders[account.id] {
                 // Enumerate against the FULL list (reorder uses full indices), then
                 // drop hidden rows unless the reveal toggle is on.
                 let rows = Array(all.enumerated()).filter {
@@ -675,7 +676,7 @@ struct SidebarView: View {
                                 state.moveFolder(accountID: account.id, folderID: id, toIndex: idx)
                             })
                 // Reveal/hide the hidden folders.
-                if let hiddenCount = state.hiddenFolders[account.id]?.count, hiddenCount > 0 {
+                if let hiddenCount = folderStore.hiddenFolders[account.id]?.count, hiddenCount > 0 {
                     SidebarRow(title: state.showHiddenFolders ? "Hide hidden folders" : "Show \(hiddenCount) hidden",
                                icon: state.showHiddenFolders ? "eye.slash" : "eye", selected: false) {
                         state.showHiddenFolders.toggle()
@@ -741,7 +742,7 @@ struct SidebarView: View {
 
     /// Load the in-context account's folders if we haven't yet (called off-body).
     private func ensureContextFoldersLoaded() {
-        if case .account(let account) = folderContext, state.accountFolders[account.id] == nil {
+        if case .account(let account) = folderContext, folderStore.accountFolders[account.id] == nil {
             state.loadFolders(for: account)
         }
     }

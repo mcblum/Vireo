@@ -514,6 +514,7 @@ private struct AssistantSettings: View {
 // MARK: - Folders (per-account special-folder overrides)
 
 private struct FoldersSettings: View {
+    @EnvironmentObject var folderStore: FolderStore
     @EnvironmentObject var state: AppState
     /// Roles a user might want to override; Sent/Trash matter most today.
     private let roles: [CommonFolder] = [.sent, .trash, .drafts, .archive, .junk]
@@ -536,7 +537,7 @@ private struct FoldersSettings: View {
                 }
                 ForEach(state.accounts) { account in
                     Section(account.displayName) {
-                        let folders = state.accountFolders[account.id] ?? []
+                        let folders = folderStore.accountFolders[account.id] ?? []
                         ForEach(roles, id: \.self) { role in
                             Picker(selection: Binding(
                                 get: { account.folder(for: role) ?? "" },

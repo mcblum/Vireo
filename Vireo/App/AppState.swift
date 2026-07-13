@@ -361,19 +361,26 @@ final class AppState: ObservableObject {
 
     /// Discovered folders per account (account.id → folders), populated lazily
     /// when an account is expanded in the sidebar and refreshed after each sync.
-    @Published var accountFolders: [String: [MailFolder]] = [:]
-
-    /// User's custom folder order per account (account.id → folder relativePaths),
-    /// persisted. Folders not listed keep the default common-first order.
-    @Published var folderOrder: [String: [String]] = [:]
-
-    /// Folders hidden per account (account.id → relativePaths). For CUSTOM
-    /// folders this now mirrors the server's IMAP subscription state: every
-    /// sync reconciles it from LSUB, and Hide/Show pushes
-    /// UNSUBSCRIBE/SUBSCRIBE back — so the sidebar auto-matches Postbox in
-    /// both directions. Common folders (Inbox/Sent/…) stay local-only hides.
-    /// Persisted; sidebar-only (mail still syncs). Reveal with `showHiddenFolders`.
-    @Published var hiddenFolders: [String: Set<String>] = [:]
+    /// Folder knowledge (decomposition cut #4): cache/order/hidden, server
+    /// folder verbs, subscriptions, and every role-derived path helper. Views
+    /// observe the store (`.environmentObject(state.folderStore)`).
+    private(set) lazy var folderStore = FolderStore(
+        notmuch: notmuch,
+        hooks: .init(
+            accounts: { [weak self] in self?.accounts ?? [] },
+            mailServer: { [weak self] in self?.mailServer(for: $0) },
+            smtpAuth: { [weak self] account, server in
+                guard let self else { throw IMAPClient.IMAPError.connectionClosed }
+                return try await self.smtpAuth(for: account, server: server)
+            },
+            reindex: { [weak self] in _ = try? await self?.sync.reindex() },
+            bumpInboxVersion: { [weak self] in self?.inboxVersion += 1 },
+            refreshMail: { [weak self] in self?.refreshMail() },
+            refreshUnreadCounts: { [weak self] in self?.refreshUnreadCounts() },
+            remapSelection: { [weak self] from, to in
+                guard let self, self.sidebarSelection == from else { return }
+                self.sidebarSelection = to ?? "inbox"
+            }))
     @Published var showHiddenFolders = false
 
     /// The app's internal event stream (see `MailEvent`). Operations publish here;
@@ -539,15 +546,10 @@ final class AppState: ObservableObject {
     /// engine. Views observe it directly (`.environmentObject(state.assistant)`).
     private(set) lazy var assistant = AssistantEngine(
         notmuch: notmuch, llmActivity: llmActivity, senderRules: senderRules,
+        folders: folderStore,
         hooks: .init(
             llm: { [weak self] in self?.llm ?? .default },
             setLLM: { [weak self] in self?.llm = $0 },   // didSet persists + rebuilds the pipeline
-            inboxFolderClause: { [weak self] in self?.inboxFolderClause() ?? "" },
-            exclusionClause: { [weak self] in self?.assistantExclusion() ?? "" },
-            excludedFiles: { [weak self] in self?.assistantExcludedFiles($0) ?? true },
-            authoredPaths: { [weak self] in
-                (self?.draftsFolderPaths() ?? [], self?.sentFolderPaths() ?? [])
-            },
             isExplicitSearch: { [weak self] in self?.isExplicitSearch ?? false },
             markSpam: { [weak self] mid, reason, source in
                 self?.markSpam(messageID: mid, reason: reason, source: source)
@@ -575,7 +577,7 @@ final class AppState: ObservableObject {
         // A clean install has no notmuch config, so the very first list query (and every
         // command after) would fail until a sync wrote one. Ensure it up front.
         BundledTools.ensureNotmuchConfig()
-        loadConfig(); loadContacts(); loadFolderOrder(); loadHiddenFolders(); rebuildSpamFilter()
+        loadConfig(); loadContacts(); rebuildSpamFilter()   // folder order/hidden load in FolderStore.init
         subscribeToMailEvents()
 
         // First-run wizard: fresh installs (no accounts, never completed) get the
@@ -1575,283 +1577,39 @@ final class AppState: ObservableObject {
         return accounts.first(where: { $0.id == address })?.displayName ?? address
     }
 
-    // MARK: - Folders
+    // MARK: - Folders (forwarded — the store owns the cache, verbs, and paths)
 
-    /// Account ids with a folder scan in flight — a cold cache can be probed
-    /// once per body evaluation, and each miss must not spawn another walk.
-    private var folderScansInFlight: Set<String> = []
-
-    /// Scan an account's maildir for its folders (off the main thread) and cache,
-    /// applying any saved custom order. Deduped per account while in flight.
-    func loadFolders(for account: Account) {
-        guard !folderScansInFlight.contains(account.id) else { return }
-        folderScansInFlight.insert(account.id)
-        Task.detached(priority: .userInitiated) {
-            let folders = FolderScanner.folders(accountMaildir: account.maildir)
-            await MainActor.run {
-                self.accountFolders[account.id] = self.applyFolderOrder(folders, accountID: account.id)
-                self.folderScansInFlight.remove(account.id)
-            }
-        }
-    }
-
-    /// Re-sort scanned folders by the account's saved custom order (folders not in
-    /// the saved order fall back to the default common-first ordering).
-    private func applyFolderOrder(_ folders: [MailFolder], accountID: String) -> [MailFolder] {
-        guard let order = folderOrder[accountID], !order.isEmpty else { return folders }
-        let rank = Dictionary(order.enumerated().map { ($1, $0) }, uniquingKeysWith: { a, _ in a })
-        return folders.sorted { a, b in
-            let ra = rank[a.relativePath] ?? Int.max
-            let rb = rank[b.relativePath] ?? Int.max
-            return ra != rb ? ra < rb : a.sortKey < b.sortKey
-        }
-    }
-
-    /// Drag-reorder a folder within an account's list to `toIndex`; persists.
+    func folders(forAccountID id: String) -> [MailFolder] { folderStore.folders(forAccountID: id) }
+    func menuFolders(accountID: String) -> [MailFolder] { folderStore.folders(forAccountID: accountID) }
+    func loadFolders(for account: Account) { folderStore.loadFolders(for: account) }
+    func refreshLoadedFolders() { folderStore.refreshLoadedFolders() }
     func moveFolder(accountID: String, folderID: String, toIndex: Int) {
-        guard var folders = accountFolders[accountID],
-              let from = folders.firstIndex(where: { $0.id == folderID }) else { return }
-        let moved = folders.remove(at: from)
-        let dest = min(max(from < toIndex ? toIndex - 1 : toIndex, 0), folders.count)
-        folders.insert(moved, at: dest)
-        accountFolders[accountID] = folders
-        folderOrder[accountID] = folders.map { $0.relativePath }
-        persistFolderOrder()
+        folderStore.moveFolder(accountID: accountID, folderID: folderID, toIndex: toIndex)
     }
-
-    private func persistFolderOrder() {
-        if let data = try? JSONEncoder().encode(folderOrder) {
-            UserDefaults.standard.set(data, forKey: "folderOrder")
-        }
+    func isFolderHidden(accountID: String, relativePath: String) -> Bool {
+        folderStore.isFolderHidden(accountID: accountID, relativePath: relativePath)
     }
-
-    private func loadFolderOrder() {
-        if let data = UserDefaults.standard.data(forKey: "folderOrder"),
-           let decoded = try? JSONDecoder().decode([String: [String]].self, from: data) {
-            folderOrder = decoded
-        }
+    func setFolder(relativePath: String, hidden: Bool, accountID: String, pushToServer: Bool = true) {
+        folderStore.setFolder(relativePath: relativePath, hidden: hidden,
+                              accountID: accountID, pushToServer: pushToServer)
     }
+    func reconcileSubscriptions() { folderStore.reconcileSubscriptions() }
+    func createFolder(in account: Account, named name: String) { folderStore.createFolder(in: account, named: name) }
+    func folderMessageCount(_ folder: MailFolder) async -> Int { await folderStore.folderMessageCount(folder) }
+    func markFolderRead(_ folder: MailFolder) { folderStore.markFolderRead(folder) }
+    func renameFolder(_ folder: MailFolder, to newName: String) { folderStore.renameFolder(folder, to: newName) }
+    func emptyFolder(_ folder: MailFolder) { folderStore.emptyFolder(folder) }
+    func deleteFolder(_ folder: MailFolder) { folderStore.deleteFolder(folder) }
+    func commonFolders(inGroup group: MailGroup) -> [CommonFolder] { folderStore.commonFolders(inGroup: group) }
 
     /// Set (or clear, with nil) which folder an account uses for a role.
+    /// Stays here: it edits ACCOUNT config, not the folder cache.
     func setFolderRole(account id: String, role: CommonFolder, folder: String?) {
         guard let i = accounts.firstIndex(where: { $0.id == id }) else { return }
         var roles = accounts[i].folderRoles ?? [:]
         if let folder, !folder.isEmpty { roles[role.rawValue] = folder } else { roles[role.rawValue] = nil }
         accounts[i].folderRoles = roles.isEmpty ? nil : roles
         saveConfig()
-    }
-
-    /// Clear `unread` across every message in a folder.
-    func markFolderRead(_ folder: MailFolder) {
-        Task {
-            try? await notmuch.tag(remove: ["unread"], matching: "folder:\"\(folder.notmuchPath)\"")
-            await MainActor.run { self.inboxVersion += 1; self.refreshUnreadCounts() }
-        }
-    }
-
-    func isFolderHidden(accountID: String, relativePath: String) -> Bool {
-        hiddenFolders[accountID]?.contains(relativePath) ?? false
-    }
-
-    /// `pushToServer: false` is the reconcile path (the change CAME from the
-    /// server — pushing it back would be an echo).
-    func setFolder(relativePath: String, hidden: Bool, accountID: String, pushToServer: Bool = true) {
-        var set = hiddenFolders[accountID] ?? []
-        if hidden { set.insert(relativePath) } else { set.remove(relativePath) }
-        hiddenFolders[accountID] = set.isEmpty ? nil : set
-        if let data = try? JSONEncoder().encode(hiddenFolders.mapValues(Array.init)) {
-            UserDefaults.standard.set(data, forKey: "hiddenFolders")
-        }
-        guard pushToServer else { return }
-        // Hide/Show on a CUSTOM folder IS unsubscribe/subscribe now — push it so
-        // Postbox and every other client see the same list. Common folders stay
-        // local-only (never unsubscribe an Inbox/Sent from the server).
-        guard let account = accounts.first(where: { $0.id == accountID }),
-              let folder = folders(forAccountID: accountID).first(where: { $0.relativePath == relativePath }),
-              folder.common == nil,
-              let server = mailServer(for: account) else { return }
-        Task {
-            guard let auth = try? await smtpAuth(for: account, server: server) else { return }
-            do {
-                try await IMAPClient(server: server)
-                    .setSubscribed(relativePath, !hidden, username: account.username, auth: auth)
-            } catch {
-                DebugLog.log("subscription push failed (\(relativePath)): \(error.localizedDescription)")
-            }
-        }
-    }
-
-    private func loadHiddenFolders() {
-        if let data = UserDefaults.standard.data(forKey: "hiddenFolders"),
-           let decoded = try? JSONDecoder().decode([String: [String]].self, from: data) {
-            hiddenFolders = decoded.mapValues(Set.init)
-        }
-    }
-
-    /// After every sync, fold the server's IMAP subscription list (LSUB) into
-    /// folder visibility: a CUSTOM folder the account isn't subscribed to hides,
-    /// a re-subscribed one reappears — the sidebar auto-matches Postbox and any
-    /// other client, continuously. Hide/Show pushes the inverse direction (see
-    /// `setFolder`), so the two sides converge instead of fighting. Common
-    /// folders are never touched. Best-effort: LSUB failing or returning
-    /// nothing leaves the current state alone.
-    func reconcileSubscriptions() {
-        for account in accounts {
-            guard let server = mailServer(for: account) else { continue }
-            Task {
-                guard let auth = try? await smtpAuth(for: account, server: server),
-                      let subscribed = try? await IMAPClient(server: server)
-                          .subscribedMailboxes(username: account.username, auth: auth),
-                      !subscribed.isEmpty else { return }
-                let subSet = Set(subscribed.map { $0.lowercased() })
-                let scanned = folders(forAccountID: account.id)
-                guard !scanned.isEmpty else { return }   // folder cache cold → retry on a later sync
-                for folder in scanned where folder.common == nil {
-                    let shouldHide = !subSet.contains(folder.relativePath.lowercased())
-                    if shouldHide != isFolderHidden(accountID: account.id, relativePath: folder.relativePath) {
-                        setFolder(relativePath: folder.relativePath, hidden: shouldHide,
-                                  accountID: account.id, pushToServer: false)
-                    }
-                }
-            }
-        }
-    }
-
-    /// Refresh folders for every account we've already loaded (e.g. after a sync
-    /// brings a new folder, or one we created is mirrored back).
-    func refreshLoadedFolders() {
-        for id in accountFolders.keys {
-            if let account = accounts.first(where: { $0.id == id }) { loadFolders(for: account) }
-        }
-    }
-
-    /// Create a folder under an account's maildir. It shows immediately (local
-    /// maildir) and is created + SUBSCRIBED server-side right away, so the
-    /// post-sync `reconcileSubscriptions` — which hides any custom folder missing
-    /// from the server's LSUB — doesn't flicker it hidden until a later sync.
-    /// (mbsync's `Create Both` would mirror the maildir up eventually, but without
-    /// subscribing it, which is exactly what left a fresh folder hidden.)
-    func createFolder(in account: Account, named name: String) {
-        let trimmed = name.trimmingCharacters(in: .whitespaces)
-        guard !trimmed.isEmpty, !trimmed.contains("/") else { return }
-        let base = "\(MbsyncConfig.maildirRoot)/\(account.maildir)/\(trimmed)"
-        let fm = FileManager.default
-        for sub in ["cur", "new", "tmp"] {
-            try? fm.createDirectory(atPath: "\(base)/\(sub)", withIntermediateDirectories: true)
-        }
-        loadFolders(for: account)
-        guard let server = mailServer(for: account) else { return }
-        Task {   // async + best-effort; the local folder already shows
-            guard let auth = try? await smtpAuth(for: account, server: server) else { return }
-            do {
-                try await IMAPClient(server: server)
-                    .createMailbox(trimmed, username: account.username, auth: auth)
-            } catch {
-                DebugLog.log("createFolder: server-side create/subscribe failed (\(trimmed)): \(error.localizedDescription)")
-            }
-        }
-    }
-
-    /// Non-trashed message count for a folder — for destructive-action confirms.
-    func folderMessageCount(_ folder: MailFolder) async -> Int {
-        (try? await notmuch.count(.folder(folder.notmuchPath), lane: .background)) ?? 0
-    }
-
-    /// Resolve a folder's account + auth for a server-side folder operation.
-    private func folderTarget(_ folder: MailFolder) async -> (Account, MailServer, SMTPClient.Auth)? {
-        guard let account = accounts.first(where: { $0.maildir == folder.accountMaildir }),
-              let server = mailServer(for: account),
-              let auth = try? await smtpAuth(for: account, server: server) else { return nil }
-        return (account, server, auth)
-    }
-
-    /// Rename a (custom) folder server-side AND on disk in lockstep — a one-sided
-    /// rename would be undone by mbsync's `Create Both`. The new leaf keeps the
-    /// folder's parent path. Reindexes so `folder:` queries pick up the new path.
-    func renameFolder(_ folder: MailFolder, to newName: String) {
-        let trimmed = newName.trimmingCharacters(in: .whitespaces)
-        guard !trimmed.isEmpty, !trimmed.contains("/"), folder.common == nil else { return }
-        let parent: String
-        if let slash = folder.relativePath.lastIndex(of: "/") {
-            parent = String(folder.relativePath[..<slash]) + "/"
-        } else {
-            parent = ""
-        }
-        let newRel = parent + trimmed
-        guard newRel != folder.relativePath else { return }
-        Task {
-            guard let (account, server, auth) = await folderTarget(folder) else { return }
-            do {
-                try await IMAPClient(server: server)
-                    .renameMailbox(folder.relativePath, to: newRel, username: account.username, auth: auth)
-                let root = "\(MbsyncConfig.maildirRoot)/\(folder.accountMaildir)"
-                do {
-                    try FileManager.default.moveItem(atPath: "\(root)/\(folder.relativePath)",
-                                                     toPath: "\(root)/\(newRel)")
-                } catch {
-                    DebugLog.log("rename folder: local move failed (mbsync may recreate the old name): \(error)")
-                }
-                try? await sync.reindex()
-                let renamed = MailFolder.classify(accountMaildir: folder.accountMaildir, relativePath: newRel)
-                if sidebarSelection == folder.id { sidebarSelection = renamed.id }
-                loadFolders(for: account)
-                inboxVersion += 1
-            } catch {
-                DebugLog.log("rename folder failed (\(folder.notmuchPath)): \(error.localizedDescription)")
-            }
-        }
-    }
-
-    /// Empty a folder: expunge every message server-side, then sync so mbsync's
-    /// `Gone` propagation removes the local copies (same model as trashing mail).
-    func emptyFolder(_ folder: MailFolder) {
-        Task {
-            guard let (account, server, auth) = await folderTarget(folder) else { return }
-            do {
-                try await IMAPClient(server: server)
-                    .emptyMailbox(folder.relativePath, username: account.username, auth: auth)
-                refreshMail()   // pull the expunges into the local index
-            } catch {
-                DebugLog.log("empty folder failed (\(folder.notmuchPath)): \(error.localizedDescription)")
-            }
-        }
-    }
-
-    /// Delete a (custom) folder server-side AND on disk in lockstep — removing
-    /// only the server copy would let mbsync's `Create Both` resurrect an empty
-    /// folder. Jumps the selection away if the deleted folder was selected.
-    func deleteFolder(_ folder: MailFolder) {
-        guard folder.common == nil else { return }   // never delete system folders
-        Task {
-            guard let (account, server, auth) = await folderTarget(folder) else { return }
-            do {
-                try await IMAPClient(server: server)
-                    .deleteMailbox(folder.relativePath, username: account.username, auth: auth)
-                let path = "\(MbsyncConfig.maildirRoot)/\(folder.accountMaildir)/\(folder.relativePath)"
-                do {
-                    try FileManager.default.removeItem(atPath: path)
-                } catch {
-                    DebugLog.log("delete folder: local remove failed (mbsync may recreate it): \(error)")
-                }
-                try? await sync.reindex()
-                if sidebarSelection == folder.id { sidebarSelection = "inbox" }
-                loadFolders(for: account)
-                inboxVersion += 1
-            } catch {
-                DebugLog.log("delete folder failed (\(folder.notmuchPath)): \(error.localizedDescription)")
-            }
-        }
-    }
-
-    /// The common folders present across a group's member accounts, in order.
-    func commonFolders(inGroup group: MailGroup) -> [CommonFolder] {
-        var present: Set<CommonFolder> = []
-        for address in group.accounts {
-            for folder in folders(forAccountID: address) {
-                if let common = folder.common { present.insert(common) }
-            }
-        }
-        return CommonFolder.allCases.filter { present.contains($0) }
     }
 
     /// Query a group's common folder by unioning each member's matching folder.
@@ -1864,24 +1622,7 @@ final class AppState: ObservableObject {
         return parts.isEmpty ? .inbox : .anyOf(parts)
     }
 
-    /// Folders for an account, for building a "Move to Folder" menu (cached, else
-    /// a synchronous scan). Pure read — safe to call from a menu body.
-    func menuFolders(accountID: String) -> [MailFolder] { folders(forAccountID: accountID) }
-
-    /// Cached folders for an account id. NEVER scans synchronously: the old
-    /// cold-cache fallback walked the maildir on the main thread from inside
-    /// SwiftUI body evaluation — during the launch window where mbsync is
-    /// writing that same tree, and NSDirectoryEnumerator crashes on concurrent
-    /// mutation (field crash 2026-07-08, Kess's M2 Air, 0.0.33: SIGSEGV in
-    /// FolderScanner.scan ~2s after launch). A miss returns [] and warms the
-    /// cache async; @Published accountFolders re-renders whoever asked.
-    func folders(forAccountID id: String) -> [MailFolder] {
-        if let cached = accountFolders[id] { return cached }
-        if let account = accounts.first(where: { $0.id == id }) { loadFolders(for: account) }
-        return []
-    }
-
-    /// Map the current sidebar selection to a notmuch query.
+    /// Map the current sidebar selection to a notmuch query.    /// Map the current sidebar selection to a notmuch query.
     var selectedQuery: NotmuchQuery {
         // While a saved search's definition occupies the bar, the bar IS the
         // query — the scope must be all-mail, or edited chips would AND against
@@ -2624,19 +2365,7 @@ final class AppState: ObservableObject {
     /// `files` are captured here (before any move) so a subscriber can resolve the source
     /// folders. Used for archive (tag-only); trash and move publish inline so they can
     /// capture the pre-move paths in the same awaited step.
-    /// The account's Archive folder, if it has a real one (a literal "Archive" folder or
-    /// an explicit override) — NOT a Gmail-style "All Mail", where archiving is just
-    /// dropping the inbox label. nil → archive stays tag-only for that account.
-    private func archiveMailFolder(for account: Account) -> MailFolder? {
-        let scanned = folders(forAccountID: account.id)
-        if let override = account.folder(for: .archive), !override.isEmpty,
-           let f = scanned.first(where: { $0.relativePath.caseInsensitiveCompare(override) == .orderedSame }) {
-            return f
-        }
-        return scanned.first(where: { $0.relativePath.caseInsensitiveCompare("Archive") == .orderedSame })
-    }
-
-    /// (account maildir, IMAP folder) from a maildir file path — no UID needed.
+    /// (account maildir, IMAP folder) from a maildir file path — no UID needed.    /// (account maildir, IMAP folder) from a maildir file path — no UID needed.
     /// `<root>/<acct>/<folder…>/{cur|new}/<name>`
     static func folderLocation(_ path: String) -> (accountMaildir: String, folder: String)? {
         let root = MbsyncConfig.maildirRoot + "/"
@@ -3106,84 +2835,15 @@ final class AppState: ObservableObject {
         markSpam(messageID: mid, reason: reason)
     }
 
-    /// Excludes drafts AND the user's AUTHORED mail from every LLM pass (ruled):
-    /// summarizing/classifying a message the user WROTE is nonsense at best —
-    /// and the model, handed a question, will happily answer it with invented
-    /// facts instead of summarizing (field case: a kayak-tour inquiry
-    /// "summarized" as a $50 price quote that appears nowhere; a half-written
-    /// draft apology got a summary). "Authored" is evidenced by state/location
-    /// (draft/sent tags + Drafts/Sent-role folders) — NEVER by From-address:
-    /// the user's infra (NAS, HA, cron) sends inbound mail from his own
-    /// addresses, and a From test silently un-scanned all of it (the Synology
-    /// bug). See assistantExclusionClause.
-    private func assistantExclusion() -> String {
-        Self.assistantExclusionClause(draftsPaths: draftsFolderPaths(),
-                                      sentPaths: sentFolderPaths())
-    }
+    // Role-derived folder paths — forwarded to the store.
+    private func draftsFolderPaths() -> [String] { folderStore.draftsFolderPaths() }
+    private func sentFolderPaths() -> [String] { folderStore.sentFolderPaths() }
+    private func trashFolderPaths() -> [String] { folderStore.trashFolderPaths() }
+    private func junkFolderPaths() -> [String] { folderStore.junkFolderPaths() }
+    private func inboxFolderClause() -> String { folderStore.inboxFolderClause() }
+    func sentFolderClause() -> String { folderStore.sentFolderClause() }
 
-    /// Per-FILE form of the assistant exclusion, for paths that start from
-    /// maildir files. Pass EVERY file of the message when available — a sent
-    /// Gmail message's first file can be the All Mail copy; the Sent-folder
-    /// copy is the authored evidence.
-    private func assistantExcludedFiles(_ files: [String]) -> Bool {
-        Self.isAuthoredMail(tags: [], files: files,
-                            draftsPaths: draftsFolderPaths(), sentPaths: sentFolderPaths())
-    }
-
-    /// notmuch paths of every account's drafts-role folders (Drafts, [Gmail]/Drafts, …).
-    private func draftsFolderPaths() -> [String] {
-        accounts.flatMap { account in
-            folders(forAccountID: account.id)
-                .filter { $0.common == .drafts }
-                .map(\.notmuchPath)
-        }
-    }
-
-    /// notmuch `folder:` clauses for every account's INBOX, OR-joined.
-    private func inboxFolderClause() -> String {
-        accounts.map { "folder:\"\($0.maildir)/INBOX\"" }.joined(separator: " or ")
-    }
-
-    /// notmuch paths of every account's sent-role folders ("Sent",
-    /// "[Gmail]/Sent Mail", …).
-    private func sentFolderPaths() -> [String] {
-        accounts.flatMap { account in
-            folders(forAccountID: account.id)
-                .filter { $0.common == .sent }
-                .map(\.notmuchPath)
-        }
-    }
-
-    /// notmuch clause matching every account's sent-role folder ("Sent",
-    /// "[Gmail]/Sent Mail", …). Empty when no account has synced one yet.
-    func sentFolderClause() -> String {
-        let paths = accounts.flatMap { account in
-            folders(forAccountID: account.id)
-                .filter { $0.common == .sent }
-                .map(\.notmuchPath)
-        }
-        return paths.map { "folder:\"\($0)\"" }.joined(separator: " or ")
-    }
-
-    /// notmuch paths of every account's trash-role folders (Trash, [Gmail]/Trash, …).
-    private func trashFolderPaths() -> [String] {
-        accounts.flatMap { account in
-            folders(forAccountID: account.id)
-                .filter { $0.common == .trash }
-                .map(\.notmuchPath)
-        }
-    }
-
-    /// notmuch paths of every account's spam/junk-role folders (Spam, Junk, …).
-    private func junkFolderPaths() -> [String] {
-        accounts.flatMap { account in
-            folders(forAccountID: account.id)
-                .filter { $0.common == .junk }
-                .map(\.notmuchPath)
-        }
-    }
-
-    /// The correctness + classification pass after each reindex. Re-entrancy-guarded
+    /// The correctness + classification pass after each reindex.    /// The correctness + classification pass after each reindex. Re-entrancy-guarded
     /// so overlapping index passes (the periodic one mid-sync + the final one) don't
     /// double-run it.
     private func retagAfterIndex() async {
@@ -3535,17 +3195,7 @@ final class AppState: ObservableObject {
         }
     }
 
-    /// The account's Spam folder name (the one the server learns from). Prefers a
-    /// folder named exactly "Spam", else any junk-role folder, else "Spam".
-    private func spamFolderName(for account: Account) -> String? {
-        let scanned = folders(forAccountID: account.id)
-        if let exact = scanned.first(where: { $0.relativePath.caseInsensitiveCompare("Spam") == .orderedSame }) {
-            return exact.relativePath
-        }
-        return scanned.first(where: { $0.common == .junk })?.relativePath ?? "Spam"
-    }
-
-    // MARK: - Undo
+    // MARK: - Undo    // MARK: - Undo
     //
     // The undo log records every USER-initiated reversible op (trash / archive / move /
     // mark spam / mark not-spam) as it's published on `mailEvents`, capturing the inverse:
@@ -3561,7 +3211,7 @@ final class AppState: ObservableObject {
     /// back to applyInverse.
     private(set) lazy var triage = TriageEngine(
         notmuch: notmuch, llmActivity: llmActivity, senderRules: senderRules,
-        mailEvents: mailEvents,
+        folders: folderStore, mailEvents: mailEvents,
         hooks: .init(
             accounts: { [weak self] in self?.accounts ?? [] },
             mailServer: { [weak self] in self?.mailServer(for: $0) },
@@ -3569,11 +3219,6 @@ final class AppState: ObservableObject {
                 guard let self else { throw IMAPClient.IMAPError.connectionClosed }
                 return try await self.smtpAuth(for: account, server: server)
             },
-            spamFolderName: { [weak self] in self?.spamFolderName(for: $0) },
-            archiveFolder: { [weak self] in self?.archiveMailFolder(for: $0) },
-            inboxFolderClause: { [weak self] in self?.inboxFolderClause() ?? "" },
-            trashFolderPaths: { [weak self] in self?.trashFolderPaths() ?? [] },
-            junkFolderPaths: { [weak self] in self?.junkFolderPaths() ?? [] },
             bumpInboxVersion: { [weak self] in self?.inboxVersion += 1 },
             refreshMail: { [weak self] in self?.refreshMail() },
             sync: { [weak self] in self?.syncMail() ?? Task {} },

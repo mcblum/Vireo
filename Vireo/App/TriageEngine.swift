@@ -26,13 +26,6 @@ final class TriageEngine {
         var accounts: @MainActor () -> [Account]
         var mailServer: @MainActor (Account) -> MailServer?
         var smtpAuth: @MainActor (Account, MailServer) async throws -> SMTPClient.Auth
-        /// The account's Spam folder name (folder-role knowledge stays app-side).
-        var spamFolderName: @MainActor (Account) -> String?
-        /// The account's real Archive folder, nil = Gmail-style tag-only archive.
-        var archiveFolder: @MainActor (Account) -> MailFolder?
-        var inboxFolderClause: @MainActor () -> String
-        var trashFolderPaths: @MainActor () -> [String]
-        var junkFolderPaths: @MainActor () -> [String]
         /// Ask the message list to re-query.
         var bumpInboxVersion: @MainActor () -> Void
         /// Fire-and-forget sync (reconciles after a successful re-route).
@@ -52,15 +45,17 @@ final class TriageEngine {
     private let notmuch: NotmuchClient
     private let llmActivity: LLMActivityLog
     private let senderRules: SenderRuleStore
+    private let folders: FolderStore
     private let mailEvents: PassthroughSubject<MailEvent, Never>
     private let hooks: Hooks
 
     init(notmuch: NotmuchClient, llmActivity: LLMActivityLog,
-         senderRules: SenderRuleStore,
+         senderRules: SenderRuleStore, folders: FolderStore,
          mailEvents: PassthroughSubject<MailEvent, Never>, hooks: Hooks) {
         self.notmuch = notmuch
         self.llmActivity = llmActivity
         self.senderRules = senderRules
+        self.folders = folders
         self.mailEvents = mailEvents
         self.hooks = hooks
     }
@@ -130,7 +125,7 @@ final class TriageEngine {
             var taggedOnly: [String] = []   // account maildirs with no Archive folder
             for maildir in maildirs {
                 guard let account = hooks.accounts().first(where: { $0.maildir == maildir }) else { continue }
-                if let archive = hooks.archiveFolder(account) {
+                if let archive = folders.archiveMailFolder(for: account) {
                     moveToFolder(selector: selector, to: archive, source: source)   // scopes to this account internally
                 } else {
                     taggedOnly.append(maildir)
@@ -298,7 +293,7 @@ final class TriageEngine {
                     DebugLog.log("ops: restore found \(unresolved.count) message(s) not yet visible in \(trash) — reconcile will retry")
                 }
             case .routeSpam:
-                let dest = hooks.spamFolderName(account) ?? "Spam"
+                let dest = folders.spamFolderName(for: account) ?? "Spam"
                 try await client.move(locations: locations, toMailbox: dest,
                                       username: account.username, auth: auth)
             case .rescueSpam:
@@ -370,7 +365,7 @@ final class TriageEngine {
                 DebugLog.log("spam route skipped (\(maildir)): no matching account/server in config")
                 continue
             }
-            let dest = toSpam ? hooks.spamFolderName(account) : "INBOX"
+            let dest = toSpam ? folders.spamFolderName(for: account) : "INBOX"
             guard let dest, !dest.isEmpty else {
                 DebugLog.log("spam route skipped (\(maildir)): no spam folder resolved")
                 continue
@@ -484,7 +479,7 @@ final class TriageEngine {
     private static let spamReconcileMaxAttempts = 3
 
     func reconcileSpamRouting() async {
-        let inbox = hooks.inboxFolderClause()
+        let inbox = folders.inboxFolderClause()
         guard !inbox.isEmpty else { return }
         let stuck = (try? await notmuch.files(matching: "tag:spam and (\(inbox))", lane: .background)) ?? []
         let eligible = stuck.filter { spamReconcileAttempts[$0, default: 0] < Self.spamReconcileMaxAttempts }
@@ -505,7 +500,7 @@ final class TriageEngine {
     /// server-confirmed orphans, so the loop CONVERGES. The attempt cap still bounds
     /// transient-failure retries within a run.
     func reconcileTrashRouting() async {
-        guard let selector = AppState.strandedTrashSelector(inboxClause: hooks.inboxFolderClause()) else { return }
+        guard let selector = AppState.strandedTrashSelector(inboxClause: folders.inboxFolderClause()) else { return }
         let stuck = (try? await notmuch.files(matching: selector, lane: .background)) ?? []
         let eligible = stuck.filter { spamReconcileAttempts[$0, default: 0] < Self.spamReconcileMaxAttempts }
         guard !eligible.isEmpty else { return }
@@ -520,7 +515,7 @@ final class TriageEngine {
     /// shares the attempt cap; routes to INBOX (hygiene re-pins from the file's
     /// real location afterwards).
     func reconcileRestoreRouting() async {
-        let trash = hooks.trashFolderPaths()
+        let trash = folders.trashFolderPaths()
         guard let selector = AppState.strandedRestoreSelector(trashPaths: trash) else { return }
         let stuck = (try? await notmuch.files(matching: selector, lane: .background)) ?? []
         let stranded = AppState.junkFolderFiles(stuck, junkPaths: trash)   // generic folder-membership filter
@@ -537,7 +532,7 @@ final class TriageEngine {
     /// (it vanished from the inbox everywhere, with no retry). Runs after each
     /// OK sync; shares the per-file attempt cap so a local orphan can't loop.
     func reconcileNotSpamRouting() async {
-        let junk = hooks.junkFolderPaths()
+        let junk = folders.junkFolderPaths()
         guard let selector = AppState.strandedRescueSelector(junkPaths: junk) else { return }
         let stuck = (try? await notmuch.files(matching: selector, lane: .background)) ?? []
         let stranded = AppState.junkFolderFiles(stuck, junkPaths: junk)
@@ -609,7 +604,7 @@ final class TriageEngine {
                             groupID: UUID? = nil, groupLabel: String? = nil) {
         let locations = Self.locations(from: files)
         let dest = isSpam
-            ? destinationMap(for: locations) { self.hooks.spamFolderName($0) }
+            ? destinationMap(for: locations) { self.folders.spamFolderName(for: $0) }
             : Dictionary(uniqueKeysWithValues: Set(locations.map(\.accountMaildir)).map { ($0, "INBOX") })
         let moves = UndoableOperation.moveBacks(locations: locations) { dest[$0] }
         // The senders this decision RULED (the mail-event subscriber writes the

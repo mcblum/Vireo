@@ -9,6 +9,7 @@ import SwiftUI
 /// act on mail while half-typed); the preview always evaluates the STAGED
 /// definition, so what you see is what Save would arm.
 struct WorkflowsSettings: View {
+    @EnvironmentObject var folderStore: FolderStore
     @EnvironmentObject var assistant: AssistantEngine
     @EnvironmentObject var state: AppState
 

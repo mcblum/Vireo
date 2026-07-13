@@ -44,14 +44,6 @@ final class AssistantEngine: ObservableObject {
         /// The live assistant config (AppState persists it via its didSet).
         var llm: @MainActor () -> LLMConfig
         var setLLM: @MainActor (LLMConfig) -> Void
-        /// notmuch `folder:` clauses for every account's INBOX, OR-joined.
-        var inboxFolderClause: @MainActor () -> String
-        /// The drafts/authored-mail exclusion appended to every pass query.
-        var exclusionClause: @MainActor () -> String
-        /// Per-FILE form of the exclusion (pass every file of the message).
-        var excludedFiles: @MainActor ([String]) -> Bool
-        /// Drafts-/sent-role folder paths (the authored evidence) per account.
-        var authoredPaths: @MainActor () -> (drafts: [String], sent: [String])
         /// Whether the list is showing an explicit search (summarize scope).
         var isExplicitSearch: @MainActor () -> Bool
         /// File a message as spam (the triage verb — events, undo, routing).
@@ -63,15 +55,31 @@ final class AssistantEngine: ObservableObject {
     private let notmuch: NotmuchClient
     private let llmActivity: LLMActivityLog
     private let senderRules: SenderRuleStore
+    private let folders: FolderStore
     private let hooks: Hooks
     private var llm: LLMConfig { hooks.llm() }
 
     init(notmuch: NotmuchClient, llmActivity: LLMActivityLog,
-         senderRules: SenderRuleStore, hooks: Hooks) {
+         senderRules: SenderRuleStore, folders: FolderStore, hooks: Hooks) {
         self.notmuch = notmuch
         self.llmActivity = llmActivity
         self.senderRules = senderRules
+        self.folders = folders
         self.hooks = hooks
+    }
+
+    /// Excludes drafts AND the user's AUTHORED mail from every pass (ruled) —
+    /// evidenced by state/location (draft/sent tags + Drafts/Sent-role folder
+    /// copies), NEVER by From-address (the Synology lesson). Query + per-file
+    /// forms, built from the folder store's role paths.
+    private func exclusionClause() -> String {
+        AppState.assistantExclusionClause(draftsPaths: folders.draftsFolderPaths(),
+                                          sentPaths: folders.sentFolderPaths())
+    }
+    private func excludedFiles(_ files: [String]) -> Bool {
+        AppState.isAuthoredMail(tags: [], files: files,
+                                draftsPaths: folders.draftsFolderPaths(),
+                                sentPaths: folders.sentFolderPaths())
     }
 
     /// A separate client for summaries when a distinct summary model is configured;
@@ -266,7 +274,7 @@ final class AssistantEngine: ObservableObject {
     /// see what it WOULD do (logged to the Assistant view) without changing any
     /// mail. Always observe-only, regardless of the live setting.
     func previewLLM(count: Int = 20) async {
-        let inboxClause = hooks.inboxFolderClause()
+        let inboxClause = folders.inboxFolderClause()
         guard !inboxClause.isEmpty, llm.isConfigured, !llmBusy else { return }
         llmPreviewing = true
         defer { llmPreviewing = false }
@@ -275,7 +283,7 @@ final class AssistantEngine: ObservableObject {
         // Canonical ids, one file per message (never per-copy re-classification),
         // and anything with a persisted verdict is healed, not re-reviewed.
         let ids = (try? await notmuch.messageIDs(
-            matching: "tag:inbox and (\(inboxClause)) and not tag:llm-reviewed\(hooks.exclusionClause())",
+            matching: "tag:inbox and (\(inboxClause)) and not tag:llm-reviewed\(exclusionClause())",
             limit: count)) ?? []
         let pending = await healPersistedVerdicts(ids)
         guard !pending.isEmpty else { hooks.bumpInboxVersion(); return }
@@ -283,7 +291,7 @@ final class AssistantEngine: ObservableObject {
                                           pairs: (try? await notmuch.firstFiles(forMessageIDs: pending)) ?? [])
         let classifier = classifier(mode: .previewOnly)
         for (_, file) in pairs {
-            if hooks.excludedFiles([file]) { continue }           // drafts/authored mail: belt-and-braces
+            if excludedFiles([file]) { continue }           // drafts/authored mail: belt-and-braces
             if await skipIfRuled(file, classifier) { continue }   // ruled senders bypass the model
             _ = await classifier.classify(file: file)
         }
@@ -310,7 +318,7 @@ final class AssistantEngine: ObservableObject {
         if let scope {
             selector = NotmuchClient.excluding(scope, includeSnoozed: hooks.isExplicitSearch())
         } else {
-            let inboxClause = hooks.inboxFolderClause()
+            let inboxClause = folders.inboxFolderClause()
             guard !inboxClause.isEmpty else { return }
             selector = "tag:inbox and (\(inboxClause))"
         }
@@ -320,7 +328,7 @@ final class AssistantEngine: ObservableObject {
         }
         // Canonical ids + one file per message: Gmail's duplicate copies (INBOX +
         // All Mail) otherwise cost two calls each — and flipped verdicts.
-        let ids = (try? await notmuch.messageIDs(matching: selector + hooks.exclusionClause(), limit: count)) ?? []
+        let ids = (try? await notmuch.messageIDs(matching: selector + exclusionClause(), limit: count)) ?? []
         let pairs = AppState.orderedPairs(ids: ids,
                                           pairs: (try? await notmuch.firstFiles(forMessageIDs: ids)) ?? [])
         let classifier = classifier(mode: .previewOnly, summaries: true)
@@ -328,7 +336,7 @@ final class AssistantEngine: ObservableObject {
         // summaries (e.g. after a prompt/model change). The auto-pass still skips
         // already-reviewed mail, so this is the only path that re-summarizes.
         for (mid, file) in pairs {
-            if hooks.excludedFiles([file]) { continue }   // drafts/authored mail: belt-and-braces
+            if excludedFiles([file]) { continue }   // drafts/authored mail: belt-and-braces
             if llmActivity.byMessage[mid] != nil {
                 // Reviewed already (or user-decided) → refresh just the summary on
                 // the existing entry. Per-message → no thread context (attribution bleed).
@@ -361,10 +369,10 @@ final class AssistantEngine: ObservableObject {
         // the guard and interleave with this pass.
         llmPreviewing = true
         defer { llmPreviewing = false }
-        let inboxClause = hooks.inboxFolderClause()
+        let inboxClause = folders.inboxFolderClause()
         guard !inboxClause.isEmpty else { return }
         let since = Int(Date().addingTimeInterval(-30 * 24 * 3600).timeIntervalSince1970)   // last 30 days
-        let window = "tag:inbox and (\(inboxClause)) and not tag:llm-reviewed and not tag:llm-error and date:@\(since)..\(hooks.exclusionClause())"
+        let window = "tag:inbox and (\(inboxClause)) and not tag:llm-reviewed and not tag:llm-error and date:@\(since)..\(exclusionClause())"
         // Canonical message-ids, NOT files: Gmail keeps 2+ files per message
         // (INBOX + All Mail), and iterating files classified the same message once
         // per copy — a nondeterministic model then flipped its own verdict on the
@@ -403,7 +411,7 @@ final class AssistantEngine: ObservableObject {
                                           pairs: (try? await notmuch.firstFiles(forMessageIDs: scanIDs, lane: .background)) ?? [])
         let classifier = classifier(mode: llm.mode)
         for (mid, file) in pairs {
-            if hooks.excludedFiles([file]) { continue }   // drafts/authored mail: belt-and-braces
+            if excludedFiles([file]) { continue }   // drafts/authored mail: belt-and-braces
             // A reply summarizes to nothing without its thread ("Re: dinner" —
             // what dinner?), so every call gets earlier-thread context when there is any.
             let context = await threadContext(forFile: file)
@@ -464,7 +472,7 @@ final class AssistantEngine: ObservableObject {
         // ALL files are checked: the authored evidence (a Sent/Drafts-folder
         // copy) may not be the first file. Inbound mail from the user's own
         // addresses (his infra) is NOT excluded — it carries no such evidence.
-        guard !hooks.excludedFiles(allFiles) else { return }
+        guard !excludedFiles(allFiles) else { return }
         let classifier = LLMClassifier(client: LLMClient(baseURL: llm.baseURL, model: llm.model),
                                        log: llmActivity, summaries: true, summaryClient: summaryClient)
         let context = withThreadContext ? await threadContext(forFile: file) : nil
@@ -484,7 +492,7 @@ final class AssistantEngine: ObservableObject {
         // (ruled) — the backfill once summarized a draft reply mid-composition.
         // Authored = draft/sent tag, D flag, or a Drafts/Sent-folder copy;
         // a RECEIVED message from an own address (his infra) is summarizable.
-        let paths = hooks.authoredPaths()
+        let paths = (drafts: folders.draftsFolderPaths(), sent: folders.sentFolderPaths())
         let want = messages
             .sorted { $0.date > $1.date }
             .filter { !AppState.isAuthoredMail(tags: $0.tags, files: $0.filenames,
