@@ -3506,7 +3506,7 @@ final class AppState: ObservableObject {
                                            await self?.applyLLMTags(messageID: mid, spam: spam)
                                        })
         for (_, file) in pairs {
-            if assistantExcludedFile(file) { continue }             // drafts/own mail: belt-and-braces
+            if assistantExcludedFiles([file]) { continue }          // drafts/authored mail: belt-and-braces
             if await skipIfTrusted(file, classifier) { continue }   // trusted senders bypass the model
             _ = await classifier.classify(file: file)
         }
@@ -3556,7 +3556,7 @@ final class AppState: ObservableObject {
         // summaries (e.g. after a prompt/model change). The auto-pass still skips
         // already-reviewed mail, so this is the only path that re-summarizes.
         for (mid, file) in pairs {
-            if assistantExcludedFile(file) { continue }   // drafts/own mail: belt-and-braces
+            if assistantExcludedFiles([file]) { continue }   // drafts/authored mail: belt-and-braces
             if llmActivity.byMessage[mid] != nil {
                 // Reviewed already (or user-decided) → refresh just the summary on
                 // the existing entry. Per-message → no thread context (attribution bleed).
@@ -3636,7 +3636,7 @@ final class AppState: ObservableObject {
                                            await self?.applyLLMTags(messageID: mid, spam: spam)
                                        })
         for (mid, file) in pairs {
-            if assistantExcludedFile(file) { continue }   // drafts/own mail: belt-and-braces
+            if assistantExcludedFiles([file]) { continue }   // drafts/authored mail: belt-and-braces
             // A reply summarizes to nothing without its thread ("Re: dinner" —
             // what dinner?), so every call gets earlier-thread context when there is any.
             let context = await threadContext(forFile: file)
@@ -3691,10 +3691,14 @@ final class AppState: ObservableObject {
         guard !messageIDsBeingSummarized.contains(id) else { return }
         llmActivity.beginSummarizing(id)
         defer { llmActivity.endSummarizing(id) }
-        guard let file = (try? await notmuch.files(matching: NotmuchClient.idTerm(id)))?.first else { return }
-        // Drafts and the user's own mail never reach the model (ruled) — this is
-        // the path that once summarized a half-written draft reply.
-        guard !assistantExcludedFile(file) else { return }
+        let allFiles = (try? await notmuch.files(matching: NotmuchClient.idTerm(id))) ?? []
+        guard let file = allFiles.first else { return }
+        // Drafts and the user's AUTHORED mail never reach the model (ruled) —
+        // this is the path that once summarized a half-written draft reply.
+        // ALL files are checked: the authored evidence (a Sent/Drafts-folder
+        // copy) may not be the first file. Inbound mail from the user's own
+        // addresses (his infra) is NOT excluded — it carries no such evidence.
+        guard !assistantExcludedFiles(allFiles) else { return }
         let classifier = LLMClassifier(client: LLMClient(baseURL: llm.baseURL, model: llm.model),
                                        log: llmActivity, summaries: true, summaryClient: summaryClient)
         let context = withThreadContext ? await threadContext(forFile: file) : nil
@@ -3710,14 +3714,16 @@ final class AppState: ObservableObject {
     /// nothing filed).
     func summarizeExpandedThread(_ messages: [ParsedMessage], cap: Int = 5) {
         guard llm.isConfigured, llm.summaries else { return }
-        // Drafts and the user's own messages in the thread are skipped (ruled) —
-        // the backfill once summarized a draft reply mid-composition.
-        let own = ownAddressSet
+        // Drafts and the user's AUTHORED messages in the thread are skipped
+        // (ruled) — the backfill once summarized a draft reply mid-composition.
+        // Authored = draft/sent tag, D flag, or a Drafts/Sent-folder copy;
+        // a RECEIVED message from an own address (his infra) is summarizable.
+        let draftsPaths = draftsFolderPaths()
+        let sentPaths = sentFolderPaths()
         let want = messages
             .sorted { $0.date > $1.date }
-            .filter { !Self.assistantExcluded(isDraft: $0.isDraft,
-                                              senderAddress: $0.from.address,
-                                              ownAddresses: own) }
+            .filter { !Self.isAuthoredMail(tags: $0.tags, files: $0.filenames,
+                                           draftsPaths: draftsPaths, sentPaths: sentPaths) }
             .filter { llmActivity.byMessage[$0.id]?.summary == nil }
             .prefix(cap)
         guard !want.isEmpty else { return }
@@ -3812,32 +3818,28 @@ final class AppState: ObservableObject {
         }
     }
 
-    /// Excludes drafts AND the user's OWN mail from every LLM pass (ruled):
+    /// Excludes drafts AND the user's AUTHORED mail from every LLM pass (ruled):
     /// summarizing/classifying a message the user WROTE is nonsense at best —
     /// and the model, handed a question, will happily answer it with invented
     /// facts instead of summarizing (field case: a kayak-tour inquiry
     /// "summarized" as a $50 price quote that appears nowhere; a half-written
-    /// draft apology got a summary). See assistantExclusionClause.
+    /// draft apology got a summary). "Authored" is evidenced by state/location
+    /// (draft/sent tags + Drafts/Sent-role folders) — NEVER by From-address:
+    /// the user's infra (NAS, HA, cron) sends inbound mail from his own
+    /// addresses, and a From test silently un-scanned all of it (the Synology
+    /// bug). See assistantExclusionClause.
     private func assistantExclusion() -> String {
-        Self.assistantExclusionClause(ownAddresses: accounts.map(\.address),
-                                      draftsPaths: draftsFolderPaths())
+        Self.assistantExclusionClause(draftsPaths: draftsFolderPaths(),
+                                      sentPaths: sentFolderPaths())
     }
 
-    /// The user's own addresses, lowercased — the "is this my mail?" set for the
-    /// per-message exclusion checks.
-    private var ownAddressSet: Set<String> {
-        Set(accounts.map { $0.address.lowercased() })
-    }
-
-    /// Per-FILE form of the assistant exclusion, for paths that start from a
-    /// maildir file: a draft (maildir `D` flag or parked in a Drafts folder) or
-    /// the user's own mail never reaches the model.
-    private func assistantExcludedFile(_ file: String) -> Bool {
-        let isDraft = ParsedMessage.maildirFlags(of: file).contains("D")
-            || !Self.junkFolderFiles([file], junkPaths: draftsFolderPaths()).isEmpty
-        return Self.assistantExcluded(isDraft: isDraft,
-                                      senderAddress: MailSender.address(file: file),
-                                      ownAddresses: ownAddressSet)
+    /// Per-FILE form of the assistant exclusion, for paths that start from
+    /// maildir files. Pass EVERY file of the message when available — a sent
+    /// Gmail message's first file can be the All Mail copy; the Sent-folder
+    /// copy is the authored evidence.
+    private func assistantExcludedFiles(_ files: [String]) -> Bool {
+        Self.isAuthoredMail(tags: [], files: files,
+                            draftsPaths: draftsFolderPaths(), sentPaths: sentFolderPaths())
     }
 
     /// notmuch paths of every account's drafts-role folders (Drafts, [Gmail]/Drafts, …).

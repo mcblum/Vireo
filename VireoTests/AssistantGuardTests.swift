@@ -64,44 +64,79 @@ final class AssistantGuardTests: XCTestCase {
         XCTAssertEqual(AppState.persistedVerdict(log.byMessage["m@x"]), false)
     }
 
-    // MARK: - Draft / own-mail exclusion (ruled: no classification, no
-    // spam processing, no summaries for drafts or the user's own mail)
+    // MARK: - Draft / authored-mail exclusion (ruled: no classification, no
+    // spam processing, no summaries for drafts or mail the user AUTHORED —
+    // evidenced by state/location, NEVER by From-address: the user's infra
+    // sends inbound mail from his own addresses and must still be scanned)
 
-    func test_exclusionClause_alwaysExcludesDraftTag() {
-        XCTAssertEqual(AppState.assistantExclusionClause(ownAddresses: [], draftsPaths: []),
-                       " and not tag:draft")
+    func test_exclusionClause_alwaysExcludesDraftAndSentTags() {
+        XCTAssertEqual(AppState.assistantExclusionClause(draftsPaths: [], sentPaths: []),
+                       " and not tag:draft and not tag:sent")
     }
 
-    func test_exclusionClause_excludesOwnAddressesAndDraftsFolders() {
+    func test_exclusionClause_excludesDraftsAndSentFolders() {
         let clause = AppState.assistantExclusionClause(
-            ownAddresses: ["matt@mattblum.com", "m@gmail.com"],
-            draftsPaths: ["work/Drafts", "gmail/[Gmail]/Drafts"])
+            draftsPaths: ["work/Drafts", "gmail/[Gmail]/Drafts"],
+            sentPaths: ["work/Sent", "gmail/[Gmail]/Sent Mail"])
         XCTAssertEqual(clause,
-                       " and not (from:matt@mattblum.com or from:m@gmail.com)"
-                       + " and not tag:draft"
-                       + " and not (folder:\"work/Drafts\" or folder:\"gmail/[Gmail]/Drafts\")")
+                       " and not tag:draft and not tag:sent"
+                       + " and not (folder:\"work/Drafts\" or folder:\"gmail/[Gmail]/Drafts\""
+                       + " or folder:\"work/Sent\" or folder:\"gmail/[Gmail]/Sent Mail\")")
     }
 
-    func test_exclusionClause_skipsEmptyAddresses() {
-        XCTAssertEqual(AppState.assistantExclusionClause(ownAddresses: [""], draftsPaths: []),
-                       " and not tag:draft")
+    func test_exclusionClause_neverMatchesOnFromAddress() {
+        // THE Synology bug: the clause must contain no from: term — inbound
+        // infra mail sent from the user's own account addresses gets scanned.
+        let clause = AppState.assistantExclusionClause(draftsPaths: ["work/Drafts"],
+                                                       sentPaths: ["work/Sent"])
+        XCTAssertFalse(clause.contains("from:"))
     }
 
-    func test_excluded_draftIsAlwaysExcluded() {
-        XCTAssertTrue(AppState.assistantExcluded(isDraft: true, senderAddress: "other@x.com",
-                                                 ownAddresses: []))
+    func test_authored_draftTagOrFlagIsExcluded() {
+        XCTAssertTrue(AppState.isAuthoredMail(tags: ["draft"], files: [],
+                                              draftsPaths: [], sentPaths: []))
+        XCTAssertTrue(AppState.isAuthoredMail(tags: [], files: ["/mail/work/INBOX/cur/1:2,DS"],
+                                              draftsPaths: [], sentPaths: []))
     }
 
-    func test_excluded_ownMailIsExcludedCaseInsensitively() {
-        XCTAssertTrue(AppState.assistantExcluded(isDraft: false, senderAddress: "Matt@MattBlum.com",
-                                                 ownAddresses: ["matt@mattblum.com"]))
+    func test_authored_sentTagOrSentFolderCopyIsExcluded() {
+        MbsyncConfig.maildirRootOverride = "/mail"
+        XCTAssertTrue(AppState.isAuthoredMail(tags: ["sent"], files: [],
+                                              draftsPaths: [], sentPaths: []))
+        // Gmail sent message: first file is the All Mail copy — the Sent-folder
+        // copy elsewhere in the list is the authored evidence.
+        XCTAssertTrue(AppState.isAuthoredMail(
+            tags: [],
+            files: ["/mail/gmail/[Gmail]/All Mail/cur/1:2,S",
+                    "/mail/gmail/[Gmail]/Sent Mail/cur/1:2,S"],
+            draftsPaths: ["gmail/[Gmail]/Drafts"],
+            sentPaths: ["gmail/[Gmail]/Sent Mail"]))
     }
 
-    func test_excluded_incomingMailIsNot() {
-        XCTAssertFalse(AppState.assistantExcluded(isDraft: false, senderAddress: "nytdirect@nytimes.com",
-                                                  ownAddresses: ["matt@mattblum.com"]))
-        XCTAssertFalse(AppState.assistantExcluded(isDraft: false, senderAddress: nil,
-                                                  ownAddresses: ["matt@mattblum.com"]))
+    func test_authored_draftsFolderCopyIsExcluded() {
+        MbsyncConfig.maildirRootOverride = "/mail"
+        XCTAssertTrue(AppState.isAuthoredMail(tags: [], files: ["/mail/work/Drafts/cur/1:2,S"],
+                                              draftsPaths: ["work/Drafts"], sentPaths: ["work/Sent"]))
+    }
+
+    func test_authored_inboundMailFromOwnAddressIsNOTExcluded() {
+        // THE Synology regression: an inbound infra alert (NAS/HA/cron sending
+        // as one of the user's own addresses) lives only in INBOX, carries no
+        // draft/sent state — it MUST be scanned and summarizable, whatever its
+        // From says. (From isn't even an input: location/state is the rule.)
+        MbsyncConfig.maildirRootOverride = "/mail"
+        XCTAssertFalse(AppState.isAuthoredMail(
+            tags: ["inbox", "known", "screened", "spam-checked"],
+            files: ["/mail/national/INBOX/cur/1783.31337:2,S"],
+            draftsPaths: ["national/Drafts"], sentPaths: ["national/Sent"]))
+    }
+
+    func test_authored_ordinaryInboundMailIsNotExcluded() {
+        MbsyncConfig.maildirRootOverride = "/mail"
+        XCTAssertFalse(AppState.isAuthoredMail(tags: ["inbox", "unread"],
+                                               files: ["/mail/gmail/INBOX/cur/2:2,"],
+                                               draftsPaths: ["gmail/[Gmail]/Drafts"],
+                                               sentPaths: ["gmail/[Gmail]/Sent Mail"]))
     }
 
     // MARK: - LLMActivityLog: user decisions inviolable (store side)
@@ -117,6 +152,7 @@ final class AssistantGuardTests: XCTestCase {
 
     override func tearDown() {
         BundledTools.supportDirectoryOverride = nil
+        MbsyncConfig.maildirRootOverride = nil
         if let tempSupport { try? FileManager.default.removeItem(at: tempSupport) }
         super.tearDown()
     }
