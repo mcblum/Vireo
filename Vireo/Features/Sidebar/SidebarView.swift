@@ -7,6 +7,7 @@ import AppKit
 /// groups or back to top.
 struct SidebarView: View {
     @EnvironmentObject var folderStore: FolderStore
+    @EnvironmentObject var unreadCounter: UnreadCounter
     @EnvironmentObject var state: AppState
     @EnvironmentObject var appUpdater: AppUpdater
     @Environment(\.openWindow) private var openWindow
@@ -296,7 +297,7 @@ struct SidebarView: View {
                    icon: account.icon ?? "person.crop.circle",
                    iconColor: NestStyle.color(forKey: account.color),
                    selected: state.sidebarSelection == account.id,
-                   badge: state.accountUnread[account.id], indent: indent,
+                   badge: unreadCounter.accountUnread[account.id], indent: indent,
                    menu: AnyView(accountMenu(account))) {
             state.sidebarSelection = account.id      // show all the account's mail
             state.loadFolders(for: account)          // populate the Folders section below
@@ -328,7 +329,7 @@ struct SidebarView: View {
             title: AppState.allAccountsName, icon: "tray.2",
             selected: false,
             softSelected: isGroupSelected(group),
-            badge: state.groupUnread[AppState.allAccountsName]
+            badge: unreadCounter.groupUnread[AppState.allAccountsName]
         ) {
             state.sidebarSelection = "gfolder:\(CommonFolder.inbox.rawValue):\(AppState.allAccountsName)"
             for account in state.accounts { state.loadFolders(for: account) }
@@ -386,7 +387,7 @@ struct SidebarView: View {
             iconColor: NestStyle.color(forKey: group.color),
             selected: false,
             softSelected: isGroupSelected(group),
-            badge: state.groupUnread[group.name],
+            badge: unreadCounter.groupUnread[group.name],
             chevron: isOpen ? "chevron.down" : "chevron.right",
             menu: AnyView(groupMenu(group))
         ) {
@@ -446,7 +447,7 @@ struct SidebarView: View {
     /// is ALWAYS visible, unlike the smart-mailbox list (which is the contextual
     /// bottom area and vanishes whenever an account/group is selected).
     @ViewBuilder private func searchesSection(index: Int) -> some View {
-        if !state.savedSearches.isEmpty || state.snoozedCount > 0 || state.reminderCount > 0 {
+        if !state.savedSearches.isEmpty || unreadCounter.snoozedCount > 0 || state.reminderCount > 0 {
             collapsibleHeader("NESTS", section: "nests")
                 .modifier(SavedSearchAlerts(
                     state: state, renamingSearch: $renamingSearch,
@@ -462,10 +463,10 @@ struct SidebarView: View {
                     }))
             if !sectionCollapsed("nests") {
             Group {
-                if state.snoozedCount > 0 || state.sidebarSelection == "snoozed" {
+                if unreadCounter.snoozedCount > 0 || state.sidebarSelection == "snoozed" {
                     SidebarRow(title: "Snoozed", icon: "clock",
                                selected: state.sidebarSelection == "snoozed",
-                               badge: state.snoozedCount) {
+                               badge: unreadCounter.snoozedCount) {
                         state.sidebarSelection = "snoozed"
                     }
                 }
@@ -505,7 +506,7 @@ struct SidebarView: View {
         SidebarRow(title: saved.name, icon: saved.icon ?? NestStyle.defaultIcon,
                    iconColor: NestStyle.color(forKey: saved.color),
                    selected: state.sidebarSelection == saved.id,
-                   badge: state.savedSearchUnread[saved.name]) {
+                   badge: unreadCounter.savedSearchUnread[saved.name]) {
             state.sidebarSelection = saved.id
         }
         .contextMenu {

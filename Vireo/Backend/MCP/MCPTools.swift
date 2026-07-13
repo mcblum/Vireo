@@ -496,7 +496,7 @@ enum MCPTools {
             [
                 "id": account.id,
                 "address": account.address,
-                "unread_inbox": state.accountUnread[account.id] ?? 0,
+                "unread_inbox": state.unreadCounter.accountUnread[account.id] ?? 0,
                 "folders": state.folders(forAccountID: account.id).map { f -> [String: Any] in
                     var row: [String: Any] = ["path": f.notmuchPath, "name": f.display]
                     if let role = f.common?.rawValue { row["role"] = role }
@@ -505,11 +505,11 @@ enum MCPTools {
             ]
         }
         let groups: [[String: Any]] = state.groups.map {
-            ["name": $0.name, "accounts": $0.accounts, "unread_inbox": state.groupUnread[$0.name] ?? 0]
+            ["name": $0.name, "accounts": $0.accounts, "unread_inbox": state.unreadCounter.groupUnread[$0.name] ?? 0]
         }
         let nests: [[String: Any]] = state.savedSearches.map {
             ["name": $0.name, "query": $0.query, "inbox_only": $0.inboxOnly,
-             "unread": state.savedSearchUnread[$0.name] ?? 0]
+             "unread": state.unreadCounter.savedSearchUnread[$0.name] ?? 0]
         }
         return json(["accounts": accounts, "groups": groups, "nests": nests])
     }

@@ -1213,80 +1213,25 @@ final class AppState: ObservableObject {
 
     // MARK: - Unread badges
 
-    /// Unread-inbox counts shown as sidebar pills, recomputed after each sync/triage
-    /// (driven by the view on `inboxVersion`). Groups keyed by name (real groups +
-    /// "All Accounts"); individual accounts keyed by `account.id`.
-    @Published var groupUnread: [String: Int] = [:]
-    @Published var accountUnread: [String: Int] = [:]
-    @Published var savedSearchUnread: [String: Int] = [:]   // nest name → unread
+    /// Sidebar badge counts (decomposition cut #9): the counter owns them;
+    /// the sidebar observes it (`.environmentObject(state.unreadCounter)`).
+    private(set) lazy var unreadCounter = UnreadCounter(
+        notmuch: notmuch, folders: folderStore,
+        hooks: .init(
+            scope: { [weak self] in
+                guard let self else { return .init(groups: [], accounts: [], nests: []) }
+                return .init(groups: self.groups + [self.allAccountsGroup],
+                             accounts: self.accounts, nests: self.savedSearches)
+            },
+            allMailExclusion: { [weak self] in self?.allMailFolderExclusion(unless: $0) }))
+    func refreshUnreadCounts() { unreadCounter.refresh() }
 
-    /// Threads optimistically shown as read (the dot cleared the instant they're
+    /// Threads optimistically shown as read (the dot cleared the instant they're    /// Threads optimistically shown as read (the dot cleared the instant they're
     /// opened) while notmuch commits the tag in the background. The list applies this
     /// as an overlay and reconciles against notmuch on reload.
     @Published var optimisticallyRead: Set<String> = []
 
-    private var unreadCountTask: Task<Void, Never>?
-
-    /// Debounced: rapid `inboxVersion` bumps (e.g. clicking through mail) would
-    /// otherwise fire ~N notmuch counts each time and starve the read-tag op on the
-    /// serialized notmuch actor. Coalesce to one pass once activity settles.
-    func refreshUnreadCounts() {
-        unreadCountTask?.cancel()
-        let groupsToCount = groups + [allAccountsGroup]
-        let accountsToCount = accounts
-        let nestsToCount = savedSearches
-        unreadCountTask = Task {
-            try? await Task.sleep(for: .milliseconds(350))
-            guard !Task.isCancelled else { return }
-            var groupOut: [String: Int] = [:]
-            for group in groupsToCount {
-                if Task.isCancelled { return }
-                groupOut[group.name] = await unreadInboxCount(forAccounts: group.accounts)
-            }
-            guard !Task.isCancelled else { return }
-            if groupUnread != groupOut { groupUnread = groupOut }
-            var acctOut: [String: Int] = [:]
-            for account in accountsToCount {
-                if Task.isCancelled { return }
-                acctOut[account.id] = await unreadInboxCount(forAccounts: [account.id])
-            }
-            guard !Task.isCancelled else { return }
-            if accountUnread != acctOut { accountUnread = acctOut }
-            // Nests (saved searches) badge like any mailbox — counted against the
-            // stored compiled snapshot, consistent with Mark All as Read.
-            var nestOut: [String: Int] = [:]
-            for nest in nestsToCount {
-                if Task.isCancelled { return }
-                let scope = nest.inboxOnly
-                    ? " and tag:inbox"
-                    : (allMailFolderExclusion(unless: nest.query).map { " and \($0)" } ?? "")
-                nestOut[nest.name] = (try? await notmuch.count(.freeText("(\(nest.query))\(scope) and tag:unread"), output: .threads, lane: .background)) ?? 0
-            }
-            guard !Task.isCancelled else { return }
-            if savedSearchUnread != nestOut { savedSearchUnread = nestOut }
-            // Snoozed total (not unread — snoozed mail is usually read): shows
-            // the conditional sidebar row + its badge.
-            let snoozed = (try? await notmuch.count(.tag("snoozed"), output: .threads, lane: .background)) ?? 0
-            guard !Task.isCancelled else { return }
-            if snoozedCount != snoozed { snoozedCount = snoozed }
-        }
-    }
-
-    /// Unread count across the given accounts' INBOX folders. Returns 0 when none of
-    /// them have an inbox folder yet (e.g. a not-yet-synced Gmail account) — unlike the
-    /// selection query, it must NOT fall back to the global `tag:inbox`, which would
-    /// report every account's unread for an empty one.
-    private func unreadInboxCount(forAccounts ids: [String]) async -> Int {
-        let parts = ids.flatMap { id in
-            folders(forAccountID: id)
-                .filter { $0.common == .inbox }
-                .map { NotmuchQuery.folder($0.notmuchPath) }
-        }
-        guard !parts.isEmpty else { return 0 }
-        return (try? await notmuch.count(NotmuchQuery.anyOf(parts).and(.tag("unread")), output: .threads, lane: .background)) ?? 0
-    }
-
-    /// Move an account into `groupName` (or nil = top level), removing it from
+    /// Move an account into `groupName` (or nil = top level), removing it from    /// Move an account into `groupName` (or nil = top level), removing it from
     /// any group it was in.
     func moveAccount(_ address: String, toGroup groupName: String?) {
         moveAccount(address, toGroup: groupName, at: nil)   // append
@@ -2334,7 +2279,7 @@ final class AppState: ObservableObject {
     /// the save-path reschedules can't arm a live timer under the test host.
     var workflowSchedulerActive = false
     /// Snoozed-conversation count — drives the conditional sidebar row.
-    @Published var snoozedCount = 0
+    // snoozedCount moved to UnreadCounter (cut #9); sidebar observes it there.
     /// Pending "Remind Me" count — drives the conditional Reminders sidebar row.
     /// Mirrored from ReminderStore (its own ObservableObject) at launch and on
     /// every store change so AppState observers see it.
