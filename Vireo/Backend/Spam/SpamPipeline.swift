@@ -1,0 +1,322 @@
+import Foundation
+
+/// The deterministic spam pipeline + post-index passes, extracted from
+/// AppState (decomposition cut #5). Three jobs, run after every reindex:
+///
+///   1. Inbox hygiene — `inbox` is pinned to mean "physically in an INBOX
+///      folder"; without the strip, Sent/Trash/Spam-folder mail pollutes it.
+///   2. Server-spam mirror — mail the server filed into Spam/Junk is tagged
+///      `spam` and dropped from the inbox, honoring that decision.
+///   3. bogofilter (opt-in) — classify genuinely NEW inbox arrivals, after a
+///      one-time cold-start bootstrap from the user's own mail.
+///
+/// Plus the `is:human` sender screen (header heuristics + the correspondent
+/// set) and the classifier pipeline itself (`SpamFilter`: allowlist →
+/// blocklist → rules → bogofilter). The LLM is deliberately NOT in the
+/// pipeline — it's the assistant layer (AssistantEngine), run once per
+/// message on the `llm-reviewed` watermark.
+@MainActor
+final class SpamPipeline {
+
+    struct Hooks {
+        var accounts: @MainActor () -> [Account]
+        /// The Settings toggle (stays on AppState — it's a bound @Published).
+        var spamFilteringEnabled: @MainActor () -> Bool
+        /// The list-footer "Screening senders…" indicator (SyncActivity).
+        var backgroundWork: @MainActor (String?) -> Void
+        var bumpInboxVersion: @MainActor () -> Void
+        var refreshUnreadCounts: @MainActor () -> Void
+        var refreshMail: @MainActor () -> Void
+    }
+
+    private let notmuch: NotmuchClient
+    private let senderRules: SenderRuleStore
+    private let senderOverrides: SenderOverrideStore
+    private let folders: FolderStore
+    private let hooks: Hooks
+
+    init(notmuch: NotmuchClient, senderRules: SenderRuleStore,
+         senderOverrides: SenderOverrideStore, folders: FolderStore, hooks: Hooks) {
+        self.notmuch = notmuch
+        self.senderRules = senderRules
+        self.senderOverrides = senderOverrides
+        self.folders = folders
+        self.hooks = hooks
+    }
+
+    // MARK: - The classifier pipeline
+
+    private(set) var spamFilter = SpamFilter()
+
+    /// One-time bootstrap done? (persisted — retrain resets it).
+    private var spamBootstrapped: Bool {
+        get { UserDefaults.standard.bool(forKey: "spamBootstrapped") }
+        set { UserDefaults.standard.set(newValue, forKey: "spamBootstrapped") }
+    }
+    private var isRetagging = false   // re-entrancy guard for the post-index pass
+    private var isScreening = false   // re-entrancy guard for the human/automated screen
+
+    /// Rebuild the spam pipeline: always bogofilter, plus the deterministic
+    /// layers. Called at launch and whenever sender rules change.
+    /// The auto-filter pipeline is DETERMINISTIC and fast: allowlist/blocklist
+    /// (the user's sender rules) → Layer 0 rules (no training) → Layer 1
+    /// bogofilter (learns from your corrections). First confident SPAM wins.
+    func rebuildFilter() {
+        let own = Set(hooks.accounts().map { $0.address.lowercased() })
+        let classifiers: [SpamClassifier] = [
+            AllowlistClassifier(trusted: senderRules.all),
+            BlocklistClassifier(spamRuled: senderRules.allSpam),
+            RulesClassifier(ownAddresses: own),
+            BogofilterClassifier(),
+        ]
+        spamFilter = SpamFilter(classifiers: classifiers)
+    }
+
+    /// Re-run the one-time cold-start training from the user's current mail (e.g.
+    /// after the Spam folder has accumulated more examples). The next index pass
+    /// re-bootstraps and re-checks the inbox.
+    func retrain() {
+        spamBootstrapped = false
+        Task {
+            // Clear the "checked" markers FIRST, then sync (which re-bootstraps), so
+            // the order is deterministic rather than racing the two notmuch writes.
+            try? await notmuch.tag(remove: ["spam-checked"], matching: "tag:spam-checked")
+            hooks.refreshMail()
+        }
+    }
+
+    // MARK: - The post-index pass
+
+    /// The correctness + classification pass after each reindex. Re-entrancy-guarded
+    /// so overlapping index passes (the periodic one mid-sync + the final one) don't
+    /// double-run it.
+    func retagAfterIndex() async {
+        guard !isRetagging else { return }
+        isRetagging = true
+        defer { isRetagging = false }
+
+        let inboxClause = folders.inboxFolderClause()
+        guard !inboxClause.isEmpty else { return }
+        // Safety: only run the hygiene strip if the INBOX maildirs actually exist on
+        // disk. A bogus clause matching nothing would make `tag:inbox and not (…)`
+        // match EVERYTHING and nuke every inbox tag. (A filesystem check, not a
+        // notmuch count, so spam/deleted exclusions can't skew it.)
+        let fm = FileManager.default
+        let inboxDirsExist = hooks.accounts().contains {
+            fm.fileExists(atPath: "\(MbsyncConfig.maildirRoot)/\($0.maildir)/INBOX/cur")
+        }
+        guard inboxDirsExist else { DebugLog.log("spam: no INBOX maildir on disk — skipping retag"); return }
+        // 1. Inbox hygiene: `inbox` only for mail physically in an INBOX folder.
+        try? await notmuch.tag(remove: ["inbox"], matching: "tag:inbox and not (\(inboxClause))", lane: .background)
+        // 2. Mirror the server's spam decision — once per message (the `spam-checked`
+        //    marker also stops a just-rescued "Not Spam" message being re-flagged
+        //    before its file relocates out of the Spam folder).
+        let junk = folders.junkFolderPaths()
+        if !junk.isEmpty {
+            let q = junk.map { "folder:\"\($0)\"" }.joined(separator: " or ")
+            try? await notmuch.tag(add: ["spam", "spam-checked"], remove: ["inbox"],
+                                   matching: "(\(q)) and not tag:spam-checked", lane: .background)
+        }
+        // 2.4 A completed restore self-cleans: `restore-pending` only means anything
+        //     while the file still sits in a trash folder. Everywhere else it's done.
+        let trashPaths = folders.trashFolderPaths()
+        if !trashPaths.isEmpty {
+            let tq = trashPaths.map { "folder:\"\($0)\"" }.joined(separator: " or ")
+            try? await notmuch.tag(remove: ["restore-pending"],
+                                   matching: "tag:restore-pending and not (\(tq))", lane: .background)
+        }
+        // 2.5 Tag mail that carries attachments so the list paperclip + the Attachments
+        //     filter work. `multipart/mixed` is the standard attachment container; notmuch's
+        //     mimetype index makes this one fast DB op (no per-message parsing / backfill).
+        try? await notmuch.tag(add: ["attachment"], matching: "mimetype:multipart/mixed and not tag:attachment", lane: .background)
+        // 3. Learned classifier on new inbox arrivals.
+        guard hooks.spamFilteringEnabled() else { return }
+        if !spamBootstrapped { await bootstrap(inboxClause: inboxClause) }
+        guard spamBootstrapped else { return }   // don't classify on an untrained filter
+        await classifyNewInbox(inboxClause: inboxClause)
+        // NOTE: the LLM assistant catch-up is deliberately NOT awaited here. It's the slow
+        // step (model calls), and blocking on it made newly-synced mail take ages to
+        // appear. indexNewMail() kicks it off in the background AFTER it surfaces the mail
+        // (bumps inboxVersion); verdict badges then fill in when the model responds.
+    }
+
+    /// One-time cold-start: train bogofilter from the user's own mail — spam from
+    /// everything tagged `spam` (mirrored from the server's Spam folder just above),
+    /// ham from a sample of the inbox — then mark the existing inbox "checked" so
+    /// only genuinely new mail is classified afterwards.
+    ///
+    /// Spam is queried by `tag:spam` (NOT a folder: clause) on purpose: notmuch's
+    /// `search.exclude_tags` includes `spam`, so a folder query would silently
+    /// return nothing once the mirror has tagged it — explicitly naming the tag
+    /// overrides the exclusion. Skips marking-bootstrapped if no spam was found yet,
+    /// so a too-early run (Spam folder not synced) retries next pass.
+    private func bootstrap(inboxClause: String) async {
+        let spamFiles = (try? await notmuch.files(matching: "tag:spam", lane: .background)) ?? []
+        let hamFiles = (try? await notmuch.files(matching: "(\(inboxClause)) and not tag:spam", lane: .background)) ?? []
+        guard !hamFiles.isEmpty else { return }   // nothing indexed yet — wait
+        await spamFilter.train(files: Array(spamFiles.prefix(5000)), asSpam: true)
+        await spamFilter.train(files: Array(hamFiles.prefix(3000)), asSpam: false)
+        try? await notmuch.tag(add: ["spam-checked"], matching: "tag:inbox", lane: .background)   // don't reclassify history
+        spamBootstrapped = true
+        DebugLog.log("spam: bootstrapped (\(min(spamFiles.count, 5000)) spam, \(min(hamFiles.count, 3000)) ham)")
+    }
+
+    /// Run bogofilter over inbox messages not yet checked; tag spam + drop inbox.
+    /// Bounded per pass — new arrivals are few once bootstrapped.
+    private func classifyNewInbox(inboxClause: String) async {
+        let selector = "tag:inbox and not tag:spam-checked and (\(inboxClause))"
+        let files = (try? await notmuch.files(matching: selector, lane: .background)) ?? []
+        var spamIDs: [String] = []
+        var hamIDs: [String] = []
+        for path in files.prefix(500) {
+            guard let mid = AppState.messageID(fromFile: path) else { continue }
+            if let verdict = await spamFilter.classify(file: path), verdict.isSpam {
+                spamIDs.append(mid)
+                DebugLog.log("spam: flagged \(mid) (\(verdict.source) \(verdict.score))")
+            } else {
+                hamIDs.append(mid)
+            }
+        }
+        // Batched: one `notmuch tag` per ~200 ids instead of one per message (≈500
+        // subprocesses → ≤3). Chunked to stay under the command-line length limit.
+        for start in stride(from: 0, to: spamIDs.count, by: 200) {
+            let sel = AppState.idSelector(Array(spamIDs[start..<min(start + 200, spamIDs.count)]))
+            try? await notmuch.tag(add: ["spam", "spam-checked"], remove: ["inbox"], matching: sel, lane: .background)
+        }
+        for start in stride(from: 0, to: hamIDs.count, by: 200) {
+            let sel = AppState.idSelector(Array(hamIDs[start..<min(start + 200, hamIDs.count)]))
+            try? await notmuch.tag(add: ["spam-checked"], matching: sel, lane: .background)
+        }
+    }
+
+    // MARK: - The is:human sender screen
+
+    /// The header-heuristic screen behind `is:human` (see `SenderScreener`).
+    /// Three verdict buckets per message: `automated` (bulk machinery headers),
+    /// `known` (human-shaped AND the sender is a real correspondent — emailed /
+    /// Contacts / trusted), or neither (a stranger: cold mail + uncaught junk).
+    /// Incremental via the `screened` watermark, newest-first chunked backfill,
+    /// header reads off the main actor, tag writes batched.
+    ///
+    /// Two reset triggers: a rules-version bump re-screens EVERYTHING; a change
+    /// in the correspondent set re-screens only the strangers (new correspondents
+    /// get promoted to `known`; automated verdicts can't change with the set).
+    func screenSenders() async {
+        guard !isScreening else { return }
+        // The known-check needs the correspondent set; against an unprimed store
+        // it would tag the whole mailbox "stranger". Contacts load right after
+        // launch — just wait for the next pass.
+        guard senderRules.derivedPrimed else { return }
+        isScreening = true
+        defer { isScreening = false }
+        let knownSenders = senderRules.all
+        let overrides = senderOverrides.snapshot
+        // Rule changes re-screen everything: drop the watermark (one query-based
+        // tag op) and stamp the new version BEFORE the pass, so a crash mid-pass
+        // just resumes instead of resetting again.
+        let versionKey = "screenerRulesVersion"
+        if UserDefaults.standard.integer(forKey: versionKey) != SenderScreener.rulesVersion {
+            DebugLog.log("screen: rules v\(SenderScreener.rulesVersion) — rescreening index")
+            try? await notmuch.tag(remove: ["screened", "automated", "known"], matching: "tag:screened", lane: .background)
+            UserDefaults.standard.set(SenderScreener.rulesVersion, forKey: versionKey)
+        }
+        // New correspondents promote their old mail: when the set changes,
+        // un-watermark just the strangers so they re-screen against it.
+        // RATE-LIMITED: this re-screens EVERY stranger (~10k messages, tens of
+        // seconds of notmuch traffic), and the set changes every time you email
+        // someone new — two of these back-to-back is what made search feel
+        // broken while testing sends. Deferred, not dropped: the stored hash
+        // only advances when the un-watermark actually runs, so a gated change
+        // retries after the window. New mail from a new correspondent still
+        // screens correctly right away — only the retroactive promotion of
+        // their OLD stranger mail waits.
+        let knownHashKey = "screenerKnownSetHash"
+        let rescreenAtKey = "screenerStrangerRescreenAt"
+        let knownHash = AppState.stableHash(of: knownSenders)
+        if UserDefaults.standard.string(forKey: knownHashKey) != knownHash,
+           AppState.shouldRescreenStrangers(last: UserDefaults.standard.object(forKey: rescreenAtKey) as? Date) {
+            try? await notmuch.tag(remove: ["screened"],
+                                   matching: "tag:screened and not tag:automated and not tag:known",
+                                   lane: .background)
+            UserDefaults.standard.set(knownHash, forKey: knownHashKey)
+            UserDefaults.standard.set(Date(), forKey: rescreenAtKey)
+        }
+        let chunk = 1000
+        var total = 0
+        var indicatorShown = false
+        defer { hooks.backgroundWork(nil) }
+        while true {
+            if total >= chunk, !indicatorShown {
+                indicatorShown = true   // set once — a repeated set would churn the footer's observers
+                hooks.backgroundWork("Screening senders…")
+            }
+            // Identity comes from notmuch itself, NOT the raw Message-ID header:
+            // for malformed headers notmuch keys the message under its own
+            // synthetic id, so tagging a header-parsed id silently no-ops and the
+            // message re-screens forever (~420 msgs on Matt's index did exactly
+            // that). Canonical ids always round-trip through `tag`, so every
+            // message screened here gains the watermark and the loop converges.
+            let ids = (try? await notmuch.messageIDs(matching: "not tag:screened", limit: chunk, lane: .background)) ?? []
+            guard !ids.isEmpty else { break }
+            let pairs = (try? await notmuch.firstFiles(forMessageIDs: ids, lane: .background)) ?? []
+            // A full chunk yielding no (id, file) pairs (show failure) would loop
+            // forever on the same selector — bail and retry next sync.
+            guard !pairs.isEmpty else { break }
+            // Header reads happen OFF the main actor — the first-run backfill walks
+            // the whole maildir and would otherwise stutter the UI for minutes.
+            let (automatedIDs, knownIDs, strangerIDs) = await Task.detached(priority: .utility) {
+                var automated: [String] = []
+                var known: [String] = []
+                var stranger: [String] = []
+                for (mid, path) in pairs {
+                    let verdict = SenderScreener.screen(file: path)
+                    // The user's per-sender verdict beats the heuristics: forced
+                    // automated whatever the headers, or forced person (which also
+                    // counts as known — the point is that is:human surfaces them).
+                    switch verdict.sender.flatMap({ overrides[$0] }) {
+                    case .automated: automated.append(mid); continue
+                    case .person:    known.append(mid); continue
+                    case nil:        break
+                    }
+                    if verdict.automatedReason != nil {
+                        automated.append(mid)
+                    } else if let sender = verdict.sender, knownSenders.contains(sender) {
+                        known.append(mid)
+                    } else {
+                        stranger.append(mid)
+                    }
+                }
+                return (automated, known, stranger)
+            }.value
+            for (tags, ids) in [(["automated", "screened"], automatedIDs),
+                                (["known", "screened"], knownIDs),
+                                (["screened"], strangerIDs)] {
+                for start in stride(from: 0, to: ids.count, by: 200) {
+                    let sel = AppState.idSelector(Array(ids[start..<min(start + 200, ids.count)]))
+                    try? await notmuch.tag(add: tags, matching: sel, lane: .background)
+                }
+            }
+            total += automatedIDs.count + knownIDs.count + strangerIDs.count
+            if ids.count < chunk { break }
+        }
+        if total > 0 { DebugLog.log("screen: pass done (\(total) messages)") }
+    }
+
+    /// Record the user's screening verdict for a sender ("Treat sender as
+    /// automated / as a person"; nil = back to heuristics), un-watermark that
+    /// sender's mail, and re-screen so the tags catch up. The list bumps when
+    /// the pass lands so an open `is:human` view updates in place.
+    func setSenderOverride(_ verdict: SenderOverrideStore.Verdict?, for address: String) {
+        guard senderOverrides.set(verdict, for: address) else { return }
+        Task {
+            // Drop the watermark for just this sender; re-verdicting mail whose
+            // bucket doesn't change is idempotent, so `from:` over-matching
+            // (it's a tokenized term, not an exact match) costs nothing.
+            try? await notmuch.tag(remove: ["screened", "automated", "known"],
+                                   matching: "from:\"\(address.lowercased())\"")
+            await screenSenders()
+            hooks.bumpInboxVersion()
+            hooks.refreshUnreadCounts()
+        }
+    }
+}
