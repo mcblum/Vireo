@@ -10,6 +10,7 @@ import AppKit
 /// e/#/u/s/r/a/f act on the focused thread (see `handleKey`).
 struct MessageListView: View {
     @EnvironmentObject var state: AppState
+    @EnvironmentObject var syncEngine: SyncEngine
     @EnvironmentObject var activity: LLMActivityLog   // assistant verdicts, shown inline
     @Environment(\.openWindow) private var openWindow
     @State private var threads: [ThreadSummary] = []               // ALL matched threads for the query
@@ -358,9 +359,9 @@ struct MessageListView: View {
     /// The compact variants fit the two-row 48pt header (20pt tall, small icons).
     private func refreshButton(compact: Bool) -> some View {
         HoverIconButton(size: compact ? CGSize(width: 26, height: 20) : CGSize(width: 32, height: 32),
-                        disabled: state.syncStatus == .syncing,
+                        disabled: syncEngine.status == .syncing,
                         action: { state.refreshMail() }) {
-            if state.syncStatus == .syncing {
+            if syncEngine.status == .syncing {
                 ProgressView().controlSize(.mini)
             } else {
                 Image(systemName: "arrow.clockwise").font(compact ? .caption : .body)
@@ -414,7 +415,7 @@ struct MessageListView: View {
     /// important case is a fresh account mid-initial-sync — explain it rather
     /// than render a blank pane the user can't make sense of.
     @ViewBuilder private var emptyState: some View {
-        if state.syncStatus == .syncing {
+        if syncEngine.status == .syncing {
             ContentUnavailableView {
                 VStack(spacing: 14) {
                     // The brand bird, looping — a first sync can run for minutes, so
@@ -503,7 +504,7 @@ struct MessageListView: View {
     }
 
     private var syncHelp: String {
-        switch state.syncStatus {
+        switch syncEngine.status {
         case .idle: return "Sync mail"
         case .syncing: return "Syncing…"
         case .failed(let e): return "Last sync failed: \(e)"
@@ -1336,6 +1337,7 @@ struct MessageListView: View {
 /// big pull) re-render only this small view — the list body never reads them.
 private struct SyncFooter: View {
     @EnvironmentObject var state: AppState
+    @EnvironmentObject var syncEngine: SyncEngine
     @EnvironmentObject var syncActivity: SyncActivity
     let messageCount: Int
     let isCapped: Bool
@@ -1351,13 +1353,13 @@ private struct SyncFooter: View {
 
     var body: some View {
         VStack(spacing: 5) {
-            if state.syncStatus == .syncing, let p = syncActivity.progress, p.total >= Self.syncProgressThreshold {
+            if syncEngine.status == .syncing, let p = syncActivity.progress, p.total >= Self.syncProgressThreshold {
                 ProgressView(value: Double(min(p.done, p.total)), total: Double(p.total))
                     .progressViewStyle(.linear)
             }
             HStack(spacing: 8) {
                 syncStatusLine
-                if state.syncStatus != .syncing, let work = syncActivity.backgroundWork {
+                if syncEngine.status != .syncing, let work = syncActivity.backgroundWork {
                     HStack(spacing: 5) {
                         ProgressView().controlSize(.mini)
                         Text(work)
@@ -1367,12 +1369,12 @@ private struct SyncFooter: View {
                 Spacer(minLength: 8)
                 // Hide the count while syncing — the sync line owns this row then,
                 // and a partially-indexed count would just be misleading noise.
-                if messageCount > 0, state.syncStatus != .syncing {
+                if messageCount > 0, syncEngine.status != .syncing {
                     Text("\(messageCount.formatted()) messages").monospacedDigit()
                 }
                 // Lift the newest-N cap for this view so the whole timeline is in context
                 // (e.g. after clearing a search). Right-justified pill, only when capped.
-                if isCapped, state.syncStatus != .syncing {
+                if isCapped, syncEngine.status != .syncing {
                     TextPillButton(title: "Load all", tint: Theme.accent, filled: true) { loadAll = true }
                 }
                 // While the uncapped re-query runs, the pill's spot spins instead of
@@ -1394,7 +1396,7 @@ private struct SyncFooter: View {
     }
 
     @ViewBuilder private var syncStatusLine: some View {
-        switch state.syncStatus {
+        switch syncEngine.status {
         case .syncing:
             // Numeric count only for substantial pulls; routine background syncs stay a
             // quiet spinner (no "Synced 1/1" for a stray spam/trash message).
@@ -1413,7 +1415,7 @@ private struct SyncFooter: View {
             // the whole message.
             .help("Sync failed: \(message)")
         case .idle:
-            if let last = state.lastSyncDate {
+            if let last = syncEngine.lastSyncDate {
                 // Re-render each minute so the relative time stays current.
                 TimelineView(.periodic(from: .now, by: 60)) { _ in
                     HStack(spacing: 5) {

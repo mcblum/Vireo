@@ -148,22 +148,34 @@ final class AppState: ObservableObject {
     /// Settings ▸ Workflows. Persisted in config.json (hosts aren't secrets).
     @Published var authorizedWebhookHosts: [String] = []
 
-    // Sync.
-    enum SyncStatus: Equatable { case idle, syncing, failed(String) }
-    @Published var syncStatus: SyncStatus = .idle
+    // Sync — extracted into SyncEngine (the decomposition ruling's first cut).
+    // Status/progress/timer/chain live on the engine; views observe it directly
+    // (`.environmentObject(state.syncEngine)`). AppState keeps thin forwarders
+    // for its own internal logic (which doesn't need observation).
+    private(set) lazy var syncEngine = SyncEngine(runner: sync, hooks: .init(
+        configuration: { [weak self] in
+            guard let self else { return ([], []) }
+            return (self.resolvedServers, self.accounts)
+        },
+        prepareCredentials: { [weak self] servers, accounts in
+            try await self?.prepareCredentialFiles(accounts: accounts, servers: servers)
+        },
+        indexNewMail: { [weak self] in await self?.indexNewMail() },
+        afterSync: { [weak self] in
+            guard let self else { return }
+            self.refreshContactsAfterSync()   // date-scoped top-up (full rescan at most daily)
+            self.reconcileSubscriptions()     // sidebar auto-matches server subscriptions (LSUB)
+            await self.reconcileSpamRouting()    // retry spam moves that never reached the server
+            await self.reconcileNotSpamRouting() // …and stranded not-spam rescues, the other direction
+            await self.reconcileRestoreRouting() // …and undone deletes still stuck in Trash
+            await self.reconcileTrashRouting()   // …and deletes the server never heard about
+        }))
+    var syncActivity: SyncActivity { syncEngine.activity }
+
     @Published var inboxVersion = 0   // bump → message list reloads (triage OR new mail)
     @Published var mailArrived = 0    // bump ONLY when sync indexes new mail — lets the list
                                       // tell "new mail" (whole re-query) from "you triaged"
                                       // (reconcile just the touched threads). See indexNewMail.
-
-    /// Live mbsync progress (near-side message additions; nil = no count yet) lives in
-    /// its OWN ObservableObject, not a @Published here: it updates ~100× per big pull,
-    /// and each @Published change on AppState re-renders every observing view. Only the
-    /// footer views that declare SyncActivity re-render on a progress tick.
-    let syncActivity = SyncActivity()
-
-    /// When the last sync completed successfully (nil = never this launch).
-    @Published var lastSyncDate: Date?
 
     // Selection / navigation. sidebarSelection is a stable id string
     // ("inbox"/"unread"/… or an account address) → mapped to a query. Persisted,
@@ -450,7 +462,7 @@ final class AppState: ObservableObject {
             return [
                 "view": self.sidebarSelection ?? "none",
                 "query": self.effectiveQuery.string,
-                "sync": String(describing: self.syncStatus),
+                "sync": String(describing: self.syncEngine.status),
                 "background_work": self.syncActivity.backgroundWork ?? "none",
                 "pending_sends": String(self.pendingSends.count),
             ]
@@ -1047,13 +1059,15 @@ final class AppState: ObservableObject {
 
     // MARK: - Sync
 
-    /// Sync once on launch, then on a steady interval. Idempotent — safe to call
-    /// from `.task` (runs once per launch). The interval is user-configurable
-    /// (Settings ▸ Appearance → Checking for mail); see `SyncInterval`.
-    private var autoSyncTimer: Timer?
+    /// Launch orchestration: sync once, then on a steady interval — plus the
+    /// other launch-time timers (drafts, reminders, workflow scheduler).
+    /// Idempotent — safe to call from `.task` (runs once per launch). The
+    /// sync interval is user-configurable (Settings ▸ Appearance → Checking
+    /// for mail); the timer itself lives on SyncEngine.
+    private var autoSyncStarted = false
 
     func startAutoSync() {
-        guard autoSyncTimer == nil else { return }
+        guard !autoSyncStarted else { return }
         // Test host guard: `xcodebuild test` launches the full app to host the
         // test bundle. Don't sync the user's REAL accounts underneath the tests —
         // the integration suite redirects the maildir/support roots to temp dirs
@@ -1063,9 +1077,10 @@ final class AppState: ObservableObject {
         // `--smoke` boots the real app to introspect its menus/windows, then exits in
         // ~2s (see SmokeTest). It must NOT sync the user's live accounts underneath.
         if SmokeTest.isActive { return }
+        autoSyncStarted = true
         restoreDrafts()                 // bring back any drafts left from last session
-        refreshMail()   // first sync as soon as the client opens
-        scheduleAutoSyncTimer()
+        syncEngine.refresh()            // first sync as soon as the client opens
+        syncEngine.startTimer()
         draftSaveTimer = Timer.scheduledTimer(withTimeInterval: Self.draftSaveInterval, repeats: true) { [weak self] _ in
             Task { @MainActor in self?.saveAllDrafts() }
         }
@@ -1096,25 +1111,9 @@ final class AppState: ObservableObject {
     }
     private var reminderTimer: Timer?
 
-    /// (Re)arm the background sync timer at the currently-configured interval,
-    /// replacing any existing one. Called once at startup and again whenever the
-    /// user changes the interval in Settings.
-    private func scheduleAutoSyncTimer() {
-        autoSyncTimer?.invalidate()
-        autoSyncTimer = Timer.scheduledTimer(withTimeInterval: SyncInterval.seconds(), repeats: true) { [weak self] _ in
-            Task { @MainActor in self?.refreshMail() }
-        }
-    }
-
-    /// React to the user changing the sync interval in Settings. No-op unless the
-    /// timer is already running (so tests/`--smoke`, which skip `startAutoSync`,
-    /// never spin up a live sync loop). Re-arming restarts the cadence from now;
-    /// it deliberately doesn't trigger an immediate sync, so nudging the stepper
-    /// doesn't hammer the server.
-    func rescheduleAutoSync() {
-        guard autoSyncTimer != nil else { return }
-        scheduleAutoSyncTimer()
-    }
+    /// React to the user changing the sync interval in Settings (forwarded —
+    /// the timer and its tests/`--smoke` no-op guard live on the engine).
+    func rescheduleAutoSync() { syncEngine.rescheduleTimer() }
 
     // MARK: - Draft persistence (local; survives quit/crash)
 
@@ -1138,95 +1137,14 @@ final class AppState: ObservableObject {
         minimizedDrafts.append(contentsOf: restored)
     }
 
-    /// Fire-and-forget sync (UI button / timer). Serialized via `syncMail`.
-    func refreshMail() { _ = syncMail() }
+    /// Fire-and-forget sync (UI button / timer). Forwarded to the engine.
+    func refreshMail() { syncEngine.refresh() }
 
-    /// Run a sync, serialized so two `mbsync` runs never overlap (a second call
-    /// chains after the first instead of being dropped). Returns the Task so
-    /// callers that need the mail reconciled before acting — e.g. a folder move
-    /// waiting for the local maildir to relocate — can `await` it.
+    /// Run a sync, serialized on the engine's chain so two `mbsync` runs never
+    /// overlap. Returns the Task so callers that need the mail reconciled
+    /// before acting can `await` it.
     @discardableResult
-    func syncMail() -> Task<Void, Never> {
-        let prior = syncChain
-        let task = Task { @MainActor in
-            if let prior { _ = await prior.value }
-            await self.runSyncOnce()
-        }
-        syncChain = task
-        return task
-    }
-    private var syncChain: Task<Void, Never>?
-
-    private func runSyncOnce() async {
-        guard !accounts.isEmpty else { return }
-        syncStatus = .syncing
-        syncActivity.progress = nil
-        let servers = resolvedServers, accounts = accounts   // fold in built-in presets (Gmail)
-        // Index + surface mail every few seconds *while* mbsync downloads, so a
-        // big initial sync fills the list progressively instead of staying
-        // blank until the very end (and the final index isn't one long stall).
-        let indexer = Task {
-            while !Task.isCancelled {
-                try? await Task.sleep(for: .seconds(8))
-                guard !Task.isCancelled else { break }
-                await self.indexNewMail()
-            }
-        }
-        do {
-            try await attemptSync(servers: servers, accounts: accounts)
-            indexer.cancel()
-            _ = await indexer.value      // ensure no periodic reindex is mid-flight
-            await indexNewMail()         // final pass catches the tail
-            refreshContactsAfterSync()   // date-scoped top-up (full rescan at most daily)
-            lastSyncDate = Date()
-            syncStatus = .idle
-            syncActivity.progress = nil
-            DebugLog.log("sync: completed OK")
-            reconcileSubscriptions()     // sidebar auto-matches server subscriptions (LSUB)
-            await reconcileSpamRouting()    // retry spam moves that never reached the server
-            await reconcileNotSpamRouting() // …and stranded not-spam rescues, the other direction
-            await reconcileRestoreRouting() // …and undone deletes still stuck in Trash
-            await reconcileTrashRouting()   // …and deletes the server never heard about
-        } catch {
-            indexer.cancel()
-            syncStatus = .failed(error.localizedDescription)
-            syncActivity.progress = nil
-            // Record the full mbsync stderr (not just the one-line footer) so a failed
-            // sync is diagnosable from Settings ▸ Logs.
-            DebugLog.error("sync: FAILED — \(error.localizedDescription)")
-        }
-    }
-
-    /// The network often isn't up yet when the very first sync fires at launch
-    /// (the timer kicks before Wi-Fi associates), so a connection-level failure is
-    /// retried a few times with backoff before it's reported. Real failures (auth,
-    /// bad config) carry different errors and surface immediately.
-    private func attemptSync(servers: [MailServer], accounts: [Account]) async throws {
-        let maxAttempts = 3
-        for attempt in 1...maxAttempts {
-            do {
-                try await prepareCredentialFiles(accounts: accounts, servers: servers)
-                try await sync.syncAll(servers: servers, accounts: accounts, onProgress: { done, total in
-                    Task { @MainActor in self.syncActivity.progress = .init(done: done, total: total) }
-                })
-                return
-            } catch {
-                guard attempt < maxAttempts, Self.isTransientNetworkError(error) else { throw error }
-                DebugLog.warn("sync: network not ready (attempt \(attempt)/\(maxAttempts)), retrying — \(error.localizedDescription)")
-                try? await Task.sleep(for: .seconds(Double(attempt) * 3))   // 3s, then 6s
-            }
-        }
-    }
-
-    /// True for connection-level errors that a moment's wait usually clears —
-    /// distinct from auth/config failures, which should fail fast.
-    private static func isTransientNetworkError(_ error: Error) -> Bool {
-        let m = error.localizedDescription.lowercased()
-        return ["no route to host", "network is unreachable", "connection refused",
-                "could not resolve host", "name resolution", "temporary failure",
-                "operation timed out", "connection reset", "host is down",
-                "network is down", "nodename nor servname"].contains { m.contains($0) }
-    }
+    func syncMail() -> Task<Void, Never> { syncEngine.sync() }
 
     /// `notmuch new` + refresh the list. Serialized by `refreshMail` so two never
     /// overlap (notmuch takes a db write lock). Clears the reader cache since new
@@ -2741,7 +2659,7 @@ final class AppState: ObservableObject {
     private func capturedFiles(matching selector: String) async -> [String] {
         let files = (try? await notmuch.files(matching: selector)) ?? []
         if !files.isEmpty { return files }
-        guard let chain = syncChain else { return files }
+        guard let chain = syncEngine.pendingSync else { return files }
         DebugLog.log("ops: no files for \(selector) — waiting for the sync chain, then retrying capture")
         _ = await chain.value
         return (try? await notmuch.files(matching: selector)) ?? []
@@ -4778,7 +4696,7 @@ final class AppState: ObservableObject {
         // Skip while syncing: the reader cache is cleared on every index pass, so
         // warming it mid-sync is wasted work competing with mbsync. The post-sync
         // reload warms it once things settle.
-        guard syncStatus != .syncing else { return }
+        guard syncEngine.status != .syncing else { return }
         let ids = summaries.prefix(limit).map(\.topMessageID)
         guard !ids.isEmpty else { return }
         let maxInFlight = 4

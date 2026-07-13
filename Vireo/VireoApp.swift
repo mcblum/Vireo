@@ -30,6 +30,7 @@ struct VireoApp: App {
             RootView()
                 .environmentObject(state)
                 .environmentObject(state.llmActivity)   // so the list can show verdicts inline
+                .environmentObject(state.syncEngine)    // sync status/last-sync, isolated from AppState
                 .environmentObject(state.syncActivity)  // high-frequency sync progress, isolated from AppState
                 .environmentObject(state.searchField)  // live typing, isolated the same way
                 .environmentObject(appUpdater)          // drives the sidebar "Relaunch to update" pill

@@ -70,6 +70,11 @@ actor MbsyncRunner {
         let pull = try await Subprocess.runWithProgress(
             mbsync, ["-c", rcURL.path, "-a"], env: BundledTools.childEnvironment
         ) { line in
+            // Resync forensics: UIDVALIDITY complaints and sync-state notices are
+            // the breadcrumbs for the tag-wiping full-re-download class of event
+            // (2026-07-10) — mbsync only prints them at the moment it happens,
+            // so capture them as they stream, success or not.
+            if Self.isForensicLine(line) { DebugLog.warn("sync-forensics: mbsync: \(line)") }
             guard let (done, total) = Self.parseNearProgress(line), total > 0 else { return }
             let (lastDone, lastTotal) = last.value
             if total != lastTotal || done == total || done - lastDone >= max(1, total / 100) {
@@ -123,6 +128,14 @@ actor MbsyncRunner {
     }
     private static let caseCollisionRegex =
         try! NSRegularExpression(pattern: #"channel (\S+): (?:near|far) side box (.+?) cannot be opened"#)
+
+    /// mbsync output worth keeping for the resync post-mortem: UIDVALIDITY
+    /// changes/recoveries, sync-state (journal) complaints, and maildir
+    /// UIDVALIDITY recreation notices.
+    static func isForensicLine(_ line: String) -> Bool {
+        let l = line.lowercased()
+        return l.contains("uidvalidity") || l.contains("journal") || l.contains("sync state")
+    }
 
     /// Extract near-side added messages from a progress line, e.g.
     /// `C: 1/2  B: 3/4  F: +13/13 *0/0 #0/0 -0/0  N: +120/3450 *0/0 #0/0 -0/0`

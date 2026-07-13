@@ -269,6 +269,7 @@ struct DiagnosticsOptInPane: View {
 /// the inbox that's been rendering underneath.
 struct DonePane: View {
     @EnvironmentObject var state: AppState
+    @EnvironmentObject var syncEngine: SyncEngine
     @EnvironmentObject var syncActivity: SyncActivity
 
     var body: some View {
@@ -279,7 +280,7 @@ struct DonePane: View {
             if state.accounts.isEmpty {
                 Text("You can add an account anytime under Settings › Accounts.")
                     .font(.caption).foregroundStyle(.secondary)
-            } else if case .failed(let message) = state.syncStatus {
+            } else if case .failed(let message) = syncEngine.status {
                 // Don't say "ready" over a failed first sync — own it and point at
                 // the retry affordances.
                 VStack(spacing: 6) {
