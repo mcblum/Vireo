@@ -660,18 +660,18 @@ final class AppState: ObservableObject {
             case let .outcome(o):
                 switch o.source {
                 case .user:
-                    self.recordUndoable(outcome: o)
+                    self.triage.recordUndoable(outcome: o)
                 case let .workflow(name, runID):
-                    self.recordUndoable(outcome: o, groupID: runID, groupLabel: "Workflow “\(name)”")
+                    self.triage.recordUndoable(outcome: o, groupID: runID, groupLabel: "Workflow “\(name)”")
                 case .automatic:
                     break
                 }
             case let .spamDecision(ids, files, isSpam, _, source):
                 switch source {
                 case .user:
-                    self.recordUndoableSpam(messageIDs: ids, files: files, isSpam: isSpam)
+                    self.triage.recordUndoableSpam(messageIDs: ids, files: files, isSpam: isSpam)
                 case let .workflow(name, runID):
-                    self.recordUndoableSpam(messageIDs: ids, files: files, isSpam: isSpam,
+                    self.triage.recordUndoableSpam(messageIDs: ids, files: files, isSpam: isSpam,
                                             groupID: runID, groupLabel: "Workflow “\(name)”")
                 case .automatic:
                     break
@@ -2624,171 +2624,6 @@ final class AppState: ObservableObject {
     /// `files` are captured here (before any move) so a subscriber can resolve the source
     /// folders. Used for archive (tag-only); trash and move publish inline so they can
     /// capture the pre-move paths in the same awaited step.
-    private func publishOutcome(_ kind: MailEvent.Outcome.Kind, matching selector: String,
-                                source: MailEventSource = .user) {
-        Task {
-            let files = (try? await notmuch.files(matching: selector)) ?? []
-            mailEvents.send(.outcome(.init(kind: kind,
-                                           messageIDs: files.compactMap { Self.messageID(fromFile: $0) },
-                                           files: files, source: source)))
-        }
-    }
-
-    private func trashWithMove(selector: String, source: MailEventSource = .user) {
-        Task {
-            // Capture file locations BEFORE tagging (notmuch still resolves them).
-            let files = await capturedFiles(matching: selector)
-            // Which of these the user hadn't read yet — undo restores exactly that
-            // state (a read message must NOT come back as unread).
-            let unreadIDs = (try? await notmuch.messageIDs(matching: "(\(selector)) and tag:unread")) ?? []
-            do { try await notmuch.tag(add: ["deleted"], remove: ["inbox", "unread", "restore-pending"], matching: selector) }
-            catch { DebugLog.log("trash tag failed (\(selector)): \(error)") }
-            inboxVersion += 1
-            // Publish NOW (the undo log must record before the user can press ⌘Z) —
-            // the server move rides the op queue behind us. The Trash folder isn't
-            // known yet, so the record carries a resolve-at-execution sentinel; the
-            // restore executor re-resolves the account's real Trash the same way
-            // the trash executor will.
-            mailEvents.send(.outcome(.init(kind: .trashed(destinations: [:]),
-                                           messageIDs: files.compactMap { Self.messageID(fromFile: $0) },
-                                           files: files, source: source,
-                                           unreadMessageIDs: unreadIDs)))
-            await mailOps.enqueue(Self.intents(from: files, kind: .trash))
-        }
-    }
-
-    /// Resolve a selector's maildir files, riding out the mid-sync window where a
-    /// message briefly has NO local file (its old copy expunged, its moved/restored
-    /// copy not yet pulled down — e.g. delete → undo → delete again within one drain
-    /// cycle). An empty capture during a sync isn't "nothing to do": wait for the
-    /// chain to settle and look again, so the op (and its undo record) can't be
-    /// silently lost. (Field bug 2026-07-07: the second delete no-op'd entirely.)
-    private func capturedFiles(matching selector: String) async -> [String] {
-        let files = (try? await notmuch.files(matching: selector)) ?? []
-        if !files.isEmpty { return files }
-        guard let chain = syncEngine.pendingSync else { return files }
-        DebugLog.log("ops: no files for \(selector) — waiting for the sync chain, then retrying capture")
-        _ = await chain.value
-        return (try? await notmuch.files(matching: selector)) ?? []
-    }
-
-    // MARK: - The op queue (ARCHITECTURE.md layer L2)
-    //
-    // Every USER-initiated server side effect goes through here as data — never a
-    // direct IMAP call or a per-action sync. Reconciles (the post-sync self-heal
-    // lane) keep their own direct path: they run serialized after sync completion
-    // and own the orphan-purge policy.
-
-    /// The single funnel for user-op server work: serial worker, inverse ops
-    /// coalesce away, one sync per drain. Lazy so the closures can capture self.
-    private(set) lazy var mailOps = MailOpQueue(
-        executor: { [weak self] batch in await self?.executeMailIntents(batch) },
-        onDrain: { [weak self] in await self?.mailOpsDrained() })
-
-    /// Undo records for trash carry this instead of a folder: the account's real
-    /// Trash is resolved when the restore executes (it may be "[Gmail]/Trash" —
-    /// only the server knows), exactly as the trash executor resolves it.
-    static let resolveTrashAtExecution = "\u{1}resolve-trash"
-
-    /// Build queue intents from pre-move maildir paths (account + folder + id).
-    private static func intents(from files: [String], kind: MailIntent.Kind) -> [MailIntent] {
-        files.compactMap { path in
-            guard let (acct, folder) = folderLocation(path),
-                  let mid = messageID(fromFile: path) else { return nil }
-            return MailIntent(accountMaildir: acct, messageID: mid, sourceFolder: folder, kind: kind)
-        }
-    }
-
-    /// Message-ids whose `inbox` tag drops AFTER the drain sync — a folder move
-    /// keeps the message visible in the Inbox until its file has physically
-    /// relocated (the pre-queue `moveToFolder` ordering, preserved).
-    private var postSyncInboxUntagIDs: [String] = []
-
-    /// The queue's executor: ONE batch (same account × kind × destination) per
-    /// call — the only place a user op touches IMAP. Failures log and fall
-    /// through: tags already tell the truth locally, and the post-sync
-    /// reconciles re-route anything the server didn't hear about.
-    private func executeMailIntents(_ batch: [MailIntent]) async {
-        guard let first = batch.first else { return }
-        guard let account = accounts.first(where: { $0.maildir == first.accountMaildir }),
-              let server = mailServer(for: account),
-              let auth = try? await smtpAuth(for: account, server: server) else {
-            DebugLog.log("ops: batch skipped (\(first.batchKey)) — no account/server/auth")
-            return
-        }
-        let client = IMAPClient(server: server)
-        let locations = batch.map { (folder: $0.sourceFolder, messageID: $0.messageID) }
-        do {
-            switch first.kind {
-            case .trash:
-                _ = try await client.moveToTrash(locations: locations,
-                                                 trashFolder: account.folder(for: .trash),
-                                                 username: account.username, auth: auth)
-            case .restoreFromTrash(let to):
-                // The mail sits in the account's Trash now — resolve it the same
-                // way the trash executor did, then move back to the source folder.
-                let trash = try await client.trashFolderName(trashFolder: account.folder(for: .trash),
-                                                             username: account.username, auth: auth)
-                let unresolved = try await client.move(
-                    locations: batch.map { (folder: trash, messageID: $0.messageID) },
-                    toMailbox: to, username: account.username, auth: auth)
-                // Gmail can lag its own trash move — SEARCH finds nothing seconds
-                // later and the restore no-ops. Not silent anymore: the
-                // restore-pending reconcile finishes the job after the next sync.
-                if !unresolved.isEmpty {
-                    DebugLog.log("ops: restore found \(unresolved.count) message(s) not yet visible in \(trash) — reconcile will retry")
-                }
-            case .routeSpam:
-                let dest = spamFolderName(for: account) ?? "Spam"
-                try await client.move(locations: locations, toMailbox: dest,
-                                      username: account.username, auth: auth)
-            case .rescueSpam:
-                try await client.move(locations: locations, toMailbox: "INBOX",
-                                      username: account.username, auth: auth)
-            case .moveTo(let folder):
-                try await client.move(locations: locations, toMailbox: folder,
-                                      username: account.username, auth: auth)
-                postSyncInboxUntagIDs += batch.map(\.messageID)
-            case .moveBack(let from, let to):
-                try await client.move(locations: batch.map { (folder: from, messageID: $0.messageID) },
-                                      toMailbox: to, username: account.username, auth: auth)
-            }
-        } catch {
-            DebugLog.log("ops: batch failed (\(first.batchKey)): \(error.localizedDescription)")
-            // trash/spam self-heal (the post-sync reconciles re-route them), but a
-            // folder move does not — the mail stays in the Inbox while a rule or
-            // workflow already reported it moved. Never let that pass silently.
-            switch first.kind {
-            case .moveTo(let folder):
-                await NestNotifier.postMoveFailed(count: batch.count, folder: folder,
-                                                  account: account.address)
-                // Roll back moveToFolder's optimistic Inbox removal — the move
-                // didn't happen, so put the mail back where the user still sees it.
-                try? await notmuch.tag(add: ["inbox"], matching: Self.idSelector(batch.map(\.messageID)))
-                inboxVersion += 1
-            case .moveBack(_, let folder):
-                await NestNotifier.postMoveFailed(count: batch.count, folder: folder,
-                                                  account: account.address)
-            case .trash, .restoreFromTrash, .routeSpam, .rescueSpam:
-                break
-            }
-        }
-    }
-
-    /// After a drain that did real work: ONE sync pulls every move down, then
-    /// folder-moved mail drops its `inbox` tag (file now physically elsewhere).
-    private func mailOpsDrained() async {
-        await syncMail().value
-        guard !postSyncInboxUntagIDs.isEmpty else { return }
-        let ids = postSyncInboxUntagIDs
-        postSyncInboxUntagIDs = []
-        for start in stride(from: 0, to: ids.count, by: 200) {
-            let sel = Self.idSelector(Array(ids[start..<min(start + 200, ids.count)]))
-            try? await notmuch.tag(remove: ["inbox"], matching: sel)
-        }
-        inboxVersion += 1
-    }
-
     /// The account's Archive folder, if it has a real one (a literal "Archive" folder or
     /// an explicit override) — NOT a Gmail-style "All Mail", where archiving is just
     /// dropping the inbox label. nil → archive stays tag-only for that account.
@@ -2800,78 +2635,6 @@ final class AppState: ObservableObject {
         }
         return scanned.first(where: { $0.relativePath.caseInsensitiveCompare("Archive") == .orderedSame })
     }
-
-    /// Archive = move to the account's Archive folder when it has one (server move +
-    /// undo via `moveToFolder`); otherwise just drop the `inbox` tag (the Gmail-style
-    /// archive, which is also the right behavior for servers with no Archive folder).
-    /// A multi-account selection is handled per account.
-    private func archiveWithMove(selector: String, source: MailEventSource = .user) {
-        Task {
-            let files = await capturedFiles(matching: selector)
-            let maildirs = Set(files.compactMap { Self.folderLocation($0)?.accountMaildir })
-            var taggedOnly: [String] = []   // account maildirs with no Archive folder
-            for maildir in maildirs {
-                guard let account = accounts.first(where: { $0.maildir == maildir }) else { continue }
-                if let archive = archiveMailFolder(for: account) {
-                    moveToFolder(selector: selector, to: archive, source: source)   // scopes to this account internally
-                } else {
-                    taggedOnly.append(maildir)
-                }
-            }
-            // No files resolved (already gone) → tag-only on the raw selector.
-            if maildirs.isEmpty { taggedOnly = [""] }
-            for maildir in taggedOnly {
-                let sel = maildir.isEmpty ? selector : "(\(selector)) and path:\(maildir)/**"
-                publishOutcome(.archived, matching: sel, source: source)
-                try? await notmuch.tag(remove: ["inbox"], matching: sel)
-            }
-            if !taggedOnly.isEmpty { inboxVersion += 1 }
-        }
-    }
-
-    /// Move the message(s) matching `selector` into `folder`, scoped to that
-    /// folder's account (a thread can span accounts; only that account's mail
-    /// moves). UI-first (like trash): the `inbox` tag drops NOW so the mail leaves
-    /// the Inbox instantly — a background/workflow move has no keypress veil to
-    /// hide the row, so without this it lingers until the drain sync. The move is
-    /// server-authoritative and rides the op queue; on success the post-sync
-    /// `postSyncInboxUntagIDs` re-strips `inbox` once the file physically lands
-    /// (notmuch `new` can re-tag the relocated copy), and on FAILURE the executor
-    /// rolls the tag back (executeMailIntents) so a rejected move can't strand the
-    /// mail out of every view.
-    private func moveToFolder(selector: String, to folder: MailFolder,
-                              source: MailEventSource = .user) {
-        Task {
-            let scoped = "(\(selector)) and path:\(folder.accountMaildir)/**"
-            guard accounts.contains(where: { $0.maildir == folder.accountMaildir }) else { return }
-            // ONE file query feeds both the IMAP move and the undo capture, so a
-            // concurrent reindex can't make them disagree about which messages moved.
-            let srcFiles = (try? await notmuch.files(matching: scoped)) ?? []
-            let locations: [(folder: String, messageID: String)] = srcFiles.compactMap { path in
-                guard let (acct, f) = Self.folderLocation(path), acct == folder.accountMaildir,
-                      let mid = Self.messageID(fromFile: path),
-                      f.caseInsensitiveCompare(folder.relativePath) != .orderedSame else { return nil }
-                return (f, mid)
-            }
-            guard !locations.isEmpty else { return }
-            // Publish BEFORE the move so the source paths still resolve — the assistant
-            // strikes the verdict and the undo log captures the source folders. Scoped to
-            // the moving copies only (a thread can span accounts).
-            mailEvents.send(.outcome(.init(kind: .moved(destination: folder.relativePath),
-                                           messageIDs: locations.map { $0.messageID },
-                                           files: srcFiles, source: source)))
-            // UI-first: leave the Inbox NOW. The op queue relocates the file behind
-            // us; postSyncInboxUntagIDs re-strips `inbox` after the drain sync, and
-            // a failed move re-adds it (see executeMailIntents).
-            try? await notmuch.tag(remove: ["inbox"], matching: scoped)
-            inboxVersion += 1
-            await mailOps.enqueue(locations.map {
-                MailIntent(accountMaildir: folder.accountMaildir, messageID: $0.messageID,
-                           sourceFolder: $0.folder, kind: .moveTo(folder: folder.relativePath))
-            })
-        }
-    }
-
 
     /// (account maildir, IMAP folder) from a maildir file path — no UID needed.
     /// `<root>/<acct>/<folder…>/{cur|new}/<name>`
@@ -2921,13 +2684,9 @@ final class AppState: ObservableObject {
         return "notmuch-sha1-" + digest.map { String(format: "%02x", $0) }.joined()
     }
 
-    /// Apply a tag edit to a selector, then refresh the list.
+    /// Apply a tag edit to a selector, then refresh the list (forwarded).
     private func applyTags(add: [String] = [], remove: [String] = [], to selector: String) {
-        Task {
-            do { try await notmuch.tag(add: add, remove: remove, matching: selector) }
-            catch { DebugLog.log("tag failed (\(selector)): \(error)") }
-            inboxVersion += 1
-        }
+        triage.applyTags(add: add, remove: remove, to: selector)
     }
 
     // Thread-level (message list).
@@ -3705,89 +3464,6 @@ final class AppState: ObservableObject {
         applySpamLabel(selector: sel, spam: false)
     }
 
-    /// The mail-state half of a spam decision: capture the files, tag, and relocate.
-    /// It does NOT call the reactions directly — it PUBLISHES a `.spamDecision`, and the
-    /// listeners (training, assistant sync, future plugins) each do their own thing.
-    private func applySpamLabel(selector: String, spam: Bool, reason: String? = nil, source: MailEventSource = .user) {
-        Task {
-            let files = await capturedFiles(matching: selector)
-            // Tag immediately for instant feedback (mirrors trash/move).
-            if spam {
-                try? await notmuch.tag(add: ["spam", "spam-checked"], remove: ["inbox"], matching: selector)
-            } else {
-                try? await notmuch.tag(add: ["inbox", "spam-checked"], remove: ["spam"], matching: selector)
-            }
-            // A USER decision is ground truth — set the `llm-reviewed` watermark (+ verdict
-            // tags) NOW, synchronously, BEFORE routeSpamFiles triggers a sync → catch-up.
-            // Otherwise the catch-up can re-classify a just-rescued message before the
-            // async reconcile gets around to tagging it, and re-flag your vet as spam.
-            // `llm-user` marks the decision as the USER's: every automatic tag write is
-            // guarded by `not tag:llm-user`, so the model can never overturn it.
-            if source == .user {
-                try? await notmuch.tag(add: ["llm-reviewed", "llm-user", spam ? "llm-spam" : "llm-ham"],
-                                       remove: [spam ? "llm-ham" : "llm-spam"], matching: selector)
-            }
-            inboxVersion += 1
-            let ids = files.compactMap { Self.messageID(fromFile: $0) }
-            mailEvents.send(.spamDecision(messageIDs: ids, files: files, isSpam: spam, reason: reason, source: source))
-            // The physical move (spam → the account's Spam folder; ham → INBOX)
-            // rides the op queue: spam→not-spam on the same message nets to zero
-            // network, and a triage burst costs one sync, not one per decision.
-            await mailOps.enqueue(Self.intents(from: files, kind: spam ? .routeSpam : .rescueSpam))
-        }
-    }
-
-    /// Move each file to its account's Spam folder (spam) or INBOX (ham), per
-    /// account, via the same Message-ID-resolved IMAP MOVE as move-to-folder.
-    /// Every skip/failure is LOGGED — a silent bail here strands mail with a
-    /// spam tag the server never hears about (the 2026-07-06 stuck-spam bug);
-    /// `reconcileSpamRouting()` retries stranded moves after each sync.
-    private func routeSpamFiles(_ files: [String], toSpam: Bool, purgeOrphans: Bool = false) async {
-        var byAccount: [String: [(path: String, folder: String, messageID: String)]] = [:]
-        for path in files {
-            guard let (acct, folder) = Self.folderLocation(path),
-                  let mid = Self.messageID(fromFile: path) else { continue }
-            byAccount[acct, default: []].append((path, folder, mid))
-        }
-        var movedAny = false
-        var orphans: [String] = []
-        for (maildir, locs) in byAccount {
-            guard let account = accounts.first(where: { $0.maildir == maildir }),
-                  let server = mailServer(for: account) else {
-                DebugLog.log("spam route skipped (\(maildir)): no matching account/server in config")
-                continue
-            }
-            let dest = toSpam ? spamFolderName(for: account) : "INBOX"
-            guard let dest, !dest.isEmpty else {
-                DebugLog.log("spam route skipped (\(maildir)): no spam folder resolved")
-                continue
-            }
-            let pending = locs.filter { $0.folder.caseInsensitiveCompare(dest) != .orderedSame }
-            guard !pending.isEmpty else { continue }
-            do {
-                let auth = try await smtpAuth(for: account, server: server)
-                let unresolved = try await IMAPClient(server: server)
-                    .move(locations: pending.map { ($0.folder, $0.messageID) },
-                          toMailbox: dest, username: account.username, auth: auth)
-                if unresolved.count < pending.count { movedAny = true }
-                // The server answered and definitively lacks these in their source
-                // folder — the local files are stale ghosts (another client moved or
-                // expunged the message). Only the RECONCILE lane purges: a user move
-                // right after filing could still be racing the server's own move.
-                if purgeOrphans {
-                    orphans += Self.orphanPaths(pending: pending, unresolved: unresolved)
-                }
-            } catch {
-                DebugLog.log("spam route failed (\(maildir)→\(dest)): \(error.localizedDescription)")
-            }
-        }
-        if !orphans.isEmpty { await purgeOrphanFiles(orphans) }
-        // Pull the server's new state only if something moved — an unconditional
-        // refresh here would loop when the server is down (sync → reconcile →
-        // failed move → refresh → sync → …).
-        if movedAny { refreshMail() }
-    }
-
     /// Map the mover's unresolved (folder, Message-ID) pairs back to the local
     /// file paths that produced them. Pure so tests can pin the matching.
     static func orphanPaths(pending: [(path: String, folder: String, messageID: String)],
@@ -3796,100 +3472,12 @@ final class AppState: ObservableObject {
         return pending.filter { missing.contains("\($0.folder)\u{0}\($0.messageID)") }.map(\.path)
     }
 
-    /// Delete stale local maildir files whose server copy is confirmed gone, then
-    /// reindex so the ghost leaves the list (mirrors `purgeLocalDraftFiles`).
-    /// Local-only by construction: mbsync's Push Gone for a message the server
-    /// already lacks is a no-op, and if the server somehow still had a copy in
-    /// another folder, that folder's channel is untouched.
-    private func purgeOrphanFiles(_ paths: [String]) async {
-        var removed = false
-        for p in paths where p.hasPrefix("\(MbsyncConfig.maildirRoot)/") {
-            if (try? FileManager.default.removeItem(atPath: p)) != nil {
-                removed = true
-                DebugLog.log("spam reconcile: purged local orphan (no server copy in its folder): \(p)")
-            }
-        }
-        guard removed else { return }
-        try? await sync.reindex()
-        await notmuch.clearThreadCache()
-        inboxVersion += 1
-    }
-
-    /// Trash-direction sibling of `routeSpamFiles`: move deleted-tagged files that
-    /// are still in an inbox folder to the account's Trash, and — when the server
-    /// confirms it no longer holds them in their source folder — purge the stale
-    /// local file so the reconcile CONVERGES instead of re-queuing every sync.
-    ///
-    /// This is the fix for the loop the plain queue `.trash` path can't break: that
-    /// path calls `moveToTrash`, which returns only the folder name, so an already-
-    /// server-trashed message (a local ghost) is invisible to it and lingers in the
-    /// inbox tagged `deleted` forever. Here we resolve the trash folder, move with
-    /// `move()` (which reports unresolved locations), and treat the unresolved ones —
-    /// the messages the server definitively lacks in their source folder — as orphans
-    /// to purge. Only the RECONCILE lane purges; a live user delete uses the queue.
-    private func routeTrashFiles(_ files: [String], purgeOrphans: Bool = false) async {
-        var byAccount: [String: [(path: String, folder: String, messageID: String)]] = [:]
-        for path in files {
-            guard let (acct, folder) = Self.folderLocation(path),
-                  let mid = Self.messageID(fromFile: path) else { continue }
-            byAccount[acct, default: []].append((path, folder, mid))
-        }
-        var movedAny = false
-        var orphans: [String] = []
-        for (maildir, locs) in byAccount {
-            guard let account = accounts.first(where: { $0.maildir == maildir }),
-                  let server = mailServer(for: account) else {
-                DebugLog.log("trash route skipped (\(maildir)): no matching account/server in config")
-                continue
-            }
-            do {
-                let auth = try await smtpAuth(for: account, server: server)
-                let client = IMAPClient(server: server)
-                let trash = try await client.trashFolderName(trashFolder: account.folder(for: .trash),
-                                                             username: account.username, auth: auth)
-                // A copy already physically in Trash is where it belongs — only move
-                // files that aren't in the destination folder.
-                let pending = locs.filter { $0.folder.caseInsensitiveCompare(trash) != .orderedSame }
-                guard !pending.isEmpty else { continue }
-                let unresolved = try await client.move(locations: pending.map { ($0.folder, $0.messageID) },
-                                                       toMailbox: trash, username: account.username, auth: auth)
-                if unresolved.count < pending.count { movedAny = true }
-                if purgeOrphans {
-                    orphans += Self.orphanPaths(pending: pending, unresolved: unresolved)
-                }
-            } catch {
-                DebugLog.log("trash route failed (\(maildir)): \(error.localizedDescription)")
-            }
-        }
-        if !orphans.isEmpty { await purgeOrphanFiles(orphans) }
-        // Pull the server's new state only if something moved — an unconditional
-        // refresh would loop when the server is down (same guard as routeSpamFiles).
-        if movedAny { refreshMail() }
-    }
-
-    /// Heal spam moves that never reached the server (network flap, crash, or the
-    /// pre-0.0.26 silent connect hang): any message whose tags say spam but whose
-    /// file still sits in an INBOX folder gets re-routed after each sync. No-ops
-    /// when everything is where its tag says.
-    ///
-    /// Attempts are CAPPED per file per app run: a stale local file whose server
-    /// copy is already gone makes the move a permanent no-op (nothing to resolve
-    /// by Message-ID), and without the cap it would retry every sync forever.
-    /// Transient failures still get several retries, and the counter resets on
-    /// relaunch so nothing is ever permanently abandoned.
-    private var spamReconcileAttempts: [String: Int] = [:]
-    private static let spamReconcileMaxAttempts = 3
-
-    func reconcileSpamRouting() async {
-        let inbox = inboxFolderClause()
-        guard !inbox.isEmpty else { return }
-        let stuck = (try? await notmuch.files(matching: "tag:spam and (\(inbox))", lane: .background)) ?? []
-        let eligible = stuck.filter { spamReconcileAttempts[$0, default: 0] < Self.spamReconcileMaxAttempts }
-        guard !eligible.isEmpty else { return }
-        for f in eligible { spamReconcileAttempts[f, default: 0] += 1 }
-        DebugLog.log("spam reconcile: \(eligible.count) file(s) tagged spam still in INBOX — re-routing")
-        await routeSpamFiles(eligible, toSpam: true, purgeOrphans: true)
-    }
+    // The four post-sync routing reconciles live on TriageEngine; forwarded
+    // for the sync engine's afterSync hook and tests.
+    func reconcileSpamRouting() async { await triage.reconcileSpamRouting() }
+    func reconcileTrashRouting() async { await triage.reconcileTrashRouting() }
+    func reconcileRestoreRouting() async { await triage.reconcileRestoreRouting() }
+    func reconcileNotSpamRouting() async { await triage.reconcileNotSpamRouting() }
 
     /// Selector for rescued-but-stranded messages — the not-spam mirror of the
     /// `tag:spam and (inbox)` query above. A rescue tags `+spam-checked -spam`,
@@ -3924,26 +3512,6 @@ final class AppState: ObservableObject {
         return "tag:deleted and (\(inboxClause))"
     }
 
-    /// The fourth self-heal direction (spam, not-spam, restore, TRASH): complete
-    /// deletes whose server move never landed — otherwise the mail is invisible
-    /// here but sits unread on every other device forever. Runs after each OK
-    /// sync via `routeTrashFiles` (NOT the queue): the queue's `.trash` executor
-    /// discards `moveToTrash`'s result and so can never purge a message the server
-    /// already trashed, which left such ghosts looping every sync (they re-spun the
-    /// per-file attempt cap on each relaunch and never actually cleared). Routing
-    /// through `routeTrashFiles` mirrors the other three reconcilers: it purges the
-    /// server-confirmed orphans, so the loop CONVERGES. The attempt cap still bounds
-    /// transient-failure retries within a run.
-    func reconcileTrashRouting() async {
-        guard let selector = Self.strandedTrashSelector(inboxClause: inboxFolderClause()) else { return }
-        let stuck = (try? await notmuch.files(matching: selector, lane: .background)) ?? []
-        let eligible = stuck.filter { spamReconcileAttempts[$0, default: 0] < Self.spamReconcileMaxAttempts }
-        guard !eligible.isEmpty else { return }
-        for f in eligible { spamReconcileAttempts[f, default: 0] += 1 }
-        DebugLog.log("trash reconcile: \(eligible.count) deleted-tagged file(s) still in INBOX — completing the move")
-        await routeTrashFiles(eligible, purgeOrphans: true)
-    }
-
     /// Selector for undone-trash restores the server still owes: the undo tagged
     /// `restore-pending`, hygiene clears it once the file leaves Trash — so
     /// "in a trash folder AND restore-pending" is precisely an unlanded restore.
@@ -3952,40 +3520,6 @@ final class AppState: ObservableObject {
         guard !trashPaths.isEmpty else { return nil }
         let clause = trashPaths.map { "folder:\"\($0)\"" }.joined(separator: " or ")
         return "(\(clause)) and tag:restore-pending"
-    }
-
-    /// Heal undone deletes whose move out of Trash never landed (the restore can
-    /// race Gmail's move visibility: SEARCH in Trash finds nothing seconds after
-    /// the trash move, and the restore silently no-ops). Runs after each OK sync;
-    /// shares the attempt cap; routes to INBOX (hygiene re-pins from the file's
-    /// real location afterwards).
-    func reconcileRestoreRouting() async {
-        let trash = trashFolderPaths()
-        guard let selector = Self.strandedRestoreSelector(trashPaths: trash) else { return }
-        let stuck = (try? await notmuch.files(matching: selector, lane: .background)) ?? []
-        let stranded = Self.junkFolderFiles(stuck, junkPaths: trash)   // generic folder-membership filter
-        let eligible = stranded.filter { spamReconcileAttempts[$0, default: 0] < Self.spamReconcileMaxAttempts }
-        guard !eligible.isEmpty else { return }
-        for f in eligible { spamReconcileAttempts[f, default: 0] += 1 }
-        DebugLog.log("restore reconcile: \(eligible.count) undone delete(s) still in Trash — re-routing to INBOX")
-        await routeSpamFiles(eligible, toSpam: false, purgeOrphans: true)   // toSpam:false = dest INBOX
-    }
-
-    /// Heal not-spam rescues that never reached the server — the mirror of
-    /// `reconcileSpamRouting()`, closing the gap where "Not Spam" during a
-    /// network flap left the file stranded in the server's Spam folder forever
-    /// (it vanished from the inbox everywhere, with no retry). Runs after each
-    /// OK sync; shares the per-file attempt cap so a local orphan can't loop.
-    func reconcileNotSpamRouting() async {
-        let junk = junkFolderPaths()
-        guard let selector = Self.strandedRescueSelector(junkPaths: junk) else { return }
-        let stuck = (try? await notmuch.files(matching: selector, lane: .background)) ?? []
-        let stranded = Self.junkFolderFiles(stuck, junkPaths: junk)
-        let eligible = stranded.filter { spamReconcileAttempts[$0, default: 0] < Self.spamReconcileMaxAttempts }
-        guard !eligible.isEmpty else { return }
-        for f in eligible { spamReconcileAttempts[f, default: 0] += 1 }
-        DebugLog.log("spam reconcile: \(eligible.count) rescued file(s) still in a junk folder — re-routing to INBOX")
-        await routeSpamFiles(eligible, toSpam: false, purgeOrphans: true)
     }
 
     /// Re-run the one-time cold-start training from the user's current mail (e.g.
@@ -4020,75 +3554,57 @@ final class AppState: ObservableObject {
     // (IMAPClient.move, resolving the live UID by Message-ID) — directly through the
     // primitives, so the undo itself never publishes a recordable event (no "redo" cruft).
 
-    private func account(forMaildir maildir: String) -> Account? {
-        accounts.first { $0.maildir == maildir }
-    }
+    /// The triage machinery (decomposition cut #3): verb cores, the op queue,
+    /// routing + the post-sync reconciles, and the undo inverses. The undo
+    /// STACK stays here (observed UI state — Edit menu + list toast); the
+    /// engine records via the pushUndo hook and AppState's undo() hands ops
+    /// back to applyInverse.
+    private(set) lazy var triage = TriageEngine(
+        notmuch: notmuch, llmActivity: llmActivity, senderRules: senderRules,
+        mailEvents: mailEvents,
+        hooks: .init(
+            accounts: { [weak self] in self?.accounts ?? [] },
+            mailServer: { [weak self] in self?.mailServer(for: $0) },
+            smtpAuth: { [weak self] account, server in
+                guard let self else { throw IMAPClient.IMAPError.connectionClosed }
+                return try await self.smtpAuth(for: account, server: server)
+            },
+            spamFolderName: { [weak self] in self?.spamFolderName(for: $0) },
+            archiveFolder: { [weak self] in self?.archiveMailFolder(for: $0) },
+            inboxFolderClause: { [weak self] in self?.inboxFolderClause() ?? "" },
+            trashFolderPaths: { [weak self] in self?.trashFolderPaths() ?? [] },
+            junkFolderPaths: { [weak self] in self?.junkFolderPaths() ?? [] },
+            bumpInboxVersion: { [weak self] in self?.inboxVersion += 1 },
+            refreshMail: { [weak self] in self?.refreshMail() },
+            sync: { [weak self] in self?.syncMail() ?? Task {} },
+            pendingSync: { [weak self] in self?.syncEngine.pendingSync },
+            reindexAfterPurge: { [weak self] in
+                guard let self else { return }
+                _ = try? await self.sync.reindex()
+                await self.notmuch.clearThreadCache()
+                self.inboxVersion += 1
+            },
+            rebuildSpamFilter: { [weak self] in self?.rebuildSpamFilter() },
+            pushUndo: { [weak self] in self?.pushUndo($0) }))
 
-    /// Source locations from the maildir paths captured before a move.
-    private static func locations(from files: [String]) -> [UndoableOperation.Location] {
-        files.compactMap { path in
-            guard let (acct, folder) = folderLocation(path), let mid = messageID(fromFile: path) else { return nil }
-            return UndoableOperation.Location(accountMaildir: acct, sourceFolder: folder, messageID: mid)
-        }
-    }
+    /// The op queue, owned by the triage engine (forwarded — the E2E harness
+    /// quiesces it, and diagnostics read its pending count).
+    var mailOps: MailOpQueue { triage.mailOps }
 
-    /// Resolve each account's move-back destination once, on the main actor, into a
-    /// `maildir → folder` map. Keeps the `UndoableOperation.moveBacks` grouping pure (it
-    /// just does dictionary lookups, no actor-isolated calls).
-    private func destinationMap(for locations: [UndoableOperation.Location],
-                                _ resolve: (Account) -> String?) -> [String: String] {
-        var out: [String: String] = [:]
-        for maildir in Set(locations.map(\.accountMaildir)) {
-            if let acct = account(forMaildir: maildir), let folder = resolve(acct) { out[maildir] = folder }
-        }
-        return out
+    // Verb cores forwarded to the engine (the wrappers below keep their shape).
+    private func trashWithMove(selector: String, source: MailEventSource = .user) {
+        triage.trashWithMove(selector: selector, source: source)
     }
-
-    /// Record a trash / archive / move for undo (mail-event subscriber).
-    /// A workflow firing passes its group (runID + label) so the whole batch
-    /// coalesces into ONE stack entry — "Undo Workflow …" reverses it all.
-    private func recordUndoable(outcome o: MailEvent.Outcome,
-                                groupID: UUID? = nil, groupLabel: String? = nil) {
-        let locations = Self.locations(from: o.files)
-        let kind: UndoableOperation.Kind
-        let moves: [UndoableOperation.MoveBack]
-        var destinationName: String?
-        switch o.kind {
-        case .archived:
-            kind = .archive; moves = []                          // tag-only — nothing to move back
-        case .trashed:
-            kind = .trash
-            // Destination = the account's Trash, resolved when the RESTORE executes
-            // (the trash move itself is queued and hasn't run yet either).
-            moves = UndoableOperation.moveBacks(locations: locations) { _ in Self.resolveTrashAtExecution }
-        case let .moved(destination):
-            kind = .move
-            destinationName = destination.split(separator: "/").last.map(String.init) ?? destination
-            moves = UndoableOperation.moveBacks(locations: locations) { _ in destination }
-        }
-        pushUndo(UndoableOperation(id: UUID(), kind: kind, messageIDs: o.messageIDs,
-                                   moves: moves, unreadMessageIDs: o.unreadMessageIDs,
-                                   destinationName: destinationName,
-                                   groupID: groupID, groupLabel: groupLabel))
+    private func archiveWithMove(selector: String, source: MailEventSource = .user) {
+        triage.archiveWithMove(selector: selector, source: source)
     }
-
-    /// Record a mark-spam / mark-not-spam for undo. The op moved the mail to Spam (spam)
-    /// or INBOX (not-spam); undo moves it back to where it came from and flips the tags.
-    private func recordUndoableSpam(messageIDs ids: [String], files: [String], isSpam: Bool,
-                                    groupID: UUID? = nil, groupLabel: String? = nil) {
-        let locations = Self.locations(from: files)
-        let dest = isSpam
-            ? destinationMap(for: locations) { self.spamFolderName(for: $0) }
-            : Dictionary(uniqueKeysWithValues: Set(locations.map(\.accountMaildir)).map { ($0, "INBOX") })
-        let moves = UndoableOperation.moveBacks(locations: locations) { dest[$0] }
-        // The senders this decision RULED (the mail-event subscriber writes the
-        // sender rule from the same event) — captured so ⌘Z retracts the rule
-        // along with the move; a mis-click must not leave a permanent
-        // auto-filing rule behind.
-        let ruled = Array(Set(files.compactMap { MailSender.address(file: $0) }))
-        pushUndo(UndoableOperation(id: UUID(), kind: isSpam ? .markSpam : .markNotSpam,
-                                   messageIDs: ids, moves: moves, unreadMessageIDs: [], destinationName: nil,
-                                   groupID: groupID, groupLabel: groupLabel, ruledSenders: ruled))
+    private func moveToFolder(selector: String, to folder: MailFolder,
+                              source: MailEventSource = .user) {
+        triage.moveToFolder(selector: selector, to: folder, source: source)
+    }
+    private func applySpamLabel(selector: String, spam: Bool, reason: String? = nil,
+                                source: MailEventSource = .user) {
+        triage.applySpamLabel(selector: selector, spam: spam, reason: reason, source: source)
     }
 
     /// Push an op onto the (capped) stack and surface it as the list toast.
@@ -4130,75 +3646,7 @@ final class AppState: ObservableObject {
             }
         }
         undoToast = nil
-        Task { for o in ops { await applyInverse(o) } }
-    }
-
-    /// Apply an op's inverse: restore the local tags (instant) and replay the server
-    /// move-back, then un-strike the assistant log. Reuses the verified IMAP move path
-    /// via `serverMoveBack`; never republishes a `mailEvent`, so it isn't re-recorded.
-    private func applyInverse(_ op: UndoableOperation) async {
-        guard !op.messageIDs.isEmpty else { return }
-        let sel = Self.idSelector(op.messageIDs)
-        switch op.kind {
-        case .trash:
-            // `restore-pending` = the server still owes this move OUT of Trash. The
-            // post-sync reconcile re-routes any file still in a trash folder with
-            // this tag (the restore can race Gmail's own move visibility and
-            // silently no-op — field case 2026-07-07); hygiene clears the tag the
-            // moment the file lands outside Trash.
-            try? await notmuch.tag(add: ["inbox", "restore-pending"], remove: ["deleted"], matching: sel)
-            // Restore unread ONLY where it was unread — a read message comes back read.
-            if !op.unreadMessageIDs.isEmpty {
-                try? await notmuch.tag(add: ["unread"], matching: Self.idSelector(op.unreadMessageIDs))
-            }
-            inboxVersion += 1
-            // Restore rides the queue: if the trash move is still PENDING there,
-            // the pair cancels and the network never hears about either.
-            await mailOps.enqueue(op.moves.flatMap { m in
-                m.messageIDs.map { MailIntent(accountMaildir: m.accountMaildir, messageID: $0,
-                                              sourceFolder: m.from, kind: .restoreFromTrash(to: m.to)) }
-            })
-        case .archive:
-            try? await notmuch.tag(add: ["inbox"], matching: sel)
-            inboxVersion += 1
-        case .move:
-            // The drain sync after the move-back relocates the file; inbox hygiene
-            // (retagAfterIndex) then re-pins `inbox` from its new physical location,
-            // so a folder→folder move undoes correctly too.
-            await mailOps.enqueue(op.moves.flatMap { m in
-                m.messageIDs.map { MailIntent(accountMaildir: m.accountMaildir, messageID: $0,
-                                              sourceFolder: m.from, kind: .moveBack(from: m.from, to: m.to)) }
-            })
-        case .markSpam:                                          // undo mark-spam → not spam
-            try? await notmuch.tag(add: ["inbox", "spam-checked"], remove: ["spam"], matching: sel)
-            inboxVersion += 1
-            // rescueSpam is routeSpam's inverse — cancels a still-pending filing.
-            await mailOps.enqueue(op.moves.flatMap { m in
-                m.messageIDs.map { MailIntent(accountMaildir: m.accountMaildir, messageID: $0,
-                                              sourceFolder: m.from, kind: .rescueSpam) }
-            })
-            retractRules(op, isSpam: true)
-        case .markNotSpam:                                       // undo mark-not-spam → spam
-            try? await notmuch.tag(add: ["spam", "spam-checked"], remove: ["inbox"], matching: sel)
-            inboxVersion += 1
-            await mailOps.enqueue(op.moves.flatMap { m in
-                m.messageIDs.map { MailIntent(accountMaildir: m.accountMaildir, messageID: $0,
-                                              sourceFolder: m.from, kind: .routeSpam) }
-            })
-            retractRules(op, isSpam: false)
-        }
-        llmActivity.clearOutcome(op.messageIDs)
-        mailEvents.send(.undone(messageIDs: op.messageIDs))
-    }
-
-    /// Undo's rule retraction: remove the sender rules this decision wrote —
-    /// only while they still say what the decision said (an explicit later
-    /// re-ruling in Settings survives the undo of the older gesture).
-    private func retractRules(_ op: UndoableOperation, isSpam: Bool) {
-        let toRetract = op.ruledSenders.filter { senderRules.rule(for: $0)?.isSpam == isSpam }
-        guard !toRetract.isEmpty else { return }
-        toRetract.forEach { senderRules.removeRule($0) }
-        rebuildSpamFilter()
+        Task { for o in ops { await self.triage.applyInverse(o) } }
     }
 
     func setFlag(_ on: Bool, messageID id: String)   { applyTags(add: on ? ["flagged"] : [], remove: on ? [] : ["flagged"], to: selector(message: id)) }
