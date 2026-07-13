@@ -92,7 +92,8 @@ actor MbsyncRunner {
                     report.failures.append(ChannelFailure(channel: account.maildir,
                                                           address: account.address,
                                                           message: message, raw: stderr))
-                    DebugLog.error("sync: channel \(account.maildir) FAILED — \(message)")
+                    let rawFirst = stderr.split(separator: "\n").first.map(String.init) ?? ""
+                    DebugLog.error("sync: channel \(account.maildir) FAILED — \(message) [raw: \(rawFirst)]")
                     break
                 }
             }
