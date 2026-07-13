@@ -534,18 +534,25 @@ final class AppState: ObservableObject {
     /// Mailing lists the user is on (harvested from List-Unsubscribe headers as mail
     /// is opened) — drives the Subscriptions screen + one-click unsubscribe.
     let subscriptions = SubscriptionStore()
-    /// Models fetched from the server via "Sync Models" — populates the picker.
-    @Published var availableModels: [String] = []
-    /// True while a spam preview / catch-up run is in flight (drives the "Reviewing…" spinner).
-    @Published var llmPreviewing = false
-    /// True while a "Summarize recent" run is in flight (drives its own spinner, so it
-    /// doesn't light up the spam-review spinner).
-    @Published var llmSummarizing = false
-    /// Any assistant model pass in flight — the mutual-exclusion guard for all of them.
-    var llmBusy: Bool { llmPreviewing || llmSummarizing }
-    /// Message-IDs whose errored verdict is being re-run right now — drives a per-row
-    /// "retrying" spinner so the Retry button can't be mashed repeatedly.
-    @Published var retryingMessageIDs: Set<String> = []
+    /// The assistant's LLM orchestration (decomposition cut #2): busy flags,
+    /// retry spinners, model list, and every model-driving pass live on the
+    /// engine. Views observe it directly (`.environmentObject(state.assistant)`).
+    private(set) lazy var assistant = AssistantEngine(
+        notmuch: notmuch, llmActivity: llmActivity, senderRules: senderRules,
+        hooks: .init(
+            llm: { [weak self] in self?.llm ?? .default },
+            setLLM: { [weak self] in self?.llm = $0 },   // didSet persists + rebuilds the pipeline
+            inboxFolderClause: { [weak self] in self?.inboxFolderClause() ?? "" },
+            exclusionClause: { [weak self] in self?.assistantExclusion() ?? "" },
+            excludedFiles: { [weak self] in self?.assistantExcludedFiles($0) ?? true },
+            authoredPaths: { [weak self] in
+                (self?.draftsFolderPaths() ?? [], self?.sentFolderPaths() ?? [])
+            },
+            isExplicitSearch: { [weak self] in self?.isExplicitSearch ?? false },
+            markSpam: { [weak self] mid, reason, source in
+                self?.markSpam(messageID: mid, reason: reason, source: source)
+            },
+            bumpInboxVersion: { [weak self] in self?.inboxVersion += 1 }))
     /// Whether the Assistant panel is open (persisted across launches).
     @Published var showAssistantDrawer = UserDefaults.standard.bool(forKey: "showAssistantDrawer") {
         didSet { UserDefaults.standard.set(showAssistantDrawer, forKey: "showAssistantDrawer") }
@@ -634,7 +641,7 @@ final class AppState: ObservableObject {
             guard let self else { return }
             switch event {
             case let .spamDecision(ids, _, isSpam, reason, source):
-                if source == .user { self.reconcileAssistant(messageIDs: ids, spam: isSpam, reason: reason) }
+                if source == .user { self.assistant.reconcileAssistant(messageIDs: ids, spam: isSpam, reason: reason) }
             case let .outcome(o):
                 self.llmActivity.note(messageIDs: Set(o.messageIDs), outcome: o.label)
             case .undone:
@@ -1167,7 +1174,7 @@ final class AppState: ObservableObject {
         // Runs even on a quiet pass (cheap no-op when nothing is unreviewed) so a pass
         // halted by a model outage retries on the next sync tick, as documented there.
         // Self-guards against overlap + an unreachable model.
-        Task { await catchUpAssistant() }
+        Task { await self.assistant.catchUpAssistant() }
         // Human/automated screening (the tags behind `is:human`) also runs detached —
         // the first pass backfills the whole index (tens of thousands of header reads),
         // and even steady-state it must never delay new mail appearing. Runs on quiet
@@ -3276,45 +3283,6 @@ final class AppState: ObservableObject {
         spamFilter = SpamFilter(classifiers: classifiers)
     }
 
-    /// If `file`'s sender carries a user ruling, bypass the model — the gate the
-    /// 0.0.39 spam learning added. A HAM ruling (or derived trust) takes the
-    /// trusted path: `trusted` activity entry, metadata-only model call when
-    /// summaries are on, `llm-reviewed` tag. A SPAM ruling replays the user's
-    /// prior decision: activity entry, spam tags, and the message FILES to Spam
-    /// even in confirm-first — it's the user's own decision, not the model's
-    /// (same logic that makes `llm-user` inviolable). Preview mode never acts.
-    /// Returns true when the caller should skip classification.
-    private func skipIfRuled(_ file: String, _ classifier: LLMClassifier,
-                             threadContext: String? = nil) async -> Bool {
-        guard let addr = MailSender.address(file: file) else { return false }
-        if let rule = senderRules.rule(for: addr), rule.isSpam {
-            await classifier.reviewRuledSpam(file: file, reason: rule.reason)
-            if let mid = Self.messageID(fromFile: file) {
-                await applyLLMTags(messageID: mid, spam: true)
-                // Source .automatic: replaying a rule must not re-train
-                // classifiers or write another rule (feedback loop).
-                if classifier.mode != .previewOnly {
-                    markSpam(messageID: mid, reason: rule.reason, source: .automatic)
-                }
-            }
-            return true
-        }
-        guard senderRules.contains(addr) else { return false }
-        await classifier.reviewTrusted(file: file, threadContext: threadContext)
-        if let mid = Self.messageID(fromFile: file) { await applyLLMTags(messageID: mid, spam: false) }
-        return true
-    }
-
-    /// Earlier-thread context for the LLM prompts: the newest couple of OTHER
-    /// messages in the file's thread, compactly rendered. nil when the message
-    /// stands alone (the overwhelmingly common case — one notmuch lookup).
-    private func threadContext(forFile file: String) async -> String? {
-        guard let mid = Self.messageID(fromFile: file) else { return nil }
-        let others = "thread:{\(NotmuchClient.idTerm(mid))} and not \(NotmuchClient.idTerm(mid))"
-        guard let files = try? await notmuch.files(matching: others, limit: 3, lane: .background), !files.isEmpty else { return nil }
-        return LLMClassifier.threadContext(files: files)
-    }
-
     /// Manually add a trusted sender (from Settings) and refresh the live pipeline
     /// so the change applies to mail classified from now on.
     func trustSender(_ address: String) { senderRules.trust(address); rebuildSpamFilter() }
@@ -3328,103 +3296,6 @@ final class AppState: ObservableObject {
 
     /// Legacy name — the "trusted senders" era spelling, kept for callers/tests.
     func untrustSender(_ address: String) { removeSenderRule(address) }
-
-    /// A separate client for summaries when a distinct summary model is configured;
-    /// nil means summaries ride along in the spam call on the main model (the free path).
-    private var summaryClient: LLMClient? {
-        guard llm.summaries, llm.summariesUseSeparateModel else { return nil }
-        return LLMClient(baseURL: llm.baseURL, model: llm.effectiveSummaryModel)
-    }
-
-    /// Persist an LLM decision to the DB as notmuch tags — the permanent record.
-    /// `llm-reviewed` marks that the assistant has seen it; `llm-spam`/`llm-ham`
-    /// is its verdict. These never auto-clear (only the explicit reset removes them).
-    /// `userDecided: false` (every automatic verdict) is guarded by `not tag:llm-user`
-    /// so it can NEVER overwrite a user decision; `userDecided: true` writes
-    /// unconditionally and stamps `llm-user` — the user's word is ground truth.
-    func applyLLMTags(messageID mid: String, spam: Bool, userDecided: Bool = false) async {
-        var add = ["llm-reviewed", spam ? "llm-spam" : "llm-ham"]
-        if userDecided { add.append("llm-user") }
-        try? await notmuch.tag(add: add, remove: [spam ? "llm-ham" : "llm-spam"],
-                               matching: Self.llmTagSelector(messageID: mid, userDecided: userDecided),
-                               lane: .background)
-    }
-
-    /// Self-heal after a tag wipe: any id whose verdict survives in the persisted
-    /// store (llm-verdicts.json) was already reviewed — re-apply its `llm-*` tags
-    /// from the store, batched, with NO model calls, and drop it from the pass.
-    /// Returns the ids that genuinely need a model review. Reviewed state lives
-    /// as notmuch tags and a maildir re-download erases them (the 2026-07-10
-    /// event re-classified weeks of already-corrected mail); the store is the
-    /// durable watermark the tags failed to be.
-    private func healPersistedVerdicts(_ ids: [String]) async -> [String] {
-        struct Bucket: Hashable { let spam: Bool; let user: Bool }
-        var virgin: [String] = []
-        var buckets: [Bucket: [String]] = [:]
-        for mid in ids {
-            let entry = llmActivity.byMessage[mid]
-            guard let spam = Self.persistedVerdict(entry) else { virgin.append(mid); continue }
-            buckets[Bucket(spam: spam, user: entry?.userDecided == true), default: []].append(mid)
-        }
-        var healed = 0
-        for (bucket, mids) in buckets {
-            var add = ["llm-reviewed", bucket.spam ? "llm-spam" : "llm-ham"]
-            if bucket.user { add.append("llm-user") }
-            for start in stride(from: 0, to: mids.count, by: 200) {
-                var sel = Self.idSelector(Array(mids[start..<min(start + 200, mids.count)]))
-                if !bucket.user { sel += " and not tag:llm-user" }   // never clobber a live user tag
-                try? await notmuch.tag(add: add, remove: [bucket.spam ? "llm-ham" : "llm-spam"],
-                                       matching: sel, lane: .background)
-            }
-            healed += mids.count
-        }
-        if healed > 0 {
-            DebugLog.log("assistant: healed \(healed) already-reviewed message(s) from the verdict store — no model calls")
-        }
-        return virgin
-    }
-
-    /// Explicit, deliberate reset: forget every assistant decision — remove the
-    /// `llm-*` tags from the DB AND wipe the reason store. Nothing else clears them.
-    func resetAssistantDecisions() {
-        Task {
-            try? await notmuch.tag(remove: ["llm-reviewed", "llm-spam", "llm-ham", "llm-user"], matching: "tag:llm-reviewed")
-            try? await notmuch.tag(remove: ["llm-error"], matching: "tag:llm-error")   // let errored mail re-process
-            llmActivity.reset()
-            inboxVersion += 1
-        }
-    }
-
-    /// Record a correction from the Assistant view: teach the model its verdict
-    /// was wrong, optionally with the user's own reason. Fed into the system
-    /// prompt (prompt-based learning), applied on the next classification.
-    func correctAssistant(_ entry: LLMActivity, note: String? = nil) {
-        // The verdict was wrong → record the opposite as the user's ruling.
-        let userSaysSpam = entry.verdict != "spam"
-        let sender = MailSender.extractAddress(entry.from) ?? entry.from.lowercased()
-        guard !sender.isEmpty else { return }
-        let subject = entry.subject.isEmpty ? "(no subject)" : entry.subject
-        let why = note?.trimmingCharacters(in: .whitespacesAndNewlines)
-        let correction = AssistantCorrection(sender: sender,
-                                             domain: MailSender.domain(of: sender) ?? "",
-                                             isSpam: userSaysSpam, subject: subject,
-                                             reason: (why?.isEmpty ?? true) ? nil : why,
-                                             date: Date())
-        var updated = llm
-        // One correction per (sender, subject): a re-correction replaces the old
-        // ruling instead of piling contradictions into the prompt.
-        updated.structuredCorrections.removeAll { $0.sender == sender && $0.subject == subject }
-        updated.structuredCorrections.append(correction)
-        if updated.structuredCorrections.count > 200 {
-            updated.structuredCorrections.removeFirst(updated.structuredCorrections.count - 200)
-        }
-        llm = updated   // didSet persists + rebuilds the pipeline with the new guidance
-    }
-
-    func clearAssistantCorrections() {
-        guard !llm.corrections.isEmpty || !llm.structuredCorrections.isEmpty else { return }
-        var updated = llm; updated.corrections = []; updated.structuredCorrections = []; llm = updated
-    }
 
     /// Bump to ask the message list to scroll to + open the current selection.
     @Published var revealTick = 0
@@ -3446,265 +3317,6 @@ final class AppState: ObservableObject {
         revealTick += 1
     }
 
-    /// Dry-run the assistant over the most recent inbox messages so the user can
-    /// see what it WOULD do (logged to the Assistant view) without changing any
-    /// mail. Always observe-only, regardless of the live setting.
-    func previewLLM(count: Int = 20) async {
-        let inboxClause = inboxFolderClause()
-        guard !inboxClause.isEmpty, llm.isConfigured, !llmBusy else { return }
-        llmPreviewing = true
-        defer { llmPreviewing = false }
-        // Already-reviewed state lives in the DB (`tag:llm-reviewed`), so repeated
-        // previews ADVANCE to the next unreviewed batch — and survive a log clear.
-        // Canonical ids, one file per message (never per-copy re-classification),
-        // and anything with a persisted verdict is healed, not re-reviewed.
-        let ids = (try? await notmuch.messageIDs(
-            matching: "tag:inbox and (\(inboxClause)) and not tag:llm-reviewed\(assistantExclusion())",
-            limit: count)) ?? []
-        let pending = await healPersistedVerdicts(ids)
-        guard !pending.isEmpty else { inboxVersion += 1; return }
-        let pairs = Self.orderedPairs(ids: pending,
-                                      pairs: (try? await notmuch.firstFiles(forMessageIDs: pending)) ?? [])
-        let classifier = LLMClassifier(client: LLMClient(baseURL: llm.baseURL, model: llm.model),
-                                       log: llmActivity, mode: .previewOnly, corrections: llm.corrections, structuredCorrections: llm.structuredCorrections,
-                                       summaries: llm.summaries, summaryClient: summaryClient,
-                                       onVerdict: { [weak self] mid, spam in
-                                           await self?.applyLLMTags(messageID: mid, spam: spam)
-                                       })
-        for (_, file) in pairs {
-            if assistantExcludedFiles([file]) { continue }          // drafts/authored mail: belt-and-braces
-            if await skipIfRuled(file, classifier) { continue }   // trusted senders bypass the model
-            _ = await classifier.classify(file: file)
-        }
-        inboxVersion += 1   // surface the new llm-* tags in the list
-    }
-
-    /// On-demand "Summarize recent" — fills summaries onto the newest `count` inbox
-    /// messages, INCLUDING ones the auto-passes already reviewed (which they otherwise
-    /// skip via the `llm-reviewed` watermark). Already-reviewed mail just gets a cheap
-    /// summary-only call attached to its entry; never-reviewed mail is reviewed in
-    /// PREVIEW mode (verdict + summary logged, but nothing is auto-moved to Spam) so a
-    /// summarize request can't surprise-file mail. Bounded and user-initiated.
-    /// `scope` = summarize whatever the user is looking at (the list's
-    /// effective query — a nest, Snoozed, a folder, a search) instead of the
-    /// default inbox. Same standard exclusions as the list, so "this view"
-    /// means exactly the rows on screen.
-    func summarizeRecent(count: Int = 20, scope: NotmuchQuery? = nil) async {
-        guard llm.isConfigured, llm.summaries, !llmBusy else { return }
-        // Busy flag BEFORE the first await — the old post-await set left a window
-        // where a second pass could slip past the guard and double-dispatch.
-        llmSummarizing = true
-        defer { llmSummarizing = false }
-        let selector: String
-        if let scope {
-            selector = NotmuchClient.excluding(scope, includeSnoozed: isExplicitSearch)
-        } else {
-            let inboxClause = inboxFolderClause()
-            guard !inboxClause.isEmpty else { return }
-            selector = "tag:inbox and (\(inboxClause))"
-        }
-        guard (try? await LLMClient(baseURL: llm.baseURL, model: llm.effectiveSummaryModel).test()) != nil else {
-            DebugLog.log("assistant: summarize-recent skipped — model unreachable")
-            return
-        }
-        // Canonical ids + one file per message: Gmail's duplicate copies (INBOX +
-        // All Mail) otherwise cost two calls each — and flipped verdicts.
-        let ids = (try? await notmuch.messageIDs(matching: selector + assistantExclusion(), limit: count)) ?? []
-        let pairs = Self.orderedPairs(ids: ids,
-                                      pairs: (try? await notmuch.firstFiles(forMessageIDs: ids)) ?? [])
-        let classifier = LLMClassifier(client: LLMClient(baseURL: llm.baseURL, model: llm.model),
-                                       log: llmActivity, mode: .previewOnly, corrections: llm.corrections, structuredCorrections: llm.structuredCorrections,
-                                       summaries: true, summaryClient: summaryClient,
-                                       onVerdict: { [weak self] mid, spam in
-                                           await self?.applyLLMTags(messageID: mid, spam: spam)
-                                       })
-        // Explicit, bounded action → always (re)generate, so it also refreshes existing
-        // summaries (e.g. after a prompt/model change). The auto-pass still skips
-        // already-reviewed mail, so this is the only path that re-summarizes.
-        for (mid, file) in pairs {
-            if assistantExcludedFiles([file]) { continue }   // drafts/authored mail: belt-and-braces
-            if llmActivity.byMessage[mid] != nil {
-                // Reviewed already (or user-decided) → refresh just the summary on
-                // the existing entry. Per-message → no thread context (attribution bleed).
-                if let summary = await classifier.summary(file: file, threadContext: nil) {
-                    llmActivity.setSummary(messageID: mid, summary: summary)
-                }
-            } else {
-                let context = await threadContext(forFile: file)
-                if !(await skipIfRuled(file, classifier, threadContext: context)) {
-                    // Never reviewed (and not trusted) → preview-review for verdict + summary.
-                    _ = await classifier.classify(file: file, threadContext: context)
-                }
-            }
-        }
-        inboxVersion += 1
-    }
-
-    /// Automatically review recent inbox mail the assistant hasn't seen yet — mail
-    /// that landed while the Mac was asleep, or that a failed/skipped LLM pass left
-    /// behind. The durable `llm-reviewed` tag is the watermark, so this resumes
-    /// exactly where it left off and never re-reviews a message. Runs in the user's
-    /// configured mode (Full auto files spam for real; Confirm-first queues it). It's
-    /// bounded to recent mail and a small per-pass cap so it can't stampede the model
-    /// on a huge backlog — successive syncs work through it. (Older history is left
-    /// for the on-demand "Scan" button.) Called after each sync's classification pass.
-    func catchUpAssistant() async {
-        guard llm.isConfigured, llm.spamDetection, !llmBusy else { return }
-        // Busy flag BEFORE the first await — the old post-await set left a window
-        // where a second entrant (previewLLM, another catch-up) could slip past
-        // the guard and interleave with this pass.
-        llmPreviewing = true
-        defer { llmPreviewing = false }
-        let inboxClause = inboxFolderClause()
-        guard !inboxClause.isEmpty else { return }
-        let since = Int(Date().addingTimeInterval(-30 * 24 * 3600).timeIntervalSince1970)   // last 30 days
-        let window = "tag:inbox and (\(inboxClause)) and not tag:llm-reviewed and not tag:llm-error and date:@\(since)..\(assistantExclusion())"
-        // Canonical message-ids, NOT files: Gmail keeps 2+ files per message
-        // (INBOX + All Mail), and iterating files classified the same message once
-        // per copy — a nondeterministic model then flipped its own verdict on the
-        // second call, silently overwriting the first (and looking like it
-        // "forgot" a correction). One id = one review.
-        let unreviewed = (try? await notmuch.messageIDs(matching: window, lane: .background)) ?? []   // newest-first
-        guard !unreviewed.isEmpty else { return }
-        // Self-heal from the persisted verdict store first (no model calls): mail
-        // that was already reviewed but lost its tags (a maildir re-download wipes
-        // every notmuch tag) is re-tagged from llm-verdicts.json, not re-classified.
-        var pending = await healPersistedVerdicts(unreviewed)
-        guard !pending.isEmpty else { return }
-        // Draw a HARD line on the backlog. Newest-first, so when the un-reviewed pile is
-        // bigger than the cap (first enable, a reset, or a long sleep), only the most
-        // recent `assistantBacklogCap` are ever sent to the model — everything older is
-        // silently watermarked `llm-reviewed` (no model call, no verdict, no badge). This
-        // is what stops the assistant from sweeping the whole history generating runaway
-        // summaries/verdicts; ongoing new mail still flows through normally afterward.
-        if pending.count > Self.assistantBacklogCap {
-            let excessIDs = Array(pending.dropFirst(Self.assistantBacklogCap))
-            for start in stride(from: 0, to: excessIDs.count, by: 200) {
-                let sel = Self.idSelector(Array(excessIDs[start..<min(start + 200, excessIDs.count)]))
-                try? await notmuch.tag(add: ["llm-reviewed"], matching: sel, lane: .background)   // skip, don't scan
-            }
-            DebugLog.log("assistant: backlog capped — watermarked \(excessIDs.count) older message(s) without scanning")
-            pending = Array(pending.prefix(Self.assistantBacklogCap))
-        }
-        let scanIDs = Array(pending.prefix(Self.assistantPassLimit))   // process the newest up-to-25 this pass
-        // If the model is unreachable, skip the whole pass — don't hammer it (or
-        // spam the log with errors) every sync. We retry cleanly on the next sync.
-        guard (try? await LLMClient(baseURL: llm.baseURL, model: llm.model).test()) != nil else {
-            DebugLog.log("assistant: catch-up skipped — model unreachable")
-            return
-        }
-        let pairs = Self.orderedPairs(ids: scanIDs,
-                                      pairs: (try? await notmuch.firstFiles(forMessageIDs: scanIDs, lane: .background)) ?? [])
-        let classifier = LLMClassifier(client: LLMClient(baseURL: llm.baseURL, model: llm.model),
-                                       log: llmActivity, mode: llm.mode, corrections: llm.corrections, structuredCorrections: llm.structuredCorrections,
-                                       summaries: llm.summaries, summaryClient: summaryClient,
-                                       onVerdict: { [weak self] mid, spam in
-                                           await self?.applyLLMTags(messageID: mid, spam: spam)
-                                       })
-        for (mid, file) in pairs {
-            if assistantExcludedFiles([file]) { continue }   // drafts/authored mail: belt-and-braces
-            // A reply summarizes to nothing without its thread ("Re: dinner" —
-            // what dinner?), so every call gets earlier-thread context when there is any.
-            let context = await threadContext(forFile: file)
-            if await skipIfRuled(file, classifier, threadContext: context) { continue }   // trusted = metadata only
-            let verdict = await classifier.classify(file: file, threadContext: context)
-            // Full auto: a spam verdict is filed for real. Source .automatic so the
-            // event listeners don't train on the model's own decision (feedback loop).
-            if llm.mode == .fullAuto, let v = verdict, v.isSpam { markSpam(messageID: mid, source: .automatic) }
-            // A clean verdict tags `llm-reviewed` via onVerdict.
-            let v = llmActivity.byMessage[mid]?.verdict
-            if v == "spam" || v == "ham" { continue }
-            // No verdict. Distinguish a TRANSIENT outage (the Ollama box dropped mid-pass —
-            // exactly what once left a call hanging ~49 min) from a real per-message failure
-            // the model can't parse. If the model just went unreachable, stop and leave these
-            // un-reviewed so the next sync retries them; don't poison them with `llm-error`
-            // (which the catch-up query excludes forever). Only a genuine parse failure on a
-            // reachable model earns `llm-error`.
-            if (try? await LLMClient(baseURL: llm.baseURL, model: llm.model).test()) == nil {
-                DebugLog.log("assistant: catch-up halted — model unreachable mid-pass; leaving \(mid) for retry")
-                break
-            }
-            try? await notmuch.tag(add: ["llm-error"], matching: NotmuchClient.idTerm(mid), lane: .background)
-        }
-        // No trailing inboxVersion bump: a filed spam already bumps via applySpamLabel
-        // (per decision), and ham/error verdicts are badge-only — they reach the list
-        // through the activity log's revision → rebuildVerdicts (visible rows only).
-        // The old unconditional bump made every ham-only pass — the steady-state
-        // common case — re-query the whole list for tag changes it can't even show.
-    }
-
-    /// The reader's Summarize / Re-summarize: one summary call for the shown
-    /// conversation's top message, with thread context, upserted into the
-    /// activity log (creates a summary-only entry for pre-assistant mail).
-    /// `messageIDsBeingSummarized` drives the button's spinner state.
-    // Spinner state lives on llmActivity (observed only where shown) — as an
-    // AppState @Published it cost two whole-window invalidations per message.
-    var messageIDsBeingSummarized: Set<String> { llmActivity.summarizing }
-    func resummarize(messageID id: String, from: String, subject: String) {
-        guard llm.isConfigured, llm.summaries,
-              !messageIDsBeingSummarized.contains(id) else { return }
-        Task { await summarizeOne(messageID: id, from: from, subject: subject, withThreadContext: true) }
-    }
-
-    /// The shared single-summary core (reader button + expand backfill): one
-    /// summary call with thread context, spinner state, activity-log upsert.
-    /// Skips silently if this message's summary is already in flight.
-    /// `withThreadContext`: true ONLY for the reader's conversation-level
-    /// summary — a per-message row summary must describe one message, and
-    /// thread context bleeds attribution on a small model.
-    private func summarizeOne(messageID id: String, from: String, subject: String,
-                              withThreadContext: Bool) async {
-        guard !messageIDsBeingSummarized.contains(id) else { return }
-        llmActivity.beginSummarizing(id)
-        defer { llmActivity.endSummarizing(id) }
-        let allFiles = (try? await notmuch.files(matching: NotmuchClient.idTerm(id))) ?? []
-        guard let file = allFiles.first else { return }
-        // Drafts and the user's AUTHORED mail never reach the model (ruled) —
-        // this is the path that once summarized a half-written draft reply.
-        // ALL files are checked: the authored evidence (a Sent/Drafts-folder
-        // copy) may not be the first file. Inbound mail from the user's own
-        // addresses (his infra) is NOT excluded — it carries no such evidence.
-        guard !assistantExcludedFiles(allFiles) else { return }
-        let classifier = LLMClassifier(client: LLMClient(baseURL: llm.baseURL, model: llm.model),
-                                       log: llmActivity, summaries: true, summaryClient: summaryClient)
-        let context = withThreadContext ? await threadContext(forFile: file) : nil
-        guard let summary = await classifier.summary(file: file, threadContext: context) else { return }
-        llmActivity.setSummary(messageID: id, summary: summary,
-                               from: from, subject: subject, model: llm.effectiveSummaryModel)
-    }
-
-    /// Summarize-on-expand: opening a thread's inline preview backfills
-    /// summaries for sub-messages that have none — capped to the NEWEST few
-    /// and run sequentially, so expanding a 19-message thread is a handful of
-    /// paced calls, not a burst at the model box. Summary-only (no verdicts,
-    /// nothing filed).
-    func summarizeExpandedThread(_ messages: [ParsedMessage], cap: Int = 5) {
-        guard llm.isConfigured, llm.summaries else { return }
-        // Drafts and the user's AUTHORED messages in the thread are skipped
-        // (ruled) — the backfill once summarized a draft reply mid-composition.
-        // Authored = draft/sent tag, D flag, or a Drafts/Sent-folder copy;
-        // a RECEIVED message from an own address (his infra) is summarizable.
-        let draftsPaths = draftsFolderPaths()
-        let sentPaths = sentFolderPaths()
-        let want = messages
-            .sorted { $0.date > $1.date }
-            .filter { !Self.isAuthoredMail(tags: $0.tags, files: $0.filenames,
-                                           draftsPaths: draftsPaths, sentPaths: sentPaths) }
-            .filter { llmActivity.byMessage[$0.id]?.summary == nil }
-            .prefix(cap)
-        guard !want.isEmpty else { return }
-        Task {
-            // One reachability probe for the whole batch (the per-message path
-            // would otherwise retry a down box N times).
-            guard (try? await LLMClient(baseURL: llm.baseURL,
-                                        model: llm.effectiveSummaryModel).test()) != nil else { return }
-            for m in want where llmActivity.byMessage[m.id]?.summary == nil {
-                await summarizeOne(messageID: m.id, from: m.from.display, subject: m.subject,
-                                   withThreadContext: false)
-            }
-        }
-    }
-
     // The Assistant-panel actions are just spam decisions from a different trigger —
     // they call the SAME operations as the message list, so the mail-event listeners
     // (training, log reconcile, llm-* tags, corrections) run uniformly. They no longer
@@ -3714,34 +3326,6 @@ final class AppState: ObservableObject {
     func approveFlagged(_ entry: LLMActivity) {
         guard let mid = entry.messageID else { return }
         markSpam(messageID: mid)
-    }
-
-    /// Re-run the assistant on a single errored message (e.g. after a transient outage
-    /// left it `llm-error`). Clears the error state, re-classifies, and re-tags
-    /// `llm-error` only if it fails again.
-    func retryAssistant(_ entry: LLMActivity) {
-        guard let mid = entry.messageID, llm.isConfigured else { return }
-        guard !retryingMessageIDs.contains(mid) else { return }   // already retrying — ignore re-clicks
-        retryingMessageIDs.insert(mid)
-        Task {
-            defer { retryingMessageIDs.remove(mid) }
-            try? await notmuch.tag(remove: ["llm-error"], matching: NotmuchClient.idTerm(mid))
-            guard let file = (try? await notmuch.files(matching: NotmuchClient.idTerm(mid), limit: 1))?.first else { return }
-            let classifier = LLMClassifier(client: LLMClient(baseURL: llm.baseURL, model: llm.model),
-                                           log: llmActivity, mode: llm.mode, corrections: llm.corrections, structuredCorrections: llm.structuredCorrections,
-                                           summaries: llm.summaries, summaryClient: summaryClient,
-                                           onVerdict: { [weak self] mid, spam in await self?.applyLLMTags(messageID: mid, spam: spam) })
-            // Same trusted-sender bypass as every pass — Retry must not be the one
-            // door through which an allowlisted sender can reach the model again.
-            if await skipIfRuled(file, classifier) { inboxVersion += 1; return }
-            let verdict = await classifier.classify(file: file)
-            if llm.mode == .fullAuto, let v = verdict, v.isSpam { markSpam(messageID: mid, source: .automatic) }
-            let v = llmActivity.byMessage[mid]?.verdict
-            if v != "spam" && v != "ham" {
-                try? await notmuch.tag(add: ["llm-error"], matching: NotmuchClient.idTerm(mid))
-            }
-            inboxVersion += 1
-        }
     }
 
     /// Reject a flag (it isn't spam) → not-spam it, carrying the user's reason as
@@ -3761,27 +3345,6 @@ final class AppState: ObservableObject {
     func flagAsSpam(_ entry: LLMActivity, reason: String) {
         guard let mid = entry.messageID else { return }
         markSpam(messageID: mid, reason: reason)
-    }
-
-    /// Connection + model check for the Assistant settings screen.
-    func testLLM() async -> String {
-        do {
-            let count = try await LLMClient(baseURL: llm.baseURL, model: llm.model).test()
-            return "Connected — “\(llm.model)” is available (\(count) models installed)."
-        } catch {
-            return "Failed: \(error.localizedDescription)"
-        }
-    }
-
-    /// Fetch the server's model list into `availableModels` for the picker.
-    func syncLLMModels() async -> String {
-        do {
-            let models = try await LLMClient(baseURL: llm.baseURL, model: llm.model).availableModels()
-            availableModels = models
-            return models.isEmpty ? "No models found on the server." : "Found \(models.count) models."
-        } catch {
-            return "Failed: \(error.localizedDescription)"
-        }
     }
 
     /// Excludes drafts AND the user's AUTHORED mail from every LLM pass (ruled):
@@ -4172,37 +3735,6 @@ final class AppState: ObservableObject {
             // network, and a triage burst costs one sync, not one per decision.
             await mailOps.enqueue(Self.intents(from: files, kind: spam ? .routeSpam : .rescueSpam))
         }
-    }
-
-    /// Reconcile the assistant's record with a user spam/not-spam decision — the user is
-    /// ground truth: flip the recorded verdict, teach the model when it had disagreed,
-    /// and persist the llm-* tags so list badge, activity log, and DB all agree. Invoked
-    /// by the mail-event subscriber, never directly (so it runs no matter the trigger).
-    private func reconcileAssistant(messageIDs ids: [String], spam: Bool, reason: String?) {
-        for mid in ids {
-            if let entry = llmActivity.byMessage[mid],
-               (entry.verdict == "spam") != spam,        // the model had it backwards
-               entry.verdict == "spam" || entry.verdict == "ham" {
-                correctAssistant(entry, note: reason)    // teach it (reads the ORIGINAL verdict)
-            }
-            llmActivity.setUserDecision(messageID: mid, spam: spam)
-            // Deciding on a message the assistant never reviewed upserts a
-            // placeholder entry with no from/subject — a blank row in the
-            // activity list. Backfill the headers from the message file.
-            if llmActivity.byMessage[mid]?.from.isEmpty ?? false {
-                Task { await backfillActivityHeaders(messageID: mid) }
-            }
-            Task { await applyLLMTags(messageID: mid, spam: spam, userDecided: true) }
-        }
-    }
-
-    /// Fill an activity entry's empty from/subject from the message file (the
-    /// `setUserDecision` placeholder path — the 0.0.39 blank-row fix).
-    private func backfillActivityHeaders(messageID mid: String) async {
-        guard let file = (try? await notmuch.files(matching: NotmuchClient.idTerm(mid),
-                                                   limit: 1, lane: .background))?.first,
-              let msg = LLMClassifier.extract(file) else { return }
-        llmActivity.fillHeaders(messageID: mid, from: msg.from, subject: msg.subject)
     }
 
     /// Move each file to its account's Spam folder (spam) or INBOX (ham), per

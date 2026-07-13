@@ -9,6 +9,7 @@ import SwiftUI
 /// act on mail while half-typed); the preview always evaluates the STAGED
 /// definition, so what you see is what Save would arm.
 struct WorkflowsSettings: View {
+    @EnvironmentObject var assistant: AssistantEngine
     @EnvironmentObject var state: AppState
 
     @State private var selectedID: UUID?
@@ -487,7 +488,7 @@ struct WorkflowsSettings: View {
                                        accountFolders: accountFolders,
                                        onScopeToAccount: { scopeCondition(toAccount: $0) },
                                        trigger: stagedTrigger,
-                                       models: state.availableModels,
+                                       models: assistant.availableModels,
                                        showLLMOutputField: stagedDrafts.filter { $0.kind == .llm }.count > 1,
                                        assistantConfigured: state.llm.isConfigured,
                                        onMoveUp: { move(draft, by: -1) },
@@ -511,8 +512,8 @@ struct WorkflowsSettings: View {
         }
         .onChange(of: stagedDrafts.contains { $0.kind == .llm }) { _, hasLLM in
             // Warm the model picker the first time an "Ask model" row appears.
-            if hasLLM, state.availableModels.isEmpty, state.llm.isConfigured {
-                Task { _ = await state.syncLLMModels() }
+            if hasLLM, assistant.availableModels.isEmpty, state.llm.isConfigured {
+                Task { _ = await assistant.syncLLMModels() }
             }
         }
     }

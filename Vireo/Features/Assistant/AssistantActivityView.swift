@@ -30,6 +30,7 @@ enum AssistantTab: String, CaseIterable, Identifiable {
 }
 
 struct AssistantPanel: View {
+    @EnvironmentObject var assistant: AssistantEngine
     @EnvironmentObject var state: AppState
     @Environment(\.colorScheme) private var scheme
     @Environment(\.openWindow) private var openWindow
@@ -51,8 +52,8 @@ struct AssistantPanel: View {
     }
     /// Synced models, always including the current selection.
     private var modelOptions: [String] {
-        guard !state.llm.model.isEmpty, !state.availableModels.contains(state.llm.model) else { return state.availableModels }
-        return [state.llm.model] + state.availableModels
+        guard !state.llm.model.isEmpty, !assistant.availableModels.contains(state.llm.model) else { return assistant.availableModels }
+        return [state.llm.model] + assistant.availableModels
     }
 
     var body: some View {
@@ -90,7 +91,7 @@ struct AssistantPanel: View {
         // the top and read as a stray stub. The resize handle's gap separates the panes.
         // Populate the model list so the footer picker is usable without a trip
         // to Settings.
-        .task { if state.availableModels.isEmpty, state.llm.isConfigured { _ = await state.syncLLMModels() } }
+        .task { if assistant.availableModels.isEmpty, state.llm.isConfigured { _ = await assistant.syncLLMModels() } }
         // The Chat tab is hidden while unconfigured — don't leave the panel stuck
         // on a tab that no longer exists in the picker.
         .onChange(of: state.llm.isConfigured) {
@@ -117,7 +118,7 @@ struct AssistantPanel: View {
             if state.llm.isConfigured {
                 AssistantActivityView(log: state.llmActivity,
                                       senderRules: state.senderRules,
-                                      retrying: state.retryingMessageIDs,
+                                      retrying: assistant.retryingMessageIDs,
                                       onReveal: { entry in
                                           if let mid = entry.messageID {
                                               // Already-moved mail lives in Spam — switch there so it can be highlighted.
@@ -127,7 +128,7 @@ struct AssistantPanel: View {
                                       onApprove: { state.approveFlagged($0) },
                                       onReject: { state.rejectFlagged($0, reason: $1) },
                                       onUnspam: { state.unmarkSpam($0) },
-                                      onRetry: { state.retryAssistant($0) },
+                                      onRetry: { assistant.retryAssistant($0) },
                                       onReclassifySpam: { state.flagAsSpam($0, reason: "") })
             } else {
                 aiDisabledPrompt
@@ -181,10 +182,10 @@ struct AssistantPanel: View {
             .pickerStyle(.segmented).labelsHidden().fixedSize()
             Spacer()
             if tab == .activity && state.llm.isConfigured {
-                if state.llmBusy { ProgressView().controlSize(.small) }
+                if assistant.llmBusy { ProgressView().controlSize(.small) }
                 Menu {
-                    Button("Scan next 20") { Task { await state.previewLLM(count: 20) } }
-                        .disabled(state.llmBusy || state.llm.baseURL.isEmpty)
+                    Button("Scan next 20") { Task { await assistant.previewLLM(count: 20) } }
+                        .disabled(assistant.llmBusy || state.llm.baseURL.isEmpty)
                     Divider()
                     Button("Forget all decisions…", role: .destructive) { confirmingReset = true }
                         .disabled(state.llmActivity.byMessage.isEmpty)
@@ -194,7 +195,7 @@ struct AssistantPanel: View {
                 .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
                 .confirmationDialog("Forget all assistant decisions?",
                                     isPresented: $confirmingReset, titleVisibility: .visible) {
-                    Button("Forget All Decisions", role: .destructive) { state.resetAssistantDecisions() }
+                    Button("Forget All Decisions", role: .destructive) { assistant.resetAssistantDecisions() }
                     Button("Cancel", role: .cancel) {}
                 } message: {
                     Text("Removes every assistant verdict (the llm-reviewed / llm-spam / llm-ham tags) and the saved reasons. This can't be undone.")

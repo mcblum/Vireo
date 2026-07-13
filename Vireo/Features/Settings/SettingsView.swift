@@ -107,7 +107,7 @@ private struct SpamSettings: View {
     var openAssistant: () -> Void
 
     /// Assistant status for the cross-link row, by mode.
-    private var assistant: (text: String, color: Color) {
+    private var assistantStatus: (text: String, color: Color) {
         guard state.llm.isConfigured && state.llm.spamDetection else { return ("Off", .secondary) }
         switch state.llm.mode {
         case .fullAuto:     return ("Full auto — \(state.llm.model)", .green)
@@ -137,8 +137,8 @@ private struct SpamSettings: View {
                 HStack(alignment: .top) {
                     VStack(alignment: .leading, spacing: 3) {
                         HStack(spacing: 6) {
-                            Image(systemName: "sparkles").foregroundStyle(assistant.color)
-                            Text(assistant.text)
+                            Image(systemName: "sparkles").foregroundStyle(assistantStatus.color)
+                            Text(assistantStatus.text)
                         }
                         Text("A local AI assistant can catch phishing and scams the Bayesian filter misses, on top of the filter above.")
                             .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
@@ -353,6 +353,7 @@ private struct ScreeningOverridesSection: View {
 // MARK: - Assistant (optional local-LLM, backs spam/phishing detection)
 
 private struct AssistantSettings: View {
+    @EnvironmentObject var assistant: AssistantEngine
     @EnvironmentObject var state: AppState
     var openSpam: () -> Void
     @State private var draft = LLMConfig.default
@@ -375,7 +376,7 @@ private struct AssistantSettings: View {
             Section("Server") {
                 TextField("Base URL", text: $draft.baseURL, prompt: Text("https://ollama.example.com"))
                     .onSubmit { commit() }
-                if state.availableModels.isEmpty {
+                if assistant.availableModels.isEmpty {
                     TextField("Model", text: $draft.model, prompt: Text("qwen2.5:7b-instruct"))
                         .onSubmit { commit() }
                 } else {
@@ -386,11 +387,11 @@ private struct AssistantSettings: View {
                 }
                 HStack(spacing: 10) {
                     Button("Test Connection") {
-                        commit(); Task { testing = true; status = await state.testLLM(); testing = false }
+                        commit(); Task { testing = true; status = await assistant.testLLM(); testing = false }
                     }
                     .disabled(testing || draft.baseURL.isEmpty)
                     Button("Sync Models") {
-                        commit(); Task { testing = true; status = await state.syncLLMModels(); testing = false }
+                        commit(); Task { testing = true; status = await assistant.syncLLMModels(); testing = false }
                     }
                     .disabled(testing || draft.baseURL.isEmpty)
                     if testing { ProgressView().controlSize(.small) }
@@ -423,7 +424,7 @@ private struct AssistantSettings: View {
                 Text("Adds an Apple-style one-line summary to each message, shown in the list and at the top of the reader. For scanned mail it rides along in the spam check (no extra cost); for trusted senders it's a separate quick call.")
                     .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                 if draft.summaries {
-                    if state.availableModels.isEmpty {
+                    if assistant.availableModels.isEmpty {
                         TextField("Summary model", text: $draft.summaryModel,
                                   prompt: Text("(same as detection model)"))
                             .onSubmit { commit() }
@@ -441,10 +442,10 @@ private struct AssistantSettings: View {
 
                     HStack(spacing: 10) {
                         Button("Summarize 20 most recent") {
-                            commit(); Task { await state.summarizeRecent(count: 20) }
+                            commit(); Task { await assistant.summarizeRecent(count: 20) }
                         }
-                        .disabled(state.llmBusy || !draft.enabled || draft.baseURL.isEmpty)
-                        if state.llmSummarizing {
+                        .disabled(assistant.llmBusy || !draft.enabled || draft.baseURL.isEmpty)
+                        if assistant.llmSummarizing {
                             ProgressView().controlSize(.small)
                             Text("Summarizing…").font(.caption).foregroundStyle(.secondary)
                         }
@@ -466,10 +467,10 @@ private struct AssistantSettings: View {
                 HStack(spacing: 10) {
                     Button("Preview on recent mail") {
                         commit(); state.showAssistantDrawer = true
-                        Task { await state.previewLLM(count: 20) }
+                        Task { await assistant.previewLLM(count: 20) }
                     }
-                    .disabled(state.llmBusy || !draft.enabled || draft.baseURL.isEmpty)
-                    if state.llmPreviewing {
+                    .disabled(assistant.llmBusy || !draft.enabled || draft.baseURL.isEmpty)
+                    if assistant.llmPreviewing {
                         ProgressView().controlSize(.small)
                         Text("Reviewing…").font(.caption).foregroundStyle(.secondary)
                     }
@@ -481,7 +482,7 @@ private struct AssistantSettings: View {
                         Text("\(state.llm.corrections.count) learned correction\(state.llm.corrections.count == 1 ? "" : "s") from your 👎 feedback")
                             .font(.caption).foregroundStyle(.secondary)
                         Spacer()
-                        Button("Clear") { state.clearAssistantCorrections() }
+                        Button("Clear") { assistant.clearAssistantCorrections() }
                     }
                 }
             }
@@ -498,15 +499,15 @@ private struct AssistantSettings: View {
     /// Synced models, always including the current selection so the picker can
     /// display a model that isn't in the fetched list (e.g. before a sync).
     private var modelOptions: [String] {
-        guard !draft.model.isEmpty, !state.availableModels.contains(draft.model) else { return state.availableModels }
-        return [draft.model] + state.availableModels
+        guard !draft.model.isEmpty, !assistant.availableModels.contains(draft.model) else { return assistant.availableModels }
+        return [draft.model] + assistant.availableModels
     }
 
     /// Summary-model choices — the synced models, plus the current summary model if it
     /// isn't in that list (so a hand-set value still shows). "Same" is a separate "" tag.
     private var summaryModelOptions: [String] {
-        guard !draft.summaryModel.isEmpty, !state.availableModels.contains(draft.summaryModel) else { return state.availableModels }
-        return [draft.summaryModel] + state.availableModels
+        guard !draft.summaryModel.isEmpty, !assistant.availableModels.contains(draft.summaryModel) else { return assistant.availableModels }
+        return [draft.summaryModel] + assistant.availableModels
     }
 }
 

@@ -15,6 +15,7 @@ struct MessageWindowRequest: Codable, Hashable {
 /// body into our typography (reader.css) with remote content blocked; **Original**
 /// mode shows the sender's own markup. Images stay blocked until "Load images".
 struct ReaderView: View {
+    @EnvironmentObject var assistant: AssistantEngine
     @EnvironmentObject var state: AppState
     @EnvironmentObject var activity: LLMActivityLog   // assistant verdict banner
     @Environment(\.openWindow) private var openWindow
@@ -722,7 +723,7 @@ struct ReaderView: View {
 
     private func resummarize(_ id: String) {
         let top = messages.first { $0.id == id } ?? activeMessage
-        state.resummarize(messageID: id, from: top?.from.display ?? "",
+        assistant.resummarize(messageID: id, from: top?.from.display ?? "",
                           subject: top?.subject ?? "")
     }
 

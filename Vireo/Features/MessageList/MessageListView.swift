@@ -9,6 +9,7 @@ import AppKit
 /// and the list is keyboard-driven: j/k or arrows move the selection, and
 /// e/#/u/s/r/a/f act on the focused thread (see `handleKey`).
 struct MessageListView: View {
+    @EnvironmentObject var assistant: AssistantEngine
     @EnvironmentObject var state: AppState
     @EnvironmentObject var syncEngine: SyncEngine
     @EnvironmentObject var activity: LLMActivityLog   // assistant verdicts, shown inline
@@ -375,12 +376,12 @@ struct MessageListView: View {
     @ViewBuilder private func summarizeButton(compact: Bool) -> some View {
         if state.llm.isConfigured && state.llm.summaries {
             HoverIconButton(size: compact ? CGSize(width: 26, height: 20) : CGSize(width: 32, height: 32),
-                            disabled: state.llmSummarizing,
+                            disabled: assistant.llmSummarizing,
                             action: {
                 let scope = state.effectiveQuery
-                Task { await state.summarizeRecent(count: 20, scope: scope) }
+                Task { await assistant.summarizeRecent(count: 20, scope: scope) }
             }) {
-                if state.llmSummarizing {
+                if assistant.llmSummarizing {
                     ProgressView().controlSize(.mini)
                 } else {
                     Image(systemName: "sparkles").font(compact ? .caption : .body)
@@ -870,7 +871,7 @@ struct MessageListView: View {
             previews[threadID] = msgs.sorted { $0.date > $1.date }   // newest first
             // Expanding is reading intent: backfill summaries for the newest
             // few sub-messages that have none (paced; see AppState).
-            state.summarizeExpandedThread(msgs)
+            assistant.summarizeExpandedThread(msgs)
         }
     }
 
