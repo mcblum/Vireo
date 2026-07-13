@@ -2447,39 +2447,29 @@ final class AppState: ObservableObject {
     /// standard query exclusions hide the tag) until `date`, when the wake
     /// restores it unread and the scheduled banner announces it. Purely local —
     /// nothing moves on the server, so other clients are untouched.
-    func snooze(_ threads: [ThreadSummary], until date: Date) {
-        for t in threads {
-            let sel = "thread:\(t.threadID)"
-            let reminder = MailReminder(kind: .snooze, messageID: t.topMessageID,
-                                        subject: t.subject, sender: t.authors,
-                                        fireDate: date, selector: sel)
-            reminders.add(reminder)
-            scheduleWake(for: reminder)
-            Task {
-                try? await notmuch.tag(add: ["snoozed"], remove: ["inbox"], matching: sel)
-                await notmuch.clearThreadCache()
-                inboxVersion += 1
-                refreshUnreadCounts()
-            }
-        }
-    }
+    /// Snooze & reminder machinery (decomposition cut #7): wake scheduling,
+    /// the due sweep, cancellation, and the verb cores live on the engine.
+    private(set) lazy var reminderEngine = ReminderEngine(
+        notmuch: notmuch, store: reminders,
+        hooks: .init(
+            bumpInboxVersion: { [weak self] in self?.inboxVersion += 1 },
+            refreshUnreadCounts: { [weak self] in self?.refreshUnreadCounts() },
+            reminderFired: { [weak self] in await self?.runReminderFiredWorkflows(for: $0) },
+            offerAlertStyleTip: { [weak self] in self?.maybeOfferAlertStyleTip() }))
 
-    /// Reader variant — snooze the conversation containing `id`.
+    func snooze(_ threads: [ThreadSummary], until date: Date) { reminderEngine.snooze(threads, until: date) }
     func snoozeThread(messageID id: String, until date: Date, subject: String, sender: String) {
-        let sel = "thread:{\(NotmuchClient.idTerm(id))}"
-        let reminder = MailReminder(kind: .snooze, messageID: id, subject: subject,
-                                    sender: sender, fireDate: date, selector: sel)
-        reminders.add(reminder)
-        scheduleWake(for: reminder)
-        Task {
-            try? await notmuch.tag(add: ["snoozed"], remove: ["inbox"], matching: sel)
-            await notmuch.clearThreadCache()
-            inboxVersion += 1
-            refreshUnreadCounts()
-        }
+        reminderEngine.snoozeThread(messageID: id, until: date, subject: subject, sender: sender)
     }
+    func remind(_ threads: [ThreadSummary], at date: Date) { reminderEngine.remind(threads, at: date) }
+    func remindThread(messageID id: String, at date: Date, subject: String, sender: String) {
+        reminderEngine.remindThread(messageID: id, at: date, subject: subject, sender: sender)
+    }
+    func processDueReminders() { reminderEngine.processDueReminders() }
+    func scheduleWake(for reminder: MailReminder) { reminderEngine.scheduleWake(for: reminder) }
+    func cancelReminder(_ reminder: MailReminder) { reminderEngine.cancelReminder(reminder) }
 
-    /// Menu-bar Message ▸ Snooze/Remind: resolve the selected thread's summary
+    /// Menu-bar Message ▸ Snooze/Remind: resolve the selected thread's summary    /// Menu-bar Message ▸ Snooze/Remind: resolve the selected thread's summary
     /// (authors/subject for the reminder record) and apply — the same
     /// selection-resolution idea as replyToSelection.
     func snoozeSelection(until date: Date) {
@@ -2500,28 +2490,12 @@ final class AppState: ObservableObject {
         }
     }
 
-    /// Remind Me: no tags move — just a scheduled banner that reveals the
-    /// conversation when clicked.
-    func remind(_ threads: [ThreadSummary], at date: Date) {
-        for t in threads {
-            reminders.add(MailReminder(kind: .reminder, messageID: t.topMessageID,
-                                       subject: t.subject, sender: t.authors, fireDate: date))
-        }
-        maybeOfferAlertStyleTip()
-    }
-
-    func remindThread(messageID id: String, at date: Date, subject: String, sender: String) {
-        reminders.add(MailReminder(kind: .reminder, messageID: id, subject: subject,
-                                   sender: sender, fireDate: date))
-        maybeOfferAlertStyleTip()
-    }
-
     /// One-time, right after the user's FIRST reminder (the moment they care):
     /// macOS Banners-style notifications auto-dismiss in seconds and apps can't
     /// change that — offer the System Settings pane where Alerts-style (stays
     /// until dismissed) lives. Never repeats, never shows if already Alerts.
     @Published var showAlertStyleTip = false
-    private func maybeOfferAlertStyleTip() {
+    func maybeOfferAlertStyleTip() {
         let key = "offeredAlertStyleTip"
         guard !UserDefaults.standard.bool(forKey: key) else { return }
         UserDefaults.standard.set(true, forKey: key)
@@ -2536,110 +2510,7 @@ final class AppState: ObservableObject {
         NSWorkspace.shared.open(url)
     }
 
-    /// Wake everything due: snoozes restore their tags (back to the inbox,
-    /// unread so they surface); reminders just clear (their banner was the
-    /// payload — the system fired it even if Vireo was closed). Runs at launch,
-    /// on a 60s timer, and when a notification is clicked — the SAFETY NET.
-    /// The primary path while the app runs is `scheduleWake(for:)`, which
-    /// restores each snooze a few seconds BEFORE its banner.
-    func processDueReminders() {
-        for reminder in reminders.due() { wake(reminder, cancelBanner: true) }
-    }
-
-    /// Per-reminder precise wakes, keyed by reminder id. Armed on add and at
-    /// launch; cancelled on wake/cancel.
-    private var reminderWakeTasks: [UUID: Task<Void, Never>] = [:]
-
-    /// Arm the precise wake. Snoozes: the tag restore runs a few seconds BEFORE
-    /// the scheduled banner, so the conversation is already sitting in the inbox
-    /// when the banner sends the user looking (the 60s sweep alone let the
-    /// banner lead the mail by up to a minute). Plain reminders: no tags to
-    /// restore, but the store entry must clear AT fire time — the bell/strip/
-    /// Reminders nest otherwise showed a fired reminder as pending for up to a
-    /// sweep (or, before a sweep ran, until relaunch — field report 2026-07-08).
-    private func scheduleWake(for reminder: MailReminder) {
-        guard reminderWakeTasks[reminder.id] == nil else { return }
-        // Snooze lead 15s: the tag writes queue behind the notmuch single-writer
-        // lock (a sync can hold it for seconds) — measured 5s lead left the
-        // restore landing AT the banner, not before it. Reminders trail by 2s
-        // instead so the wake can't race the banner's delivery.
-        let lead: TimeInterval = reminder.kind == .snooze ? 15 : -2
-        let delay = reminder.fireDate.timeIntervalSinceNow - lead
-        reminderWakeTasks[reminder.id] = Task { [weak self] in
-            if delay > 0 { try? await Task.sleep(for: .seconds(delay)) }
-            guard !Task.isCancelled else { return }
-            self?.wake(reminder, cancelBanner: false)   // banner still fires on schedule
-        }
-    }
-
-    /// The single wake implementation. `cancelBanner: false` = the pre-fire
-    /// path (mail restores now, macOS announces it seconds later); `true` = the
-    /// sweep path (overdue — the banner already fired or should be dropped).
-    /// This is also the `reminderFired` workflow trigger's wake source
-    /// (WorkflowReminderTrigger.swift): both branches below kick off the
-    /// evaluation AFTER their own tag writes land, so a condition like
-    /// `is:unread` sees the post-wake state, not the pre-wake one.
-    private func wake(_ reminder: MailReminder, cancelBanner: Bool) {
-        guard reminders.items.contains(where: { $0.id == reminder.id }) else { return }   // already woken
-        // Both kinds: remember the wake so the list bumps the thread to the top
-        // while it's still unread-since-wake (sort overlay — see prepared()).
-        reminders.recordWake(messageID: reminder.messageID)
-        if reminder.kind == .reminder {
-            // The banner is gone in seconds (macOS controls banner duration) —
-            // the FIRED reminder must leave a mark in the app itself. Same move
-            // as a snooze wake: the reminded message comes back unread, so the
-            // row re-bolds and the badge ticks until the user looks at it.
-            Task {
-                try? await notmuch.tag(add: ["unread"],
-                                       matching: NotmuchClient.idTerm(reminder.messageID))
-                await notmuch.clearThreadCache()
-                inboxVersion += 1
-                refreshUnreadCounts()
-                await runReminderFiredWorkflows(for: reminder)
-            }
-        }
-        if reminder.kind == .snooze {
-            let sel = reminder.selector.isEmpty
-                ? "thread:{\(NotmuchClient.idTerm(reminder.messageID))}"
-                : reminder.selector
-            let wakeSelector = "(\(sel) or thread:{\(NotmuchClient.idTerm(reminder.messageID))}) and tag:snoozed"
-            Task {
-                // The whole conversation returns to the inbox, but only the
-                // MESSAGE THE USER SNOOZED comes back unread (the row still
-                // bolds, the badge ticks +1) — waking a 19-message thread
-                // all-unread read as an explosion of new mail.
-                try? await notmuch.tag(add: ["inbox"], remove: ["snoozed"], matching: wakeSelector)
-                try? await notmuch.tag(add: ["unread"],
-                                       matching: NotmuchClient.idTerm(reminder.messageID))
-                await notmuch.clearThreadCache()
-                inboxVersion += 1
-                refreshUnreadCounts()
-                await runReminderFiredWorkflows(for: reminder)
-            }
-        }
-        reminders.remove(reminder.id, cancelNotification: cancelBanner)
-        reminderWakeTasks[reminder.id]?.cancel()
-        reminderWakeTasks[reminder.id] = nil
-    }
-
-    /// Cancel a pending snooze/reminder and (for snoozes) restore the thread now.
-    func cancelReminder(_ reminder: MailReminder) {
-        reminderWakeTasks[reminder.id]?.cancel()
-        reminderWakeTasks[reminder.id] = nil
-        if reminder.kind == .snooze {
-            let sel = reminder.selector.isEmpty
-                ? "thread:{\(NotmuchClient.idTerm(reminder.messageID))}" : reminder.selector
-            Task {
-                try? await notmuch.tag(add: ["inbox"], remove: ["snoozed"], matching: "(\(sel)) and tag:snoozed")
-                await notmuch.clearThreadCache()
-                inboxVersion += 1
-                refreshUnreadCounts()
-            }
-        }
-        reminders.remove(reminder.id)
-    }
-
-    // MARK: - Spam filtering & inbox hygiene
+    // MARK: - Spam filtering & inbox hygiene    // MARK: - Spam filtering & inbox hygiene
     //
     // Run after every reindex (see indexNewMail). The first two passes are always
     // on — they're correctness, not filtering:
