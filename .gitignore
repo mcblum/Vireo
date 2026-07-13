@@ -35,3 +35,4 @@ Vireo/Resources/oauth-client.json
 /scripts/imap-fixture/ssl/
 /scripts/imap-fixture/__pycache__/
 Packaging/release.env
+.claude/worktrees/
