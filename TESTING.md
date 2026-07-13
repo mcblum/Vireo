@@ -1,6 +1,6 @@
 # Testing
 
-Four layers: two unit/integration suites in `VireoTests/`, the XCUITest suite in
+Five layers: three suites in `VireoTests/`, the XCUITest suite in
 `VireoUITests/`, and the in-app `--smoke` self-test:
 
 1. **Unit tests** (default) — 300+ pure input→answer tests. No network, no
@@ -9,13 +9,18 @@ Four layers: two unit/integration suites in `VireoTests/`, the XCUITest suite in
    unit tests can't see: a real IMAP server, real `mbsync`, real `notmuch`.
    Skipped (not failed) unless the fixture is running, so the default suite
    stays green with no Docker installed.
-3. **UI smoke tests** (`VireoUITests/`, own scheme) — XCUITest launches the
+3. **E2E tests** (`VireoTests/E2E/`) — a REAL `AppState` running headless
+   through the production pipeline (fixture server → mbsync → notmuch →
+   `syncMail` → assistant/workflows) against a fake in-process Ollama.
+   Same gate as the integration suite (they need the fixture). See
+   "E2E suite" below.
+4. **UI smoke tests** (`VireoUITests/`, own scheme) — XCUITest launches the
    REAL app and asserts the render layer the other suites can't see: menu
    items exist (the Save As… `CommandGroup(replacing: .saveItem)` regression
    shipped twice), the composer opens, every settings tab renders, signatures
    autosave, window floors hold, quit→relaunch survives. Deliberately not on
    the default scheme — real app launches are slow (~1–2 min for the suite).
-4. **In-app `--smoke` self-test** (`SmokeTest.swift`) — launch the app with
+5. **In-app `--smoke` self-test** (`SmokeTest.swift`) — launch the app with
    `--smoke` and it introspects its own menu bar / windows / Settings panes,
    prints `[smoke] PASS/FAIL` lines, and exits (~2s). Same "did the render layer
    silently break" class as the XCUITest suite, but with NO UI automation, NO TCC
@@ -103,6 +108,44 @@ via temp maildir + notmuch DB roots:
 Each test owns its server state via unique Message-IDs/folder names — the
 fixture container is shared across a run, hermeticity comes from namespacing
 (plus per-test local roots).
+
+## E2E suite (`VireoTests/E2E/`)
+
+The Layer-2 harness (0.0.39): headless end-to-end coverage of the flows the
+unit and integration suites can't see — arrival → assistant verdict →
+filing, and arrival → workflow → actions → receipt — with NO UI and NO
+real model. Two pieces:
+
+- **`FakeOllama`** — an in-process loopback HTTP stub of the two Ollama
+  routes `LLMClient` uses (`GET /api/tags`, `POST /api/chat`). Responses come
+  from a content-keyed handler (the app classifies concurrently — order is
+  never deterministic), and every chat request is recorded so tests assert on
+  the PROMPTS the app sent (which corrections were injected, what context
+  rode along). **Gotcha baked into `send`:** respond, then drain until the
+  peer closes, THEN cancel — an immediate cancel after send can RST the
+  response away and URLSession silently *retries the POST* (three classify
+  calls for one message, seen live).
+- **`E2EHarness`** — builds a hermetic profile (temp support dir + maildir
+  via the same `BundledTools.supportDirectoryOverride` /
+  `MbsyncConfig.maildirRootOverride` statics the integration suite uses),
+  writes a `config.json` citing the fixture account + the fake model, then
+  constructs a real `AppState()`. Drive with `seed(...)` (server-side APPEND,
+  dated NOW — the assistant only scans the last 30 days) and `syncAndWait()`;
+  assert with `poll(...)` — the assistant/workflow passes detach from the
+  sync by design, so tests wait for observable state, never sleep-guess.
+
+Conventions and traps (each one cost a debugging round):
+
+- **The fixture server is SHARED across runs.** The harness purges `e2e-`
+  Message-IDs from INBOX/Spam at startup, and every test keys its assertions
+  on a `IMAPFixture.uniqueID` token woven into subject/body — never count
+  matches by generic content.
+- **Workflows PRIME on their first pass** (no retroactive storm, by design):
+  sync once, poll for the watermark, THEN seed the arrival.
+- **`llmBudget: nil` = consent withheld** — a workflow using the `llm` action
+  must carry a budget or the guard chain skips it (fail closed).
+- The host app's own AppState is inert under XCTest (`startAutoSync` no-ops),
+  same serial-scheme assumption as the integration suite.
 
 ## UI smoke suite (`VireoUITests/`)
 
