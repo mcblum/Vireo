@@ -110,7 +110,7 @@ struct MessageListView: View {
         for thread in displayedCache {
             if let entry = activity.byMessage[thread.topMessageID],
                let badge = AssistantBadge(entry, isTrusted: MailSender.extractAddress(entry.from)
-                   .map(state.trustedSenders.contains) ?? false) {
+                   .map(state.senderRules.contains) ?? false) {
                 out[thread.id] = badge
             }
         }
@@ -120,7 +120,7 @@ struct MessageListView: View {
             for m in msgs where out[m.id] == nil {
                 if let entry = activity.byMessage[m.id],
                    let badge = AssistantBadge(entry, isTrusted: MailSender.extractAddress(entry.from)
-                       .map(state.trustedSenders.contains) ?? false) {
+                       .map(state.senderRules.contains) ?? false) {
                     out[m.id] = badge
                 }
             }
@@ -218,7 +218,7 @@ struct MessageListView: View {
         // Trusting/untrusting a sender ("Not Spam", Settings) re-badges rows right away,
         // so the list's pill always agrees with the activity pane's "Trusted". The Task
         // defers past objectWillChange so we read the store AFTER the mutation lands.
-        .onReceive(state.trustedSenders.objectWillChange) { Task { @MainActor in rebuildVerdicts() } }
+        .onReceive(state.senderRules.objectWillChange) { Task { @MainActor in rebuildVerdicts() } }
         // Narrow mode: refresh/summarize (leading) + compose (trailing) render
         // in the titlebar strip above THIS column (macOS per-column toolbar
         // sections) — see listBar. Wide mode keeps them inline beside search.

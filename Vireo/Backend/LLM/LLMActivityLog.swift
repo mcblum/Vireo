@@ -128,6 +128,27 @@ final class LLMActivityLog: ObservableObject {
         persist()
     }
 
+    /// Fill an entry's empty from/subject (the `setUserDecision` placeholder
+    /// path — deciding on never-reviewed mail used to leave a blank row).
+    /// `from`/`subject` are lets on `LLMActivity`, so the entry is rebuilt.
+    func fillHeaders(messageID mid: String, from: String, subject: String) {
+        guard let entry = byMessage[mid], entry.from.isEmpty, !from.isEmpty else { return }
+        var filled = LLMActivity(date: entry.date, from: from, subject: subject,
+                                 messageID: entry.messageID, model: entry.model,
+                                 verdict: entry.verdict, confidence: entry.confidence,
+                                 category: entry.category, reason: entry.reason,
+                                 latencyMs: entry.latencyMs, applied: entry.applied,
+                                 resolved: entry.resolved, userDecided: entry.userDecided)
+        filled.id = entry.id
+        filled.outcome = entry.outcome
+        filled.raw = entry.raw
+        filled.summary = entry.summary
+        byMessage[mid] = filled
+        for i in recent.indices where recent[i].messageID == mid { recent[i] = filled }
+        revision += 1
+        persist()
+    }
+
     /// Record what happened to messages *outside* the assistant (trashed, archived,
     /// moved, filed as spam from the list) so the log shows reality — those rows read
     /// as struck-through with the label. No-op for messages with no logged verdict.

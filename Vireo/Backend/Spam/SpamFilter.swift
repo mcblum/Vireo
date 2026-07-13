@@ -56,6 +56,27 @@ struct AllowlistClassifier: SpamClassifier {
     func train(files: [String], asSpam: Bool) async {}   // an allowlist doesn't learn
 }
 
+/// Layer −1's other half — the spam-ruled senders (0.0.39 spam learning). Runs
+/// right after the allowlist and, for any address the user has ruled spam,
+/// returns a DEFINITIVE spam: the user's prior decision replays without
+/// bogofilter or the model being consulted. The allowlist wins ordering
+/// conflicts by running first (a ham ruling replaces a spam ruling in the
+/// store, so both matching is impossible anyway).
+struct BlocklistClassifier: SpamClassifier {
+    let name = "blocklist"
+    /// Lowercased spam-ruled addresses.
+    let spamRuled: Set<String>
+
+    func classify(file: String) async -> SpamVerdict? {
+        guard !spamRuled.isEmpty,
+              let addr = MailSender.address(file: file), spamRuled.contains(addr) else { return nil }
+        return SpamVerdict(label: .spam, score: 1.0, source: "blocklist",
+                           reason: "you marked this sender spam", definitive: true)
+    }
+
+    func train(files: [String], asSpam: Bool) async {}   // a blocklist doesn't learn
+}
+
 /// Layer 0 — deterministic, high-precision rules that catch the blatant spam the
 /// Bayesian filter hasn't been trained on yet: fake-transaction bait ("purchase
 /// recorded" from a personal Gmail) and obvious obfuscation ("in_voice"). It is

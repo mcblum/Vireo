@@ -48,9 +48,14 @@ struct LLMConfig: Codable, Equatable {
     /// How the assistant acts on its verdicts. Defaults to Confirm first — safe
     /// (nothing moves without approval) but actionable.
     var mode: AssistantMode = .confirmFirst
-    /// User corrections fed back into the system prompt so the model adapts
-    /// (prompt-based "learning" for now). Newest last; capped when injected.
+    /// Legacy free-text corrections (pre-0.0.39) — global guidance, still
+    /// injected as fallback filler. New corrections land in
+    /// `structuredCorrections`; these age out as the cap favors matches.
     var corrections: [String] = []
+    /// Structured user corrections (0.0.39 spam learning): matched to the mail
+    /// being judged by sender, then domain, at prompt-build time. Newest last;
+    /// capped when injected.
+    var structuredCorrections: [AssistantCorrection] = []
     /// Generate a one-line, notification-style summary of each message (Apple-style).
     /// For scanned mail it rides along in the spam-classification call (no extra cost);
     /// for trusted senders (spam scan skipped) it's a separate summary-only call.
@@ -75,7 +80,7 @@ struct LLMConfig: Codable, Equatable {
     var summariesUseSeparateModel: Bool { !summaryModel.isEmpty && summaryModel != model }
 
     enum CodingKeys: String, CodingKey {
-        case enabled, baseURL, model, spamDetection, mode, corrections, summaries, summaryModel
+        case enabled, baseURL, model, spamDetection, mode, corrections, structuredCorrections, summaries, summaryModel
     }
     private enum LegacyKeys: String, CodingKey { case observeOnly }   // migrate the old bool
     init() {}
@@ -86,6 +91,7 @@ struct LLMConfig: Codable, Equatable {
         model = try c.decodeIfPresent(String.self, forKey: .model) ?? LLMConfig.default.model
         spamDetection = try c.decodeIfPresent(Bool.self, forKey: .spamDetection) ?? true
         corrections = try c.decodeIfPresent([String].self, forKey: .corrections) ?? []
+        structuredCorrections = try c.decodeIfPresent([AssistantCorrection].self, forKey: .structuredCorrections) ?? []
         summaries = try c.decodeIfPresent(Bool.self, forKey: .summaries) ?? false
         summaryModel = try c.decodeIfPresent(String.self, forKey: .summaryModel) ?? ""
         if let m = try c.decodeIfPresent(AssistantMode.self, forKey: .mode) {
@@ -96,6 +102,32 @@ struct LLMConfig: Codable, Equatable {
         } else {
             mode = .confirmFirst
         }
+    }
+}
+
+/// One user correction of the assistant, structured so prompt-building can
+/// match it to the mail being judged: exact sender first, then same domain.
+/// Created when a user spam/not-spam decision contradicts the model's verdict.
+struct AssistantCorrection: Codable, Equatable {
+    /// Lowercased sender address the correction is about.
+    var sender: String
+    /// The sender's domain, precomputed for domain matching.
+    var domain: String
+    /// The user's ruling: this mail IS spam (true) or is legitimate (false).
+    var isSpam: Bool
+    /// The corrected message's subject — the "mail like this" example.
+    var subject: String
+    var reason: String?
+    var date: Date
+
+    /// The sentence injected into the system prompt (same shape the legacy
+    /// free-text corrections used).
+    var guidance: String {
+        let base = isSpam
+            ? "Mail like “\(subject)” from \(sender) is spam."
+            : "Mail like “\(subject)” from \(sender) is legitimate — do NOT mark it spam."
+        guard let reason, !reason.isEmpty else { return base }
+        return "\(base) Reason: \(reason)"
     }
 }
 

@@ -27,10 +27,15 @@ struct UndoableOperation: Identifiable, Equatable {
     /// `groupLabel` names it in the Edit menu ("Undo Workflow “School mail”").
     var groupID: UUID?
     var groupLabel: String?
+    /// Sender addresses whose rule this decision WROTE (mark spam / not-spam,
+    /// 0.0.39 sender rules) — the inverse retracts them, so a mis-click + ⌘Z
+    /// can't leave a permanent auto-filing rule behind.
+    var ruledSenders: [String]
 
     init(id: UUID, kind: Kind, messageIDs: [String], moves: [MoveBack],
          unreadMessageIDs: [String], destinationName: String?,
-         groupID: UUID? = nil, groupLabel: String? = nil) {
+         groupID: UUID? = nil, groupLabel: String? = nil,
+         ruledSenders: [String] = []) {
         self.id = id
         self.kind = kind
         self.messageIDs = messageIDs
@@ -39,6 +44,7 @@ struct UndoableOperation: Identifiable, Equatable {
         self.destinationName = destinationName
         self.groupID = groupID
         self.groupLabel = groupLabel
+        self.ruledSenders = ruledSenders
     }
 
     enum Kind: Equatable { case trash, archive, move, markSpam, markNotSpam }
@@ -48,6 +54,7 @@ struct UndoableOperation: Identifiable, Equatable {
         messageIDs += other.messageIDs.filter { !messageIDs.contains($0) }
         moves += other.moves
         unreadMessageIDs += other.unreadMessageIDs.filter { !unreadMessageIDs.contains($0) }
+        ruledSenders += other.ruledSenders.filter { !ruledSenders.contains($0) }
     }
 
     /// A batch of messages to move on the server from one folder to another, within one

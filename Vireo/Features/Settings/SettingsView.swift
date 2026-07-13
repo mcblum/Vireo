@@ -128,7 +128,7 @@ private struct SpamSettings: View {
                 Button("Retrain from my mail") { state.retrainSpamFilter() }
             }
 
-            TrustedSendersSection(store: state.trustedSenders)
+            SenderRulesSection(store: state.senderRules)
 
             ScreeningOverridesSection(store: state.senderOverrides)
 
@@ -153,45 +153,55 @@ private struct SpamSettings: View {
     }
 }
 
-// MARK: - Trusted senders (the allowlist)
+// MARK: - Sender rules (the per-address ham/spam gate)
 
-/// Editable view of the trusted-sender allowlist. Mail from a trusted address is
-/// never spam and never reaches the LLM. Your Contacts + everyone you've emailed are
-/// trusted implicitly (not listed here); this lists the addresses you added by hand
-/// or by marking mail "Not Spam", and lets you remove them.
-private struct TrustedSendersSection: View {
+/// Editable view of the sender rules — the user's per-address decisions, both
+/// directions. A trusted (ham) sender is never spam and never reaches the LLM;
+/// a spam-ruled sender files straight to Spam without costing a model call.
+/// Your Contacts + everyone you've emailed are trusted implicitly (not listed
+/// here); this lists the rulings made by hand or by marking mail Spam /
+/// Not Spam, and lets you remove them.
+private struct SenderRulesSection: View {
     @EnvironmentObject var state: AppState
-    @ObservedObject var store: TrustedSenderStore
+    @ObservedObject var store: SenderRuleStore
     @State private var newAddress = ""
+    @State private var newIsSpam = false
     @State private var searchText = ""
 
-    /// The explicit list, narrowed by the search box (case-insensitive substring).
-    private var filtered: [String] {
+    /// The explicit rulings, narrowed by the search box (case-insensitive substring).
+    private var filtered: [(address: String, rule: SenderRule)] {
         let q = searchText.trimmingCharacters(in: .whitespaces).lowercased()
-        return q.isEmpty ? store.explicit : store.explicit.filter { $0.contains(q) }
+        return q.isEmpty ? store.explicit : store.explicit.filter { $0.address.contains(q) }
     }
 
     var body: some View {
-        Section("Trusted senders") {
-            Text("Mail from a trusted sender is never marked spam and never sent to the AI assistant. Everyone in your Contacts and everyone you've emailed is trusted automatically; marking a message **Not Spam** adds its sender here permanently.")
+        Section("Sender rules") {
+            Text("Your per-sender decisions. Mail from a **trusted** sender is never marked spam and never sent to the AI assistant; mail from a **spam** sender files straight to Spam. Everyone in your Contacts and everyone you've emailed is trusted automatically; marking a message **Spam** / **Not Spam** adds its sender here permanently.")
                 .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
 
             HStack {
                 TextField("Add an email address", text: $newAddress, prompt: Text("name@example.com"))
                     .textFieldStyle(.roundedBorder)
                     .onSubmit(add)
+                Picker("", selection: $newIsSpam) {
+                    Text("Trusted").tag(false)
+                    Text("Spam").tag(true)
+                }
+                .pickerStyle(.segmented)
+                .labelsHidden()
+                .fixedSize()
                 Button("Add", action: add)
                     .disabled(!newAddress.contains("@"))
             }
 
             if store.explicit.isEmpty {
-                Text("No addresses added yet.").font(.caption).foregroundStyle(.tertiary)
+                Text("No rules yet.").font(.caption).foregroundStyle(.tertiary)
             } else {
                 // Search + count above a fixed-height scrolling box, so a long list
                 // never balloons the settings form.
                 HStack(spacing: 6) {
                     Image(systemName: "magnifyingglass").font(.caption).foregroundStyle(.secondary)
-                    TextField("Search", text: $searchText, prompt: Text("Search trusted senders"))
+                    TextField("Search", text: $searchText, prompt: Text("Search sender rules"))
                         .textFieldStyle(.plain)
                     if !searchText.isEmpty {
                         Button { searchText = "" } label: {
@@ -205,19 +215,10 @@ private struct TrustedSendersSection: View {
 
                 ScrollView {
                     LazyVStack(alignment: .leading, spacing: 0) {
-                        ForEach(filtered, id: \.self) { address in
-                            HStack {
-                                Text(address).lineLimit(1).truncationMode(.middle)
-                                Spacer(minLength: 8)
-                                Button {
-                                    state.untrustSender(address)
-                                } label: {
-                                    Image(systemName: "minus.circle.fill").foregroundStyle(.secondary)
-                                }
-                                .buttonStyle(.borderless)
-                                .help("Remove from trusted senders")
+                        ForEach(filtered, id: \.address) { item in
+                            SenderRuleRow(address: item.address, rule: item.rule) {
+                                state.removeSenderRule(item.address)
                             }
-                            .padding(.vertical, 4).padding(.horizontal, 8)
                             Divider()
                         }
                         if filtered.isEmpty {
@@ -236,9 +237,41 @@ private struct TrustedSendersSection: View {
     private func add() {
         let a = newAddress.trimmingCharacters(in: .whitespaces)
         guard a.contains("@") else { return }
-        state.trustSender(a)
+        if newIsSpam { state.ruleSenderSpam(a) } else { state.trustSender(a) }
         newAddress = ""
         searchText = ""   // make the just-added address visible in the box
+    }
+}
+
+/// One ruling row: address, ham/spam badge, the why (reason + date), remove.
+private struct SenderRuleRow: View {
+    let address: String
+    let rule: SenderRule
+    let onRemove: () -> Void
+
+    var body: some View {
+        HStack(alignment: .firstTextBaseline) {
+            Text(address).lineLimit(1).truncationMode(.middle)
+            Text(rule.isSpam ? "Spam" : "Trusted")
+                .font(.caption2.weight(.semibold))
+                .padding(.horizontal, 6).padding(.vertical, 1)
+                .background(Capsule().fill(rule.isSpam ? Color.orange.opacity(0.18) : Color.green.opacity(0.15)))
+                .foregroundStyle(rule.isSpam ? .orange : .green)
+            if let reason = rule.reason, !reason.isEmpty {
+                Text(reason).font(.caption).foregroundStyle(.secondary)
+                    .lineLimit(1).truncationMode(.tail)
+                    .help(reason)
+            }
+            Spacer(minLength: 8)
+            Text(rule.date, format: .dateTime.day().month().year())
+                .font(.caption).foregroundStyle(.tertiary)
+            Button(action: onRemove) {
+                Image(systemName: "minus.circle.fill").foregroundStyle(.secondary)
+            }
+            .buttonStyle(.borderless)
+            .help("Remove this rule")
+        }
+        .padding(.vertical, 4).padding(.horizontal, 8)
     }
 }
 

@@ -12,8 +12,13 @@ struct LLMClassifier: SpamClassifier {
     /// How the assistant acts. Only `.fullAuto` returns a verdict to the pipeline
     /// (and thus changes mail); the others log/flag without acting.
     var mode: AssistantMode = .previewOnly
-    /// User corrections, injected into the system prompt so the model adapts.
+    /// Legacy free-text user corrections — global guidance, injected only as
+    /// fallback filler now that corrections are sender/domain-matched.
     var corrections: [String] = []
+    /// Structured user corrections (0.0.39 spam learning): injected per message,
+    /// matched by sender first, then domain — the model sees the guidance that's
+    /// actually about mail like the one it's judging, not a global window.
+    var structuredCorrections: [AssistantCorrection] = []
     /// When true, messages also get a one-line summary. With no `summaryClient` it
     /// rides along in the spam-classification call (free); with one it's a separate call.
     var summaries: Bool = false
@@ -102,16 +107,41 @@ struct LLMClassifier: SpamClassifier {
         return ["type": "object", "properties": props, "required": required]
     }
 
-    /// System prompt with the most recent user corrections appended as guidance,
-    /// plus the summary instruction when summaries are on.
-    private var systemPrompt: String {
+    /// How many correction lines one call may carry.
+    private static let correctionCap = 10
+
+    /// System prompt for a message from `sender`, with the user corrections that
+    /// MATCH that sender appended as guidance (exact address first, then same
+    /// domain, newest first — capped). Legacy free-text corrections can't be
+    /// matched, so the newest few fill any remaining slots. This replaces the
+    /// old global `suffix(20)` window: guidance about the sender being judged
+    /// always makes the cut; unrelated mail stops paying for it.
+    func systemPrompt(sender: String?) -> String {
         var prompt = Self.baseSystem
-        if !corrections.isEmpty {
-            let recent = corrections.suffix(20).map { "- \($0)" }.joined(separator: "\n")
-            prompt += "\n\nThe user has corrected you before. Apply this guidance:\n" + recent
+        let lines = correctionLines(sender: sender)
+        if !lines.isEmpty {
+            prompt += "\n\nThe user has corrected you before. Apply this guidance:\n"
+                + lines.map { "- \($0)" }.joined(separator: "\n")
         }
         if inlineSummary { prompt += Self.summaryInstruction }
         return prompt
+    }
+
+    /// The correction sentences for one sender: exact-address matches, then
+    /// domain matches, newest first, topped up with the newest legacy globals.
+    func correctionLines(sender: String?) -> [String] {
+        var matched: [AssistantCorrection] = []
+        if let sender = sender?.lowercased() {
+            let domain = MailSender.domain(of: sender)
+            let byNewest = structuredCorrections.sorted { $0.date > $1.date }
+            matched = byNewest.filter { $0.sender == sender }
+            matched += byNewest.filter { $0.sender != sender && $0.domain == domain && domain != nil }
+        }
+        var lines = matched.prefix(Self.correctionCap).map(\.guidance)
+        if lines.count < Self.correctionCap {
+            lines += corrections.suffix(Self.correctionCap - lines.count)
+        }
+        return lines
     }
 
     /// SpamClassifier witness — the pipeline path has no thread context.
@@ -135,7 +165,8 @@ struct LLMClassifier: SpamClassifier {
             return latency
         }
         do {
-            let content = try await client.chat(system: systemPrompt, user: user, schema: responseSchema)
+            let content = try await client.chat(system: systemPrompt(sender: MailSender.extractAddress(msg.from)),
+                                                user: user, schema: responseSchema)
             guard let parsed = Self.parse(content) else {
                 let latency = audit("error", content)
                 await log.record(.init(date: Date(), from: msg.from, subject: msg.subject,
@@ -245,6 +276,20 @@ struct LLMClassifier: SpamClassifier {
         return ["type": "object", "properties": props, "required": required]
     }
 
+    /// Record a sender-rule spam verdict — NO model call. The user ruled this
+    /// sender spam, so the verdict is their prior decision replaying; the entry
+    /// shows in the activity view with the rule's reason so it's auditable.
+    /// The caller does the acting (tags + filing); this only logs.
+    func reviewRuledSpam(file: String, reason: String?) async {
+        guard let msg = Self.extract(file) else { return }
+        await log.record(.init(date: Date(), from: msg.from, subject: msg.subject,
+                               messageID: AppState.messageID(fromFile: file),
+                               model: "sender-rule", verdict: "spam", confidence: 1.0,
+                               category: "sender rule",
+                               reason: reason ?? "you marked this sender spam",
+                               latencyMs: nil, applied: mode != .previewOnly))
+    }
+
     /// Review an allowlisted sender's message: the spam scan is skipped, but the
     /// METADATA pass still runs (category + summary) — Matt: "do the metadata step
     /// no matter what; only untrusted mail also gets the spam check". Failures
@@ -344,7 +389,7 @@ struct LLMClassifier: SpamClassifier {
 
     struct Extracted { let from: String; let subject: String; let snippet: String }   // internal: userPrompt/tests
 
-    private static func extract(_ path: String) -> Extracted? {
+    static func extract(_ path: String) -> Extracted? {
         guard let data = FileManager.default.contents(atPath: path) else { return nil }
         let head = data.prefix(48 * 1024)
         guard let text = String(data: head, encoding: .utf8) ?? String(data: head, encoding: .isoLatin1) else { return nil }

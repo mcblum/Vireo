@@ -116,7 +116,7 @@ struct AssistantPanel: View {
             // turn it on rather than showing an empty log. (Logs & Subscriptions still work.)
             if state.llm.isConfigured {
                 AssistantActivityView(log: state.llmActivity,
-                                      trustedSenders: state.trustedSenders,
+                                      senderRules: state.senderRules,
                                       retrying: state.retryingMessageIDs,
                                       onReveal: { entry in
                                           if let mid = entry.messageID {
@@ -370,7 +370,7 @@ struct AssistantActivityView: View {
     @ObservedObject var log: LLMActivityLog
     /// Trusted-sender allowlist — a row whose sender is trusted shows "Trusted", never a
     /// stale pre-trust verdict (ham/spam/error/Retry).
-    @ObservedObject var trustedSenders: TrustedSenderStore
+    @ObservedObject var senderRules: SenderRuleStore
     /// Message-IDs currently being retried — those rows show a spinner instead of Retry.
     var retrying: Set<String> = []
     var onReveal: (LLMActivity) -> Void = { _ in }
@@ -448,11 +448,11 @@ struct AssistantActivityView: View {
             // fixed (taller than the subscriptions list) so rows never measure or reflow.
             NativeList(items: filtered,
                        version: displayRevision &+ query.hashValue &+ retrying.hashValue
-                           &+ trustedSenders.trusted.count &+ trustedSenders.blocked.count,
+                           &+ senderRules.rules.count &+ senderRules.blocked.count,
                        rowHeight: 104) { entry in
                 ActivityRow(entry: entry,
                             isRetrying: entry.messageID.map(retrying.contains) ?? false,
-                            isTrusted: MailSender.extractAddress(entry.from).map(trustedSenders.contains) ?? false,
+                            isTrusted: MailSender.extractAddress(entry.from).map(senderRules.contains) ?? false,
                             onReveal: { onReveal(entry) },
                             onApprove: { onApprove(entry) },
                             onReject: { onReject(entry, $0) },

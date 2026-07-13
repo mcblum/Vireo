@@ -388,7 +388,7 @@ final class AppState: ObservableObject {
     private(set) var spamFilter = SpamFilter()
     /// Senders the user trusts — their mail is never spam and never reaches the LLM.
     /// Seeded from your Contacts + people you've emailed, grown by every "Not Spam".
-    let trustedSenders = TrustedSenderStore()
+    let senderRules = SenderRuleStore()
     /// Per-sender screening verdicts ("Treat sender as automated / as a person") —
     /// consulted before the header heuristics; the correction loop for `is:human`.
     let senderOverrides = SenderOverrideStore()
@@ -592,16 +592,28 @@ final class AppState: ObservableObject {
             Task { await self.spamFilter.train(files: files, asSpam: isSpam) }
         }.store(in: &eventCancellables)
 
-        // A USER "Not Spam" decision vouches for the sender FOREVER: add them to the
-        // trusted-sender allowlist so that address can never be re-flagged (and never
-        // even reaches the LLM again). Only ham, only user-initiated.
+        // A USER spam/not-spam decision writes a sender RULE — the durable
+        // per-address gate (0.0.39 spam learning). "Not Spam" vouches for the
+        // sender FOREVER (never re-flagged, never reaches the LLM again);
+        // "Spam" rules the sender out (their mail files to Spam before any
+        // classifier — including the model — is consulted). User-initiated only.
         mailEvents.sink { [weak self] event in
-            guard case let .spamDecision(_, files, isSpam, _, source) = event,
-                  source == .user, !isSpam, !files.isEmpty, let self else { return }
+            guard case let .spamDecision(_, files, isSpam, reason, source) = event,
+                  source == .user, !files.isEmpty, let self else { return }
             let senders = files.compactMap { MailSender.address(file: $0) }
             guard !senders.isEmpty else { return }
-            senders.forEach { self.trustedSenders.trust($0) }
-            self.rebuildSpamFilter()   // pick up the new trusted address immediately
+            if isSpam {
+                // NEVER spam-rule the user's own addresses — a spoofed
+                // self-sender would otherwise silently file all inbound
+                // infra mail sent from an own address (the 0.0.38 own-mail
+                // lesson, inverted).
+                let own = Set(self.accounts.map { $0.address.lowercased() })
+                senders.filter { !own.contains($0) }
+                    .forEach { self.senderRules.markSpam($0, reason: reason) }
+            } else {
+                senders.forEach { self.senderRules.trust($0, reason: reason) }
+            }
+            self.rebuildSpamFilter()   // pick up the new ruling immediately
         }.store(in: &eventCancellables)
 
         // The assistant keeps its activity log + inline verdicts in sync with reality,
@@ -792,7 +804,7 @@ final class AppState: ObservableObject {
     private func rebuildDerivedTrust() async {
         let emailed = Set(contacts.filter { $0.seenCount >= 100 }.map { $0.address.lowercased() })
         let book = await systemContacts.allEmails()
-        trustedSenders.setDerived(emailed.union(book))
+        senderRules.setDerived(emailed.union(book))
         rebuildSpamFilter()
     }
 
@@ -3338,20 +3350,38 @@ final class AppState: ObservableObject {
         // Allowlist runs first: a trusted sender short-circuits to a definitive ham
         // before the learned filters get a vote, so they can never be re-flagged.
         let classifiers: [SpamClassifier] = [
-            AllowlistClassifier(trusted: trustedSenders.all),
+            AllowlistClassifier(trusted: senderRules.all),
+            BlocklistClassifier(spamRuled: senderRules.allSpam),
             RulesClassifier(ownAddresses: own),
             BogofilterClassifier(),
         ]
         spamFilter = SpamFilter(classifiers: classifiers)
     }
 
-    /// If `file` is from a trusted sender, bypass the spam scan: record a `trusted`
-    /// activity entry (drives the "Trusted" badge, and a summary-only model call when
-    /// summaries are on), tag it `llm-reviewed` so it isn't re-fetched, and return true
-    /// so the caller skips classification. Trusted mail never gets a spam verdict.
-    private func skipIfTrusted(_ file: String, _ classifier: LLMClassifier,
-                               threadContext: String? = nil) async -> Bool {
-        guard let addr = MailSender.address(file: file), trustedSenders.contains(addr) else { return false }
+    /// If `file`'s sender carries a user ruling, bypass the model — the gate the
+    /// 0.0.39 spam learning added. A HAM ruling (or derived trust) takes the
+    /// trusted path: `trusted` activity entry, metadata-only model call when
+    /// summaries are on, `llm-reviewed` tag. A SPAM ruling replays the user's
+    /// prior decision: activity entry, spam tags, and the message FILES to Spam
+    /// even in confirm-first — it's the user's own decision, not the model's
+    /// (same logic that makes `llm-user` inviolable). Preview mode never acts.
+    /// Returns true when the caller should skip classification.
+    private func skipIfRuled(_ file: String, _ classifier: LLMClassifier,
+                             threadContext: String? = nil) async -> Bool {
+        guard let addr = MailSender.address(file: file) else { return false }
+        if let rule = senderRules.rule(for: addr), rule.isSpam {
+            await classifier.reviewRuledSpam(file: file, reason: rule.reason)
+            if let mid = Self.messageID(fromFile: file) {
+                await applyLLMTags(messageID: mid, spam: true)
+                // Source .automatic: replaying a rule must not re-train
+                // classifiers or write another rule (feedback loop).
+                if classifier.mode != .previewOnly {
+                    markSpam(messageID: mid, reason: rule.reason, source: .automatic)
+                }
+            }
+            return true
+        }
+        guard senderRules.contains(addr) else { return false }
         await classifier.reviewTrusted(file: file, threadContext: threadContext)
         if let mid = Self.messageID(fromFile: file) { await applyLLMTags(messageID: mid, spam: false) }
         return true
@@ -3369,10 +3399,17 @@ final class AppState: ObservableObject {
 
     /// Manually add a trusted sender (from Settings) and refresh the live pipeline
     /// so the change applies to mail classified from now on.
-    func trustSender(_ address: String) { trustedSenders.trust(address); rebuildSpamFilter() }
+    func trustSender(_ address: String) { senderRules.trust(address); rebuildSpamFilter() }
 
-    /// Manually remove a trusted sender (from Settings) and refresh the pipeline.
-    func untrustSender(_ address: String) { trustedSenders.untrust(address); rebuildSpamFilter() }
+    /// Manually rule a sender spam (from Settings): their mail files to Spam
+    /// before any classifier — including the model — is consulted.
+    func ruleSenderSpam(_ address: String) { senderRules.markSpam(address); rebuildSpamFilter() }
+
+    /// Remove a sender ruling (from Settings) and refresh the pipeline.
+    func removeSenderRule(_ address: String) { senderRules.removeRule(address); rebuildSpamFilter() }
+
+    /// Legacy name — the "trusted senders" era spelling, kept for callers/tests.
+    func untrustSender(_ address: String) { removeSenderRule(address) }
 
     /// A separate client for summaries when a distinct summary model is configured;
     /// nil means summaries ride along in the spam call on the main model (the free path).
@@ -3444,24 +3481,31 @@ final class AppState: ObservableObject {
     /// was wrong, optionally with the user's own reason. Fed into the system
     /// prompt (prompt-based learning), applied on the next classification.
     func correctAssistant(_ entry: LLMActivity, note: String? = nil) {
-        let sender = entry.from.isEmpty ? "this sender" : entry.from
+        // The verdict was wrong → record the opposite as the user's ruling.
+        let userSaysSpam = entry.verdict != "spam"
+        let sender = MailSender.extractAddress(entry.from) ?? entry.from.lowercased()
+        guard !sender.isEmpty else { return }
         let subject = entry.subject.isEmpty ? "(no subject)" : entry.subject
-        // The verdict was wrong → state the opposite as guidance.
-        let base = entry.verdict == "spam"
-            ? "Mail like “\(subject)” from \(sender) is legitimate — do NOT mark it spam."
-            : "Mail like “\(subject)” from \(sender) is spam."
-        let why = note?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        let correction = why.isEmpty ? base : "\(base) Reason: \(why)"
-        guard !llm.corrections.contains(correction) else { return }
+        let why = note?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let correction = AssistantCorrection(sender: sender,
+                                             domain: MailSender.domain(of: sender) ?? "",
+                                             isSpam: userSaysSpam, subject: subject,
+                                             reason: (why?.isEmpty ?? true) ? nil : why,
+                                             date: Date())
         var updated = llm
-        updated.corrections.append(correction)
-        if updated.corrections.count > 50 { updated.corrections.removeFirst(updated.corrections.count - 50) }
+        // One correction per (sender, subject): a re-correction replaces the old
+        // ruling instead of piling contradictions into the prompt.
+        updated.structuredCorrections.removeAll { $0.sender == sender && $0.subject == subject }
+        updated.structuredCorrections.append(correction)
+        if updated.structuredCorrections.count > 200 {
+            updated.structuredCorrections.removeFirst(updated.structuredCorrections.count - 200)
+        }
         llm = updated   // didSet persists + rebuilds the pipeline with the new guidance
     }
 
     func clearAssistantCorrections() {
-        guard !llm.corrections.isEmpty else { return }
-        var updated = llm; updated.corrections = []; llm = updated
+        guard !llm.corrections.isEmpty || !llm.structuredCorrections.isEmpty else { return }
+        var updated = llm; updated.corrections = []; updated.structuredCorrections = []; llm = updated
     }
 
     /// Bump to ask the message list to scroll to + open the current selection.
@@ -3504,14 +3548,14 @@ final class AppState: ObservableObject {
         let pairs = Self.orderedPairs(ids: pending,
                                       pairs: (try? await notmuch.firstFiles(forMessageIDs: pending)) ?? [])
         let classifier = LLMClassifier(client: LLMClient(baseURL: llm.baseURL, model: llm.model),
-                                       log: llmActivity, mode: .previewOnly, corrections: llm.corrections,
+                                       log: llmActivity, mode: .previewOnly, corrections: llm.corrections, structuredCorrections: llm.structuredCorrections,
                                        summaries: llm.summaries, summaryClient: summaryClient,
                                        onVerdict: { [weak self] mid, spam in
                                            await self?.applyLLMTags(messageID: mid, spam: spam)
                                        })
         for (_, file) in pairs {
             if assistantExcludedFiles([file]) { continue }          // drafts/authored mail: belt-and-braces
-            if await skipIfTrusted(file, classifier) { continue }   // trusted senders bypass the model
+            if await skipIfRuled(file, classifier) { continue }   // trusted senders bypass the model
             _ = await classifier.classify(file: file)
         }
         inboxVersion += 1   // surface the new llm-* tags in the list
@@ -3551,7 +3595,7 @@ final class AppState: ObservableObject {
         let pairs = Self.orderedPairs(ids: ids,
                                       pairs: (try? await notmuch.firstFiles(forMessageIDs: ids)) ?? [])
         let classifier = LLMClassifier(client: LLMClient(baseURL: llm.baseURL, model: llm.model),
-                                       log: llmActivity, mode: .previewOnly, corrections: llm.corrections,
+                                       log: llmActivity, mode: .previewOnly, corrections: llm.corrections, structuredCorrections: llm.structuredCorrections,
                                        summaries: true, summaryClient: summaryClient,
                                        onVerdict: { [weak self] mid, spam in
                                            await self?.applyLLMTags(messageID: mid, spam: spam)
@@ -3569,7 +3613,7 @@ final class AppState: ObservableObject {
                 }
             } else {
                 let context = await threadContext(forFile: file)
-                if !(await skipIfTrusted(file, classifier, threadContext: context)) {
+                if !(await skipIfRuled(file, classifier, threadContext: context)) {
                     // Never reviewed (and not trusted) → preview-review for verdict + summary.
                     _ = await classifier.classify(file: file, threadContext: context)
                 }
@@ -3634,7 +3678,7 @@ final class AppState: ObservableObject {
         let pairs = Self.orderedPairs(ids: scanIDs,
                                       pairs: (try? await notmuch.firstFiles(forMessageIDs: scanIDs, lane: .background)) ?? [])
         let classifier = LLMClassifier(client: LLMClient(baseURL: llm.baseURL, model: llm.model),
-                                       log: llmActivity, mode: llm.mode, corrections: llm.corrections,
+                                       log: llmActivity, mode: llm.mode, corrections: llm.corrections, structuredCorrections: llm.structuredCorrections,
                                        summaries: llm.summaries, summaryClient: summaryClient,
                                        onVerdict: { [weak self] mid, spam in
                                            await self?.applyLLMTags(messageID: mid, spam: spam)
@@ -3644,7 +3688,7 @@ final class AppState: ObservableObject {
             // A reply summarizes to nothing without its thread ("Re: dinner" —
             // what dinner?), so every call gets earlier-thread context when there is any.
             let context = await threadContext(forFile: file)
-            if await skipIfTrusted(file, classifier, threadContext: context) { continue }   // trusted = metadata only
+            if await skipIfRuled(file, classifier, threadContext: context) { continue }   // trusted = metadata only
             let verdict = await classifier.classify(file: file, threadContext: context)
             // Full auto: a spam verdict is filed for real. Source .automatic so the
             // event listeners don't train on the model's own decision (feedback loop).
@@ -3766,12 +3810,12 @@ final class AppState: ObservableObject {
             try? await notmuch.tag(remove: ["llm-error"], matching: NotmuchClient.idTerm(mid))
             guard let file = (try? await notmuch.files(matching: NotmuchClient.idTerm(mid), limit: 1))?.first else { return }
             let classifier = LLMClassifier(client: LLMClient(baseURL: llm.baseURL, model: llm.model),
-                                           log: llmActivity, mode: llm.mode, corrections: llm.corrections,
+                                           log: llmActivity, mode: llm.mode, corrections: llm.corrections, structuredCorrections: llm.structuredCorrections,
                                            summaries: llm.summaries, summaryClient: summaryClient,
                                            onVerdict: { [weak self] mid, spam in await self?.applyLLMTags(messageID: mid, spam: spam) })
             // Same trusted-sender bypass as every pass — Retry must not be the one
             // door through which an allowlisted sender can reach the model again.
-            if await skipIfTrusted(file, classifier) { inboxVersion += 1; return }
+            if await skipIfRuled(file, classifier) { inboxVersion += 1; return }
             let verdict = await classifier.classify(file: file)
             if llm.mode == .fullAuto, let v = verdict, v.isSpam { markSpam(messageID: mid, source: .automatic) }
             let v = llmActivity.byMessage[mid]?.verdict
@@ -4016,10 +4060,10 @@ final class AppState: ObservableObject {
         // The known-check needs the correspondent set; against an unprimed store
         // it would tag the whole mailbox "stranger". Contacts load right after
         // launch — just wait for the next pass.
-        guard trustedSenders.derivedPrimed else { return }
+        guard senderRules.derivedPrimed else { return }
         isScreening = true
         defer { isScreening = false }
-        let knownSenders = trustedSenders.all
+        let knownSenders = senderRules.all
         let overrides = senderOverrides.snapshot
         // Rule changes re-screen everything: drop the watermark (one query-based
         // tag op) and stamp the new version BEFORE the pass, so a crash mid-pass
@@ -4224,8 +4268,23 @@ final class AppState: ObservableObject {
                 correctAssistant(entry, note: reason)    // teach it (reads the ORIGINAL verdict)
             }
             llmActivity.setUserDecision(messageID: mid, spam: spam)
+            // Deciding on a message the assistant never reviewed upserts a
+            // placeholder entry with no from/subject — a blank row in the
+            // activity list. Backfill the headers from the message file.
+            if llmActivity.byMessage[mid]?.from.isEmpty ?? false {
+                Task { await backfillActivityHeaders(messageID: mid) }
+            }
             Task { await applyLLMTags(messageID: mid, spam: spam, userDecided: true) }
         }
+    }
+
+    /// Fill an activity entry's empty from/subject from the message file (the
+    /// `setUserDecision` placeholder path — the 0.0.39 blank-row fix).
+    private func backfillActivityHeaders(messageID mid: String) async {
+        guard let file = (try? await notmuch.files(matching: NotmuchClient.idTerm(mid),
+                                                   limit: 1, lane: .background))?.first,
+              let msg = LLMClassifier.extract(file) else { return }
+        llmActivity.fillHeaders(messageID: mid, from: msg.from, subject: msg.subject)
     }
 
     /// Move each file to its account's Spam folder (spam) or INBOX (ham), per
@@ -4572,9 +4631,14 @@ final class AppState: ObservableObject {
             ? destinationMap(for: locations) { self.spamFolderName(for: $0) }
             : Dictionary(uniqueKeysWithValues: Set(locations.map(\.accountMaildir)).map { ($0, "INBOX") })
         let moves = UndoableOperation.moveBacks(locations: locations) { dest[$0] }
+        // The senders this decision RULED (the mail-event subscriber writes the
+        // sender rule from the same event) — captured so ⌘Z retracts the rule
+        // along with the move; a mis-click must not leave a permanent
+        // auto-filing rule behind.
+        let ruled = Array(Set(files.compactMap { MailSender.address(file: $0) }))
         pushUndo(UndoableOperation(id: UUID(), kind: isSpam ? .markSpam : .markNotSpam,
                                    messageIDs: ids, moves: moves, unreadMessageIDs: [], destinationName: nil,
-                                   groupID: groupID, groupLabel: groupLabel))
+                                   groupID: groupID, groupLabel: groupLabel, ruledSenders: ruled))
     }
 
     /// Push an op onto the (capped) stack and surface it as the list toast.
@@ -4663,6 +4727,7 @@ final class AppState: ObservableObject {
                 m.messageIDs.map { MailIntent(accountMaildir: m.accountMaildir, messageID: $0,
                                               sourceFolder: m.from, kind: .rescueSpam) }
             })
+            retractRules(op, isSpam: true)
         case .markNotSpam:                                       // undo mark-not-spam → spam
             try? await notmuch.tag(add: ["spam", "spam-checked"], remove: ["inbox"], matching: sel)
             inboxVersion += 1
@@ -4670,9 +4735,20 @@ final class AppState: ObservableObject {
                 m.messageIDs.map { MailIntent(accountMaildir: m.accountMaildir, messageID: $0,
                                               sourceFolder: m.from, kind: .routeSpam) }
             })
+            retractRules(op, isSpam: false)
         }
         llmActivity.clearOutcome(op.messageIDs)
         mailEvents.send(.undone(messageIDs: op.messageIDs))
+    }
+
+    /// Undo's rule retraction: remove the sender rules this decision wrote —
+    /// only while they still say what the decision said (an explicit later
+    /// re-ruling in Settings survives the undo of the older gesture).
+    private func retractRules(_ op: UndoableOperation, isSpam: Bool) {
+        let toRetract = op.ruledSenders.filter { senderRules.rule(for: $0)?.isSpam == isSpam }
+        guard !toRetract.isEmpty else { return }
+        toRetract.forEach { senderRules.removeRule($0) }
+        rebuildSpamFilter()
     }
 
     func setFlag(_ on: Bool, messageID id: String)   { applyTags(add: on ? ["flagged"] : [], remove: on ? [] : ["flagged"], to: selector(message: id)) }
