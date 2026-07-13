@@ -1000,7 +1000,7 @@ final class AppState: ObservableObject {
 
     /// Verify IMAP + SMTP login for a server/username/auth (throws on failure).
     private func verifyAuth(target: (server: MailServer, username: String), auth: SMTPClient.Auth) async throws {
-        try await IMAPClient(host: target.server.imapHost, port: UInt16(target.server.imapPort))
+        try await IMAPClient(server: target.server)
             .verify(username: target.username, auth: auth)
         try await SMTPClient(host: target.server.smtpHost, port: UInt16(target.server.smtpPort))
             .verify(username: target.username, auth: auth)
@@ -1408,7 +1408,7 @@ final class AppState: ObservableObject {
         // Best-effort: the mail is already sent; a save failure only logs.
         if !Self.serverAutoSavesSent(server) {
             do {
-                try await IMAPClient(host: server.imapHost, port: UInt16(server.imapPort))
+                try await IMAPClient(server: server)
                     .saveToSent(rfc822: raw, folder: account.folder(for: .sent),
                                 username: account.username, auth: auth)
             } catch {
@@ -1736,7 +1736,7 @@ final class AppState: ObservableObject {
         Task {
             guard let auth = try? await smtpAuth(for: account, server: server) else { return }
             do {
-                try await IMAPClient(host: server.imapHost, port: UInt16(server.imapPort))
+                try await IMAPClient(server: server)
                     .setSubscribed(relativePath, !hidden, username: account.username, auth: auth)
             } catch {
                 DebugLog.log("subscription push failed (\(relativePath)): \(error.localizedDescription)")
@@ -1763,7 +1763,7 @@ final class AppState: ObservableObject {
             guard let server = mailServer(for: account) else { continue }
             Task {
                 guard let auth = try? await smtpAuth(for: account, server: server),
-                      let subscribed = try? await IMAPClient(host: server.imapHost, port: UInt16(server.imapPort))
+                      let subscribed = try? await IMAPClient(server: server)
                           .subscribedMailboxes(username: account.username, auth: auth),
                       !subscribed.isEmpty else { return }
                 let subSet = Set(subscribed.map { $0.lowercased() })
@@ -1807,7 +1807,7 @@ final class AppState: ObservableObject {
         Task {   // async + best-effort; the local folder already shows
             guard let auth = try? await smtpAuth(for: account, server: server) else { return }
             do {
-                try await IMAPClient(host: server.imapHost, port: UInt16(server.imapPort))
+                try await IMAPClient(server: server)
                     .createMailbox(trimmed, username: account.username, auth: auth)
             } catch {
                 DebugLog.log("createFolder: server-side create/subscribe failed (\(trimmed)): \(error.localizedDescription)")
@@ -1845,7 +1845,7 @@ final class AppState: ObservableObject {
         Task {
             guard let (account, server, auth) = await folderTarget(folder) else { return }
             do {
-                try await IMAPClient(host: server.imapHost, port: UInt16(server.imapPort))
+                try await IMAPClient(server: server)
                     .renameMailbox(folder.relativePath, to: newRel, username: account.username, auth: auth)
                 let root = "\(MbsyncConfig.maildirRoot)/\(folder.accountMaildir)"
                 do {
@@ -1871,7 +1871,7 @@ final class AppState: ObservableObject {
         Task {
             guard let (account, server, auth) = await folderTarget(folder) else { return }
             do {
-                try await IMAPClient(host: server.imapHost, port: UInt16(server.imapPort))
+                try await IMAPClient(server: server)
                     .emptyMailbox(folder.relativePath, username: account.username, auth: auth)
                 refreshMail()   // pull the expunges into the local index
             } catch {
@@ -1888,7 +1888,7 @@ final class AppState: ObservableObject {
         Task {
             guard let (account, server, auth) = await folderTarget(folder) else { return }
             do {
-                try await IMAPClient(host: server.imapHost, port: UInt16(server.imapPort))
+                try await IMAPClient(server: server)
                     .deleteMailbox(folder.relativePath, username: account.username, auth: auth)
                 let path = "\(MbsyncConfig.maildirRoot)/\(folder.accountMaildir)/\(folder.relativePath)"
                 do {
@@ -2779,7 +2779,7 @@ final class AppState: ObservableObject {
             DebugLog.log("ops: batch skipped (\(first.batchKey)) — no account/server/auth")
             return
         }
-        let client = IMAPClient(host: server.imapHost, port: UInt16(server.imapPort))
+        let client = IMAPClient(server: server)
         let locations = batch.map { (folder: $0.sourceFolder, messageID: $0.messageID) }
         do {
             switch first.kind {
@@ -4257,7 +4257,7 @@ final class AppState: ObservableObject {
             guard !pending.isEmpty else { continue }
             do {
                 let auth = try await smtpAuth(for: account, server: server)
-                let unresolved = try await IMAPClient(host: server.imapHost, port: UInt16(server.imapPort))
+                let unresolved = try await IMAPClient(server: server)
                     .move(locations: pending.map { ($0.folder, $0.messageID) },
                           toMailbox: dest, username: account.username, auth: auth)
                 if unresolved.count < pending.count { movedAny = true }
@@ -4335,7 +4335,7 @@ final class AppState: ObservableObject {
             }
             do {
                 let auth = try await smtpAuth(for: account, server: server)
-                let client = IMAPClient(host: server.imapHost, port: UInt16(server.imapPort))
+                let client = IMAPClient(server: server)
                 let trash = try await client.trashFolderName(trashFolder: account.folder(for: .trash),
                                                              username: account.username, auth: auth)
                 // A copy already physically in Trash is where it belongs — only move
@@ -5327,7 +5327,7 @@ final class AppState: ObservableObject {
             guard let auth = try? await smtpAuth(for: account, server: server) else { return }
             let raw = await mailer.rfc822(outgoing)
             do {
-                try await IMAPClient(host: server.imapHost, port: UInt16(server.imapPort))
+                try await IMAPClient(server: server)
                     .saveToDrafts(rfc822: raw, messageID: mid, folder: account.folder(for: .drafts),
                                   username: account.username, auth: auth)
                 // Our copy is on the server — retire the foreign original this
@@ -5350,7 +5350,7 @@ final class AppState: ObservableObject {
         if let account, let server = mailServer(for: account) {
             Task {
                 guard let auth = try? await smtpAuth(for: account, server: server) else { return }
-                try? await IMAPClient(host: server.imapHost, port: UInt16(server.imapPort))
+                try? await IMAPClient(server: server)
                     .deleteDraft(messageID: origin.messageID, folder: account.folder(for: .drafts),
                                  username: account.username, auth: auth)
             }
@@ -5364,7 +5364,7 @@ final class AppState: ObservableObject {
         let mid = Self.draftMessageID(for: draft)
         Task {
             guard let auth = try? await smtpAuth(for: account, server: server) else { return }
-            try? await IMAPClient(host: server.imapHost, port: UInt16(server.imapPort))
+            try? await IMAPClient(server: server)
                 .deleteDraft(messageID: mid, folder: account.folder(for: .drafts),
                              username: account.username, auth: auth)
         }

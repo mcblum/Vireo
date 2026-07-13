@@ -34,6 +34,16 @@ actor IMAPClient {
         self.host = host; self.port = port; self.useTLS = useTLS; self.timeout = connectTimeout
     }
 
+    /// The client every app call site should build: TLS mode derived from the
+    /// server's `imapTLSType`, exactly as `MbsyncConfig` renders it for mbsync.
+    /// Real servers are always IMAPS (nil); `"None"` is the plaintext localhost
+    /// fixture — without this, server-side ops (spam filing, moves, LSUB) did a
+    /// TLS handshake against the plaintext port and failed only in E2E tests.
+    init(server: MailServer) {
+        self.init(host: server.imapHost, port: UInt16(server.imapPort),
+                  useTLS: server.imapTLSType?.caseInsensitiveCompare("None") != .orderedSame)
+    }
+
     private var connectionParameters: NWParameters { useTLS ? .tls : .tcp }
 
     func verify(username: String, auth: SMTPClient.Auth) async throws {
