@@ -256,6 +256,103 @@ enum MCPTools {
                 "required": ["id", "scope"],
             ],
         ],
+        [
+            "name": "raw_message",
+            "description": "The raw RFC822 source of a message (headers + MIME structure + body) — what View Raw Source shows in the app. Truncated past 200 KB.",
+            "inputSchema": [
+                "type": "object",
+                "properties": [
+                    "message_id": ["type": "string", "description": "a message id from search_mail/read_thread"],
+                ],
+                "required": ["message_id"],
+            ],
+        ],
+        [
+            "name": "manage_folder",
+            "description": "Create, rename, empty, or delete a mail folder — the same server-side + on-disk lockstep operations as the app's sidebar. `empty` and `delete` are NOT undoable and require confirm=true (ask the user first). System folders (Inbox/Sent/Trash/…) can't be renamed or deleted. Folder paths come from list_mailboxes.",
+            "inputSchema": [
+                "type": "object",
+                "properties": [
+                    "action": ["type": "string", "enum": ["create", "rename", "empty", "delete"]],
+                    "account": ["type": "string", "description": "the account's email address (from list_mailboxes)"],
+                    "folder": ["type": "string", "description": "the folder's relative path (rename/empty/delete)"],
+                    "name": ["type": "string", "description": "the new folder's name (create) or new leaf name (rename)"],
+                    "confirm": ["type": "boolean", "description": "must be true for empty/delete — they are not undoable"],
+                ],
+                "required": ["action", "account"],
+            ],
+        ],
+        [
+            "name": "list_reminders",
+            "description": "The user's pending snoozes and reminders: what fires when, for which conversation.",
+            "inputSchema": ["type": "object", "properties": [String: Any]()],
+        ],
+        [
+            "name": "set_reminder",
+            "description": "Snooze a conversation (it leaves the Inbox and returns at the fire time) or set a reminder on it (it stays put; a banner fires). Takes an ISO8601 time or in_minutes.",
+            "inputSchema": [
+                "type": "object",
+                "properties": [
+                    "message_id": ["type": "string", "description": "a message id from search_mail"],
+                    "kind": ["type": "string", "enum": ["snooze", "reminder"]],
+                    "at": ["type": "string", "description": "ISO8601 fire time (e.g. 2026-07-14T09:00:00Z)"],
+                    "in_minutes": ["type": "integer", "description": "alternative to `at`: minutes from now"],
+                ],
+                "required": ["message_id", "kind"],
+            ],
+        ],
+        [
+            "name": "cancel_reminder",
+            "description": "Cancel a pending snooze/reminder by its id (from list_reminders). A cancelled snooze returns the conversation to the Inbox immediately.",
+            "inputSchema": [
+                "type": "object",
+                "properties": [
+                    "reminder_id": ["type": "string", "description": "the reminder's id from list_reminders"],
+                ],
+                "required": ["reminder_id"],
+            ],
+        ],
+        [
+            "name": "list_drafts",
+            "description": "The user's open/minimized/saved local drafts: id, subject, recipients. Draft ids feed open_draft/discard_draft.",
+            "inputSchema": ["type": "object", "properties": [String: Any]()],
+        ],
+        [
+            "name": "open_draft",
+            "description": "Bring a saved/minimized draft back into Vireo's composer for the USER to continue. Never sends.",
+            "inputSchema": [
+                "type": "object",
+                "properties": [
+                    "draft_id": ["type": "string", "description": "a draft id from list_drafts"],
+                ],
+                "required": ["draft_id"],
+            ],
+        ],
+        [
+            "name": "discard_draft",
+            "description": "Discard a draft everywhere (composer, local store, and its server Drafts copy). Not undoable — confirm with the user first; requires confirm=true.",
+            "inputSchema": [
+                "type": "object",
+                "properties": [
+                    "draft_id": ["type": "string", "description": "a draft id from list_drafts"],
+                    "confirm": ["type": "boolean"],
+                ],
+                "required": ["draft_id", "confirm"],
+            ],
+        ],
+        [
+            "name": "run_workflow",
+            "description": "Run an enabled workflow on an explicit set of messages — the app's 'Run on selection' (workflows as macros). Repeatable by design: manual runs never mark the seen-set, so running twice acts twice. Undoable in Vireo as one group (⌘Z).",
+            "inputSchema": [
+                "type": "object",
+                "properties": [
+                    "id": ["type": "string", "description": "the workflow's id (from list_workflows)"],
+                    "message_ids": ["type": "array", "items": ["type": "string"],
+                                    "description": "message ids from search_mail/read_thread"],
+                ],
+                "required": ["id", "message_ids"],
+            ],
+        ],
     ]
 
     // MARK: - Execution (tools/call)
@@ -273,6 +370,15 @@ enum MCPTools {
         case "delete_workflow": return try deleteWorkflow(args, state: state)
         case "test_workflow":   return try await testWorkflow(args, state: state)
         case "apply_workflow":  return try await applyWorkflow(args, state: state)
+        case "raw_message":     return try await rawMessage(args, state: state)
+        case "manage_folder":   return try await manageFolder(args, state: state)
+        case "list_reminders":  return try listReminders(state: state)
+        case "set_reminder":    return try await setReminder(args, state: state)
+        case "cancel_reminder": return try cancelReminder(args, state: state)
+        case "list_drafts":     return try listDrafts(state: state)
+        case "open_draft":      return try openDraft(args, state: state)
+        case "discard_draft":   return try discardDraft(args, state: state)
+        case "run_workflow":    return try await runWorkflow(args, state: state)
         default: throw MCPToolError("unknown tool: \(name)")
         }
     }
@@ -790,6 +896,212 @@ enum MCPTools {
         guard let data = try? JSONEncoder().encode(workflow),
               let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return [:] }
         return obj
+    }
+
+    // MARK: - 0.0.39 surface completion (raw source, folders, reminders, drafts, run-on-selection)
+
+    private static func rawMessage(_ args: [String: Any], state: AppState) async throws -> String {
+        guard let mid = args["message_id"] as? String, !mid.isEmpty else {
+            throw MCPToolError("message_id is required")
+        }
+        guard let content = await state.rawSource(forMessageID: mid) else {
+            throw MCPToolError("no readable file for message \(mid)")
+        }
+        // Agents need headers + structure, not megabytes of base64 — cap well
+        // below the app's raw-view cap and say so.
+        let cap = 200_000
+        let truncated = content.isTruncated || content.text.count > cap
+        return json([
+            "message_id": mid,
+            "byte_count": content.byteCount,
+            "truncated": truncated,
+            "source": String(content.text.prefix(cap)),
+        ])
+    }
+
+    private static func account(_ address: String, state: AppState) throws -> Account {
+        guard let account = state.accounts.first(where: { $0.address.caseInsensitiveCompare(address) == .orderedSame }) else {
+            throw MCPToolError("no account with address \(address) — see list_mailboxes")
+        }
+        return account
+    }
+
+    private static func manageFolder(_ args: [String: Any], state: AppState) async throws -> String {
+        guard let action = args["action"] as? String else { throw MCPToolError("action is required") }
+        let account = try account(args["account"] as? String ?? "", state: state)
+        func resolveFolder() throws -> MailFolder {
+            guard let path = args["folder"] as? String,
+                  let folder = state.folderStore.folders(forAccountID: account.id)
+                      .first(where: { $0.relativePath == path }) else {
+                throw MCPToolError("folder not found — pass a relative path from list_mailboxes (the folder cache may still be warming; retry once)")
+            }
+            return folder
+        }
+        switch action {
+        case "create":
+            guard let name = args["name"] as? String, !name.isEmpty else { throw MCPToolError("name is required") }
+            state.folderStore.createFolder(in: account, named: name)
+            return json(["ok": true, "created": name, "note": "created locally and on the server (subscribed)"])
+        case "rename":
+            guard let name = args["name"] as? String, !name.isEmpty else { throw MCPToolError("name is required") }
+            let folder = try resolveFolder()
+            guard folder.common == nil else { throw MCPToolError("system folders can't be renamed") }
+            state.folderStore.renameFolder(folder, to: name)
+            return json(["ok": true, "renamed": folder.relativePath, "to": name])
+        case "empty", "delete":
+            guard args["confirm"] as? Bool == true else {
+                throw MCPToolError("\(action) is not undoable — ask the user, then pass \"confirm\": true")
+            }
+            let folder = try resolveFolder()
+            if action == "empty" {
+                let count = await state.folderStore.folderMessageCount(folder)
+                state.folderStore.emptyFolder(folder)
+                return json(["ok": true, "emptied": folder.relativePath, "messages_removed": count])
+            }
+            guard folder.common == nil else { throw MCPToolError("system folders can't be deleted") }
+            state.folderStore.deleteFolder(folder)
+            return json(["ok": true, "deleted": folder.relativePath])
+        default:
+            throw MCPToolError("unknown action: \(action)")
+        }
+    }
+
+    private static func listReminders(state: AppState) throws -> String {
+        let rows: [[String: Any]] = state.reminders.items
+            .sorted { $0.fireDate < $1.fireDate }
+            .map { r in
+                ["reminder_id": r.id.uuidString, "kind": r.kind.rawValue,
+                 "message_id": r.messageID, "subject": r.subject, "sender": r.sender,
+                 "fires_at": iso.string(from: r.fireDate)]
+            }
+        return json(["reminders": rows, "count": rows.count])
+    }
+
+    private static func setReminder(_ args: [String: Any], state: AppState) async throws -> String {
+        guard let mid = args["message_id"] as? String, !mid.isEmpty else {
+            throw MCPToolError("message_id is required")
+        }
+        guard let kind = args["kind"] as? String, ["snooze", "reminder"].contains(kind) else {
+            throw MCPToolError("kind must be snooze or reminder")
+        }
+        let fireDate: Date
+        if let at = args["at"] as? String {
+            guard let parsed = iso.date(from: at) else { throw MCPToolError("at must be ISO8601 (e.g. 2026-07-14T09:00:00Z)") }
+            fireDate = parsed
+        } else if let minutes = args["in_minutes"] as? Int, minutes > 0 {
+            fireDate = Date().addingTimeInterval(TimeInterval(minutes) * 60)
+        } else {
+            throw MCPToolError("pass `at` (ISO8601) or `in_minutes`")
+        }
+        guard fireDate > Date() else { throw MCPToolError("the fire time is in the past") }
+        // The banner needs subject/sender — resolve them the way the UI does.
+        let summary = try await state.notmuch.search(.freeText("thread:{\(NotmuchClient.idTerm(mid))}"),
+                                                     limit: 1, offset: 0, includeSnoozed: true).first
+        guard let summary else { throw MCPToolError("no conversation found for \(mid)") }
+        if kind == "snooze" {
+            state.snoozeThread(messageID: mid, until: fireDate,
+                               subject: summary.subject, sender: summary.authors)
+        } else {
+            state.remindThread(messageID: mid, at: fireDate,
+                               subject: summary.subject, sender: summary.authors)
+        }
+        return json(["ok": true, "kind": kind, "message_id": mid,
+                     "fires_at": iso.string(from: fireDate),
+                     "note": kind == "snooze" ? "conversation leaves the Inbox until then" : "conversation stays put; a banner fires"])
+    }
+
+    private static func cancelReminder(_ args: [String: Any], state: AppState) throws -> String {
+        guard let idString = args["reminder_id"] as? String, let id = UUID(uuidString: idString) else {
+            throw MCPToolError("reminder_id (a UUID from list_reminders) is required")
+        }
+        guard let reminder = state.reminders.items.first(where: { $0.id == id }) else {
+            throw MCPToolError("no pending reminder with id \(idString)")
+        }
+        state.cancelReminder(reminder)
+        return json(["ok": true, "cancelled": reminder.kind.rawValue, "subject": reminder.subject])
+    }
+
+    /// Every draft the app knows: the open composer, minimized pills, windowed
+    /// composers, and the persisted store — deduped by id (live wins).
+    private static func allDrafts(state: AppState) -> [ComposeDraft] {
+        var seen = Set<UUID>()
+        var out: [ComposeDraft] = []
+        let live = [state.composeDraft].compactMap { $0 } + state.minimizedDrafts + Array(state.windowedDrafts.values)
+        for d in live + state.draftStore.loadAll() where !d.isEmpty && seen.insert(d.id).inserted {
+            out.append(d)
+        }
+        return out
+    }
+
+    private static func listDrafts(state: AppState) throws -> String {
+        let rows: [[String: Any]] = allDrafts(state: state).map { d in
+            ["draft_id": d.id.uuidString,
+             "subject": d.subject.isEmpty ? "(no subject)" : d.subject,
+             "to": d.to.map(rfc), "cc": d.cc.map(rfc)]
+        }
+        return json(["drafts": rows, "count": rows.count])
+    }
+
+    private static func draft(_ args: [String: Any], state: AppState) throws -> ComposeDraft {
+        guard let idString = args["draft_id"] as? String, let id = UUID(uuidString: idString) else {
+            throw MCPToolError("draft_id (a UUID from list_drafts) is required")
+        }
+        guard let draft = allDrafts(state: state).first(where: { $0.id == id }) else {
+            throw MCPToolError("no draft with id \(idString)")
+        }
+        return draft
+    }
+
+    private static func openDraft(_ args: [String: Any], state: AppState) throws -> String {
+        let d = try draft(args, state: state)
+        state.reopen(d)
+        return json(["ok": true, "opened": d.subject.isEmpty ? "(no subject)" : d.subject,
+                     "note": "the draft is in the composer for the user to review — nothing was sent"])
+    }
+
+    private static func discardDraft(_ args: [String: Any], state: AppState) throws -> String {
+        guard args["confirm"] as? Bool == true else {
+            throw MCPToolError("discarding is not undoable — ask the user, then pass \"confirm\": true")
+        }
+        let d = try draft(args, state: state)
+        state.discard(d)
+        return json(["ok": true, "discarded": d.subject.isEmpty ? "(no subject)" : d.subject])
+    }
+
+    private static func runWorkflow(_ args: [String: Any], state: AppState) async throws -> String {
+        guard let idString = args["id"] as? String, let id = UUID(uuidString: idString) else {
+            throw MCPToolError("id (a workflow id from list_workflows) is required")
+        }
+        guard let workflow = state.workflows.first(where: { $0.id == id }) else {
+            throw MCPToolError("no workflow with id \(idString)")
+        }
+        // Same consent stance as apply_workflow: the user enables in Settings,
+        // where webhook-host and model-call consent live. No path around it here.
+        guard workflow.enabled else {
+            throw MCPToolError("workflow “\(workflow.name)” isn't enabled — the user enables it in Settings ▸ Workflows (that's also where webhook/model consent is granted)")
+        }
+        guard !workflow.needsNewerVireo else {
+            throw MCPToolError("workflow “\(workflow.name)” uses features this Vireo doesn't have")
+        }
+        guard let ids = args["message_ids"] as? [String], !ids.isEmpty else {
+            throw MCPToolError("message_ids is required")
+        }
+        // Manual runs act on whole conversations, like the app's Run on
+        // selection — resolve the messages' threads first.
+        let selector = AppState.idSelector(ids)
+        let threads = try await state.notmuch.search(.freeText(selector), limit: ids.count,
+                                                     offset: 0, includeSnoozed: true)
+        guard !threads.isEmpty else { throw MCPToolError("none of those message ids resolve to conversations") }
+        let outcome = await state.runWorkflowOnSelection(workflow, threadIDs: threads.map(\.threadID))
+        return json([
+            "ok": true, "workflow": workflow.name,
+            "conversations": threads.count,
+            "messages_acted_on": outcome.applied,
+            "messages_with_failures": outcome.failures,
+            "truncated": outcome.truncated,
+            "webhooks_capped": outcome.webhooksCapped,
+            "note": "undoable in Vireo as one group (⌘Z); manual runs are repeatable by design",
+        ])
     }
 
     /// Pretty JSON for tool output — structured enough for agents, readable
