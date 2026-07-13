@@ -711,7 +711,7 @@ final class AppState: ObservableObject {
     }
     var systemContacts: SystemContacts { contactStore.systemContacts }
 
-    /// Fold newly-seen correspondents into the existing list: unknown addresses    /// Fold newly-seen correspondents into the existing list: unknown addresses
+    /// Fold newly-seen correspondents into the existing list: unknown addresses
     /// append (emailed ones at top rank), known ones get promoted when newly
     /// emailed and their empty names backfilled. Pure — tested.
     nonisolated static func mergedContacts(existing: [Contact], found: [EmailAddress],
@@ -740,7 +740,7 @@ final class AppState: ObservableObject {
         return out
     }
 
-    // MARK: - Config    // MARK: - Config
+    // MARK: - Config
 
     func loadConfig() {
         let existed = FileManager.default.fileExists(atPath: ConfigFile.url.path)
@@ -1189,7 +1189,7 @@ final class AppState: ObservableObject {
         try await outbox.sendMessage(outgoing, account: account)
     }
 
-    // MARK: - Sidebar organization (single-membership: an account is in one    // MARK: - Sidebar organization (single-membership: an account is in one
+    // MARK: - Sidebar organization (single-membership: an account is in one
     // group or none/top-level).
 
     var ungroupedAccounts: [Account] {
@@ -1226,12 +1226,12 @@ final class AppState: ObservableObject {
             allMailExclusion: { [weak self] in self?.allMailFolderExclusion(unless: $0) }))
     func refreshUnreadCounts() { unreadCounter.refresh() }
 
-    /// Threads optimistically shown as read (the dot cleared the instant they're    /// Threads optimistically shown as read (the dot cleared the instant they're
+    /// Threads optimistically shown as read (the dot cleared the instant they're
     /// opened) while notmuch commits the tag in the background. The list applies this
     /// as an overlay and reconciles against notmuch on reload.
     @Published var optimisticallyRead: Set<String> = []
 
-    /// Move an account into `groupName` (or nil = top level), removing it from    /// Move an account into `groupName` (or nil = top level), removing it from
+    /// Move an account into `groupName` (or nil = top level), removing it from
     /// any group it was in.
     func moveAccount(_ address: String, toGroup groupName: String?) {
         moveAccount(address, toGroup: groupName, at: nil)   // append
@@ -1367,7 +1367,7 @@ final class AppState: ObservableObject {
         return parts.isEmpty ? .inbox : .anyOf(parts)
     }
 
-    /// Map the current sidebar selection to a notmuch query.    /// Map the current sidebar selection to a notmuch query.
+    /// Map the current sidebar selection to a notmuch query.
     var selectedQuery: NotmuchQuery {
         // While a saved search's definition occupies the bar, the bar IS the
         // query — the scope must be all-mail, or edited chips would AND against
@@ -2110,7 +2110,7 @@ final class AppState: ObservableObject {
     /// `files` are captured here (before any move) so a subscriber can resolve the source
     /// folders. Used for archive (tag-only); trash and move publish inline so they can
     /// capture the pre-move paths in the same awaited step.
-    /// (account maildir, IMAP folder) from a maildir file path — no UID needed.    /// (account maildir, IMAP folder) from a maildir file path — no UID needed.
+    /// (account maildir, IMAP folder) from a maildir file path — no UID needed.
     /// `<root>/<acct>/<folder…>/{cur|new}/<name>`
     static func folderLocation(_ path: String) -> (accountMaildir: String, folder: String)? {
         let root = MbsyncConfig.maildirRoot + "/"
@@ -2313,7 +2313,7 @@ final class AppState: ObservableObject {
     func scheduleWake(for reminder: MailReminder) { reminderEngine.scheduleWake(for: reminder) }
     func cancelReminder(_ reminder: MailReminder) { reminderEngine.cancelReminder(reminder) }
 
-    /// Menu-bar Message ▸ Snooze/Remind: resolve the selected thread's summary    /// Menu-bar Message ▸ Snooze/Remind: resolve the selected thread's summary
+    /// Menu-bar Message ▸ Snooze/Remind: resolve the selected thread's summary
     /// (authors/subject for the reminder record) and apply — the same
     /// selection-resolution idea as replyToSelection.
     func snoozeSelection(until date: Date) {
@@ -2354,7 +2354,7 @@ final class AppState: ObservableObject {
         NSWorkspace.shared.open(url)
     }
 
-    // MARK: - Spam filtering & inbox hygiene    // MARK: - Spam filtering & inbox hygiene
+    // MARK: - Spam filtering & inbox hygiene
     //
     // Run after every reindex (see indexNewMail). The first two passes are always
     // on — they're correctness, not filtering:
@@ -2368,7 +2368,7 @@ final class AppState: ObservableObject {
     /// Rebuild the classifier stack (forwarded — the pipeline owns it).
     private func rebuildSpamFilter() { spamPipeline.rebuildFilter() }
 
-    /// Manually add a trusted sender (from Settings) and refresh the live pipeline    /// Manually add a trusted sender (from Settings) and refresh the live pipeline
+    /// Manually add a trusted sender (from Settings) and refresh the live pipeline
     /// so the change applies to mail classified from now on.
     func trustSender(_ address: String) { senderRules.trust(address); rebuildSpamFilter() }
 
@@ -2447,7 +2447,7 @@ final class AppState: ObservableObject {
         spamPipeline.setSenderOverride(verdict, for: address)
     }
 
-    /// A launch-stable digest of the correspondent set (Swift's hashValue is    /// A launch-stable digest of the correspondent set (Swift's hashValue is
+    /// A launch-stable digest of the correspondent set (Swift's hashValue is
     /// seeded per process — useless for cross-launch comparison).
     /// Gate for the whole-stranger re-screen: at most once per interval.
     /// Pure so tests can pin the window arithmetic.
@@ -2559,7 +2559,7 @@ final class AppState: ObservableObject {
 
     func retrainSpamFilter() { spamPipeline.retrain() }
 
-    // MARK: - Undo    // MARK: - Undo    // MARK: - Undo
+    // MARK: - Undo
     //
     // The undo log records every USER-initiated reversible op (trash / archive / move /
     // mark spam / mark not-spam) as it's published on `mailEvents`, capturing the inverse:
@@ -2901,7 +2901,7 @@ final class AppState: ObservableObject {
 
     // MARK: - Contact cards
 
-    /// Show all mail involving this person (contact-card action).    /// Show all mail involving this person (contact-card action).
+    /// Show all mail involving this person (contact-card action).
     func filterMail(involving address: String) {
         searchText = address
         commitSearchTextNow()
@@ -3280,7 +3280,7 @@ final class AppState: ObservableObject {
     private func serverSaveDraft(_ draft: ComposeDraft) { outbox.serverSaveDraft(draft) }
     private func serverDeleteDraft(_ draft: ComposeDraft) { outbox.serverDeleteDraft(draft) }
 
-    /// The quoted history of a reply/forward: the attribution line, then the    /// The quoted history of a reply/forward: the attribution line, then the
+    /// The quoted history of a reply/forward: the attribution line, then the
     /// FULL prior message as a quote block. The caret paragraphs (and the
     /// account signature) above it are prepended by `DraftBody.replyOrForward`.
     private func quotedHeader(for m: ParsedMessage) -> NSAttributedString {
