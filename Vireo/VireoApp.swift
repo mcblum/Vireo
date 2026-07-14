@@ -154,6 +154,9 @@ struct VireoApp: App {
                 ReaderView(overrideMessageID: request.messageID, soloMessage: request.solo)
                     .environmentObject(state)
                     .environmentObject(state.llmActivity)
+                    .environmentObject(state.assistant)      // scenes don't inherit RootView's env
+                    .environmentObject(state.contactStore)   // contact cards from the header
+                    .environmentObject(state.folderStore)    // Move to Folder menu items
                     .frame(minWidth: 620, minHeight: 440)
             }
         }
@@ -188,6 +191,17 @@ struct VireoApp: App {
         Window("Settings", id: "settings") {
             SettingsView()
                 .environmentObject(state)
+                // The engines/stores the panes observe. Scenes do NOT inherit
+                // RootView's environment — a pane touching an uninjected object
+                // is an instant EnvironmentObject assertion crash (found live:
+                // Settings ▸ Assistant, 2026-07-14). Keep in step with RootView.
+                .environmentObject(state.llmActivity)
+                .environmentObject(state.unreadCounter)
+                .environmentObject(state.contactStore)
+                .environmentObject(state.folderStore)
+                .environmentObject(state.assistant)
+                .environmentObject(state.syncEngine)
+                .environmentObject(state.syncActivity)
                 .environmentObject(appUpdater)   // Diagnostics ▸ Software updates toggle
                 // Lower floor than before — with the sidebar layout the detail pane
                 // reflows/scrolls instead of a wide selector clipping off the edge.
