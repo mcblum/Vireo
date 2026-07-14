@@ -628,20 +628,22 @@ private struct AccountsSettings: View {
                     } else {
                         ForEach(state.accounts) { account in
                             HoverRow(onTap: { editing = account }) {
-                                HStack(spacing: 8) {
-                                    VStack(alignment: .leading, spacing: 2) {
+                                VStack(alignment: .leading, spacing: 2) {
+                                    HStack {
                                         Text(account.displayName).fontWeight(.medium)
-                                        Text("\(account.address)  ·  \(account.server)")
-                                            .font(.caption).foregroundStyle(.secondary)
+                                        Spacer(minLength: 8)
+                                        if state.sendingAccount?.id == account.id {
+                                            Text("Default")
+                                                .font(.caption2)
+                                                .padding(.horizontal, 7).padding(.vertical, 2)
+                                                .background(Capsule().fill(Theme.accent.opacity(0.18)))
+                                                .foregroundStyle(Theme.accent)
+                                        }
                                     }
-                                    if state.sendingAccount?.id == account.id {
-                                        Text("Default")
-                                            .font(.caption2.weight(.semibold))
-                                            .padding(.horizontal, 6).padding(.vertical, 2)
-                                            .background(Capsule().fill(Theme.accent.opacity(0.18)))
-                                            .foregroundStyle(Theme.accent)
-                                    }
+                                    Text("\(account.address)  ·  \(account.server)")
+                                        .font(.caption).foregroundStyle(.secondary)
                                 }
+                                .frame(maxWidth: .infinity, alignment: .leading)
                             } trailing: {
                                 HStack(spacing: 10) {
                                     if state.sendingAccount?.id != account.id {
