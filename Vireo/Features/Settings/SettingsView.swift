@@ -524,6 +524,16 @@ private struct AssistantSettings: View {
         .formStyle(.grouped)
         .padding()
         .onAppear { if !loaded { draft = state.llm; loaded = true }; aiAvailability = .probe() }
+        // Live availability: the user is typically flipping Apple Intelligence
+        // on in System Settings RIGHT NOW (or waiting out its model download) —
+        // reflect the change without making them leave and re-enter the pane.
+        .task {
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .seconds(2))
+                let now = AppleIntelligenceAvailability.probe()
+                if now != aiAvailability { aiAvailability = now }
+            }
+        }
         .onDisappear { commit() }
     }
 

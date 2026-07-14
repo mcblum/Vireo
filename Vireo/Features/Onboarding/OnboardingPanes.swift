@@ -144,6 +144,13 @@ struct AssistantOptInPane: View {
                 .font(.caption2).foregroundStyle(.tertiary)
         }
         .onAppear { aiAvailability = .probe() }
+        .task {   // live-refresh while the user enables it in System Settings
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .seconds(2))
+                let now = AppleIntelligenceAvailability.probe()
+                if now != aiAvailability { aiAvailability = now }
+            }
+        }
     }
 
     /// Advisory only: a failure (unreachable, or the default model missing)
