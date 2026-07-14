@@ -387,16 +387,30 @@ private struct AssistantSettings: View {
                 }
                 .pickerStyle(.radioGroup)
                 .onChange(of: draft.backend) { commit(); status = nil }
-                Text(aiAvailability.explanation)
-                    .font(.caption)
-                    .foregroundStyle(aiAvailability == .available ? Color.secondary : Color.orange)
-                    .fixedSize(horizontal: false, vertical: true)
+                // Availability problems only — the happy path speaks through the tip below.
+                if aiAvailability != .available {
+                    Text(aiAvailability.explanation)
+                        .font(.caption)
+                        .foregroundStyle(Color.orange)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
                 // Eligible but switched off: hand the user the exact door.
                 if aiAvailability == .notEnabled {
                     Button("Enable Apple Intelligence in System Settings…") {
                         let pane = URL(string: "x-apple.systempreferences:com.apple.Siri-Settings.extension")!
                         NSWorkspace.shared.open(pane)
                     }
+                }
+                // What actually gets shared, per engine — the privacy fact users
+                // deserve to see exactly where they make the choice.
+                if draft.backend == .appleIntelligence {
+                    Tip("To judge and summarize mail, the assistant reads each message's sender, subject, and the beginning of its text — all processed on this Mac by Apple Intelligence. Mail content never leaves your machine.",
+                        icon: "lock.shield",
+                        link: ("Privacy policy", URL(string: "https://dearvireo.com/privacy.html")!))
+                } else {
+                    Tip("To judge and summarize mail, the assistant sends each message's sender, subject, and the beginning of its text (plus snippets of earlier messages in a thread) to the server you configure below — and nowhere else. Use a server you trust.",
+                        icon: "network",
+                        link: ("Privacy policy", URL(string: "https://dearvireo.com/privacy.html")!))
                 }
             }
             if draft.backend == .api {

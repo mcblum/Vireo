@@ -113,10 +113,12 @@ struct AssistantOptInPane: View {
             .pickerStyle(.radioGroup)
             .labelsHidden()
             if backend == .appleIntelligence {
-                Text(aiAvailability.explanation)
-                    .font(.caption)
-                    .foregroundStyle(aiAvailability == .available ? Color.secondary : Color.orange)
-                    .fixedSize(horizontal: false, vertical: true)
+                if aiAvailability != .available {
+                    Text(aiAvailability.explanation)
+                        .font(.caption)
+                        .foregroundStyle(Color.orange)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
                 if aiAvailability == .notEnabled {
                     Button("Enable Apple Intelligence in System Settings…") {
                         NSWorkspace.shared.open(
@@ -124,9 +126,15 @@ struct AssistantOptInPane: View {
                     }
                     .buttonStyle(.bordered)
                 }
+                Tip("Each message's sender, subject, and the beginning of its text are processed on this Mac by Apple Intelligence. Mail content never leaves your machine.",
+                    icon: "lock.shield",
+                    link: ("Privacy policy", URL(string: "https://dearvireo.com/privacy.html")!))
             } else {
                 LabeledField(label: "Ollama server", text: $url,
                              placeholder: "https://ollama.example.com")
+                Tip("Each message's sender, subject, and the beginning of its text are sent to this server — and nowhere else. Use a server you trust.",
+                    icon: "network",
+                    link: ("Privacy policy", URL(string: "https://dearvireo.com/privacy.html")!))
             }
             HStack {
                 if backend == .api {
