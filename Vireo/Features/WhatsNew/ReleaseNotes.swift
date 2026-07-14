@@ -20,6 +20,20 @@ struct ReleaseNote: Identifiable {
 enum ReleaseNotes {
     static let all: [ReleaseNote] = [
         ReleaseNote(
+            version: "0.0.39",
+            date: "July 2026",
+            headline: "Spam rules you can see \u{2014} and a sync that fails one account, not all of them",
+            changes: [
+                "Correcting the spam filter now files a visible rule for that sender. The new Settings \u{25B8} Spam \u{25B8} Sender rules pane lists every decision you\u{2019}ve made, \u{2318}Z right after a correction retracts the rule it just wrote, and the assistant studies your recent corrections for a sender \u{2014} and their domain \u{2014} before judging new mail, so one lesson covers the whole family.",
+                "Accounts sync independently now: one server having a bad morning no longer holds up everyone else\u{2019}s mail. When something does fail, the status names the account and says what\u{2019}s wrong in plain language \u{2014} \u{201C}sign-in was rejected, reauthorize in Settings\u{201D} \u{2014} instead of a raw sync error.",
+                "Vireo now keeps rotating backups of your mail\u{2019}s tags \u{2014} read state, spam verdicts, snoozes \u{2014} and watches every sync for the rare server-side reset that can wipe them. If that ever happens, a banner offers to restore from the latest backup; nothing restores without your click.",
+                "Drafts survive the round trip intact: reopen one and your formatting, headings, links, and attachments are all still there, and the composer autosaves continuously while you type.",
+                "Messages whose assistant verdict failed \u{2014} a busy model, a timeout \u{2014} now retry automatically on the next launch instead of wearing an error badge forever. Vireo also asks the model server to stay warm between passes, ending the cold-start stalls after a quiet stretch.",
+                "Agents connected over MCP can do much more: browse and manage folders, set and cancel reminders, work with drafts, run a workflow on a selection like a macro, and fetch a message\u{2019}s raw source \u{2014} nine new tools, same consent gates as always.",
+                "Noticeably snappier everywhere: Vireo\u{2019}s core state was split into focused engines, so clicking, typing, and scrolling no longer compete with background housekeeping.",
+                "On smaller displays, the reader\u{2019}s Reply / Reply All / Forward buttons drop to icons instead of wrapping onto a second line.",
+            ]),
+        ReleaseNote(
             version: "0.0.38",
             date: "July 2026",
             headline: "Workflows that know what day it is \u{2014} and an assistant that remembers your no",
