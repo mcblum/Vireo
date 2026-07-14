@@ -133,16 +133,14 @@ private struct SpamSettings: View {
 
             // Cross-link to the Assistant: an optional LLM layer on top of the filter.
             Section("AI-backed detection") {
-                HStack(alignment: .top) {
-                    VStack(alignment: .leading, spacing: 3) {
-                        HStack(spacing: 6) {
-                            Image(systemName: "sparkles").foregroundStyle(assistantStatus.color)
-                            Text(assistantStatus.text)
-                        }
-                        Tip("A local AI assistant can catch phishing and scams the Bayesian filter misses, on top of the filter above.", icon: "sparkles")
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack(spacing: 6) {
+                        Image(systemName: "sparkles").foregroundStyle(assistantStatus.color)
+                        Text(assistantStatus.text)
+                        Spacer(minLength: 8)
+                        Button(state.llm.enabled ? "Configure…" : "Set Up…") { openAssistant() }
                     }
-                    Spacer()
-                    Button(state.llm.enabled ? "Configure…" : "Set Up…") { openAssistant() }
+                    Tip("A local AI assistant can catch phishing and scams the Bayesian filter misses, on top of the filter above.", icon: "sparkles")
                 }
             }
         }

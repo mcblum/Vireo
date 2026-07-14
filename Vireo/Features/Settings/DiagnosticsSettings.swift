@@ -51,19 +51,21 @@ struct DiagnosticsSettings: View {
                 }
                 .fixedSize(horizontal: false, vertical: true)
             }
-            HStack {
-                VStack(alignment: .leading, spacing: 3) {
+            // Title + action share the top line; the tip runs full width below
+            // (a side-by-side tip gets squeezed against the button).
+            VStack(alignment: .leading, spacing: 6) {
+                HStack {
                     if let newest = SyncForensics.newestBackupDate {
                         Text("Newest backup: \(newest.formatted(date: .abbreviated, time: .shortened))")
                     } else {
                         Text("No backup yet — one is written before syncs (at most every 30 minutes).")
                             .foregroundStyle(.secondary)
                     }
-                    Tip("Backups snapshot every message's tags (read, flags, folders' inbox state, assistant verdicts). Restoring replays the newest snapshot — changes made after it revert too.", icon: "archivebox")
+                    Spacer(minLength: 8)
+                    Button("Restore Tags…") { confirmRestore = true }
+                        .disabled(SyncForensics.newestBackupDate == nil)
                 }
-                Spacer()
-                Button("Restore Tags…") { confirmRestore = true }
-                    .disabled(SyncForensics.newestBackupDate == nil)
+                Tip("Backups snapshot every message's tags (read, flags, folders' inbox state, assistant verdicts). Restoring replays the newest snapshot — changes made after it revert too.", icon: "archivebox")
             }
             if let restoreResult {
                 Text(restoreResult).font(.caption).foregroundStyle(.secondary)
