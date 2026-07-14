@@ -119,11 +119,16 @@ private struct SpamSettings: View {
     var body: some View {
         Form {
             Section("Spam filter") {
-                Toggle("Filter spam", isOn: Binding(
-                    get: { state.spamFilteringEnabled },
-                    set: { on in state.spamFilteringEnabled = on; if on { state.refreshMail() } }
-                ))
-                Tip("Learns from your own mail with a local Bayesian filter (bogofilter) — nothing leaves your Mac. New mail your server already filed as spam is honored automatically; marking messages Spam / Not Spam trains both Vireo and your mail server.", icon: "graduationcap")
+                // Control + its tip share ONE form row: grouped forms ignore
+                // .listRowSeparator, so a sibling-row tip always draws a
+                // hairline above itself. (Same pattern for every tip below.)
+                VStack(alignment: .leading, spacing: 6) {
+                    Toggle("Filter spam", isOn: Binding(
+                        get: { state.spamFilteringEnabled },
+                        set: { on in state.spamFilteringEnabled = on; if on { state.refreshMail() } }
+                    ))
+                    Tip("Learns from your own mail with a local Bayesian filter (bogofilter) — nothing leaves your Mac. New mail your server already filed as spam is honored automatically; marking messages Spam / Not Spam trains both Vireo and your mail server.", icon: "graduationcap")
+                }
                 Button("Retrain from my mail") { state.retrainSpamFilter() }
             }
 
@@ -361,9 +366,14 @@ private struct AssistantSettings: View {
     var body: some View {
         Form {
             Section {
-                Toggle("Enable local AI assistant", isOn: $draft.enabled)
-                    .onChange(of: draft.enabled) { commit() }
-                Tip("Optional. Reads message intent with a local model — on-device via Apple Intelligence, or a server you run (Ollama). Off by default; mail content never goes to any third party. Every decision is recorded in the Assistant view.", icon: "sparkles")
+                // Control + its tip share ONE form row: grouped forms ignore
+                // .listRowSeparator, so a sibling-row tip always draws a
+                // hairline above itself. (Same pattern for every tip below.)
+                VStack(alignment: .leading, spacing: 6) {
+                    Toggle("Enable local AI assistant", isOn: $draft.enabled)
+                        .onChange(of: draft.enabled) { commit() }
+                    Tip("Optional. Reads message intent with a local model — on-device via Apple Intelligence, or a server you run (Ollama). Off by default; mail content never goes to any third party. Every decision is recorded in the Assistant view.", icon: "sparkles")
+                }
                 if draft.enabled, draft.backend == .api,
                    draft.baseURL.trimmingCharacters(in: .whitespaces).isEmpty {
                     Text("The assistant stays dormant until you enter a server URL below.")
@@ -371,39 +381,43 @@ private struct AssistantSettings: View {
                 }
             }
             Section("Engine") {
-                Picker("Engine", selection: $draft.backend) {
-                    Text("Apple Intelligence (on-device)").tag(AssistantBackend.appleIntelligence)
-                        // Ineligible hardware can never use it — the option is off the table.
-                        .selectionDisabled(aiAvailability == .deviceNotEligible
-                                           || aiAvailability == .osTooOld)
-                    Text("API endpoint (Ollama-compatible)").tag(AssistantBackend.api)
-                }
-                .pickerStyle(.radioGroup)
-                .onChange(of: draft.backend) { commit(); status = nil }
-                // Availability problems only — the happy path speaks through the tip below.
-                if aiAvailability != .available {
-                    Text(aiAvailability.explanation)
-                        .font(.caption)
-                        .foregroundStyle(Color.orange)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-                // Eligible but switched off: hand the user the exact door.
-                if aiAvailability == .notEnabled {
-                    Button("Enable Apple Intelligence in System Settings…") {
-                        let pane = URL(string: "x-apple.systempreferences:com.apple.Siri-Settings.extension")!
-                        NSWorkspace.shared.open(pane)
+                // The picker, its availability caveats, and the per-engine
+                // privacy tip are one logical cluster — one form row.
+                VStack(alignment: .leading, spacing: 6) {
+                    Picker("Engine", selection: $draft.backend) {
+                        Text("Apple Intelligence (on-device)").tag(AssistantBackend.appleIntelligence)
+                            // Ineligible hardware can never use it — the option is off the table.
+                            .selectionDisabled(aiAvailability == .deviceNotEligible
+                                               || aiAvailability == .osTooOld)
+                        Text("API endpoint (Ollama-compatible)").tag(AssistantBackend.api)
                     }
-                }
-                // What actually gets shared, per engine — the privacy fact users
-                // deserve to see exactly where they make the choice.
-                if draft.backend == .appleIntelligence {
-                    Tip("To judge and summarize mail, the assistant reads each message's sender, subject, and the beginning of its text — all processed on this Mac by Apple Intelligence. Mail content never leaves your machine.",
-                        icon: "lock.shield",
-                        link: ("Privacy policy", URL(string: "https://dearvireo.com/privacy.html")!))
-                } else {
-                    Tip("To judge and summarize mail, the assistant sends each message's sender, subject, and the beginning of its text (plus snippets of earlier messages in a thread) to the server you configure below — and nowhere else. Use a server you trust.",
-                        icon: "network",
-                        link: ("Privacy policy", URL(string: "https://dearvireo.com/privacy.html")!))
+                    .pickerStyle(.radioGroup)
+                    .onChange(of: draft.backend) { commit(); status = nil }
+                    // Availability problems only — the happy path speaks through the tip below.
+                    if aiAvailability != .available {
+                        Text(aiAvailability.explanation)
+                            .font(.caption)
+                            .foregroundStyle(Color.orange)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    // Eligible but switched off: hand the user the exact door.
+                    if aiAvailability == .notEnabled {
+                        Button("Enable Apple Intelligence in System Settings…") {
+                            let pane = URL(string: "x-apple.systempreferences:com.apple.Siri-Settings.extension")!
+                            NSWorkspace.shared.open(pane)
+                        }
+                    }
+                    // What actually gets shared, per engine — the privacy fact users
+                    // deserve to see exactly where they make the choice.
+                    if draft.backend == .appleIntelligence {
+                        Tip("To judge and summarize mail, the assistant reads each message's sender, subject, and the beginning of its text — all processed on this Mac by Apple Intelligence. Mail content never leaves your machine.",
+                            icon: "lock.shield",
+                            link: ("Privacy policy", URL(string: "https://dearvireo.com/privacy.html")!))
+                    } else {
+                        Tip("To judge and summarize mail, the assistant sends each message's sender, subject, and the beginning of its text (plus snippets of earlier messages in a thread) to the server you configure below — and nowhere else. Use a server you trust.",
+                            icon: "network",
+                            link: ("Privacy policy", URL(string: "https://dearvireo.com/privacy.html")!))
+                    }
                 }
             }
             if draft.backend == .api {
@@ -449,46 +463,54 @@ private struct AssistantSettings: View {
                 Toggle("Use the assistant to detect spam & phishing", isOn: $draft.spamDetection)
                     .onChange(of: draft.spamDetection) { commit() }
                     .disabled(!draft.enabled)
-                Toggle("Spam filtering", isOn: Binding(
-                    get: { state.spamFilteringEnabled },
-                    set: { on in state.spamFilteringEnabled = on; if on { state.refreshMail() } }
-                ))
-                Tip("The assistant reviews new inbox mail the Bayesian filter didn't flag and can promote it to Spam. It only runs while **Spam filtering** is on (also on the Spam tab). Reversible — correct it with “Not Spam”.", icon: "shield")
+                VStack(alignment: .leading, spacing: 6) {
+                    Toggle("Spam filtering", isOn: Binding(
+                        get: { state.spamFilteringEnabled },
+                        set: { on in state.spamFilteringEnabled = on; if on { state.refreshMail() } }
+                    ))
+                    Tip("The assistant reviews new inbox mail the Bayesian filter didn't flag and can promote it to Spam. It only runs while **Spam filtering** is on (also on the Spam tab). Reversible — correct it with “Not Spam”.", icon: "shield")
+                }
                 Button("Open Spam settings") { openSpam() }
             }
 
             Section("Summaries") {
-                Toggle("Generate one-line message summaries", isOn: $draft.summaries)
-                    .onChange(of: draft.summaries) { commit() }
-                    .disabled(!draft.enabled)
-                Tip("Adds an Apple-style one-line summary to each message, shown in the list and at the top of the reader. For scanned mail it rides along in the spam check (no extra cost); for trusted senders it's a separate quick call.", icon: "text.quote")
-                if draft.summaries, draft.backend == .api {
-                    if assistant.availableModels.isEmpty {
-                        TextField("Summary model", text: $draft.summaryModel,
-                                  prompt: Text("(same as detection model)"))
-                            .onSubmit { commit() }
-                            .disabled(!draft.enabled)
-                    } else {
-                        Picker("Summary model", selection: $draft.summaryModel) {
-                            Text("Same as detection model").tag("")
-                            ForEach(summaryModelOptions, id: \.self) { Text($0).tag($0) }
-                        }
-                        .onChange(of: draft.summaryModel) { commit() }
+                VStack(alignment: .leading, spacing: 6) {
+                    Toggle("Generate one-line message summaries", isOn: $draft.summaries)
+                        .onChange(of: draft.summaries) { commit() }
                         .disabled(!draft.enabled)
+                    Tip("Adds an Apple-style one-line summary to each message, shown in the list and at the top of the reader. For scanned mail it rides along in the spam check (no extra cost); for trusted senders it's a separate quick call.", icon: "text.quote")
+                }
+                if draft.summaries, draft.backend == .api {
+                    VStack(alignment: .leading, spacing: 6) {
+                        if assistant.availableModels.isEmpty {
+                            TextField("Summary model", text: $draft.summaryModel,
+                                      prompt: Text("(same as detection model)"))
+                                .onSubmit { commit() }
+                                .disabled(!draft.enabled)
+                        } else {
+                            Picker("Summary model", selection: $draft.summaryModel) {
+                                Text("Same as detection model").tag("")
+                                ForEach(summaryModelOptions, id: \.self) { Text($0).tag($0) }
+                            }
+                            .onChange(of: draft.summaryModel) { commit() }
+                            .disabled(!draft.enabled)
+                        }
+                        Tip("Optional — summarize with a cheaper/faster model while spam detection keeps using the model above. “Same as detection model” keeps summaries free (one combined call); a different model adds a second call per scanned message.", icon: "cpu")
                     }
-                    Tip("Optional — summarize with a cheaper/faster model while spam detection keeps using the model above. “Same as detection model” keeps summaries free (one combined call); a different model adds a second call per scanned message.", icon: "cpu")
 
-                    HStack(spacing: 10) {
-                        Button("Summarize 20 most recent") {
-                            commit(); Task { await assistant.summarizeRecent(count: 20) }
+                    VStack(alignment: .leading, spacing: 6) {
+                        HStack(spacing: 10) {
+                            Button("Summarize 20 most recent") {
+                                commit(); Task { await assistant.summarizeRecent(count: 20) }
+                            }
+                            .disabled(assistant.llmBusy || !draft.enabled || draft.baseURL.isEmpty)
+                            if assistant.llmSummarizing {
+                                ProgressView().controlSize(.small)
+                                Text("Summarizing…").font(.caption).foregroundStyle(.secondary)
+                            }
                         }
-                        .disabled(assistant.llmBusy || !draft.enabled || draft.baseURL.isEmpty)
-                        if assistant.llmSummarizing {
-                            ProgressView().controlSize(.small)
-                            Text("Summarizing…").font(.caption).foregroundStyle(.secondary)
-                        }
+                        Tip("New mail is summarized automatically; this fills summaries onto your most recent existing mail too (the automatic pass skips already-reviewed messages).", icon: "clock.arrow.circlepath")
                     }
-                    Tip("New mail is summarized automatically; this fills summaries onto your most recent existing mail too (the automatic pass skips already-reviewed messages).", icon: "clock.arrow.circlepath")
                 }
             }
 
@@ -501,18 +523,20 @@ private struct AssistantSettings: View {
                 .disabled(!draft.enabled)
                 Text(draft.mode.caption)
                     .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-                HStack(spacing: 10) {
-                    Button("Preview on recent mail") {
-                        commit(); state.showAssistantDrawer = true
-                        Task { await assistant.previewLLM(count: 20) }
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack(spacing: 10) {
+                        Button("Preview on recent mail") {
+                            commit(); state.showAssistantDrawer = true
+                            Task { await assistant.previewLLM(count: 20) }
+                        }
+                        .disabled(assistant.llmBusy || !draft.enabled || draft.baseURL.isEmpty)
+                        if assistant.llmPreviewing {
+                            ProgressView().controlSize(.small)
+                            Text("Reviewing…").font(.caption).foregroundStyle(.secondary)
+                        }
                     }
-                    .disabled(assistant.llmBusy || !draft.enabled || draft.baseURL.isEmpty)
-                    if assistant.llmPreviewing {
-                        ProgressView().controlSize(.small)
-                        Text("Reviewing…").font(.caption).foregroundStyle(.secondary)
-                    }
+                    Tip("Preview runs the model over your 20 most recent inbox messages and records what it would do in the Assistant panel (open it from the sidebar) — without changing anything, whatever the mode.", icon: "eye")
                 }
-                Tip("Preview runs the model over your 20 most recent inbox messages and records what it would do in the Assistant panel (open it from the sidebar) — without changing anything, whatever the mode.", icon: "eye")
                 if !state.llm.corrections.isEmpty {
                     HStack {
                         Text("\(state.llm.corrections.count) learned correction\(state.llm.corrections.count == 1 ? "" : "s") from your 👎 feedback")

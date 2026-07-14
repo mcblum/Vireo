@@ -83,18 +83,23 @@ struct NotificationSettings: View {
             }
 
             Section("System") {
-                HStack {
-                    Text(authorizationLabel)
-                        .font(.caption).foregroundStyle(.secondary)
-                    Spacer()
-                    TextPillButton(title: "Open System Settings…", tint: Theme.accent) {
-                        AppState.openNotificationSettings()
+                // Row + its (conditional) tip fuse into ONE form row — grouped
+                // forms ignore .listRowSeparator, so a sibling-row tip draws a
+                // hairline above itself.
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack {
+                        Text(authorizationLabel)
+                            .font(.caption).foregroundStyle(.secondary)
+                        Spacer()
+                        TextPillButton(title: "Open System Settings…", tint: Theme.accent) {
+                            AppState.openNotificationSettings()
+                        }
                     }
-                }
-                // Style is a USER setting apps can't change — surface it while
-                // it's Banners so "my reminder vanished in seconds" has a fix.
-                if styleIsBanner == true {
-                    Tip("Notifications are set to the style that disappears after a few seconds. In System Settings, set Vireo's alert style to \u{201C}Persistent\u{201D} (called \u{201C}Alerts\u{201D} before macOS 26) and reminders stay on screen until you dismiss them.", icon: "hourglass")
+                    // Style is a USER setting apps can't change — surface it while
+                    // it's Banners so "my reminder vanished in seconds" has a fix.
+                    if styleIsBanner == true {
+                        Tip("Notifications are set to the style that disappears after a few seconds. In System Settings, set Vireo's alert style to \u{201C}Persistent\u{201D} (called \u{201C}Alerts\u{201D} before macOS 26) and reminders stay on screen until you dismiss them.", icon: "hourglass")
+                    }
                 }
             }
         }

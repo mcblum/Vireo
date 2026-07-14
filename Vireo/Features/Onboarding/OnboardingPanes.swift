@@ -104,37 +104,42 @@ struct AssistantOptInPane: View {
             Text("Optional — and private. The assistant runs on-device with Apple Intelligence, or against a server you run (like Ollama) — never a third party. Nothing is moved without your approval, and every decision is recorded for review.")
                 .font(.caption).foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
-            Picker("", selection: $backend) {
-                Text("Apple Intelligence (on-device)").tag(AssistantBackend.appleIntelligence)
-                    .selectionDisabled(aiAvailability == .deviceNotEligible
-                                       || aiAvailability == .osTooOld)
-                Text("API endpoint (Ollama-compatible)").tag(AssistantBackend.api)
-            }
-            .pickerStyle(.radioGroup)
-            .labelsHidden()
-            if backend == .appleIntelligence {
-                if aiAvailability != .available {
-                    Text(aiAvailability.explanation)
-                        .font(.caption)
-                        .foregroundStyle(Color.orange)
-                        .fixedSize(horizontal: false, vertical: true)
+            // The engine picker, its availability caveats, and the per-engine
+            // privacy tip are one cluster — the tip hugs the control it
+            // explains (same fused-row pattern as Settings ▸ Assistant).
+            VStack(alignment: .leading, spacing: 6) {
+                Picker("", selection: $backend) {
+                    Text("Apple Intelligence (on-device)").tag(AssistantBackend.appleIntelligence)
+                        .selectionDisabled(aiAvailability == .deviceNotEligible
+                                           || aiAvailability == .osTooOld)
+                    Text("API endpoint (Ollama-compatible)").tag(AssistantBackend.api)
                 }
-                if aiAvailability == .notEnabled {
-                    Button("Enable Apple Intelligence in System Settings…") {
-                        NSWorkspace.shared.open(
-                            URL(string: "x-apple.systempreferences:com.apple.Siri-Settings.extension")!)
+                .pickerStyle(.radioGroup)
+                .labelsHidden()
+                if backend == .appleIntelligence {
+                    if aiAvailability != .available {
+                        Text(aiAvailability.explanation)
+                            .font(.caption)
+                            .foregroundStyle(Color.orange)
+                            .fixedSize(horizontal: false, vertical: true)
                     }
-                    .buttonStyle(.bordered)
+                    if aiAvailability == .notEnabled {
+                        Button("Enable Apple Intelligence in System Settings…") {
+                            NSWorkspace.shared.open(
+                                URL(string: "x-apple.systempreferences:com.apple.Siri-Settings.extension")!)
+                        }
+                        .buttonStyle(.bordered)
+                    }
+                    Tip("Each message's sender, subject, and the beginning of its text are processed on this Mac by Apple Intelligence. Mail content never leaves your machine.",
+                        icon: "lock.shield",
+                        link: ("Privacy policy", URL(string: "https://dearvireo.com/privacy.html")!))
+                } else {
+                    LabeledField(label: "Ollama server", text: $url,
+                                 placeholder: "https://ollama.example.com")
+                    Tip("Each message's sender, subject, and the beginning of its text are sent to this server — and nowhere else. Use a server you trust.",
+                        icon: "network",
+                        link: ("Privacy policy", URL(string: "https://dearvireo.com/privacy.html")!))
                 }
-                Tip("Each message's sender, subject, and the beginning of its text are processed on this Mac by Apple Intelligence. Mail content never leaves your machine.",
-                    icon: "lock.shield",
-                    link: ("Privacy policy", URL(string: "https://dearvireo.com/privacy.html")!))
-            } else {
-                LabeledField(label: "Ollama server", text: $url,
-                             placeholder: "https://ollama.example.com")
-                Tip("Each message's sender, subject, and the beginning of its text are sent to this server — and nowhere else. Use a server you trust.",
-                    icon: "network",
-                    link: ("Privacy policy", URL(string: "https://dearvireo.com/privacy.html")!))
             }
             HStack {
                 if backend == .api {

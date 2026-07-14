@@ -23,11 +23,15 @@ struct MCPSettings: View {
     var body: some View {
         Form {
             Section("MCP server") {
-                Toggle("Let agents connect to Vireo", isOn: Binding(
-                    get: { state.mcpConfig.enabled },
-                    set: { state.mcpConfig.enabled = $0 }
-                ))
-                Tip("Runs a local MCP (Model Context Protocol) server so AI agents — Claude Code, Claude Desktop, and friends — can search your mail, read threads, triage, and open drafts for you to review. Local-only: it listens on 127.0.0.1 and is never reachable from the network. Agents can never send mail; compose always opens a draft for you.", icon: "puzzlepiece.extension")
+                // Toggle + tip share ONE form row (grouped forms ignore
+                // .listRowSeparator, so a sibling-row tip draws a hairline).
+                VStack(alignment: .leading, spacing: 6) {
+                    Toggle("Let agents connect to Vireo", isOn: Binding(
+                        get: { state.mcpConfig.enabled },
+                        set: { state.mcpConfig.enabled = $0 }
+                    ))
+                    Tip("Runs a local MCP (Model Context Protocol) server so AI agents — Claude Code, Claude Desktop, and friends — can search your mail, read threads, triage, and open drafts for you to review. Local-only: it listens on 127.0.0.1 and is never reachable from the network. Agents can never send mail; compose always opens a draft for you.", icon: "puzzlepiece.extension")
+                }
 
                 LabeledField(label: "Port", text: $portText, placeholder: "8765")
                     .onAppear { portText = String(state.mcpConfig.port) }
@@ -44,11 +48,13 @@ struct MCPSettings: View {
             }
 
             Section("Authentication") {
-                Toggle("Require authentication", isOn: Binding(
-                    get: { state.mcpConfig.isAuthRequired },
-                    set: { state.mcpConfig.requireAuth = $0 }
-                ))
-                Tip("Off: any process on this Mac can talk to the server (it is still never reachable from the network). On: Vireo generates a token — kept in your Keychain — and refuses connections without it. The connect snippet below includes the token automatically.", icon: "lock")
+                VStack(alignment: .leading, spacing: 6) {
+                    Toggle("Require authentication", isOn: Binding(
+                        get: { state.mcpConfig.isAuthRequired },
+                        set: { state.mcpConfig.requireAuth = $0 }
+                    ))
+                    Tip("Off: any process on this Mac can talk to the server (it is still never reachable from the network). On: Vireo generates a token — kept in your Keychain — and refuses connections without it. The connect snippet below includes the token automatically.", icon: "lock")
+                }
                 if state.mcpConfig.isAuthRequired {
                     HStack(spacing: 8) {
                         Text("Token compromised?")

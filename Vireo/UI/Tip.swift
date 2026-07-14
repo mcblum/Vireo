@@ -11,6 +11,11 @@ import AppKit
 ///          server above — and nowhere else.",
 ///         icon: "network",
 ///         link: ("Privacy policy", URL(string: "https://dearvireo.com/privacy.html")!))
+///
+/// In a grouped Form, put the tip in the SAME row as the control it explains —
+/// `VStack(alignment: .leading, spacing: 6) { control; Tip(...) }` — never as a
+/// sibling row: macOS grouped forms ignore `.listRowSeparator(.hidden)`, so a
+/// sibling-row tip always draws a hairline between itself and its control.
 struct Tip: View {
     let paragraphs: [String]
     var icon: String = "info.circle"
@@ -66,9 +71,5 @@ struct Tip: View {
             RoundedRectangle(cornerRadius: Theme.controlRadius)
                 .fill(Color.secondary.opacity(0.08))
         )
-        // A tip is a footnote to the control ABOVE it — the grouped-form rule
-        // between them is double chrome (the box already separates). Rules
-        // between distinct settings are untouched.
-        .listRowSeparator(.hidden)
     }
 }

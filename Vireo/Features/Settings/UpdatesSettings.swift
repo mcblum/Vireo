@@ -51,11 +51,15 @@ private struct UpdatesSettingsContent: View {
                 }
                 .disabled(!menu.canCheckForUpdates)
 
-                Toggle("Check for updates automatically", isOn: $autoCheckUpdates)
-                    .onChange(of: autoCheckUpdates) {
-                        updater.automaticallyChecksForUpdates = autoCheckUpdates
-                    }
-                Tip("On by default. Vireo asks its update server for the latest version shortly after launch and about every 30 minutes; the request reveals your IP address and Vireo's version — nothing else. Updates never install without you clicking the sidebar's “Relaunch to update.” Turn this off and Vireo only checks when you press Check for Updates.", icon: "arrow.down.circle")
+                // Toggle + tip share ONE form row (grouped forms ignore
+                // .listRowSeparator, so a sibling-row tip draws a hairline).
+                VStack(alignment: .leading, spacing: 6) {
+                    Toggle("Check for updates automatically", isOn: $autoCheckUpdates)
+                        .onChange(of: autoCheckUpdates) {
+                            updater.automaticallyChecksForUpdates = autoCheckUpdates
+                        }
+                    Tip("On by default. Vireo asks its update server for the latest version shortly after launch and about every 30 minutes; the request reveals your IP address and Vireo's version — nothing else. Updates never install without you clicking the sidebar's “Relaunch to update.” Turn this off and Vireo only checks when you press Check for Updates.", icon: "arrow.down.circle")
+                }
             }
         }
         .formStyle(.grouped).padding()

@@ -15,20 +15,26 @@ struct DiagnosticsSettings: View {
         Form {
             tagBackupSection
             Section("Crash & error reporting") {
-                Toggle("Send crash reports to help fix Vireo", isOn: Binding(
-                    get: { state.diagnostics.enabled },
-                    set: { state.diagnostics.enabled = $0 }
-                ))
-                Tip("Off by default. When on, a crash or serious error sends a technical report — the stack trace, Vireo's version, and macOS version — to Vireo's own self-hosted server. No third party is involved.",
-                    "**Never included:** your email, addresses, subjects, message bodies, account names, or passwords. Reports carry no personal information and can't identify you.",
-                    "Turning it off closes the reporter immediately — nothing further is sent. You can change your mind anytime.")
+                // Each toggle + its tip is ONE form row (grouped forms ignore
+                // .listRowSeparator, so a sibling-row tip draws a hairline).
+                VStack(alignment: .leading, spacing: 6) {
+                    Toggle("Send crash reports to help fix Vireo", isOn: Binding(
+                        get: { state.diagnostics.enabled },
+                        set: { state.diagnostics.enabled = $0 }
+                    ))
+                    Tip("Off by default. When on, a crash or serious error sends a technical report — the stack trace, Vireo's version, and macOS version — to Vireo's own self-hosted server. No third party is involved.",
+                        "**Never included:** your email, addresses, subjects, message bodies, account names, or passwords. Reports carry no personal information and can't identify you.",
+                        "Turning it off closes the reporter immediately — nothing further is sent. You can change your mind anytime.")
+                }
 
-                Toggle("Invasive diagnostics", isOn: Binding(
-                    get: { state.diagnostics.invasive ?? false },
-                    set: { state.diagnostics.invasive = $0 }
-                ))
-                .disabled(!state.diagnostics.enabled)
-                Tip("For debugging volunteers. Only applies while crash reporting is on: stall and error reports then also carry the last moments of Vireo's activity log and the open view — which can reveal **subject lines and sender names** to Vireo's report server. Never message bodies or passwords. Leave this off unless you're actively helping chase a problem.", icon: "stethoscope")
+                VStack(alignment: .leading, spacing: 6) {
+                    Toggle("Invasive diagnostics", isOn: Binding(
+                        get: { state.diagnostics.invasive ?? false },
+                        set: { state.diagnostics.invasive = $0 }
+                    ))
+                    .disabled(!state.diagnostics.enabled)
+                    Tip("For debugging volunteers. Only applies while crash reporting is on: stall and error reports then also carry the last moments of Vireo's activity log and the open view — which can reveal **subject lines and sender names** to Vireo's report server. Never message bodies or passwords. Leave this off unless you're actively helping chase a problem.", icon: "stethoscope")
+                }
             }
 
         }
