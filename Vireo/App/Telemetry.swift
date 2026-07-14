@@ -114,6 +114,17 @@ enum Telemetry {
             options.enableAutoSessionTracking = false
             options.attachStacktrace = true
 
+            // --- macOS false-positive killers (field find, 2026-07-14) ---
+            // Both heuristics are iOS-tuned and misfire on macOS: watchdog-
+            // termination infers a crash from any teardown that doesn't match
+            // iOS's shape — a normal ⌘Q trips it, so every relaunch showed
+            // "we crashed last time" — and app-hang tracking reads the
+            // sleep/wake gap as a >2s main-thread hang (the "App Hanging"
+            // GlitchTip noise). Real crashes still report via the signal/mach
+            // handlers; our own MainThreadWatchdog covers stall telemetry.
+            options.enableWatchdogTerminationTracking = false
+            options.enableAppHangTracking = false
+
             // Belt-and-suspenders scrub: drop anything that could carry mail content
             // or addresses before an event leaves the machine. If breadcrumbs/extra
             // context are ever added, audit that none can contain a subject/address/body.
