@@ -744,13 +744,22 @@ private struct ServersSettings: View {
                     } else {
                         ForEach(state.servers) { server in
                             HoverRow(onTap: { editing = server }) {
-                                VStack(alignment: .leading, spacing: 2) {
-                                    Text(server.name).fontWeight(.medium)
-                                    Tip("IMAP \(server.imapHost):\(server.imapPort)  ·  SMTP \(server.smtpHost):\(server.smtpPort)")
-                                    if inUse(server) {
-                                        Text("In use by an account").font(.caption2).foregroundStyle(.orange)
+                                VStack(alignment: .leading, spacing: 6) {
+                                    HStack {
+                                        Text(server.name).fontWeight(.medium)
+                                        Spacer(minLength: 8)
+                                        if inUse(server) {
+                                            Text("In use by an account")
+                                                .font(.caption2)
+                                                .padding(.horizontal, 7).padding(.vertical, 2)
+                                                .background(Capsule().fill(Color.orange.opacity(0.18)))
+                                                .foregroundStyle(.orange)
+                                        }
                                     }
+                                    Tip("IMAP \(server.imapHost):\(server.imapPort)  ·  SMTP \(server.smtpHost):\(server.smtpPort)",
+                                        icon: "server.rack")
                                 }
+                                .frame(maxWidth: .infinity, alignment: .leading)
                             } trailing: {
                                 DeleteButton(disabled: inUse(server),
                                              help: inUse(server) ? "In use by an account — can't delete" : "Delete") {
