@@ -34,6 +34,23 @@ enum SmokeTest {
     private static func pollThenCheck(attemptsRemaining: Int) {
         let menuReady = (NSApp.mainMenu?.items.count ?? 0) > 2
         let windowReady = NSApp.windows.contains { $0.isVisible && $0.contentView != nil }
+        // Second-instance launches sometimes never receive the "open" Apple
+        // Event that makes SwiftUI materialize the WindowGroup window —
+        // LaunchServices can route it to an ALREADY-RUNNING Vireo (the dev
+        // machine's daily driver) instead, leaving this process windowless
+        // with an idle main thread. Smoke must test the window, so after 1s
+        // of nothing it nudges the reopen path itself — exactly what a Dock
+        // click triggers, and SwiftUI answers it by opening the window.
+        if !windowReady, attemptsRemaining == 30 {
+            print("[smoke] no window after 1s — sending the reopen event to self")
+            let target = NSAppleEventDescriptor(processIdentifier: ProcessInfo.processInfo.processIdentifier)
+            let event = NSAppleEventDescriptor(eventClass: AEEventClass(kCoreEventClass),
+                                               eventID: AEEventID(kAEReopenApplication),
+                                               targetDescriptor: target,
+                                               returnID: AEReturnID(kAutoGenerateReturnID),
+                                               transactionID: AETransactionID(kAnyTransactionID))
+            AESendMessage(event.aeDesc, nil, AESendMode(kAENoReply), kAEDefaultTimeout)
+        }
         if (menuReady && windowReady) || attemptsRemaining <= 0 {
             check()
         } else {

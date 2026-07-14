@@ -12,6 +12,24 @@ final class NotificationDelegate: NSObject, NSApplicationDelegate, UNUserNotific
     /// SwiftUI scene owns an AppState, so the reference arrives via onAppear.
     @MainActor static weak var state: AppState?
 
+    /// `--smoke` armor: an abnormal exit history (smoke's own `exit()`, a test
+    /// run's kill) makes the NEXT launch block on the "reopen windows?" modal
+    /// BEFORE `applicationDidFinishLaunching` — no window, no smoke output, a
+    /// wedged CI run. The trigger state has proven uncleanable from outside
+    /// (it can fire with the savedState dir already deleted), so smoke defuses
+    /// the modal itself: a common-modes timer — which a modal runloop still
+    /// pumps — aborts any modal panel that appears during launch. Smoke only;
+    /// a real user keeps their restore choice.
+    func applicationWillFinishLaunching(_ notification: Notification) {
+        guard SmokeTest.isActive else { return }
+        let timer = Timer(timeInterval: 0.2, repeats: true) { _ in
+            guard let modal = NSApp.modalWindow else { return }
+            NSLog("[smoke] dismissing launch modal: \(modal.title)")
+            NSApp.abortModal()
+        }
+        RunLoop.main.add(timer, forMode: .common)
+    }
+
     func applicationDidFinishLaunching(_ notification: Notification) {
         // A second Vireo on the same mail store must not run (index/sync
         // corruption) — the lock was checked in VireoApp.init; the alert needs
