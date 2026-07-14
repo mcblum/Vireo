@@ -113,6 +113,22 @@ hdiutil create -volname "Vireo" -srcfolder "$WORK/Vireo" -ov -format UDZO "$DMG"
 rm -rf "$WORK"
 codesign --force --sign "$SIGN_ID" --timestamp "$DMG"
 
+# The diskimages agent can silently ATTACH the freshly-built DMG (no /Volumes
+# mount, invisible in Finder — a Finder preview or Gatekeeper assess is enough).
+# While it holds the file, `notarytool submit` hangs forever PRE-network with no
+# output (bit 0.0.38 on 2026-07-08 and 0.0.39 on 2026-07-14, ~15 min each).
+# Detach any attach of our DMG before submitting, then refuse if still held.
+hdiutil info | awk -v img="$ROOT/$DMG" '
+  index($0, "image-path") == 1 && index($0, img) {found=1}
+  found && /^\/dev\/disk/ {print $1; found=0}' | while read -r dev; do
+  echo "  WARN: $DMG was attached at $dev (diskimages agent) — detaching"
+  hdiutil detach "$dev"
+done
+if lsof "$DMG" >/dev/null 2>&1; then
+  echo "!! $DMG is still held open (lsof below) — notarytool would hang; aborting."
+  lsof "$DMG"; exit 1
+fi
+
 echo "==> [5/5] Notarize + staple the DMG"
 out="$(xcrun notarytool submit "$DMG" --keychain-profile "$NOTARY_PROFILE" --wait 2>&1)"
 echo "$out" | grep -iE "^  (status|id):" | tail -2
