@@ -427,7 +427,14 @@ final class AssistantEngine: ObservableObject {
         let pairs = AppState.orderedPairs(ids: scanIDs,
                                           pairs: (try? await notmuch.firstFiles(forMessageIDs: scanIDs, lane: .background)) ?? [])
         let classifier = classifier(mode: llm.mode)
-        for (mid, file) in pairs {
+        for (mid, capturedFile) in pairs {
+            // Re-resolve a path that died under us: reading a message renames its
+            // maildir file (the seen-flag rename), and workflows/spam routing move
+            // files too — the paths captured above can be seconds old by now.
+            // Classifying the dead path bailed silently pre-call and earned a
+            // bogus `llm-error` with no badge (2026-07-14 field find: it hit
+            // exactly the mail the user clicks the moment it arrives).
+            let file = await resolveReadableFile(messageID: mid, captured: capturedFile)
             if excludedFiles([file]) { continue }   // drafts/authored mail: belt-and-braces
             // A reply summarizes to nothing without its thread ("Re: dinner" —
             // what dinner?), so every call gets earlier-thread context when there is any.
@@ -451,6 +458,7 @@ final class AssistantEngine: ObservableObject {
                 break
             }
             try? await notmuch.tag(add: ["llm-error"], matching: NotmuchClient.idTerm(mid), lane: .background)
+            recordErrorState(messageID: mid, file: file)
         }
         // No trailing inboxVersion bump: a filed spam already bumps via applySpamLabel
         // (per decision), and ham/error verdicts are badge-only — they reach the list
@@ -527,6 +535,41 @@ final class AssistantEngine: ObservableObject {
                                    withThreadContext: false)
             }
         }
+    }
+
+    /// The message's current on-disk file: the captured path when it still exists,
+    /// else a fresh notmuch lookup (notmuch performs the seen-flag rename itself,
+    /// so its DB always knows the live name). Falls back to the captured path so
+    /// downstream failures stay attributable to a concrete file.
+    func resolveReadableFile(messageID mid: String, captured: String) async -> String {
+        if FileManager.default.fileExists(atPath: captured) { return captured }
+        guard let fresh = (try? await notmuch.firstFiles(forMessageIDs: [mid],
+                                                         lane: .background))?.first?.file,
+              fresh != captured else { return captured }
+        DebugLog.log("assistant: file moved mid-pass for \(mid) — re-resolved")
+        return fresh
+    }
+
+    /// A message the pass couldn't process must leave a durable, VISIBLE mark: the
+    /// `llm-error` tag alone renders nothing (no activity entry → no badge), which
+    /// made these failures look like "the assistant ignored obvious spam". Records
+    /// an error entry (carrying forward any existing summary) unless the message
+    /// already has one telling the story. Never outranks a user decision —
+    /// `LLMActivityLog.record` enforces that. Internal (not private) for tests:
+    /// the mid-pass file-move race can't be interleaved deterministically.
+    func recordErrorState(messageID mid: String, file: String) {
+        let existing = llmActivity.byMessage[mid]
+        if existing?.verdict == "error" { return }   // already visible as an error
+        let msg = LLMClassifier.extract(file)
+        let reason = msg == nil ? "couldn't read the message file (moved during the scan?)"
+                                : "the model returned no verdict"
+        llmActivity.record(.init(date: Date(),
+                                 from: msg?.from ?? existing?.from ?? "",
+                                 subject: msg?.subject ?? existing?.subject ?? "",
+                                 messageID: mid, model: llm.model, verdict: "error",
+                                 confidence: nil, category: nil, reason: reason,
+                                 latencyMs: nil, applied: false,
+                                 summary: existing?.summary))
     }
 
     /// Re-run the assistant on a single errored message (e.g. after a transient outage

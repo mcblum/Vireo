@@ -270,6 +270,74 @@ final class AssistantE2ETests: XCTestCase {
         XCTAssertEqual(errored, 0)
     }
 
+    // MARK: - Mid-pass file moves (0.0.40: the read-during-catch-up race)
+
+    /// A message whose file vanished mid-pass (rename-on-read, a workflow move,
+    /// spam routing) must NOT fail silently. The old behavior: `extract()` hit
+    /// the dead path, `classify()` bailed pre-call, and the loop tagged
+    /// `llm-error` with NO activity entry — no badge, no Retry row, and the
+    /// user's read was "the assistant ignored obvious spam". The race itself
+    /// can't be interleaved deterministically (the capture and the rename are
+    /// microseconds apart inside one pass), so this exercises the two pieces
+    /// directly: re-resolution finds nothing better for a truly-gone file, and
+    /// the error state recorded for it is durable and VISIBLE.
+    @MainActor
+    func test_deadFile_recordsVisibleErrorEntry() async throws {
+        try makeHarness { $0.llm?.spamDetection = false }
+        let token = IMAPFixture.uniqueID("e2e-deadfile")
+        let mid = "\(token)@vireo.test"
+        try harness.seed(messageID: mid, subject: "Now you see me \(token)")
+        await harness.syncAndWait()
+
+        let indexed = await harness.files("id:\(mid)")
+        let file = try XCTUnwrap(indexed.first)
+        try FileManager.default.removeItem(atPath: file)   // notmuch DB left stale on purpose
+
+        // Nothing better exists — re-resolution hands back the captured path…
+        let resolved = await harness.state.assistant.resolveReadableFile(messageID: mid, captured: file)
+        XCTAssertEqual(resolved, file)
+        // …and the recorded error state is durable and visible (badge + panel row).
+        harness.state.assistant.recordErrorState(messageID: mid, file: resolved)
+        let entry = harness.state.llmActivity.byMessage[mid]
+        XCTAssertEqual(entry?.verdict, "error", "an unprocessable message must be VISIBLY errored")
+        XCTAssertTrue(entry?.reason?.contains("read") == true, "reason should say the file was unreadable")
+        // No model call was ever made for it (the bail is pre-network).
+        let calls = harness.ollama.requests.filter { $0.user.contains(token) }
+        XCTAssertTrue(calls.isEmpty, "no chat call should be made for an unreadable file")
+    }
+
+    /// The fix's happy path: the captured file path is stale (the maildir
+    /// seen-flag rename) but the message is fine — the pass re-resolves the
+    /// live path from notmuch and classification proceeds normally.
+    @MainActor
+    func test_resolveReadableFile_findsRenamedMaildirFile() async throws {
+        try makeHarness { $0.llm?.spamDetection = false }
+        let token = IMAPFixture.uniqueID("e2e-rename")
+        let mid = "\(token)@vireo.test"
+        try harness.seed(messageID: mid, subject: "Catch me \(token)")
+        await harness.syncAndWait()
+
+        let indexed = await harness.files("id:\(mid)")
+        let old = try XCTUnwrap(indexed.first)
+        // The seen-flag rename, exactly as marking-read performs it.
+        XCTAssertTrue(old.contains(":2,"), "maildir filename should carry a flag section")
+        let renamed = old + "S"
+        try FileManager.default.moveItem(atPath: old, toPath: renamed)
+        await harness.syncAndWait()   // `notmuch new` learns the new name
+
+        // The stale captured path re-resolves to the live file…
+        let resolved = await harness.state.assistant.resolveReadableFile(messageID: mid, captured: old)
+        XCTAssertEqual(resolved, renamed)
+        // …and the pass classifies it normally end-to-end.
+        harness.state.llm.spamDetection = true
+        await harness.state.assistant.catchUpAssistant()
+        try await harness.poll("the ham verdict on the renamed file") {
+            await self.harness.count("id:\(mid) and tag:llm-ham") == 1
+        }
+        let errored = await harness.count("id:\(mid) and tag:llm-error")
+        XCTAssertEqual(errored, 0)
+    }
+
     // MARK: - The spam-learning baseline (what 0.0.39 headline (a) changes)
 
     /// Corrections ride into the SYSTEM prompt. Today the injection is the
