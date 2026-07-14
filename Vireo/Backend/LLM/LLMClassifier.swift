@@ -7,7 +7,7 @@ import Foundation
 /// log. "Learning" is prompt-based: user corrections are injected as guidance.
 struct LLMClassifier: SpamClassifier {
     let name = "llm"
-    let client: LLMClient
+    let client: any LLMChatting
     let log: LLMActivityLog
     /// How the assistant acts. Only `.fullAuto` returns a verdict to the pipeline
     /// (and thus changes mail); the others log/flag without acting.
@@ -25,7 +25,7 @@ struct LLMClassifier: SpamClassifier {
     /// A distinct, usually cheaper, model for summaries. nil = summarize with `client`
     /// in the same call as the spam check (the free path). Set it to summarize with a
     /// different model — scanned mail then costs a second call.
-    var summaryClient: LLMClient? = nil
+    var summaryClient: (any LLMChatting)? = nil
     /// Called with (messageID, isSpam) whenever a verdict is produced, so the
     /// caller can persist it as notmuch tags (the durable DB record).
     var onVerdict: (@Sendable (String, Bool) async -> Void)? = nil
@@ -158,7 +158,7 @@ struct LLMClassifier: SpamClassifier {
         // one-liner to the diagnostic log so repeat-calls on one message are obvious.
         func audit(_ verdict: String, _ response: String) -> Int {
             let latency = Int(Date().timeIntervalSince(started) * 1000)
-            LLMCallLog.record(.init(date: Date(), model: client.model, messageID: mid,
+            LLMCallLog.record(.init(date: Date(), model: client.model, service: client.service, messageID: mid,
                                     from: msg.from, subject: msg.subject, latencyMs: latency,
                                     verdict: verdict, request: user, response: response))
             DebugLog.info("llm: \(client.model) \(latency)ms → \(verdict) · \(msg.from) · \(msg.subject)")
@@ -309,7 +309,7 @@ struct LLMClassifier: SpamClassifier {
         do {
             let content = try await mdClient.chat(system: Self.metadataSystem,
                                                   user: user, schema: metadataSchema)
-            LLMCallLog.record(.init(date: Date(), model: mdClient.model, messageID: mid,
+            LLMCallLog.record(.init(date: Date(), model: mdClient.model, service: mdClient.service, messageID: mid,
                                     from: msg.from, subject: msg.subject,
                                     latencyMs: Int(Date().timeIntervalSince(started) * 1000),
                                     verdict: "metadata", request: user, response: content))
@@ -318,7 +318,7 @@ struct LLMClassifier: SpamClassifier {
                 summary = summaries ? Self.cleanSummary(obj["summary"] as? String) : nil
             }
         } catch {
-            LLMCallLog.record(.init(date: Date(), model: mdClient.model, messageID: mid,
+            LLMCallLog.record(.init(date: Date(), model: mdClient.model, service: mdClient.service, messageID: mid,
                                     from: msg.from, subject: msg.subject,
                                     latencyMs: Int(Date().timeIntervalSince(started) * 1000),
                                     verdict: "error", request: user, response: error.localizedDescription))
@@ -342,12 +342,12 @@ struct LLMClassifier: SpamClassifier {
     /// missing summary never blocks or errors a message. Audited to the raw call
     /// log like every other call (summaries were invisible there — "how many
     /// calls did this message cost?" needs ALL of them).
-    private func generateSummary(_ msg: Extracted, messageID mid: String?, using client: LLMClient,
+    private func generateSummary(_ msg: Extracted, messageID mid: String?, using client: any LLMChatting,
                                  threadContext: String? = nil) async -> String? {
         let user = Self.userPrompt(msg, threadContext: threadContext)
         let started = Date()
         func audit(_ verdict: String, _ response: String) {
-            LLMCallLog.record(.init(date: Date(), model: client.model, messageID: mid,
+            LLMCallLog.record(.init(date: Date(), model: client.model, service: client.service, messageID: mid,
                                     from: msg.from, subject: msg.subject,
                                     latencyMs: Int(Date().timeIntervalSince(started) * 1000),
                                     verdict: verdict, request: user, response: response))

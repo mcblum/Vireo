@@ -360,45 +360,79 @@ private struct AssistantSettings: View {
     @State private var loaded = false
     @State private var testing = false
     @State private var status: String?
+    /// Probed once per pane appearance — availability can change (the user
+    /// flips Apple Intelligence on in System Settings and comes back).
+    @State private var aiAvailability = AppleIntelligenceAvailability.probe()
 
     var body: some View {
         Form {
             Section {
                 Toggle("Enable local AI assistant", isOn: $draft.enabled)
                     .onChange(of: draft.enabled) { commit() }
-                Text("Optional. Uses a local LLM (Ollama) to read message intent. Off by default; messages are sent only to the server you configure below — nothing to any third party. Every decision is recorded in the Assistant view.")
+                Text("Optional. Reads message intent with a local model — on-device via Apple Intelligence, or a server you run (Ollama). Off by default; mail content never goes to any third party. Every decision is recorded in the Assistant view.")
                     .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-                if draft.enabled && draft.baseURL.trimmingCharacters(in: .whitespaces).isEmpty {
+                if draft.enabled, draft.backend == .api,
+                   draft.baseURL.trimmingCharacters(in: .whitespaces).isEmpty {
                     Text("The assistant stays dormant until you enter a server URL below.")
                         .font(.caption).foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true)
                 }
             }
-            Section("Server") {
-                TextField("Base URL", text: $draft.baseURL, prompt: Text("https://ollama.example.com"))
-                    .onSubmit { commit() }
-                if assistant.availableModels.isEmpty {
-                    TextField("Model", text: $draft.model, prompt: Text("qwen2.5:7b-instruct"))
+            Section("Engine") {
+                Picker("Engine", selection: $draft.backend) {
+                    Text("Apple Intelligence (on-device)").tag(AssistantBackend.appleIntelligence)
+                        // Ineligible hardware can never use it — the option is off the table.
+                        .selectionDisabled(aiAvailability == .deviceNotEligible
+                                           || aiAvailability == .osTooOld)
+                    Text("API endpoint (Ollama-compatible)").tag(AssistantBackend.api)
+                }
+                .pickerStyle(.radioGroup)
+                .onChange(of: draft.backend) { commit(); status = nil }
+                Text(aiAvailability.explanation)
+                    .font(.caption)
+                    .foregroundStyle(aiAvailability == .available ? Color.secondary : Color.orange)
+                    .fixedSize(horizontal: false, vertical: true)
+                // Eligible but switched off: hand the user the exact door.
+                if aiAvailability == .notEnabled {
+                    Button("Enable Apple Intelligence in System Settings…") {
+                        let pane = URL(string: "x-apple.systempreferences:com.apple.Siri-Settings.extension")!
+                        NSWorkspace.shared.open(pane)
+                    }
+                }
+            }
+            if draft.backend == .api {
+                Section("Server") {
+                    TextField("Base URL", text: $draft.baseURL, prompt: Text("https://ollama.example.com"))
                         .onSubmit { commit() }
-                } else {
-                    Picker("Model", selection: $draft.model) {
-                        ForEach(modelOptions, id: \.self) { Text($0).tag($0) }
+                    if assistant.availableModels.isEmpty {
+                        TextField("Model", text: $draft.model, prompt: Text("qwen2.5:7b-instruct"))
+                            .onSubmit { commit() }
+                    } else {
+                        Picker("Model", selection: $draft.model) {
+                            ForEach(modelOptions, id: \.self) { Text($0).tag($0) }
+                        }
+                        .onChange(of: draft.model) { commit() }
                     }
-                    .onChange(of: draft.model) { commit() }
+                    HStack(spacing: 10) {
+                        Button("Test Connection") {
+                            commit(); Task { testing = true; status = await assistant.testLLM(); testing = false }
+                        }
+                        .disabled(testing || draft.baseURL.isEmpty)
+                        Button("Sync Models") {
+                            commit(); Task { testing = true; status = await assistant.syncLLMModels(); testing = false }
+                        }
+                        .disabled(testing || draft.baseURL.isEmpty)
+                        if testing { ProgressView().controlSize(.small) }
+                    }
+                    if let status {
+                        Text(status).font(.caption)
+                            .foregroundStyle(status.hasPrefix("Connected") || status.hasPrefix("Found") ? .green : .red)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
                 }
-                HStack(spacing: 10) {
-                    Button("Test Connection") {
-                        commit(); Task { testing = true; status = await assistant.testLLM(); testing = false }
-                    }
-                    .disabled(testing || draft.baseURL.isEmpty)
-                    Button("Sync Models") {
-                        commit(); Task { testing = true; status = await assistant.syncLLMModels(); testing = false }
-                    }
-                    .disabled(testing || draft.baseURL.isEmpty)
-                    if testing { ProgressView().controlSize(.small) }
-                }
-                if let status {
+            } else if let status {
+                Section {
                     Text(status).font(.caption)
-                        .foregroundStyle(status.hasPrefix("Connected") || status.hasPrefix("Found") ? .green : .red)
+                        .foregroundStyle(status.hasPrefix("Apple Intelligence is available") ? .green : .red)
                         .fixedSize(horizontal: false, vertical: true)
                 }
             }
@@ -423,7 +457,7 @@ private struct AssistantSettings: View {
                     .disabled(!draft.enabled)
                 Text("Adds an Apple-style one-line summary to each message, shown in the list and at the top of the reader. For scanned mail it rides along in the spam check (no extra cost); for trusted senders it's a separate quick call.")
                     .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-                if draft.summaries {
+                if draft.summaries, draft.backend == .api {
                     if assistant.availableModels.isEmpty {
                         TextField("Summary model", text: $draft.summaryModel,
                                   prompt: Text("(same as detection model)"))
@@ -489,7 +523,7 @@ private struct AssistantSettings: View {
         }
         .formStyle(.grouped)
         .padding()
-        .onAppear { if !loaded { draft = state.llm; loaded = true } }
+        .onAppear { if !loaded { draft = state.llm; loaded = true }; aiAvailability = .probe() }
         .onDisappear { commit() }
     }
 

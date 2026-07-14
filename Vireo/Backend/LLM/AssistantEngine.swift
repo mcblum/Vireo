@@ -88,15 +88,15 @@ final class AssistantEngine: ObservableObject {
 
     /// A separate client for summaries when a distinct summary model is configured;
     /// nil means summaries ride along in the spam call on the main model (the free path).
-    private var summaryClient: LLMClient? {
-        guard llm.summaries, llm.summariesUseSeparateModel else { return nil }
-        return LLMClient(baseURL: llm.baseURL, model: llm.effectiveSummaryModel)
+    private var summaryClient: (any LLMChatting)? {
+        guard llm.summaries, llm.backend == .api, llm.summariesUseSeparateModel else { return nil }
+        return llm.makeSummaryClient()
     }
 
     /// The standard classifier for a pass. Every construction site had drifted
     /// its own copy of this init; one builder keeps them aligned.
     private func classifier(mode: AssistantMode, summaries: Bool? = nil) -> LLMClassifier {
-        LLMClassifier(client: LLMClient(baseURL: llm.baseURL, model: llm.model),
+        LLMClassifier(client: llm.makeClient(),
                       log: llmActivity, mode: mode,
                       corrections: llm.corrections, structuredCorrections: llm.structuredCorrections,
                       summaries: summaries ?? llm.summaries, summaryClient: summaryClient,
@@ -326,7 +326,7 @@ final class AssistantEngine: ObservableObject {
             guard !inboxClause.isEmpty else { return }
             selector = "tag:inbox and (\(inboxClause))"
         }
-        guard (try? await LLMClient(baseURL: llm.baseURL, model: llm.effectiveSummaryModel).test()) != nil else {
+        guard (try? await llm.makeSummaryClient().test()) != nil else {
             DebugLog.log("assistant: summarize-recent skipped — model unreachable")
             return
         }
@@ -420,7 +420,7 @@ final class AssistantEngine: ObservableObject {
         let scanIDs = Array(pending.prefix(AppState.assistantPassLimit))   // process the newest up-to-25 this pass
         // If the model is unreachable, skip the whole pass — don't hammer it (or
         // spam the log with errors) every sync. We retry cleanly on the next sync.
-        guard (try? await LLMClient(baseURL: llm.baseURL, model: llm.model).test()) != nil else {
+        guard (try? await llm.makeClient().test()) != nil else {
             DebugLog.log("assistant: catch-up skipped — model unreachable")
             return
         }
@@ -453,7 +453,7 @@ final class AssistantEngine: ObservableObject {
             // un-reviewed so the next sync retries them; don't poison them with `llm-error`
             // (which the catch-up query excludes forever). Only a genuine parse failure on a
             // reachable model earns `llm-error`.
-            if (try? await LLMClient(baseURL: llm.baseURL, model: llm.model).test()) == nil {
+            if (try? await llm.makeClient().test()) == nil {
                 DebugLog.log("assistant: catch-up halted — model unreachable mid-pass; leaving \(mid) for retry")
                 break
             }
@@ -498,7 +498,7 @@ final class AssistantEngine: ObservableObject {
         // copy) may not be the first file. Inbound mail from the user's own
         // addresses (his infra) is NOT excluded — it carries no such evidence.
         guard !excludedFiles(allFiles) else { return }
-        let classifier = LLMClassifier(client: LLMClient(baseURL: llm.baseURL, model: llm.model),
+        let classifier = LLMClassifier(client: llm.makeClient(),
                                        log: llmActivity, summaries: true, summaryClient: summaryClient)
         let context = withThreadContext ? await threadContext(forFile: file) : nil
         guard let summary = await classifier.summary(file: file, threadContext: context) else { return }
@@ -528,8 +528,7 @@ final class AssistantEngine: ObservableObject {
         Task {
             // One reachability probe for the whole batch (the per-message path
             // would otherwise retry a down box N times).
-            guard (try? await LLMClient(baseURL: llm.baseURL,
-                                        model: llm.effectiveSummaryModel).test()) != nil else { return }
+            guard (try? await llm.makeSummaryClient().test()) != nil else { return }
             for m in want where llmActivity.byMessage[m.id]?.summary == nil {
                 await summarizeOne(messageID: m.id, from: m.from.display, subject: m.subject,
                                    withThreadContext: false)
@@ -602,7 +601,10 @@ final class AssistantEngine: ObservableObject {
     /// Connection + model check for the Assistant settings screen.
     func testLLM() async -> String {
         do {
-            let count = try await LLMClient(baseURL: llm.baseURL, model: llm.model).test()
+            let count = try await llm.makeClient().test()
+            if llm.backend == .appleIntelligence {
+                return "Apple Intelligence is available — the assistant runs on-device."
+            }
             return "Connected — “\(llm.model)” is available (\(count) models installed)."
         } catch {
             return "Failed: \(error.localizedDescription)"

@@ -37,8 +37,17 @@ enum AssistantMode: String, Codable, CaseIterable, Identifiable {
 /// (`enabled` defaults false) — the spam baseline (bogofilter) works without it.
 /// No secrets here: Ollama needs no auth; if a token is ever required it goes in
 /// the Keychain, not this file.
+/// Which engine answers the assistant's calls.
+enum AssistantBackend: String, Codable {
+    case api                // an Ollama-compatible HTTP endpoint (the original path)
+    case appleIntelligence  // on-device, via FoundationModels (macOS 26+, Apple Silicon)
+}
+
 struct LLMConfig: Codable, Equatable {
     var enabled: Bool = false
+    /// The engine. Legacy configs (pre-backend) decode as `.api`, preserving
+    /// their Ollama setup untouched.
+    var backend: AssistantBackend = .api
     /// Ollama base URL (OpenAI-style host). Empty by default — the user points this at
     /// their own Ollama server when they enable the assistant.
     var baseURL: String = ""
@@ -71,7 +80,33 @@ struct LLMConfig: Codable, Equatable {
     /// calls fire only when the assistant is switched on AND pointed at an
     /// endpoint. Everything else must work with zero AI setup.
     var isConfigured: Bool {
-        enabled && !baseURL.trimmingCharacters(in: .whitespaces).isEmpty
+        guard enabled else { return false }
+        if backend == .appleIntelligence { return true }   // no endpoint to point at
+        return !baseURL.trimmingCharacters(in: .whitespaces).isEmpty
+    }
+
+    /// The chat engine for classification (and combined-call summaries).
+    func makeClient() -> any LLMChatting {
+        if backend == .appleIntelligence {
+            #if canImport(FoundationModels)
+            if #available(macOS 26.0, *) { return AppleIntelligenceClient() }
+            #endif
+        }
+        return LLMClient(baseURL: baseURL, model: model)
+    }
+
+    /// The engine for a workflow `llm` action's chosen model. On-device has
+    /// one model, so the per-workflow model choice only applies to the API backend.
+    func makeWorkflowClient(model: String) -> any LLMChatting {
+        if backend == .appleIntelligence { return makeClient() }
+        return LLMClient(baseURL: baseURL, model: model)
+    }
+
+    /// The engine for summary/metadata calls. On-device has one model, so the
+    /// separate-summary-model concept only applies to the API backend.
+    func makeSummaryClient() -> any LLMChatting {
+        if backend == .appleIntelligence { return makeClient() }
+        return LLMClient(baseURL: baseURL, model: effectiveSummaryModel)
     }
 
     /// The effective summary model — falls back to the detection model when unset.
@@ -80,13 +115,14 @@ struct LLMConfig: Codable, Equatable {
     var summariesUseSeparateModel: Bool { !summaryModel.isEmpty && summaryModel != model }
 
     enum CodingKeys: String, CodingKey {
-        case enabled, baseURL, model, spamDetection, mode, corrections, structuredCorrections, summaries, summaryModel
+        case enabled, backend, baseURL, model, spamDetection, mode, corrections, structuredCorrections, summaries, summaryModel
     }
     private enum LegacyKeys: String, CodingKey { case observeOnly }   // migrate the old bool
     init() {}
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         enabled = try c.decodeIfPresent(Bool.self, forKey: .enabled) ?? false
+        backend = try c.decodeIfPresent(AssistantBackend.self, forKey: .backend) ?? .api
         baseURL = try c.decodeIfPresent(String.self, forKey: .baseURL) ?? LLMConfig.default.baseURL
         model = try c.decodeIfPresent(String.self, forKey: .model) ?? LLMConfig.default.model
         spamDetection = try c.decodeIfPresent(Bool.self, forKey: .spamDetection) ?? true

@@ -66,14 +66,15 @@ extension AppState {
             let model = modelOverride.isEmpty ? llm.model : modelOverride
             let rendered = WorkflowTemplate.render(prompt, context: context)
             let start = Date()
+            let chatClient = workflowLLMClient(model: model)
             do {
-                let raw = try await workflowLLMClient(model: model).chat(
+                let raw = try await chatClient.chat(
                     system: WorkflowLLM.systemPrompt(fields: fields, gate: gate),
                     user: rendered, jsonFormat: !fields.isEmpty,
                     schema: WorkflowLLM.schema(fields: fields, gate: gate),
                     timeout: Self.workflowLLMTimeout)
                 let seconds = Date().timeIntervalSince(start)
-                LLMCallLog.record(.init(date: start, model: model, messageID: meta.messageID,
+                LLMCallLog.record(.init(date: start, model: chatClient.model, service: chatClient.service, messageID: meta.messageID,
                                         from: meta.from, subject: meta.subject,
                                         latencyMs: Int(seconds * 1000), verdict: "workflow",
                                         request: rendered, response: raw))
@@ -83,7 +84,7 @@ extension AppState {
                                                             parsed: parsed, fields: fields))
                 gateValue = parsed.gate
             } catch {
-                LLMCallLog.record(.init(date: start, model: model, messageID: meta.messageID,
+                LLMCallLog.record(.init(date: start, model: chatClient.model, service: chatClient.service, messageID: meta.messageID,
                                         from: meta.from, subject: meta.subject,
                                         latencyMs: Int(Date().timeIntervalSince(start) * 1000),
                                         verdict: "workflow",
@@ -140,7 +141,7 @@ extension AppState {
     /// the assistant; only the model name may differ. The override is the
     /// test seam (a fake `LLMChatting`).
     func workflowLLMClient(model: String) -> LLMChatting {
-        workflowLLMChatOverride?(model) ?? LLMClient(baseURL: llm.baseURL, model: model)
+        workflowLLMChatOverride?(model) ?? llm.makeWorkflowClient(model: model)
     }
 
     static func llmFailureLine(_ error: Error) -> String {
@@ -191,14 +192,15 @@ extension AppState {
             let start = Date()
             var actions: [String] = []
             var failures: [String] = []
+            let chatClient = workflowLLMClient(model: model)
             do {
-                let raw = try await workflowLLMClient(model: model).chat(
+                let raw = try await chatClient.chat(
                     system: WorkflowLLM.runSystemPrompt(fields: entry.fields, messageCount: entry.total),
                     user: user, jsonFormat: !entry.fields.isEmpty,
                     schema: WorkflowLLM.schema(fields: entry.fields, gate: nil),
                     timeout: Self.workflowLLMTimeout)
                 let seconds = Date().timeIntervalSince(start)
-                LLMCallLog.record(.init(date: start, model: model, messageID: nil,
+                LLMCallLog.record(.init(date: start, model: chatClient.model, service: chatClient.service, messageID: nil,
                                         from: "", subject: "workflow run digest (\(entry.workflowName))",
                                         latencyMs: Int(seconds * 1000), verdict: "workflow",
                                         request: user, response: raw))
@@ -209,7 +211,7 @@ extension AppState {
                 actions.append(WorkflowLLM.receiptLine(model: model, seconds: seconds,
                                                        parsed: parsed, fields: entry.fields))
             } catch {
-                LLMCallLog.record(.init(date: start, model: model, messageID: nil,
+                LLMCallLog.record(.init(date: start, model: chatClient.model, service: chatClient.service, messageID: nil,
                                         from: "", subject: "workflow run digest (\(entry.workflowName))",
                                         latencyMs: Int(Date().timeIntervalSince(start) * 1000),
                                         verdict: "workflow", request: user,

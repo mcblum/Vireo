@@ -14,6 +14,9 @@ enum LLMCallLog {
     struct Entry: Codable {
         let date: Date
         let model: String
+        /// Which engine served the call — "Apple Intelligence" or the API
+        /// endpoint's host. Optional: entries predating the field decode fine.
+        var service: String? = nil
         let messageID: String?
         let from: String
         let subject: String

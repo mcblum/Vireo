@@ -1,14 +1,38 @@
 import Foundation
 
-/// The `llm` client seam: what the engine needs from `LLMClient`, as a
-/// protocol so tests can substitute a fake. The real conformance is below —
-/// `chat` already has exactly this shape.
+/// The assistant's engine seam: what every pass needs from a chat backend, as
+/// a protocol so tests can substitute a fake — and so the ENGINE is swappable:
+/// `LLMClient` (an Ollama-compatible API endpoint) and
+/// `AppleIntelligenceClient` (on-device, FoundationModels) both conform.
 protocol LLMChatting {
     func chat(system: String, user: String, jsonFormat: Bool,
               schema: [String: Any]?, timeout: TimeInterval) async throws -> String
+    /// Logging identity: what ran the call ("qwen2.5:7b-instruct", "apple-intelligence").
+    var model: String { get }
+    /// Logging identity: where the call went ("ollama.example.com", "Apple Intelligence").
+    var service: String { get }
+    /// Reachability/availability probe; returns an installed-model count.
+    func test() async throws -> Int
 }
 
-extension LLMClient: LLMChatting {}
+/// Defaults keep lightweight test fakes compiling with just `chat`.
+extension LLMChatting {
+    var model: String { "unknown" }
+    var service: String { "unknown" }
+    func test() async throws -> Int { 0 }
+    /// The concrete clients' default arguments, restated for existential call
+    /// sites (protocol requirements can't carry defaults).
+    func chat(system: String, user: String,
+              schema: [String: Any]? = nil) async throws -> String {
+        try await chat(system: system, user: user, jsonFormat: true,
+                       schema: schema, timeout: 60)
+    }
+}
+
+extension LLMClient: LLMChatting {
+    /// The endpoint host doubles as the service label in the call logs.
+    var service: String { URL(string: baseURL)?.host ?? baseURL }
+}
 
 /// Pure helpers for the `llm` workflow action (WORKFLOWS.md §4.1): prompt and
 /// schema construction, response parsing, output flattening, receipt lines,

@@ -87,30 +87,63 @@ struct AssistantOptInPane: View {
     let onAdvance: () -> Void
     @State private var url = ""
     @State private var testStatus: StatusInfo?
+    /// Default to on-device when this Mac can do it — zero setup, nothing
+    /// leaves the machine. Otherwise the API path is the only choice.
+    @State private var backend: AssistantBackend =
+        AppleIntelligenceAvailability.probe() == .available ? .appleIntelligence : .api
+    @State private var aiAvailability = AppleIntelligenceAvailability.probe()
 
     private var testing: Bool { testStatus?.kind == .running }
+    private var canEnable: Bool {
+        backend == .appleIntelligence ? aiAvailability == .available : !url.isEmpty
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
             Text("Vireo can use a local AI to catch spam").font(Theme.title)
-            Text("Optional — and private. Messages are sent only to a server you run (like Ollama), never to a third party. Nothing is moved without your approval, and every decision the assistant makes is recorded for review.")
+            Text("Optional — and private. The assistant runs on-device with Apple Intelligence, or against a server you run (like Ollama) — never a third party. Nothing is moved without your approval, and every decision is recorded for review.")
                 .font(.caption).foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
-            LabeledField(label: "Ollama server", text: $url,
-                         placeholder: "https://ollama.example.com")
-            HStack {
-                Button("Test Connection") { test() }
+            Picker("", selection: $backend) {
+                Text("Apple Intelligence (on-device)").tag(AssistantBackend.appleIntelligence)
+                    .selectionDisabled(aiAvailability == .deviceNotEligible
+                                       || aiAvailability == .osTooOld)
+                Text("API endpoint (Ollama-compatible)").tag(AssistantBackend.api)
+            }
+            .pickerStyle(.radioGroup)
+            .labelsHidden()
+            if backend == .appleIntelligence {
+                Text(aiAvailability.explanation)
+                    .font(.caption)
+                    .foregroundStyle(aiAvailability == .available ? Color.secondary : Color.orange)
+                    .fixedSize(horizontal: false, vertical: true)
+                if aiAvailability == .notEnabled {
+                    Button("Enable Apple Intelligence in System Settings…") {
+                        NSWorkspace.shared.open(
+                            URL(string: "x-apple.systempreferences:com.apple.Siri-Settings.extension")!)
+                    }
                     .buttonStyle(.bordered)
-                    .disabled(url.isEmpty || testing)
-                StatusIndicator(status: testStatus)
+                }
+            } else {
+                LabeledField(label: "Ollama server", text: $url,
+                             placeholder: "https://ollama.example.com")
+            }
+            HStack {
+                if backend == .api {
+                    Button("Test Connection") { test() }
+                        .buttonStyle(.bordered)
+                        .disabled(url.isEmpty || testing)
+                    StatusIndicator(status: testStatus)
+                }
                 Spacer()
                 Button("Enable Assistant") { enable() }
                     .buttonStyle(.borderedProminent)
-                    .disabled(url.isEmpty || testing)
+                    .disabled(!canEnable || testing)
             }
-            Text("No AI server? Skip this — you can turn the assistant on anytime in Settings › Assistant.")
+            Text("Not now? Skip this — you can turn the assistant on anytime in Settings › Assistant.")
                 .font(.caption2).foregroundStyle(.tertiary)
         }
+        .onAppear { aiAvailability = .probe() }
     }
 
     /// Advisory only: a failure (unreachable, or the default model missing)
@@ -131,7 +164,8 @@ struct AssistantOptInPane: View {
     private func enable() {
         var cfg = state.llm
         cfg.enabled = true
-        cfg.baseURL = url.trimmingCharacters(in: .whitespaces)
+        cfg.backend = backend
+        if backend == .api { cfg.baseURL = url.trimmingCharacters(in: .whitespaces) }
         cfg.mode = .confirmFirst   // safe (nothing moves unapproved) but visible
         state.llm = cfg            // didSet persists + rebuilds the spam filter
         onAdvance()
