@@ -22,8 +22,11 @@ enum ReleaseNotes {
         ReleaseNote(
             version: "0.0.40",
             date: "July 2026",
-            headline: "The one that got away \u{2014} caught",
+            headline: "Apple Intelligence, meet your inbox",
             changes: [
+                "The assistant can now run entirely on-device with Apple Intelligence \u{2014} no server to set up, nothing ever leaves your Mac, and it works on a plane. Pick your engine in Settings \u{25B8} Assistant (or in the setup wizard): Apple Intelligence, or an API endpoint you run, like Ollama. Summaries, spam detection, and workflow \u{201C}Ask model\u{201D} steps all ride whichever engine you choose.",
+                "If your Mac supports Apple Intelligence but it\u{2019}s switched off, Vireo hands you a button straight to the right System Settings pane; hardware that can\u{2019}t run it simply shows the option grayed out with the reason.",
+                "The assistant\u{2019}s call log now records which engine answered every request, so you can always audit where a judgment came from.",
                 "Fixed a race where reading a message the moment it arrived could knock it out of the spam scan entirely: opening mail renames its file on disk, and if the assistant was mid-pass it lost track \u{2014} silently. The message stayed in your inbox, unjudged, with no badge and nothing to retry. The assistant now re-finds a moved message and carries on.",
                 "And when a message truly can\u{2019}t be processed, it now says so: an Error badge on the row and an entry in the assistant panel with Retry \u{2014} never again a silent shrug.",
             ]),
