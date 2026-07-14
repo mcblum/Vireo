@@ -61,10 +61,16 @@ final class SnippetStore: ObservableObject {
             guard let self, !Task.isCancelled else { return }
             let pairs = (try? await self.notmuch.firstFiles(forMessageIDs: batch,
                                                             lane: .background)) ?? []
-            var found: [String: String] = [:]
-            for (mid, file) in pairs {
-                found[mid] = Self.clean(LLMClassifier.extract(file)?.snippet ?? "")
-            }
+            // The head-reads happen OFF the main actor — this store is
+            // main-actor-bound, and 2000 small file reads in its own context
+            // would stall the UI (the interactive-lane lesson, again).
+            let found = await Task.detached(priority: .utility) {
+                var out: [String: String] = [:]
+                for (mid, file) in pairs {
+                    out[mid] = Self.clean(LLMClassifier.extract(file)?.snippet ?? "")
+                }
+                return out
+            }.value
             self.inFlight.subtract(batch)
             guard !found.isEmpty else { return }
             self.cache.merge(found) { old, _ in old }   // write-once
@@ -73,7 +79,7 @@ final class SnippetStore: ObservableObject {
         }
     }
 
-    private static func clean(_ body: String) -> String {
+    nonisolated private static func clean(_ body: String) -> String {
         String(body.replacingOccurrences(of: "\\s+", with: " ", options: .regularExpression)
                    .trimmingCharacters(in: .whitespacesAndNewlines)
                    .prefix(storedLength))
