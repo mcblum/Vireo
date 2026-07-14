@@ -1215,6 +1215,10 @@ final class AppState: ObservableObject {
 
     /// Sidebar badge counts (decomposition cut #9): the counter owns them;
     /// the sidebar observes it (`.environmentObject(state.unreadCounter)`).
+    /// Persistent body-snippet store for the list's preview line (Appearance ▸
+    /// "First characters of the message"): fetch-once, kept forever.
+    private(set) lazy var snippetStore = SnippetStore(notmuch: notmuch)
+
     private(set) lazy var unreadCounter = UnreadCounter(
         notmuch: notmuch, folders: folderStore,
         hooks: .init(

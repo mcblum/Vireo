@@ -103,34 +103,8 @@ struct MessageListView: View {
     /// filter passes don't pay this O(n) scan, and so a verdict landing during the
     /// assistant's catch-up bumps `badgeVersion` (reload only the visible rows) instead of
     /// a full table rebuild — which used to stutter scroll while classifying 87k.
-    /// First-characters-of-body cache, keyed by message id. Bodies are
-    /// immutable, so entries never invalidate. Filled in batches off the
-    /// background lane; each completed batch re-runs the badge rebuild.
-    @State private var snippets: [String: String] = [:]
-    @State private var snippetFetchInFlight = false
     @AppStorage("pmListPreview") private var listPreviewPref = "summary"
     @AppStorage("pmListPreviewChars") private var listPreviewChars = 120
-
-    private func refreshSnippets() {
-        guard !snippetFetchInFlight else { return }
-        let chars = max(40, min(400, UserDefaults.standard.object(forKey: "pmListPreviewChars") as? Int ?? 120))
-        let missing = displayedCache.prefix(600).map(\.topMessageID).filter { snippets[$0] == nil }
-        guard !missing.isEmpty else { return }
-        snippetFetchInFlight = true
-        Task {
-            defer { snippetFetchInFlight = false }
-            let pairs = (try? await state.notmuch.firstFiles(forMessageIDs: Array(missing),
-                                                             lane: .background)) ?? []
-            var found: [String: String] = [:]
-            for (mid, file) in pairs {
-                let snippet = LLMClassifier.extract(file)?.snippet ?? ""
-                found[mid] = String(snippet.prefix(chars))
-            }
-            guard !found.isEmpty else { return }
-            snippets.merge(found) { _, new in new }
-            rebuildVerdicts()
-        }
-    }
 
     /// Body-preview mode: rows show the message's opening text instead of the
     /// AI summary (Settings ▸ Appearance). Verdict pills are unaffected.
@@ -140,7 +114,16 @@ struct MessageListView: View {
     }
 
     private func rebuildVerdicts() {
-        if bodyPreviewMode { refreshSnippets() }
+        // Body-preview snippets: fetch-once, stored forever (SnippetStore).
+        // Ask for whatever the current view is missing; the store debounces,
+        // batches, and bumps its revision when they land (observed below).
+        if bodyPreviewMode {
+            state.snippetStore.request(displayedCache.map(\.topMessageID))
+        }
+        let chars = max(40, min(SnippetStore.storedLength, listPreviewChars))
+        func bodyPreview(_ mid: String) -> String? {
+            state.snippetStore.snippet(for: mid).map { String($0.prefix(chars)) }
+        }
         guard state.llm.isConfigured, !activity.byMessage.isEmpty || bodyPreviewMode else {
             if !verdictsCache.isEmpty { verdictsCache = [:]; badgeVersion += 1 }
             return
@@ -150,9 +133,9 @@ struct MessageListView: View {
             if let entry = activity.byMessage[thread.topMessageID],
                var badge = AssistantBadge(entry, isTrusted: MailSender.extractAddress(entry.from)
                    .map(state.senderRules.contains) ?? false) {
-                if bodyPreviewMode { badge.summary = snippets[thread.topMessageID] ?? "" }
+                if bodyPreviewMode { badge.summary = bodyPreview(thread.topMessageID) ?? "" }
                 out[thread.id] = badge
-            } else if bodyPreviewMode, let snippet = snippets[thread.topMessageID] {
+            } else if bodyPreviewMode, let snippet = bodyPreview(thread.topMessageID) {
                 out[thread.id] = AssistantBadge(snippet: snippet)
             }
         }
@@ -251,8 +234,8 @@ struct MessageListView: View {
         .onChange(of: state.sortNewestFirst) { threads = sortedByDate(threads); recompute() }
         .onChange(of: state.listFilters) { recompute(); rebuildVerdicts() }   // filter chips → re-narrow (+ badges for the new subset)
         .modifier(PreviewPrefRefresh(pref: listPreviewPref, chars: listPreviewChars,
-                                     onPref: rebuildVerdicts,
-                                     onChars: { snippets = [:]; rebuildVerdicts() }))
+                                     onPref: rebuildVerdicts, onChars: rebuildVerdicts))
+        .onReceive(state.snippetStore.$revision) { _ in if bodyPreviewMode { rebuildVerdicts() } }
         // Child badges/summaries key off expanded threads' previews — refresh the
         // map when a thread opens and again when its previews finish loading.
         // (A ViewModifier, not two inline onChange — the body chain is at the
@@ -911,6 +894,7 @@ struct MessageListView: View {
     private func loadPreview(threadID: String, top: String) {
         Task {
             let msgs = (try? await state.notmuch.showThread(messageID: top)) ?? []
+            for m in msgs { state.snippetStore.note(messageID: m.id, body: m.body) }
             previews[threadID] = msgs.sorted { $0.date > $1.date }   // newest first
             // Expanding is reading intent: backfill summaries for the newest
             // few sub-messages that have none (paced; see AppState).

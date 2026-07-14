@@ -1,0 +1,95 @@
+import Foundation
+import SwiftUI
+
+/// Persistent first-characters-of-body store for the list's preview line
+/// (Appearance ▸ "First characters of the message").
+///
+/// Message bodies are immutable, so each snippet is computed ONCE and kept
+/// forever: visible rows ask for what they're missing, misses are fetched in
+/// batches off the background lane (one `notmuch show` filename lookup per 200
+/// ids + a 48KB head-read per file), and every hit after that is a dictionary
+/// lookup. A fixed 400-character snippet is stored — display truncates to the
+/// user's preview-length setting, so changing that setting never invalidates
+/// the store. The reader backfills snippets for free when a message is opened.
+@MainActor
+final class SnippetStore: ObservableObject {
+    /// Stored length — the settings maximum, truncated at display time.
+    static let storedLength = 400
+
+    /// Bumps when new snippets land so the list refreshes its badge map.
+    @Published private(set) var revision = 0
+
+    private var cache: [String: String] = [:]
+    private var inFlight = Set<String>()
+    private var fetchTask: Task<Void, Never>?
+    private var persistTask: Task<Void, Never>?
+    private let notmuch: NotmuchClient
+
+    private var storeURL: URL {
+        BundledTools.supportDirectory.appendingPathComponent("snippets.json")
+    }
+
+    init(notmuch: NotmuchClient) {
+        self.notmuch = notmuch
+        if let data = try? Data(contentsOf: storeURL),
+           let stored = try? JSONDecoder().decode([String: String].self, from: data) {
+            cache = stored
+        }
+    }
+
+    func snippet(for mid: String) -> String? { cache[mid] }
+
+    /// Write-once backfill from a path that already has the body in hand (the
+    /// reader, thread previews) — no fetch ever needed for mail you've opened.
+    func note(messageID mid: String, body: String) {
+        guard cache[mid] == nil else { return }
+        cache[mid] = Self.clean(body)
+        schedulePersist()
+    }
+
+    /// Ask for snippets the view is missing. Ids already stored or in flight
+    /// are ignored; the rest fetch in one debounced background pass, then
+    /// `revision` bumps so rows re-render. Safe to call on every rebuild.
+    func request(_ mids: [String]) {
+        let missing = mids.filter { cache[$0] == nil && !inFlight.contains($0) }
+        guard !missing.isEmpty else { return }
+        inFlight.formUnion(missing)
+        let batch = missing
+        fetchTask = Task { [weak self] in
+            // Coalesce a burst of rebuilds into one pass.
+            try? await Task.sleep(for: .milliseconds(150))
+            guard let self, !Task.isCancelled else { return }
+            let pairs = (try? await self.notmuch.firstFiles(forMessageIDs: batch,
+                                                            lane: .background)) ?? []
+            var found: [String: String] = [:]
+            for (mid, file) in pairs {
+                found[mid] = Self.clean(LLMClassifier.extract(file)?.snippet ?? "")
+            }
+            self.inFlight.subtract(batch)
+            guard !found.isEmpty else { return }
+            self.cache.merge(found) { old, _ in old }   // write-once
+            self.revision += 1
+            self.schedulePersist()
+        }
+    }
+
+    private static func clean(_ body: String) -> String {
+        String(body.replacingOccurrences(of: "\\s+", with: " ", options: .regularExpression)
+                   .trimmingCharacters(in: .whitespacesAndNewlines)
+                   .prefix(storedLength))
+    }
+
+    /// Debounced full rewrite — the store is small (a few hundred bytes per
+    /// viewed message) and append-heavy, so a whole-file write every couple of
+    /// seconds of activity is the simple correct thing.
+    private func schedulePersist() {
+        persistTask?.cancel()
+        persistTask = Task { [weak self] in
+            try? await Task.sleep(for: .seconds(2))
+            guard let self, !Task.isCancelled else { return }
+            if let data = try? JSONEncoder().encode(self.cache) {
+                try? data.write(to: self.storeURL, options: .atomic)
+            }
+        }
+    }
+}
