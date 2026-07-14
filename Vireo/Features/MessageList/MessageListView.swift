@@ -103,17 +103,57 @@ struct MessageListView: View {
     /// filter passes don't pay this O(n) scan, and so a verdict landing during the
     /// assistant's catch-up bumps `badgeVersion` (reload only the visible rows) instead of
     /// a full table rebuild — which used to stutter scroll while classifying 87k.
+    /// First-characters-of-body cache, keyed by message id. Bodies are
+    /// immutable, so entries never invalidate. Filled in batches off the
+    /// background lane; each completed batch re-runs the badge rebuild.
+    @State private var snippets: [String: String] = [:]
+    @State private var snippetFetchInFlight = false
+    @AppStorage("pmListPreview") private var listPreviewPref = "summary"
+    @AppStorage("pmListPreviewChars") private var listPreviewChars = 120
+
+    private func refreshSnippets() {
+        guard !snippetFetchInFlight else { return }
+        let chars = max(40, min(400, UserDefaults.standard.object(forKey: "pmListPreviewChars") as? Int ?? 120))
+        let missing = displayedCache.prefix(600).map(\.topMessageID).filter { snippets[$0] == nil }
+        guard !missing.isEmpty else { return }
+        snippetFetchInFlight = true
+        Task {
+            defer { snippetFetchInFlight = false }
+            let pairs = (try? await state.notmuch.firstFiles(forMessageIDs: Array(missing),
+                                                             lane: .background)) ?? []
+            var found: [String: String] = [:]
+            for (mid, file) in pairs {
+                let snippet = LLMClassifier.extract(file)?.snippet ?? ""
+                found[mid] = String(snippet.prefix(chars))
+            }
+            guard !found.isEmpty else { return }
+            snippets.merge(found) { _, new in new }
+            rebuildVerdicts()
+        }
+    }
+
+    /// Body-preview mode: rows show the message's opening text instead of the
+    /// AI summary (Settings ▸ Appearance). Verdict pills are unaffected.
+    private var bodyPreviewMode: Bool {
+        UserDefaults.standard.string(forKey: "pmListPreview") == "body"
+            || !(state.llm.isConfigured && state.llm.summaries)
+    }
+
     private func rebuildVerdicts() {
-        guard state.llm.isConfigured, !activity.byMessage.isEmpty else {
+        if bodyPreviewMode { refreshSnippets() }
+        guard state.llm.isConfigured, !activity.byMessage.isEmpty || bodyPreviewMode else {
             if !verdictsCache.isEmpty { verdictsCache = [:]; badgeVersion += 1 }
             return
         }
         var out: [String: AssistantBadge] = [:]
         for thread in displayedCache {
             if let entry = activity.byMessage[thread.topMessageID],
-               let badge = AssistantBadge(entry, isTrusted: MailSender.extractAddress(entry.from)
+               var badge = AssistantBadge(entry, isTrusted: MailSender.extractAddress(entry.from)
                    .map(state.senderRules.contains) ?? false) {
+                if bodyPreviewMode { badge.summary = snippets[thread.topMessageID] ?? "" }
                 out[thread.id] = badge
+            } else if bodyPreviewMode, let snippet = snippets[thread.topMessageID] {
+                out[thread.id] = AssistantBadge(snippet: snippet)
             }
         }
         // Sub-messages of expanded threads badge/summarize like top-level rows —
@@ -210,6 +250,9 @@ struct MessageListView: View {
         // Recompute the cached view ONLY when an input changes (never on selection).
         .onChange(of: state.sortNewestFirst) { threads = sortedByDate(threads); recompute() }
         .onChange(of: state.listFilters) { recompute(); rebuildVerdicts() }   // filter chips → re-narrow (+ badges for the new subset)
+        .modifier(PreviewPrefRefresh(pref: listPreviewPref, chars: listPreviewChars,
+                                     onPref: rebuildVerdicts,
+                                     onChars: { snippets = [:]; rebuildVerdicts() }))
         // Child badges/summaries key off expanded threads' previews — refresh the
         // map when a thread opens and again when its previews finish loading.
         // (A ViewModifier, not two inline onChange — the body chain is at the
@@ -1474,6 +1517,20 @@ struct SkeletonRow: View {
 /// previews change — extracted so MessageListView's body chain stays inside
 /// the type-checker's budget. (The Discard Draft confirmation is the shared
 /// `UI/DraftDiscardConfirm` modifier, applied the same way for the same reason.)
+/// Appearance ▸ preview-line prefs → refresh badges (kept out of the main
+/// modifier chain: two more .onChange there sent the type-checker into the weeds).
+private struct PreviewPrefRefresh: ViewModifier {
+    let pref: String
+    let chars: Int
+    let onPref: () -> Void
+    let onChars: () -> Void
+    func body(content: Content) -> some View {
+        content
+            .onChange(of: pref) { onPref() }
+            .onChange(of: chars) { onChars() }
+    }
+}
+
 private struct ChildBadgeRefresh: ViewModifier {
     let expanded: Set<String>
     let previews: [String: [ParsedMessage]]
@@ -2360,12 +2417,21 @@ struct AssistantBadge: Equatable {
     enum Kind { case ok, trusted, wouldFlag, spam, error, summaryOnly }
     let kind: Kind
     let reason: String
-    /// One-line AI summary of the message, when generated (else empty).
-    let summary: String
+    /// One-line preview under the subject: the AI summary — or, in body-preview
+    /// mode, the first characters of the message text (see rebuildVerdicts).
+    var summary: String
 
     /// `isTrusted`: the sender is on the live allowlist — it supersedes any stale
     /// logged verdict, mirroring the activity pane's `effectivelyTrusted` (a sender
     /// you vouched for is never shown as OK/spam/error).
+    /// Snippet-only badge (body-preview mode, no verdict entry): renders the
+    /// preview line with no pill.
+    init(snippet: String) {
+        kind = .summaryOnly
+        reason = ""
+        summary = snippet
+    }
+
     init?(_ a: LLMActivity, isTrusted: Bool = false) {
         if isTrusted || a.verdict == "trusted" {
             kind = .trusted   // allowlisted sender — deliberately not scanned

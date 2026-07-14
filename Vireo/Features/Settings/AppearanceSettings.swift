@@ -10,6 +10,11 @@ struct AppearanceSettings: View {
     @AppStorage(AppearanceMode.storageKey) private var appearanceRaw = AppearanceMode.system.rawValue
     @AppStorage(TextSize.storageKey) private var textSizeRaw = TextSize.standard.rawValue
     @AppStorage("pmListLimit") private var listLimit = 2000
+    @AppStorage("pmListPreview") private var listPreview = "summary"
+    @AppStorage("pmListPreviewChars") private var listPreviewChars = 120
+    @EnvironmentObject private var appState: AppState
+
+    private var summariesAvailable: Bool { appState.llm.isConfigured && appState.llm.summaries }
     @AppStorage(SyncInterval.storageKey) private var syncMinutes = SyncInterval.defaultMinutes
 
     var body: some View {
@@ -34,6 +39,26 @@ struct AppearanceSettings: View {
             }
 
             Section("Message list") {
+                Picker("Preview line", selection: $listPreview) {
+                    Text("First characters of the message").tag("body")
+                    Text("Message summary").tag("summary")
+                        .selectionDisabled(!summariesAvailable)
+                }
+                if listPreview == "body" {
+                    HStack(spacing: 12) {
+                        Text("Preview length")
+                        Spacer(minLength: 12)
+                        TextField("", value: $listPreviewChars, format: .number)
+                            .frame(width: 80).multilineTextAlignment(.trailing).textFieldStyle(.roundedBorder)
+                        Text("characters").foregroundStyle(.secondary)
+                    }
+                }
+                if summariesAvailable {
+                    Tip("Each row's second line: the opening text of the message, or the assistant's one-line summary.", icon: "text.quote")
+                } else {
+                    Tip("Each row's second line shows the opening text of the message. **Message summary** needs the assistant's summaries turned on first — enable them in Settings ▸ Assistant.", icon: "text.quote")
+                    Button("Open Assistant settings") { appState.requestedSettingsTab = .assistant }
+                }
                 HStack(spacing: 12) {
                     Text("Emails to load")
                     Spacer(minLength: 12)

@@ -69,6 +69,6 @@ struct Tip: View {
         // A tip is a footnote to the control ABOVE it — the grouped-form rule
         // between them is double chrome (the box already separates). Rules
         // between distinct settings are untouched.
-        .listRowSeparator(.hidden, edges: .top)
+        .listRowSeparator(.hidden)
     }
 }
