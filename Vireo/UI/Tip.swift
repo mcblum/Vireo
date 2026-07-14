@@ -31,7 +31,9 @@ struct Tip: View {
                 .font(.caption)
                 .foregroundStyle(.secondary)
             VStack(alignment: .leading, spacing: 3) {
-                Text(text)
+                // LocalizedStringKey so **bold** and friends render — several
+                // settings explainers use inline markdown.
+                Text(.init(text))
                     .font(.caption)
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)

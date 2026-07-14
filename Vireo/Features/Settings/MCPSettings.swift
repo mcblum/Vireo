@@ -27,9 +27,7 @@ struct MCPSettings: View {
                     get: { state.mcpConfig.enabled },
                     set: { state.mcpConfig.enabled = $0 }
                 ))
-                Text("Runs a local MCP (Model Context Protocol) server so AI agents — Claude Code, Claude Desktop, and friends — can search your mail, read threads, triage, and open drafts for you to review. Local-only: it listens on 127.0.0.1 and is never reachable from the network. Agents can never send mail; compose always opens a draft for you.")
-                    .font(.caption).foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
+                Tip("Runs a local MCP (Model Context Protocol) server so AI agents — Claude Code, Claude Desktop, and friends — can search your mail, read threads, triage, and open drafts for you to review. Local-only: it listens on 127.0.0.1 and is never reachable from the network. Agents can never send mail; compose always opens a draft for you.")
 
                 LabeledField(label: "Port", text: $portText, placeholder: "8765")
                     .onAppear { portText = String(state.mcpConfig.port) }
@@ -50,9 +48,7 @@ struct MCPSettings: View {
                     get: { state.mcpConfig.isAuthRequired },
                     set: { state.mcpConfig.requireAuth = $0 }
                 ))
-                Text("Off: any process on this Mac can talk to the server (it is still never reachable from the network). On: Vireo generates a token — kept in your Keychain — and refuses connections without it. The connect snippet below includes the token automatically.")
-                    .font(.caption).foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
+                Tip("Off: any process on this Mac can talk to the server (it is still never reachable from the network). On: Vireo generates a token — kept in your Keychain — and refuses connections without it. The connect snippet below includes the token automatically.")
                 if state.mcpConfig.isAuthRequired {
                     HStack(spacing: 8) {
                         Text("Token compromised?")
@@ -103,9 +99,7 @@ struct MCPSettings: View {
                             .fixedSize(horizontal: false, vertical: true)
                     }
 
-                    Text("Tools: search_mail (Vireo's search syntax, including is:human), read_thread, triage (archive/trash/flag/spam/move — all undoable), list_mailboxes, save_nest, compose_draft, plus workflows (list/upsert/delete/test/apply — a workflow an agent creates stays OFF until you enable it in Settings ▸ Workflows).")
-                        .font(.caption).foregroundStyle(.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
+                    Tip("Tools: search_mail (Vireo's search syntax, including is:human), read_thread, triage (archive/trash/flag/spam/move — all undoable), list_mailboxes, save_nest, compose_draft, plus workflows (list/upsert/delete/test/apply — a workflow an agent creates stays OFF until you enable it in Settings ▸ Workflows).")
                 }
             }
         }

@@ -55,9 +55,7 @@ private struct UpdatesSettingsContent: View {
                     .onChange(of: autoCheckUpdates) {
                         updater.automaticallyChecksForUpdates = autoCheckUpdates
                     }
-                Text("On by default. Vireo asks its update server for the latest version shortly after launch and about every 30 minutes; the request reveals your IP address and Vireo's version — nothing else. Updates never install without you clicking the sidebar's “Relaunch to update.” Turn this off and Vireo only checks when you press Check for Updates.")
-                    .font(.caption).foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
+                Tip("On by default. Vireo asks its update server for the latest version shortly after launch and about every 30 minutes; the request reveals your IP address and Vireo's version — nothing else. Updates never install without you clicking the sidebar's “Relaunch to update.” Turn this off and Vireo only checks when you press Check for Updates.")
             }
         }
         .formStyle(.grouped).padding()

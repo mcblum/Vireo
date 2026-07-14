@@ -123,8 +123,7 @@ private struct SpamSettings: View {
                     get: { state.spamFilteringEnabled },
                     set: { on in state.spamFilteringEnabled = on; if on { state.refreshMail() } }
                 ))
-                Text("Learns from your own mail with a local Bayesian filter (bogofilter) — nothing leaves your Mac. New mail your server already filed as spam is honored automatically; marking messages Spam / Not Spam trains both Vireo and your mail server.")
-                    .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                Tip("Learns from your own mail with a local Bayesian filter (bogofilter) — nothing leaves your Mac. New mail your server already filed as spam is honored automatically; marking messages Spam / Not Spam trains both Vireo and your mail server.")
                 Button("Retrain from my mail") { state.retrainSpamFilter() }
             }
 
@@ -140,8 +139,7 @@ private struct SpamSettings: View {
                             Image(systemName: "sparkles").foregroundStyle(assistantStatus.color)
                             Text(assistantStatus.text)
                         }
-                        Text("A local AI assistant can catch phishing and scams the Bayesian filter misses, on top of the filter above.")
-                            .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                        Tip("A local AI assistant can catch phishing and scams the Bayesian filter misses, on top of the filter above.")
                     }
                     Spacer()
                     Button(state.llm.enabled ? "Configure…" : "Set Up…") { openAssistant() }
@@ -176,8 +174,7 @@ private struct SenderRulesSection: View {
 
     var body: some View {
         Section("Sender rules") {
-            Text("Your per-sender decisions. Mail from a **trusted** sender is never marked spam and never sent to the AI assistant; mail from a **spam** sender files straight to Spam. Everyone in your Contacts and everyone you've emailed is trusted automatically; marking a message **Spam** / **Not Spam** adds its sender here permanently.")
-                .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            Tip("Your per-sender decisions. Mail from a **trusted** sender is never marked spam and never sent to the AI assistant; mail from a **spam** sender files straight to Spam. Everyone in your Contacts and everyone you've emailed is trusted automatically; marking a message **Spam** / **Not Spam** adds its sender here permanently.")
 
             HStack {
                 TextField("Add an email address", text: $newAddress, prompt: Text("name@example.com"))
@@ -293,8 +290,7 @@ private struct ScreeningOverridesSection: View {
 
     var body: some View {
         Section("Screening overrides") {
-            Text("Screening sorts mail into people and machinery from its headers (the tags behind **is:human**). When it gets a sender wrong, right-click a message → **Treat Sender as Automated / as a Person** — or add the address here. Your verdict always wins.")
-                .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            Tip("Screening sorts mail into people and machinery from its headers (the tags behind **is:human**). When it gets a sender wrong, right-click a message → **Treat Sender as Automated / as a Person** — or add the address here. Your verdict always wins.")
 
             HStack {
                 TextField("Add an email address", text: $newAddress, prompt: Text("name@example.com"))
@@ -369,8 +365,7 @@ private struct AssistantSettings: View {
             Section {
                 Toggle("Enable local AI assistant", isOn: $draft.enabled)
                     .onChange(of: draft.enabled) { commit() }
-                Text("Optional. Reads message intent with a local model — on-device via Apple Intelligence, or a server you run (Ollama). Off by default; mail content never goes to any third party. Every decision is recorded in the Assistant view.")
-                    .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                Tip("Optional. Reads message intent with a local model — on-device via Apple Intelligence, or a server you run (Ollama). Off by default; mail content never goes to any third party. Every decision is recorded in the Assistant view.")
                 if draft.enabled, draft.backend == .api,
                    draft.baseURL.trimmingCharacters(in: .whitespaces).isEmpty {
                     Text("The assistant stays dormant until you enter a server URL below.")
@@ -460,8 +455,7 @@ private struct AssistantSettings: View {
                     get: { state.spamFilteringEnabled },
                     set: { on in state.spamFilteringEnabled = on; if on { state.refreshMail() } }
                 ))
-                Text("The assistant reviews new inbox mail the Bayesian filter didn't flag and can promote it to Spam. It only runs while **Spam filtering** is on (also on the Spam tab). Reversible — correct it with “Not Spam”.")
-                    .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                Tip("The assistant reviews new inbox mail the Bayesian filter didn't flag and can promote it to Spam. It only runs while **Spam filtering** is on (also on the Spam tab). Reversible — correct it with “Not Spam”.")
                 Button("Open Spam settings") { openSpam() }
             }
 
@@ -469,8 +463,7 @@ private struct AssistantSettings: View {
                 Toggle("Generate one-line message summaries", isOn: $draft.summaries)
                     .onChange(of: draft.summaries) { commit() }
                     .disabled(!draft.enabled)
-                Text("Adds an Apple-style one-line summary to each message, shown in the list and at the top of the reader. For scanned mail it rides along in the spam check (no extra cost); for trusted senders it's a separate quick call.")
-                    .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                Tip("Adds an Apple-style one-line summary to each message, shown in the list and at the top of the reader. For scanned mail it rides along in the spam check (no extra cost); for trusted senders it's a separate quick call.")
                 if draft.summaries, draft.backend == .api {
                     if assistant.availableModels.isEmpty {
                         TextField("Summary model", text: $draft.summaryModel,
@@ -485,8 +478,7 @@ private struct AssistantSettings: View {
                         .onChange(of: draft.summaryModel) { commit() }
                         .disabled(!draft.enabled)
                     }
-                    Text("Optional — summarize with a cheaper/faster model while spam detection keeps using the model above. “Same as detection model” keeps summaries free (one combined call); a different model adds a second call per scanned message.")
-                        .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                    Tip("Optional — summarize with a cheaper/faster model while spam detection keeps using the model above. “Same as detection model” keeps summaries free (one combined call); a different model adds a second call per scanned message.")
 
                     HStack(spacing: 10) {
                         Button("Summarize 20 most recent") {
@@ -498,8 +490,7 @@ private struct AssistantSettings: View {
                             Text("Summarizing…").font(.caption).foregroundStyle(.secondary)
                         }
                     }
-                    Text("New mail is summarized automatically; this fills summaries onto your most recent existing mail too (the automatic pass skips already-reviewed messages).")
-                        .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                    Tip("New mail is summarized automatically; this fills summaries onto your most recent existing mail too (the automatic pass skips already-reviewed messages).")
                 }
             }
 
@@ -523,8 +514,7 @@ private struct AssistantSettings: View {
                         Text("Reviewing…").font(.caption).foregroundStyle(.secondary)
                     }
                 }
-                Text("Preview runs the model over your 20 most recent inbox messages and records what it would do in the Assistant panel (open it from the sidebar) — without changing anything, whatever the mode.")
-                    .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                Tip("Preview runs the model over your 20 most recent inbox messages and records what it would do in the Assistant panel (open it from the sidebar) — without changing anything, whatever the mode.")
                 if !state.llm.corrections.isEmpty {
                     HStack {
                         Text("\(state.llm.corrections.count) learned correction\(state.llm.corrections.count == 1 ? "" : "s") from your 👎 feedback")
@@ -589,9 +579,7 @@ private struct FoldersSettings: View {
                 }
             } else {
                 Section {
-                    Text("Pick which folder Vireo uses for each role. **Automatic** chooses a sensible default (e.g. a folder named “Sent”).")
-                        .font(.caption).foregroundStyle(.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
+                    Tip("Pick which folder Vireo uses for each role. **Automatic** chooses a sensible default (e.g. a folder named “Sent”).")
                 }
                 ForEach(state.accounts) { account in
                     Section(account.displayName) {
@@ -758,8 +746,7 @@ private struct ServersSettings: View {
                             HoverRow(onTap: { editing = server }) {
                                 VStack(alignment: .leading, spacing: 2) {
                                     Text(server.name).fontWeight(.medium)
-                                    Text("IMAP \(server.imapHost):\(server.imapPort)  ·  SMTP \(server.smtpHost):\(server.smtpPort)")
-                                        .font(.caption).foregroundStyle(.secondary)
+                                    Tip("IMAP \(server.imapHost):\(server.imapPort)  ·  SMTP \(server.smtpHost):\(server.smtpPort)")
                                     if inUse(server) {
                                         Text("In use by an account").font(.caption2).foregroundStyle(.orange)
                                     }
@@ -1010,8 +997,7 @@ private struct AdvancedSettings: View {
         // space and scrolls its content internally.
         GeometryReader { proxy in
             VStack(alignment: .leading, spacing: 8) {
-                Text("Edit the configuration directly. Define a server once, then reuse it across accounts by name. Passwords live in Keychain, not here.")
-                    .font(.caption).foregroundStyle(.secondary)
+                Tip("Edit the configuration directly. Define a server once, then reuse it across accounts by name. Passwords live in Keychain, not here.")
                 TextEditor(text: $text)
                     .font(.system(.body, design: .monospaced))
                     .frame(maxWidth: .infinity, maxHeight: .infinity)

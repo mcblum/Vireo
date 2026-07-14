@@ -364,11 +364,9 @@ struct WorkflowsSettings: View {
                         }
                         .fixedSize()
                     }
-                    Text("\(state.workflowState.llmCallsToday(workflow.id)) of \(workflow.llmBudget ?? 0) model calls today")
-                        .font(.caption).foregroundStyle(.secondary)
+                    Tip("\(state.workflowState.llmCallsToday(workflow.id)) of \(workflow.llmBudget ?? 0) model calls today")
                 } else {
-                    Text("Model use is approved when you enable the workflow — you'll set the daily call budget there.")
-                        .font(.caption).foregroundStyle(.secondary)
+                    Tip("Model use is approved when you enable the workflow — you'll set the daily call budget there.")
                 }
             }
         }
@@ -405,8 +403,7 @@ struct WorkflowsSettings: View {
                 }
             }
             if stagedTrigger == .reminderFired {
-                Text("Fires only when a reminder or snooze you set wakes on a message matching this condition — never on a schedule or on arrival. The preview below shows everything the condition matches in the store today, as a sanity check; it isn't a forecast of which reminder will wake next.")
-                    .font(.caption).foregroundStyle(.secondary)
+                Tip("Fires only when a reminder or snooze you set wakes on a message matching this condition — never on a schedule or on arrival. The preview below shows everything the condition matches in the store today, as a sanity check; it isn't a forecast of which reminder will wake next.")
             }
             conditionEditor
         }
@@ -438,9 +435,7 @@ struct WorkflowsSettings: View {
             SearchConditionEditor(chips: $stagedChips, text: $stagedText,
                                   groupOps: $stagedGroupOps)
             if stagedTrigger == .scheduled {
-                Text("Each day at \(stagedScheduleAt), finds every message matching this and runs the actions on the result. Notifications batch into one banner; no matches means no actions run.")
-                    .font(.caption).foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
+                Tip("Each day at \(stagedScheduleAt), finds every message matching this and runs the actions on the result. Notifications batch into one banner; no matches means no actions run.")
             }
         }
         .padding(.vertical, 2)
@@ -643,9 +638,7 @@ struct WorkflowsSettings: View {
     private var webhookHostsSection: some View {
         card("Webhook access") {
             if state.authorizedWebhookHosts.isEmpty {
-                Text("No hosts authorized. A workflow with a webhook action asks for its host the first time you enable it — nothing leaves your machine without that consent.")
-                    .font(.caption).foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
+                Tip("No hosts authorized. A workflow with a webhook action asks for its host the first time you enable it — nothing leaves your machine without that consent.")
             } else {
                 ForEach(state.authorizedWebhookHosts, id: \.self) { host in
                     HoverRow {

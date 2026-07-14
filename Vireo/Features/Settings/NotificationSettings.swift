@@ -15,9 +15,7 @@ struct NotificationSettings: View {
         Form {
             Section("Snoozed & reminders") {
                 if state.reminders.items.isEmpty {
-                    Text("Nothing scheduled. Snooze a conversation or set a reminder from a message's right-click menu (or the reader's clock).")
-                        .font(.caption).foregroundStyle(.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
+                    Tip("Nothing scheduled. Snooze a conversation or set a reminder from a message's right-click menu (or the reader's clock).")
                 } else {
                     ForEach(pending) { reminder in
                         HStack(spacing: 10) {
@@ -42,9 +40,7 @@ struct NotificationSettings: View {
             }
 
             Section("Pipelines") {
-                Text("Notification rules built on search — any query can carry a bell. **Time Sensitive** breaks through Focus, **Quiet** files into Notification Center without a banner.")
-                    .font(.caption).foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
+                Tip("Notification rules built on search — any query can carry a bell. **Time Sensitive** breaks through Focus, **Quiet** files into Notification Center without a banner.")
 
                 // One-click starters, each hidden once a pipeline covers its query.
                 let presets: [(NotificationPipeline, String, String)] = [
@@ -82,9 +78,7 @@ struct NotificationSettings: View {
                             Label(nest.name, systemImage: nest.icon ?? NestStyle.defaultIcon)
                         }
                     }
-                    Text("A banner posts when NEW unread mail starts matching a Nest. Also in each Nest's right-click menu.")
-                        .font(.caption).foregroundStyle(.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
+                    Tip("A banner posts when NEW unread mail starts matching a Nest. Also in each Nest's right-click menu.")
                 }
             }
 
@@ -100,9 +94,7 @@ struct NotificationSettings: View {
                 // Style is a USER setting apps can't change — surface it while
                 // it's Banners so "my reminder vanished in seconds" has a fix.
                 if styleIsBanner == true {
-                    Text("Notifications are set to the style that disappears after a few seconds. In System Settings, set Vireo's alert style to \u{201C}Persistent\u{201D} (called \u{201C}Alerts\u{201D} before macOS 26) and reminders stay on screen until you dismiss them.")
-                        .font(.caption).foregroundStyle(.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
+                    Tip("Notifications are set to the style that disappears after a few seconds. In System Settings, set Vireo's alert style to \u{201C}Persistent\u{201D} (called \u{201C}Alerts\u{201D} before macOS 26) and reminders stay on screen until you dismiss them.")
                 }
             }
         }
