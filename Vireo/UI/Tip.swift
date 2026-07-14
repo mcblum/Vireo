@@ -12,12 +12,15 @@ import AppKit
 ///         icon: "network",
 ///         link: ("Privacy policy", URL(string: "https://dearvireo.com/privacy.html")!))
 struct Tip: View {
-    let text: String
+    let paragraphs: [String]
     var icon: String = "info.circle"
     var link: (title: String, url: URL)? = nil
 
-    init(_ text: String, icon: String = "info.circle", link: (title: String, url: URL)? = nil) {
-        self.text = text
+    /// Several facts about ONE thing share a box — pass them as separate
+    /// paragraphs rather than stacking adjacent Tips (a run of boxes reads
+    /// as noise; one box with air between paragraphs reads as one thought).
+    init(_ paragraphs: String..., icon: String = "info.circle", link: (title: String, url: URL)? = nil) {
+        self.paragraphs = paragraphs
         self.icon = icon
         self.link = link
     }
@@ -33,10 +36,12 @@ struct Tip: View {
             VStack(alignment: .leading, spacing: 3) {
                 // LocalizedStringKey so **bold** and friends render — several
                 // settings explainers use inline markdown.
-                Text(.init(text))
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
+                ForEach(paragraphs.indices, id: \.self) { i in
+                    Text(.init(paragraphs[i]))
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
                 if let link {
                     Text(link.title)
                         .font(.caption)

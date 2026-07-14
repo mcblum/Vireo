@@ -95,7 +95,7 @@ struct AccountForm: View {
                     set: { draft.fromName = $0.isEmpty ? nil : $0 }
                 ), placeholder: "optional",
                    help: "The name on mail you send \u{2014} e.g. \u{201C}Matt Blum\u{201D}.")
-                Tip("\u{201C}Account name\u{201D} labels this account inside Vireo; \u{201C}Sender name\u{201D} is what recipients see on mail you send. They can differ — and if Sender name is left empty, Vireo sends as the account name.")
+                Tip("\u{201C}Account name\u{201D} labels this account inside Vireo; \u{201C}Sender name\u{201D} is what recipients see on mail you send. They can differ — and if Sender name is left empty, Vireo sends as the account name.", icon: "person.text.rectangle")
                     .frame(maxWidth: .infinity, alignment: .leading)
                 LabeledPicker(label: "Signature", selection: Binding(
                     // Normalize a dangling id (signature deleted out from under

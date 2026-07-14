@@ -21,7 +21,7 @@ struct AppearanceSettings: View {
                     }
                 }
                 .onChange(of: appearanceRaw) { AppearanceMode.applyCurrent() }
-                Tip("System follows your Mac's appearance. Light and Dark pin Vireo regardless of the system setting — the Reader restyles with it; Original view keeps the sender's own colors.")
+                Tip("System follows your Mac's appearance. Light and Dark pin Vireo regardless of the system setting — the Reader restyles with it; Original view keeps the sender's own colors.", icon: "circle.lefthalf.filled")
             }
 
             Section("Text size") {
@@ -30,7 +30,7 @@ struct AppearanceSettings: View {
                         Text(size.label).tag(size.rawValue)
                     }
                 }
-                Tip("Type size for the message list and Reader view. Applies immediately, including to the open message. Compose and the sidebar are unaffected.")
+                Tip("Type size for the message list and Reader view. Applies immediately, including to the open message. Compose and the sidebar are unaffected.", icon: "textformat.size")
             }
 
             Section("Message list") {
@@ -40,7 +40,7 @@ struct AppearanceSettings: View {
                     TextField("", value: $listLimit, format: .number)
                         .frame(width: 80).multilineTextAlignment(.trailing).textFieldStyle(.roundedBorder)
                 }
-                Tip("How many of the newest emails the list loads by default. Enter 0 to load all of them. The whole mailbox is always searchable either way, and “Load all” in the list footer loads everything for one view. Higher values load more slowly on very large mailboxes.")
+                Tip("How many of the newest emails the list loads by default. Enter 0 to load all of them. The whole mailbox is always searchable either way, and “Load all” in the list footer loads everything for one view. Higher values load more slowly on very large mailboxes.", icon: "list.number")
             }
 
             Section("Checking for mail") {
@@ -62,7 +62,7 @@ struct AppearanceSettings: View {
                     if clamped != syncMinutes { syncMinutes = clamped; return }
                     state.rescheduleAutoSync()
                 }
-                Tip("How often Vireo syncs mail in the background, in minutes (minimum 1). Vireo also checks the moment you open it and whenever you press the refresh button in the message list.")
+                Tip("How often Vireo syncs mail in the background, in minutes (minimum 1). Vireo also checks the moment you open it and whenever you press the refresh button in the message list.", icon: "arrow.triangle.2.circlepath")
             }
         }
         .formStyle(.grouped).padding()
