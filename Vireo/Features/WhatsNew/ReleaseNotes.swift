@@ -20,6 +20,14 @@ struct ReleaseNote: Identifiable {
 enum ReleaseNotes {
     static let all: [ReleaseNote] = [
         ReleaseNote(
+            version: "0.0.40",
+            date: "July 2026",
+            headline: "The one that got away \u{2014} caught",
+            changes: [
+                "Fixed a race where reading a message the moment it arrived could knock it out of the spam scan entirely: opening mail renames its file on disk, and if the assistant was mid-pass it lost track \u{2014} silently. The message stayed in your inbox, unjudged, with no badge and nothing to retry. The assistant now re-finds a moved message and carries on.",
+                "And when a message truly can\u{2019}t be processed, it now says so: an Error badge on the row and an entry in the assistant panel with Retry \u{2014} never again a silent shrug.",
+            ]),
+        ReleaseNote(
             version: "0.0.39",
             date: "July 2026",
             headline: "Spam rules you can see \u{2014} and a sync that fails one account, not all of them",
