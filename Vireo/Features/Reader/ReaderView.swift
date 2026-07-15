@@ -102,40 +102,26 @@ struct ReaderView: View {
                 BirdOnWireEmptyState(
                     message: state.selectedMessageIDs.count > 1 ? "\(state.selectedMessageIDs.count) messages selected" : "No message selected")
             } else {
-                // Fixed chrome — the subject/metadata bar stays mounted across switches;
-                // only its text/state updates, so it never re-flows. The body is mounted
-                // ONLY once there's a message: on a switch `messages` stays non-empty (the
-                // old thread holds until the new one loads), so the web view persists; on
-                // FIRST open `messages` is briefly empty, and mounting the body then showed
-                // an empty ConversationView — the collapsed-pane / stray-scrollbar flash.
-                if let active = activeMessage {
-                    metadataBox(active, count: messages.count)
-                    summaryStrip()
-                    reminderStrip()
-                    assistantBanner(active)
-                    if !displayedAttachments.isEmpty { attachmentBar }
-                    Divider()
-                    messageBody()
-                } else if loadFailed {
-                    // A genuine load failure (couldn't read the message even after reconciling).
-                    // Never a silent blank — say so and offer a retry (which re-runs load()).
-                    ContentUnavailableView {
-                        Label("Couldn’t load this conversation", systemImage: "exclamationmark.triangle")
-                    } description: {
-                        Text("One of its messages couldn’t be read from the local index.")
-                    } actions: {
-                        Button("Try Again") { Task { await load() } }
-                    }
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-                } else if reconciling {
-                    // Reconciling a stale index path (notmuch new) on a cold open — this can
-                    // take a beat on a large maildir, so show a spinner rather than a blank.
-                    ProgressView().controlSize(.small)
-                        .frame(maxWidth: .infinity, maxHeight: .infinity)
-                } else {
-                    // Selected, but the thread hasn't loaded yet — hold a stable, full-size
-                    // blank rather than rendering an empty conversation.
-                    Color.clear.frame(maxWidth: .infinity, maxHeight: .infinity)
+                // Everything below the toolbar rides the horizontal squeeze
+                // scroller: content holds the reader's minimum width and pans
+                // (with the bottom scrub bar) when the pane is narrower, while
+                // the toolbar above ALWAYS lays out at the true pane width —
+                // its "…" overflow keeps it fitting, and the inspector toggle
+                // stays reachable without scrolling (field spec, 2026-07-15).
+                // Environment objects are re-injected: the scroller hosts this
+                // subtree in an NSHostingView, which doesn't inherit them.
+                HorizontalReaderScroller(minContentWidth: WindowFloors.readerRoom) {
+                    scrolledContent
+                        .environmentObject(state)
+                        .environmentObject(assistant)
+                        .environmentObject(activity)
+                        .environmentObject(state.unreadCounter)
+                        .environmentObject(state.contactStore)
+                        .environmentObject(state.folderStore)
+                        .environmentObject(state.syncEngine)
+                        .environmentObject(state.syncActivity)
+                        .environmentObject(state.searchField)
+                        .tint(Theme.accent)
                 }
             }
         }
@@ -181,6 +167,49 @@ struct ReaderView: View {
         .onAppear { installDeleteMonitor() }
         .onDisappear {
             if let m = deleteMonitor { NSEvent.removeMonitor(m); deleteMonitor = nil }
+        }
+    }
+
+    /// The below-toolbar content — everything that rides the horizontal squeeze
+    /// scroller (see body). Vertical stacking preserved exactly as it was when
+    /// these lived directly in the body's VStack.
+    @ViewBuilder private var scrolledContent: some View {
+        VStack(spacing: 0) {
+            // Fixed chrome — the subject/metadata bar stays mounted across switches;
+            // only its text/state updates, so it never re-flows. The body is mounted
+            // ONLY once there's a message: on a switch `messages` stays non-empty (the
+            // old thread holds until the new one loads), so the web view persists; on
+            // FIRST open `messages` is briefly empty, and mounting the body then showed
+            // an empty ConversationView — the collapsed-pane / stray-scrollbar flash.
+            if let active = activeMessage {
+                metadataBox(active, count: messages.count)
+                summaryStrip()
+                reminderStrip()
+                assistantBanner(active)
+                if !displayedAttachments.isEmpty { attachmentBar }
+                Divider()
+                messageBody()
+            } else if loadFailed {
+                // A genuine load failure (couldn't read the message even after reconciling).
+                // Never a silent blank — say so and offer a retry (which re-runs load()).
+                ContentUnavailableView {
+                    Label("Couldn’t load this conversation", systemImage: "exclamationmark.triangle")
+                } description: {
+                    Text("One of its messages couldn’t be read from the local index.")
+                } actions: {
+                    Button("Try Again") { Task { await load() } }
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else if reconciling {
+                // Reconciling a stale index path (notmuch new) on a cold open — this can
+                // take a beat on a large maildir, so show a spinner rather than a blank.
+                ProgressView().controlSize(.small)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else {
+                // Selected, but the thread hasn't loaded yet — hold a stable, full-size
+                // blank rather than rendering an empty conversation.
+                Color.clear.frame(maxWidth: .infinity, maxHeight: .infinity)
+            }
         }
     }
 
