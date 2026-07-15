@@ -37,8 +37,8 @@ struct AppearanceSettings: View {
 
             Section("Messaging") {
                 Picker("New messages open in", selection: $composeNewInWindow) {
-                    Text("The composer").tag(false)
-                    Text("A new window").tag(true)
+                    Text("Inline").tag(false)
+                    Text("New window").tag(true)
                 }
                 // The picker shows the EFFECTIVE mode: without assistant summaries
                 // the list falls back to body snippets (see MessageListView.
