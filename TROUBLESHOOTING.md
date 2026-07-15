@@ -4,7 +4,7 @@
 equal `TroubleshootingBundle.formatVersion` (a test pins the two together, and
 `manifest.json` in every bundle carries the version the user's app stamped).
 
-Settings ▸ Advanced ▸ **Generate Troubleshooting Bundle…** produces a zip a user
+Settings ▸ Diagnostics ▸ **Generate Troubleshooting Bundle…** produces a zip a user
 can attach to a bug report — enough to diagnose assistant/spam/badge/sync-class
 issues without interactive back-and-forth on their machine. This document is the
 contract for what's inside and how to read it — and a copy ships INSIDE every
@@ -12,7 +12,7 @@ bundle as `AGENT-GUIDE.md` (bundled as an app resource), so the instructions an
 agent reads always match the app version that generated the bundle. If you
 change what the bundle collects
 (`Vireo/Backend/Diagnostics/TroubleshootingBundle.swift`), bump `formatVersion`
-and update this file AND the disclosure text in the Advanced pane — all three
+and update this file AND the disclosure text in the Diagnostics pane — all three
 must agree.
 
 ## Where Vireo's data lives

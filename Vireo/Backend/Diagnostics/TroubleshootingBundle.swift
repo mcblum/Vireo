@@ -1,7 +1,7 @@
 import Foundation
 import AppKit
 
-/// "Generate Troubleshooting Bundle" (Settings ▸ Advanced): one zip with
+/// "Generate Troubleshooting Bundle" (Settings ▸ Diagnostics): one zip with
 /// everything needed to diagnose assistant/spam/sync issues WITHOUT
 /// back-and-forth on the user's machine — born from the 2026-07-15 "new mail
 /// gets no badge" hunt, where every relevant gate had declined silently and
@@ -9,7 +9,7 @@ import AppKit
 ///
 /// The bundle's contents (and what is deliberately EXCLUDED — message bodies,
 /// attachments, passwords) are documented in TROUBLESHOOTING.md at the repo
-/// root; the Advanced pane shows the same disclosure. Keep all three in step.
+/// root; the Diagnostics pane shows the same disclosure. Keep all three in step.
 @MainActor
 enum TroubleshootingBundle {
 

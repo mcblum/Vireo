@@ -8,8 +8,11 @@ import SwiftUI
 struct DiagnosticsSettings: View {
     @EnvironmentObject var state: AppState
     @EnvironmentObject var syncEngine: SyncEngine
+    @EnvironmentObject var assistant: AssistantEngine
     @State private var confirmRestore = false
     @State private var restoreResult: String?
+    @State private var generatingBundle = false
+    @State private var bundleResult: String?
 
     var body: some View {
         Form {
@@ -37,8 +40,71 @@ struct DiagnosticsSettings: View {
                 }
             }
 
+            troubleshootingSection
         }
         .formStyle(.grouped).padding()
+    }
+
+    /// "Generate Troubleshooting Bundle" — the disclosure text is the contract:
+    /// it must match what TroubleshootingBundle collects and TROUBLESHOOTING.md
+    /// documents. Change all three together. Nothing is sent anywhere — the zip
+    /// stays wherever the user saves it.
+    @ViewBuilder private var troubleshootingSection: some View {
+        Section("Troubleshooting") {
+            VStack(alignment: .leading, spacing: 6) {
+                Text("""
+                Creates a zip you can attach to a bug report. It collects: app and macOS versions; \
+                basic system information (hardware model, memory, free disk space, where your mail \
+                data lives on disk and how large it is); your account/server configuration (addresses \
+                and hostnames — passwords stay in Keychain and are never included); folder-role \
+                resolution; mailbox tag counts (numbers only); the assistant's settings, decision log, \
+                and AI summaries (these include sender names and subject lines); a live connectivity \
+                check of your model server; the app's diagnostic log; and recent model-call records \
+                with timing and verdicts. A debugging guide is included in the zip. Message bodies \
+                and attachments are never included.
+                """)
+                .font(.caption).foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+                HStack(spacing: 10) {
+                    Button("Generate Troubleshooting Bundle…") { generateBundle() }
+                        .disabled(generatingBundle)
+                    if generatingBundle {
+                        ProgressView().controlSize(.small)
+                        Text("Collecting…").font(.caption).foregroundStyle(.secondary)
+                    }
+                    if let bundleResult {
+                        Text(bundleResult).font(.caption).foregroundStyle(.secondary)
+                    }
+                }
+            }
+        }
+    }
+
+    private func generateBundle() {
+        let panel = NSSavePanel()
+        panel.nameFieldStringValue = "Vireo-Troubleshooting-\(Self.bundleStamp()).zip"
+        panel.directoryURL = FileManager.default.urls(for: .desktopDirectory, in: .userDomainMask).first
+        panel.title = "Save Troubleshooting Bundle"
+        guard panel.runModal() == .OK, let dest = panel.url else { return }
+        generatingBundle = true
+        bundleResult = nil
+        Task {
+            defer { generatingBundle = false }
+            do {
+                try await TroubleshootingBundle.generate(state: state, assistant: assistant,
+                                                         destination: dest)
+                bundleResult = "Saved ✓"
+                NSWorkspace.shared.activateFileViewerSelecting([dest])
+            } catch {
+                bundleResult = "Failed: \(error.localizedDescription)"
+            }
+        }
+    }
+
+    private static func bundleStamp() -> String {
+        let f = DateFormatter()
+        f.dateFormat = "yyyyMMdd-HHmmss"
+        return f.string(from: Date())
     }
 
     /// 0.0.39: the tag-backup + PROMPTED wipe-restore flow. Detection (a sync
