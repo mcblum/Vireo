@@ -224,9 +224,13 @@ final class FolderStore: ObservableObject {
         }
     }
 
-    /// Non-trashed message count for a folder — for destructive-action confirms.
+    /// PHYSICAL message count for a folder — for destructive-action confirms.
+    /// Must count what "Empty Folder" will actually delete: a Spam/Trash
+    /// folder's contents are tagged `spam`/`deleted`, and a plain folder count
+    /// excludes those — it said "0 messages" over a Spam folder holding
+    /// thousands, then emptied them all (2026-07-14).
     func folderMessageCount(_ folder: MailFolder) async -> Int {
-        (try? await notmuch.count(.folder(folder.notmuchPath), lane: .background)) ?? 0
+        (try? await notmuch.count(.folderContents(folder.notmuchPath), lane: .background)) ?? 0
     }
 
     /// Clear `unread` across every message in a folder.

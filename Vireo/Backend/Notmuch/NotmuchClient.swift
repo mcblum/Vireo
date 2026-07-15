@@ -48,7 +48,13 @@ actor NotmuchClient {
     /// the one who knows the user's intent, so it's a flag, not query sniffing.
     nonisolated static func excluding(_ query: NotmuchQuery, includeSnoozed: Bool = false) -> String {
         let base = query.string
-        var q = "(\(base)) and not tag:deleted"
+        // Naming a tag EXACTLY opts the view into it (same contract as notmuch's
+        // own exclude_tags): the Spam smart mailbox names tag:spam, and a
+        // Spam/Trash FOLDER view names both via folderContents — its contents
+        // are, by definition, the tagged messages this would otherwise strip.
+        var q = "(\(base))"
+        let mentionsDeleted = base.range(of: "tag:deleted(?![\\w-])", options: .regularExpression) != nil
+        if !mentionsDeleted { q += " and not tag:deleted" }
         // Only treat an EXACT `tag:spam` (not `tag:spam-checked`) as the Spam view
         // opting into spam; otherwise hide it.
         let mentionsSpam = base.range(of: "tag:spam(?![\\w-])", options: .regularExpression) != nil

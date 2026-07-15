@@ -55,6 +55,41 @@ final class NotmuchQueryTests: XCTestCase {
         XCTAssertTrue(q.contains("not tag:spam"))
     }
 
+    func test_excluding_namingDeletedLiftsTheTrashStrip() {
+        // Same contract as spam: a view that names tag:deleted (the Trash
+        // folder's contents) must not have its own mail stripped back out.
+        let q = NotmuchClient.excluding(.freeText("tag:deleted"))
+        XCTAssertFalse(q.contains("not tag:deleted"))
+    }
+
+    func test_excluding_deletedPrefixedTagDoesNotOptIn() {
+        let q = NotmuchClient.excluding(.freeText("tag:deleted-later"))
+        XCTAssertTrue(q.contains("not tag:deleted"))
+    }
+
+    // MARK: - folderContents (Spam/Trash folder views show their contents)
+
+    func test_folderContents_namesBothExcludeTags() {
+        // A junk/trash folder's mail is tagged spam/deleted — the query must
+        // name both tags (lifting notmuch's exclude_tags) or the view shows
+        // an empty pane over a full folder.
+        let q = NotmuchQuery.folderContents("acct/[Gmail]/Spam")
+        XCTAssertTrue(q.string.contains("folder:\"acct/[Gmail]/Spam\""))
+        XCTAssertTrue(q.string.contains("tag:spam or not tag:spam"))
+        XCTAssertTrue(q.string.contains("tag:deleted or not tag:deleted"))
+    }
+
+    func test_excluding_folderContents_stripsNeitherTag() {
+        // End to end: the composed list selector for a Spam folder view keeps
+        // its spam- and deleted-tagged contents visible. The strips excluding()
+        // appends are "and not tag:…" — distinct from the query's own
+        // "or not tag:…" tautology halves.
+        let q = NotmuchClient.excluding(.folderContents("acct/Spam"))
+        XCTAssertFalse(q.contains("and not tag:spam"))
+        XCTAssertFalse(q.contains("and not tag:deleted"))
+        XCTAssertTrue(q.contains("and not tag:snoozed"))   // snoozed still hides
+    }
+
     // MARK: - unexcludedSelector (View Raw Source must reach spam/trash too)
 
     func test_unexcludedSelector_namesBothExcludeTags() {

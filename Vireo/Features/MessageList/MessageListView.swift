@@ -442,7 +442,10 @@ struct MessageListView: View {
     /// important case is a fresh account mid-initial-sync — explain it rather
     /// than render a blank pane the user can't make sense of.
     @ViewBuilder private var emptyState: some View {
-        if syncEngine.status == .syncing {
+        if syncEngine.status == .syncing, syncEngine.lastSyncDate == nil {
+            // Claim "initial sync" ONLY before a sync has completed this launch.
+            // This used to show for ANY empty view during ANY background sync —
+            // an empty Spam folder read as the app eternally re-syncing.
             ContentUnavailableView {
                 VStack(spacing: 14) {
                     // The brand bird, looping — a first sync can run for minutes, so

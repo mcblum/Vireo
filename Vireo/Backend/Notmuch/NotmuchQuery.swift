@@ -15,6 +15,17 @@ indirect enum NotmuchQuery: Hashable {
     case allOf([NotmuchQuery])       // AND
     case anyOf([NotmuchQuery])       // OR
 
+    /// A folder VIEW: the folder's PHYSICAL contents. Junk/Trash folders' mail
+    /// is tagged `spam`/`deleted` — the very tags notmuch's `exclude_tags` and
+    /// `excluding()` strip — so clicking Spam showed an empty pane over 2,000+
+    /// messages (2026-07-14 field find). Naming both tags in an always-true
+    /// clause lifts the config-level exclusion (the `unexcludedSelector` trick),
+    /// and `excluding()` skips its app-level strips when the tags are named.
+    static func folderContents(_ path: String) -> NotmuchQuery {
+        .allOf([.folder(path), .freeText("(tag:spam or not tag:spam)"),
+                .freeText("(tag:deleted or not tag:deleted)")])
+    }
+
     /// AND two queries — dropping an all-mail side entirely. notmuch treats "*"
     /// as match-all ONLY when it is the whole query; inside a larger expression
     /// it degrades to a term wildcard and silently corrupts results (verified

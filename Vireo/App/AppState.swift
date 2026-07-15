@@ -1391,9 +1391,17 @@ final class AppState: ObservableObject {
     /// Map any sidebar item id to its notmuch query (so actions can target a
     /// right-clicked row, not just the active selection).
     func query(forSidebarID id: String?) -> NotmuchQuery {
-        // A specific account folder: "folder:<maildir>/<relpath>".
+        // A specific account folder: "folder:<maildir>/<relpath>". Junk/Trash
+        // folder views show their PHYSICAL contents — their mail carries the
+        // very tags (`spam`/`deleted`) the standard exclusions strip, which is
+        // why clicking Spam used to show an empty pane over thousands of
+        // messages (2026-07-14). folderContents names both tags to lift that.
         if let sel = id, sel.hasPrefix("folder:") {
-            return .folder(String(sel.dropFirst("folder:".count)))
+            let path = String(sel.dropFirst("folder:".count))
+            if junkFolderPaths().contains(path) || trashFolderPaths().contains(path) {
+                return .folderContents(path)
+            }
+            return .folder(path)
         }
         // A saved search: its stored query IS the mailbox (narrowed to the
         // inbox when the nest is marked Inbox Only — badges and Mark All as
