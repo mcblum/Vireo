@@ -99,7 +99,9 @@ final class AssistantEngine: ObservableObject {
         LLMClassifier(client: llm.makeClient(),
                       log: llmActivity, mode: mode,
                       corrections: llm.corrections, structuredCorrections: llm.structuredCorrections,
-                      summaries: summaries ?? llm.summaries, summaryClient: summaryClient,
+                      summaries: summaries ?? llm.summaries,
+                      summaryStyle: llm.summaryStyle, spamGuidance: llm.spamGuidance,
+                      summaryClient: summaryClient,
                       onVerdict: { [weak self] mid, spam in
                           await self?.applyLLMTags(messageID: mid, spam: spam)
                       })
@@ -499,7 +501,8 @@ final class AssistantEngine: ObservableObject {
         // addresses (his infra) is NOT excluded — it carries no such evidence.
         guard !excludedFiles(allFiles) else { return }
         let classifier = LLMClassifier(client: llm.makeClient(),
-                                       log: llmActivity, summaries: true, summaryClient: summaryClient)
+                                       log: llmActivity, summaries: true,
+                                       summaryStyle: llm.summaryStyle, summaryClient: summaryClient)
         let context = withThreadContext ? await threadContext(forFile: file) : nil
         guard let summary = await classifier.summary(file: file, threadContext: context) else { return }
         llmActivity.setSummary(messageID: id, summary: summary,

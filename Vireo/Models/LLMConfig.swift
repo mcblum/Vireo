@@ -109,13 +109,24 @@ struct LLMConfig: Codable, Equatable {
         return LLMClient(baseURL: baseURL, model: effectiveSummaryModel)
     }
 
+    /// Free-text STYLE guidance for summaries ("max 10 words; always include
+    /// dollar amounts"). Appended to the summary prompts as marked user
+    /// preference — the app-owned contract (JSON format, length ceiling, the
+    /// analysis/summary firewall) always wins over it. Editable in Settings ▸
+    /// Assistant and, like everything here, via the Advanced raw-JSON pane.
+    var summaryStyle: String = ""
+    /// Standing free-text guidance for spam judging ("mail from *.mydomain.net
+    /// is my own infrastructure — never spam"). Injected alongside the learned
+    /// corrections; never changes the output format.
+    var spamGuidance: String = ""
+
     /// The effective summary model — falls back to the detection model when unset.
     var effectiveSummaryModel: String { summaryModel.isEmpty ? model : summaryModel }
     /// Whether summaries need their own model call (a distinct model was chosen).
     var summariesUseSeparateModel: Bool { !summaryModel.isEmpty && summaryModel != model }
 
     enum CodingKeys: String, CodingKey {
-        case enabled, backend, baseURL, model, spamDetection, mode, corrections, structuredCorrections, summaries, summaryModel
+        case enabled, backend, baseURL, model, spamDetection, mode, corrections, structuredCorrections, summaries, summaryModel, summaryStyle, spamGuidance
     }
     private enum LegacyKeys: String, CodingKey { case observeOnly }   // migrate the old bool
     init() {}
@@ -130,6 +141,8 @@ struct LLMConfig: Codable, Equatable {
         structuredCorrections = try c.decodeIfPresent([AssistantCorrection].self, forKey: .structuredCorrections) ?? []
         summaries = try c.decodeIfPresent(Bool.self, forKey: .summaries) ?? false
         summaryModel = try c.decodeIfPresent(String.self, forKey: .summaryModel) ?? ""
+        summaryStyle = try c.decodeIfPresent(String.self, forKey: .summaryStyle) ?? ""
+        spamGuidance = try c.decodeIfPresent(String.self, forKey: .spamGuidance) ?? ""
         if let m = try c.decodeIfPresent(AssistantMode.self, forKey: .mode) {
             mode = m
         } else if let observe = try? decoder.container(keyedBy: LegacyKeys.self)

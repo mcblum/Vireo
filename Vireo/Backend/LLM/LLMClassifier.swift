@@ -22,6 +22,13 @@ struct LLMClassifier: SpamClassifier {
     /// When true, messages also get a one-line summary. With no `summaryClient` it
     /// rides along in the spam-classification call (free); with one it's a separate call.
     var summaries: Bool = false
+    /// The user's free-text summary STYLE preference (Settings ▸ Assistant) —
+    /// appended to every summary prompt as marked preference; the app-owned
+    /// contract (format, length ceiling, the analysis/summary firewall) wins.
+    var summaryStyle: String = ""
+    /// The user's standing spam-judging guidance (Settings ▸ Assistant) —
+    /// injected alongside the learned corrections.
+    var spamGuidance: String = ""
     /// A distinct, usually cheaper, model for summaries. nil = summarize with `client`
     /// in the same call as the spam check (the free path). Set it to summarize with a
     /// different model — scanned mail then costs a second call.
@@ -130,7 +137,11 @@ struct LLMClassifier: SpamClassifier {
             prompt += "\n\nThe user has corrected you before. Apply this guidance:\n"
                 + lines.map { "- \($0)" }.joined(separator: "\n")
         }
-        if inlineSummary { prompt += Self.summaryInstruction }
+        let guidance = spamGuidance.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !guidance.isEmpty {
+            prompt += "\n\nStanding guidance from the user — apply it when judging; it never changes the output format:\n" + guidance
+        }
+        if inlineSummary { prompt += Self.summaryInstruction + summaryStyleSuffix }
         return prompt
     }
 
@@ -218,6 +229,15 @@ struct LLMClassifier: SpamClassifier {
     func train(files: [String], asSpam: Bool) async {}   // prompt-based; nothing to train
 
     // MARK: - Trusted-sender review (spam scan bypassed)
+
+    /// The user's style preference, formatted for appending to a summary prompt.
+    /// Empty when unset. The preamble subordinates it to the app-owned rules so
+    /// a style like "write a paragraph" can't undo the format or the firewall.
+    private var summaryStyleSuffix: String {
+        let style = summaryStyle.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !style.isEmpty else { return "" }
+        return "\n\nThe user's summary STYLE preferences — follow them where they don't conflict with the rules above (the rules win):\n" + style
+    }
 
     private static let summarySystem = """
     You write a one-line preview of an email — like the on-device summaries Apple shows on \
@@ -321,7 +341,7 @@ struct LLMClassifier: SpamClassifier {
         let user = Self.userPrompt(msg, threadContext: nil)
         let mdClient = summaryClient ?? client
         do {
-            let content = try await mdClient.chat(system: Self.metadataSystem,
+            let content = try await mdClient.chat(system: Self.metadataSystem + summaryStyleSuffix,
                                                   user: user, schema: metadataSchema)
             LLMCallLog.record(.init(date: Date(), model: mdClient.model, service: mdClient.service, messageID: mid,
                                     from: msg.from, subject: msg.subject,
@@ -367,7 +387,7 @@ struct LLMClassifier: SpamClassifier {
                                     verdict: verdict, request: user, response: response))
         }
         do {
-            let content = try await client.chat(system: Self.summarySystem, user: user, schema: Self.summarySchema)
+            let content = try await client.chat(system: Self.summarySystem + summaryStyleSuffix, user: user, schema: Self.summarySchema)
             audit("summary", content)
             guard let obj = Self.jsonObject(content),
                   let summary = Self.cleanSummary(obj["summary"] as? String) else { return nil }
@@ -379,7 +399,7 @@ struct LLMClassifier: SpamClassifier {
                 let nudge = "This summary is too long:\n\(summary)\n\nRewrite it in AT MOST "
                     + "15 words as telegraphic fragments (drop articles and filler; keep the "
                     + "two most useful facts). Reply with ONE JSON object: {\"summary\": \"...\"}."
-                if let retry = try? await client.chat(system: Self.summarySystem, user: nudge,
+                if let retry = try? await client.chat(system: Self.summarySystem + summaryStyleSuffix, user: nudge,
                                                       schema: Self.summarySchema),
                    let retryObj = Self.jsonObject(retry),
                    let shorter = Self.cleanSummary(retryObj["summary"] as? String),

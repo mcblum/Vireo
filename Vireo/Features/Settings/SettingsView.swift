@@ -465,6 +465,15 @@ private struct AssistantSettings: View {
                     ))
                     Tip("The assistant reviews new inbox mail the Bayesian filter didn't flag and can promote it to Spam. It only runs while **Spam filtering** is on (also on the Spam tab). Reversible — correct it with “Not Spam”.", icon: "shield")
                 }
+                VStack(alignment: .leading, spacing: 6) {
+                    TextField("Judging guidance", text: $draft.spamGuidance,
+                              prompt: Text("e.g. mail from *.nationalmachine.io is my own infrastructure \u{2014} never spam"),
+                              axis: .vertical)
+                        .lineLimit(2...4)
+                        .onChange(of: draft.spamGuidance) { commit() }
+                        .disabled(!draft.enabled || !draft.spamDetection)
+                    Tip("Standing guidance the model sees on every spam judgment, alongside what it learns from your Spam / Not Spam corrections. It can steer decisions, never the app\u{2019}s output format.", icon: "text.badge.checkmark")
+                }
                 Button("Open Spam settings") { openSpam() }
             }
 
@@ -474,6 +483,17 @@ private struct AssistantSettings: View {
                         .onChange(of: draft.summaries) { commit() }
                         .disabled(!draft.enabled)
                     Tip("Adds an Apple-style one-line summary to each message, shown in the list and at the top of the reader. For scanned mail it rides along in the spam check (no extra cost); for trusted senders it's a separate quick call.", icon: "text.quote")
+                }
+                if draft.summaries {
+                    VStack(alignment: .leading, spacing: 6) {
+                        TextField("Summary style", text: $draft.summaryStyle,
+                                  prompt: Text("e.g. max 10 words; always include dollar amounts and due dates"),
+                                  axis: .vertical)
+                            .lineLimit(2...4)
+                            .onChange(of: draft.summaryStyle) { commit() }
+                            .disabled(!draft.enabled)
+                        Tip("Your taste, applied to every summary \u{2014} phrasing, length, what to always include. Vireo\u{2019}s core rules (one line, no spam-analysis language, facts only) still apply on top. Takes effect on newly generated summaries; use Re-summarize in the reader to refresh an old one.", icon: "paintbrush.pointed")
+                    }
                 }
                 if draft.summaries, draft.backend == .api {
                     VStack(alignment: .leading, spacing: 6) {

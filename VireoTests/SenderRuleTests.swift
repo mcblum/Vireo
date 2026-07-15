@@ -276,3 +276,38 @@ final class SenderRuleTests: XCTestCase {
         return path
     }
 }
+
+/// User prompt-guidance injection (Settings ▸ Assistant): standing spam
+/// guidance rides the classify prompt; the summary style rides the summary
+/// prompts. Both are marked as subordinate to the app-owned rules, and an
+/// empty field injects NOTHING (the prompts stay byte-identical).
+@MainActor
+final class PromptGuidanceTests: XCTestCase {
+    private func classifier(style: String = "", guidance: String = "") -> LLMClassifier {
+        LLMClassifier(client: LLMClient(baseURL: "http://localhost:1", model: "m"),
+                      log: LLMActivityLog(), summaries: true,
+                      summaryStyle: style, spamGuidance: guidance)
+    }
+
+    func test_spamGuidance_appearsInSystemPrompt_markedSubordinate() {
+        let prompt = classifier(guidance: "mail from *.lab.example is my own infra — never spam")
+            .systemPrompt(sender: "a@b.example")
+        XCTAssertTrue(prompt.contains("Standing guidance from the user"))
+        XCTAssertTrue(prompt.contains("*.lab.example"))
+        XCTAssertTrue(prompt.contains("never changes the output format"))
+    }
+
+    func test_emptyFields_injectNothing() {
+        let bare = classifier().systemPrompt(sender: "a@b.example")
+        XCTAssertFalse(bare.contains("Standing guidance"))
+        XCTAssertFalse(bare.contains("STYLE preferences"))
+    }
+
+    func test_summaryStyle_ridesTheInlineSummaryInstruction() {
+        let prompt = classifier(style: "max 10 words; include dollar amounts")
+            .systemPrompt(sender: "a@b.example")
+        XCTAssertTrue(prompt.contains("STYLE preferences"))
+        XCTAssertTrue(prompt.contains("include dollar amounts"))
+        XCTAssertTrue(prompt.contains("the rules win"))
+    }
+}
