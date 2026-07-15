@@ -105,6 +105,9 @@ struct MessageListView: View {
     /// a full table rebuild — which used to stutter scroll while classifying 87k.
     @AppStorage("pmListPreview") private var listPreviewPref = "summary"
     @AppStorage("pmListPreviewChars") private var listPreviewChars = 120
+    /// Appearance ▸ show the assistant's verdict pills on list rows. Hiding
+    /// keeps the summary/preview line — only the colored pill goes.
+    @AppStorage("pmShowAssistantBadges") private var showAssistantBadges = true
 
     /// Body-preview mode: rows show the message's opening text instead of the
     /// AI summary (Settings ▸ Appearance). Verdict pills are unaffected.
@@ -128,13 +131,18 @@ struct MessageListView: View {
             if !verdictsCache.isEmpty { verdictsCache = [:]; badgeVersion += 1 }
             return
         }
+        // Badges hidden (Appearance): keep the summary/preview line, drop the
+        // colored pill — a snippet-shaped badge renders exactly that.
+        func pillStripped(_ badge: AssistantBadge) -> AssistantBadge {
+            showAssistantBadges ? badge : AssistantBadge(snippet: badge.summary)
+        }
         var out: [String: AssistantBadge] = [:]
         for thread in displayedCache {
             if let entry = activity.byMessage[thread.topMessageID],
                var badge = AssistantBadge(entry, isTrusted: MailSender.extractAddress(entry.from)
                    .map(state.senderRules.contains) ?? false) {
                 if bodyPreviewMode { badge.summary = bodyPreview(thread.topMessageID) ?? "" }
-                out[thread.id] = badge
+                out[thread.id] = pillStripped(badge)
             } else if bodyPreviewMode, let snippet = bodyPreview(thread.topMessageID) {
                 out[thread.id] = AssistantBadge(snippet: snippet)
             }
@@ -146,7 +154,7 @@ struct MessageListView: View {
                 if let entry = activity.byMessage[m.id],
                    let badge = AssistantBadge(entry, isTrusted: MailSender.extractAddress(entry.from)
                        .map(state.senderRules.contains) ?? false) {
-                    out[m.id] = badge
+                    out[m.id] = pillStripped(badge)
                 }
             }
         }
@@ -234,6 +242,7 @@ struct MessageListView: View {
         .onChange(of: state.sortNewestFirst) { threads = sortedByDate(threads); recompute() }
         .onChange(of: state.listFilters) { recompute(); rebuildVerdicts() }   // filter chips → re-narrow (+ badges for the new subset)
         .modifier(PreviewPrefRefresh(pref: listPreviewPref, chars: listPreviewChars,
+                                     badges: showAssistantBadges,
                                      onPref: rebuildVerdicts, onChars: rebuildVerdicts))
         .onReceive(state.snippetStore.$revision) { _ in if bodyPreviewMode { rebuildVerdicts() } }
         // Child badges/summaries key off expanded threads' previews — refresh the
@@ -1509,12 +1518,14 @@ struct SkeletonRow: View {
 private struct PreviewPrefRefresh: ViewModifier {
     let pref: String
     let chars: Int
+    let badges: Bool
     let onPref: () -> Void
     let onChars: () -> Void
     func body(content: Content) -> some View {
         content
             .onChange(of: pref) { onPref() }
             .onChange(of: chars) { onChars() }
+            .onChange(of: badges) { onPref() }   // show/hide badge pills → re-badge visible rows
     }
 }
 

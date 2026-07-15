@@ -63,6 +63,16 @@ final class AssistantBadgeTests: XCTestCase {
         XCTAssertEqual(badge.display.text, "")
     }
 
+    func test_hiddenBadgesKeepTheSummaryLine() {
+        // Appearance ▸ "Assistant badges" off: rebuildVerdicts re-wraps each
+        // verdict badge as a snippet badge — the pill goes, the row's summary
+        // line stays. Pin that re-wrap's shape.
+        let full = AssistantBadge(activity(verdict: "spam", summary: "Wire transfer scam"))!
+        let stripped = AssistantBadge(snippet: full.summary)
+        XCTAssertEqual(stripped.kind, .summaryOnly)          // renders no pill
+        XCTAssertEqual(stripped.summary, "Wire transfer scam") // keeps the line
+    }
+
     func test_errorVerdictIsErrorBadge() {
         // A reachable-but-unparseable verdict shows the grey "Error" badge (+ Retry).
         XCTAssertEqual(AssistantBadge(activity(verdict: "error"))?.kind, .error)

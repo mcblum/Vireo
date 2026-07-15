@@ -12,6 +12,7 @@ struct AppearanceSettings: View {
     @AppStorage("pmListLimit") private var listLimit = 2000
     @AppStorage("pmListPreview") private var listPreview = "summary"
     @AppStorage("pmListPreviewChars") private var listPreviewChars = 120
+    @AppStorage("pmShowAssistantBadges") private var showAssistantBadges = true
     @EnvironmentObject private var appState: AppState
 
     private var summariesAvailable: Bool { appState.llm.isConfigured && appState.llm.summaries }
@@ -71,6 +72,10 @@ struct AppearanceSettings: View {
                 }
                 if !summariesAvailable {
                     Button("Open Assistant settings") { appState.requestedSettingsTab = .assistant }
+                }
+                VStack(alignment: .leading, spacing: 6) {
+                    Toggle("Assistant badges", isOn: $showAssistantBadges)
+                    Tip("The small colored pills on list rows showing the assistant's verdict — OK, Flag?, Spam, Trusted, and the sparkles mark on summarized mail. Hiding them keeps the summary line; the Assistant panel still shows every decision.", icon: "checkmark.seal")
                 }
                 VStack(alignment: .leading, spacing: 6) {
                     HStack(spacing: 12) {
