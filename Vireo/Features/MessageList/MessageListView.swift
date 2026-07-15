@@ -955,9 +955,10 @@ struct MessageListView: View {
             dismiss(targets)
             state.markSpam(targets)
         case .notSpam:
-            // In the Spam folder, not-spam moves it out → hide it. In the inbox it's
-            // just dismissing the assistant's flag — the message stays put.
-            if state.sidebarSelection == "spam" { dismiss(targets) }
+            // In a spam view (smart view or junk-role folder), not-spam moves it
+            // out → hide it. In the inbox it's just dismissing the assistant's
+            // flag — the message stays put.
+            if state.isSpamContext(state.sidebarSelection) { dismiss(targets) }
             state.markNotSpam(targets)
         case .toggleFlag:
             targets.forEach { state.toggleFlag($0) }
@@ -1167,8 +1168,9 @@ struct MessageListView: View {
         } label: {
             Label(n > 1 ? "Move \(n) to Folder" : "Move to Folder", systemImage: "folder")
         }
-        if state.sidebarSelection == "spam" {
-            // In the Spam folder the only meaningful move is rescuing it.
+        if state.isSpamContext(state.sidebarSelection) {
+            // In any spam view (smart view OR a junk-role folder) the only
+            // meaningful move is rescuing it.
             Button { perform(.notSpam, on: targets) } label: {
                 Label(n > 1 ? "Not Spam (\(n))" : "Not Spam", systemImage: "checkmark.shield")
             }

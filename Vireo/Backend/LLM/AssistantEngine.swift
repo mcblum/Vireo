@@ -59,6 +59,8 @@ final class AssistantEngine: ObservableObject {
     private let hooks: Hooks
     /// See catchUpAssistant: errored mail re-queues once per launch.
     private var requeuedErrorsThisLaunch = false
+    /// See catchUpAssistant: the spam-detection-off skip logs once per launch.
+    private var loggedSpamDetectionOff = false
     /// Test seam: lets the E2E suite simulate "next launch" without a relaunch.
     func resetErrorRequeueForTesting() { requeuedErrorsThisLaunch = false }
     private var llm: LLMConfig { hooks.llm() }
@@ -369,7 +371,23 @@ final class AssistantEngine: ObservableObject {
     /// on a huge backlog — successive syncs work through it. (Older history is left
     /// for the on-demand "Scan" button.) Called after each sync's classification pass.
     func catchUpAssistant() async {
-        guard llm.isConfigured, llm.spamDetection, !llmBusy else { return }
+        // Every skip states its reason: "new mail never gets a badge" is
+        // undiagnosable when the pass declines silently (field find 2026-07-15 —
+        // summaries kept working via summarize-on-view, so the assistant LOOKED
+        // alive while classification never ran). Config-state skips log once per
+        // launch (they'd repeat every sync); transient ones log each time.
+        guard llm.isConfigured else { return }
+        guard llm.spamDetection else {
+            if !loggedSpamDetectionOff {
+                loggedSpamDetectionOff = true
+                DebugLog.log("assistant: catch-up skipped — spam detection is OFF (Settings ▸ Assistant); new mail gets no verdicts")
+            }
+            return
+        }
+        guard !llmBusy else {
+            DebugLog.log("assistant: catch-up skipped — another assistant pass is still running")
+            return
+        }
         // Busy flag BEFORE the first await — the old post-await set left a window
         // where a second entrant (previewLLM, another catch-up) could slip past
         // the guard and interleave with this pass.
@@ -389,7 +407,10 @@ final class AssistantEngine: ObservableObject {
             try? await notmuch.tag(remove: ["llm-error"], matching: "tag:llm-error", lane: .background)
         }
         let inboxClause = folders.inboxFolderClause()
-        guard !inboxClause.isEmpty else { return }
+        guard !inboxClause.isEmpty else {
+            DebugLog.log("assistant: catch-up skipped — no inbox-role folders resolved")
+            return
+        }
         let since = Int(Date().addingTimeInterval(-30 * 24 * 3600).timeIntervalSince1970)   // last 30 days
         let window = "tag:inbox and (\(inboxClause)) and not tag:llm-reviewed and not tag:llm-error and date:@\(since)..\(exclusionClause())"
         // Canonical message-ids, NOT files: Gmail keeps 2+ files per message

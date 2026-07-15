@@ -339,7 +339,7 @@ struct ReaderView: View {
     /// Reply/triage actions for one message — shared by the reader body's right-click menu
     /// (single view and each conversation block). Mirrors the toolbar, scoped to `m`.
     private func contextActions(for m: ParsedMessage) -> MailContextActions {
-        let inSpam = state.sidebarSelection == "spam"
+        let inSpam = state.isSpamContext(state.sidebarSelection)
         let leaveView = advancePastCurrent   // triage removes it from view → flow to the next
         return MailContextActions(
             reply:        { state.reply(to: m, all: false) },
@@ -633,7 +633,7 @@ struct ReaderView: View {
     /// toggle keep their own spots (field spec).
     private func overflowTriageMenu(_ m: ParsedMessage) -> some View {
         let focused = actsOnSingleMessage
-        let inSpam = state.sidebarSelection == "spam"
+        let inSpam = state.isSpamContext(state.sidebarSelection)
         return TriageMenu(systemName: "ellipsis.circle", help: "More actions") {
             if !isWindow {
                 Button(focused ? "Open Message in New Window" : "Open Thread in New Window") {
@@ -760,7 +760,7 @@ struct ReaderView: View {
                 advancePastCurrent()
             }
             // Spam: in the Spam view this rescues (Not Spam); elsewhere it files to spam.
-            let inSpam = state.sidebarSelection == "spam"
+            let inSpam = state.isSpamContext(state.sidebarSelection)
             TriageButton(systemName: inSpam ? "checkmark.shield" : "xmark.bin",
                          help: inSpam ? "Not spam" : "Mark as spam") {
                 if inSpam { state.markNotSpam(messageID: m.id) } else { state.markSpam(messageID: m.id) }

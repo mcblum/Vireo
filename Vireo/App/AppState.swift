@@ -1395,6 +1395,31 @@ final class AppState: ObservableObject {
 
     /// Map any sidebar item id to its notmuch query (so actions can target a
     /// right-clicked row, not just the active selection).
+    /// True when a sidebar selection shows spam mail: the smart Spam view, an
+    /// account's junk-ROLE folder ([Gmail]/Spam, Junk, …), or a group's common
+    /// Junk view. The list/reader spam actions key off this — "Not Spam" must be
+    /// offered in EVERY spam context, not just the smart view (field find
+    /// 2026-07-15: in the Gmail account's Spam FOLDER the menu offered "Mark as
+    /// Spam" instead, and rescuing was impossible from there).
+    func isSpamContext(_ id: String?) -> Bool {
+        Self.isSpamContext(id, junkPaths: junkFolderPaths())
+    }
+    /// Pure core (tests pin it): `junkPaths` = the accounts' junk-role folder paths.
+    nonisolated static func isSpamContext(_ id: String?, junkPaths: [String]) -> Bool {
+        guard let id else { return false }
+        if id == "spam" { return true }
+        if id.hasPrefix("folder:") {
+            return junkPaths.contains(String(id.dropFirst("folder:".count)))
+        }
+        if id.hasPrefix("gfolder:") {
+            let rest = id.dropFirst("gfolder:".count)
+            if let colon = rest.firstIndex(of: ":") {
+                return CommonFolder(rawValue: String(rest[..<colon])) == .junk
+            }
+        }
+        return false
+    }
+
     func query(forSidebarID id: String?) -> NotmuchQuery {
         // A specific account folder: "folder:<maildir>/<relpath>". Junk/Trash
         // folder views show their PHYSICAL contents — their mail carries the
@@ -2229,9 +2254,24 @@ final class AppState: ObservableObject {
     }
     func markNotSpam(_ threads: [ThreadSummary]) {
         guard !threads.isEmpty else { return }
-        let inbox = inboxFolderClause()
-        let base = selector(threads: threads)
-        applySpamLabel(selector: inbox.isEmpty ? "\(base) and tag:spam" : "\(base) and ((\(inbox)) or tag:spam)", spam: false)
+        applySpamLabel(selector: "\(selector(threads: threads)) and \(notSpamClause())", spam: false)
+    }
+    /// The clause selecting a thread's rescue-relevant copies for Not Spam:
+    /// tagged spam, in an inbox folder (an assistant Flag? being dismissed), or
+    /// in a junk-ROLE folder. The junk-folder arm is what makes rescue work on
+    /// SERVER-filed spam (Gmail's own filter): those copies carry no local
+    /// tag:spam and aren't in an inbox folder, so the old
+    /// "(inbox) or tag:spam" selector matched nothing — "Not Spam" from the
+    /// Spam folder view silently did nothing for them.
+    private func notSpamClause() -> String {
+        Self.notSpamClause(inboxClause: inboxFolderClause(), junkPaths: junkFolderPaths())
+    }
+    /// Pure core (tests pin it) — see the doc comment above.
+    nonisolated static func notSpamClause(inboxClause: String, junkPaths: [String]) -> String {
+        var clauses = ["tag:spam"]
+        if !inboxClause.isEmpty { clauses.append("(\(inboxClause))") }
+        clauses += junkPaths.map { "folder:\"\($0)\"" }
+        return "(\(clauses.joined(separator: " or ")))"
     }
     /// Batched read/unread for a multi-selection — ONE notmuch pass over a single
     /// selector. Per-thread toggling fired N concurrent `notmuch tag` writes that
@@ -2517,13 +2557,11 @@ final class AppState: ObservableObject {
     func markNotSpam(messageID id: String, reason: String? = nil) {
         applySpamLabel(selector: NotmuchClient.idTerm(id), spam: false, reason: reason)
     }
-    /// Thread-level not-spam: rescue any spam-tagged copies AND clear an assistant flag
-    /// on the inbox copy (so "Mark as not spam" works whether it's in Spam or just Flag?).
+    /// Thread-level not-spam: rescue any spam-tagged OR junk-folder copies AND clear an
+    /// assistant flag on the inbox copy (so "Mark as not spam" works whether it's in
+    /// Spam — Vireo-filed or server-filed — or just Flag?). See `notSpamClause`.
     func markNotSpam(_ t: ThreadSummary) {
-        let inbox = inboxFolderClause()
-        let sel = inbox.isEmpty ? "thread:\(t.threadID) and tag:spam"
-                                : "thread:\(t.threadID) and ((\(inbox)) or tag:spam)"
-        applySpamLabel(selector: sel, spam: false)
+        applySpamLabel(selector: "thread:\(t.threadID) and \(notSpamClause())", spam: false)
     }
 
     /// Map the mover's unresolved (folder, Message-ID) pairs back to the local
