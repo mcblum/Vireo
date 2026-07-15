@@ -1363,10 +1363,15 @@ final class AppState: ObservableObject {
 
     /// Query a group's common folder by unioning each member's matching folder.
     private func query(forGroup group: MailGroup, common: CommonFolder) -> NotmuchQuery {
+        // Junk/Trash views show their PHYSICAL contents — same exclusion lift as
+        // the per-account folder rows in query(forSidebarID:), or the group's
+        // Junk/Trash item shows an empty pane over full folders.
+        let liftExclusions = common == .junk || common == .trash
         let parts = group.accounts.flatMap { address in
             folders(forAccountID: address)
                 .filter { $0.common == common }
-                .map { NotmuchQuery.folder($0.notmuchPath) }
+                .map { liftExclusions ? NotmuchQuery.folderContents($0.notmuchPath)
+                                      : NotmuchQuery.folder($0.notmuchPath) }
         }
         return parts.isEmpty ? .inbox : .anyOf(parts)
     }
