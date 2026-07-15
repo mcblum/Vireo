@@ -10,7 +10,10 @@ VERDICTS="$SUP/llm-verdicts.json"
 CALLS="$SUP/llm-calls.jsonl"
 CONFIG="$SUP/config.json"
 NM_CONFIG="$SUP/notmuch-config"
-NOTMUCH() { NOTMUCH_CONFIG="$NM_CONFIG" notmuch "$@"; }
+# Use the system notmuch if present, else the copy bundled inside Vireo.app —
+# the affected Mac almost certainly only has the bundled one.
+NM_BIN="$(command -v notmuch || echo /Applications/Vireo.app/Contents/Helpers/notmuch)"
+NOTMUCH() { NOTMUCH_CONFIG="$NM_CONFIG" "$NM_BIN" "$@"; }
 
 echo "=================================================================="
 echo "VIREO ASSISTANT DIAGNOSTIC   ($(date))"
@@ -24,7 +27,7 @@ if [[ -f "$CONFIG" ]]; then
 import json,sys
 c=json.load(open(sys.argv[1]))
 llm=c.get("llm",{}) or {}
-for k in ("service","baseURL","model","summaryModel","spamDetection","summaries","mode"):
+for k in ("enabled","backend","baseURL","model","summaryModel","spamDetection","summaries","mode"):
     print(f"  llm.{k:14} = {llm.get(k)}")
 PY
 else
@@ -39,7 +42,10 @@ if [[ -f "$VERDICTS" ]]; then
   python3 - "$VERDICTS" <<'PY'
 import json,sys,collections
 d=json.load(open(sys.argv[1]))
-bm=d.get("byMessage",{})
+# LLMActivityLog.persist() encodes byMessage AS the top-level dict — there is
+# no "byMessage" wrapper key. (An earlier version of this script looked for
+# one and reported every store as empty.)
+bm=d if not isinstance(d,dict) or "byMessage" not in d else d["byMessage"]
 print(f"  byMessage entries: {len(bm)}")
 verd=collections.Counter(v.get("verdict") for v in bm.values())
 print(f"  verdict tally:     {dict(verd)}")
@@ -71,14 +77,15 @@ python3 - "$VERDICTS" <<PY
 import json,subprocess,os,sys
 env=dict(os.environ, NOTMUCH_CONFIG="$NM_CONFIG")
 try:
-    raw=subprocess.check_output(["notmuch","search","--output=messages",
+    raw=subprocess.check_output(["$NM_BIN","search","--output=messages",
         "--limit=15","--sort=newest-first","tag:inbox"],env=env,text=True).split()
     # text format prefixes "id:"; Vireo stores the bare id (JSON format). Strip it.
     ids=[i[3:] if i.startswith("id:") else i for i in raw]
 except Exception as e:
     print("  notmuch failed:",e); sys.exit(0)
 try:
-    bm=json.load(open("$VERDICTS")).get("byMessage",{})
+    d=json.load(open("$VERDICTS"))
+    bm=d if "byMessage" not in d else d["byMessage"]   # store IS the top-level dict
 except Exception:
     bm={}
 hit=miss=0
