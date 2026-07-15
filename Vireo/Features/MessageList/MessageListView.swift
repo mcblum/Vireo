@@ -2398,7 +2398,11 @@ struct ThreadRow: View, Equatable {
 
 /// The assistant's verdict for a row, derived from a logged `LLMActivity`.
 struct AssistantBadge: Equatable {
-    enum Kind { case ok, trusted, wouldFlag, spam, error, summaryOnly }
+    // `.summarized` = the assistant summarized this message but didn't classify it
+    // (a summary-only verdict) — shows a subtle sparkles pill so the row doesn't look
+    // untouched. `.summaryOnly` = a body-preview snippet (Appearance ▸ body mode), which
+    // is just the message's opening text and carries NO pill.
+    enum Kind { case ok, trusted, wouldFlag, spam, error, summarized, summaryOnly }
     let kind: Kind
     let reason: String
     /// One-line preview under the subject: the AI summary — or, in body-preview
@@ -2424,7 +2428,7 @@ struct AssistantBadge: Equatable {
             case "ham":     kind = .ok
             case "spam":    kind = (a.applied == true) ? .spam : .wouldFlag
             case "error":   kind = .error   // the model couldn't be reached / parsed for this one
-            case "summary": kind = .summaryOnly   // on-demand summary, no verdict — no pill
+            case "summary": kind = .summarized   // summarized but not classified — subtle pill
             default:        return nil
             }
         }
@@ -2439,9 +2443,14 @@ struct AssistantBadge: Equatable {
         case .wouldFlag:   return ("Flag?", .yellow)
         case .spam:        return ("Spam", .red)
         case .error:       return ("Error", .gray)
-        case .summaryOnly: return ("", .secondary)   // never rendered — no pill for summary-only
+        case .summarized:  return ("Summary", .secondary)   // shown as a sparkles glyph (see `symbol`)
+        case .summaryOnly: return ("", .secondary)   // never rendered — no pill for a body-preview snippet
         }
     }
+
+    /// SF Symbol shown instead of text, for pills that read better as a glyph.
+    /// `.summarized` uses a subtle sparkles mark rather than the word "Summary".
+    var symbol: String? { kind == .summarized ? "sparkles" : nil }
 }
 
 /// Small inline pill showing the assistant's verdict; hover reveals the reason.
@@ -2449,12 +2458,17 @@ private struct AssistantPill: View {
     let badge: AssistantBadge
     var body: some View {
         let d = badge.display
-        Text(d.text)
-            .font(.system(size: 9, weight: .semibold))
-            .padding(.horizontal, 5).padding(.vertical, 1)
-            .background(Capsule().fill(d.color.opacity(0.18)))
-            .foregroundStyle(d.color)
-            .help(badge.reason.isEmpty ? "Assistant: \(d.text)" : badge.reason)
+        Group {
+            if let symbol = badge.symbol {
+                Image(systemName: symbol).font(.system(size: 8, weight: .semibold))
+            } else {
+                Text(d.text).font(.system(size: 9, weight: .semibold))
+            }
+        }
+        .padding(.horizontal, 5).padding(.vertical, 1)
+        .background(Capsule().fill(d.color.opacity(0.18)))
+        .foregroundStyle(d.color)
+        .help(badge.reason.isEmpty ? "Assistant: \(d.text)" : badge.reason)
     }
 }
 

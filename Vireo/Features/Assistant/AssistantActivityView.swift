@@ -406,17 +406,27 @@ struct AssistantActivityView: View {
         haystackRevision = log.revision
     }
 
+    /// The feed shows the assistant's DECISIONS — spam/ham/trusted/error — not the
+    /// summary-only records the summarize/metadata pass creates. Those surface
+    /// inline in the message list; here they'd bury the real verdicts (a typical
+    /// mailbox has far more summaries than classifications) and, before this, all
+    /// rendered as a false "Error". An entry that WAS classified keeps its verdict
+    /// even when it also carries a summary, so it still appears.
+    private var decisions: [LLMActivity] {
+        log.recent.filter { $0.verdict != "summary" }
+    }
+
     /// Filter by subject / sender / reason / verdict / model — a cheap substring test
     /// against the prebuilt index.
     private var filtered: [LLMActivity] {
         let q = query.trimmingCharacters(in: .whitespaces).lowercased()
-        guard !q.isEmpty else { return log.recent }
-        return log.recent.filter { haystack[$0.id]?.contains(q) ?? false }
+        guard !q.isEmpty else { return decisions }
+        return decisions.filter { haystack[$0.id]?.contains(q) ?? false }
     }
 
     var body: some View {
         VStack(spacing: 0) {
-            if !log.recent.isEmpty { AssistantSearchBar(text: $search, prompt: "Search activity") }
+            if !decisions.isEmpty { AssistantSearchBar(text: $search, prompt: "Search activity") }
             listContent.frame(maxWidth: .infinity, maxHeight: .infinity)
         }
         .onAppear { displayRevision = log.revision; rebuildHaystackIfNeeded() }
@@ -437,7 +447,7 @@ struct AssistantActivityView: View {
     }
 
     @ViewBuilder private var listContent: some View {
-        if log.recent.isEmpty {
+        if decisions.isEmpty {
             ContentUnavailableView("No assistant activity yet", systemImage: "sparkles",
                 description: Text("When the AI assistant reviews incoming mail, every decision it makes shows up here."))
         } else if filtered.isEmpty {
@@ -467,6 +477,40 @@ struct AssistantActivityView: View {
 
 /// Placeholder rows shown while the activity table measures its rows on first open — same
 /// silhouette as `ActivityRow` (a verdict pill + three text lines), pulsing softly.
+/// How an activity-feed entry's verdict maps to a badge + row actions. The single
+/// source of truth for both the label and the action chips, kept as a pure,
+/// internal enum so it's unit-testable: a missing case here once painted every
+/// summary-only entry (the majority of the feed) as a grey "Error" with a Retry
+/// button, because `"summary"` fell through to `default`. A trusted sender (live
+/// allowlist, or an entry the assistant recorded as `trusted`) supersedes any
+/// stale per-message verdict — trusted mail is never spam/error.
+enum VerdictKind: Equatable {
+    case ok, trusted, wouldFlag, spam, summary, error
+
+    static func from(verdict: String, applied: Bool?, trusted: Bool) -> VerdictKind {
+        if trusted || verdict == "trusted" { return .trusted }
+        switch verdict {
+        case "ham":     return .ok
+        case "spam":    return applied == true ? .spam : .wouldFlag
+        case "summary": return .summary
+        default:        return .error
+        }
+    }
+
+    /// Fixed-width badge label + tint. Severity gradient for spam: yellow "Would
+    /// flag" (not yet moved) → red "Spam" (actually filed).
+    var badge: (label: String, color: Color) {
+        switch self {
+        case .trusted:   return ("Trusted", .blue)
+        case .ok:        return ("OK", .green)
+        case .wouldFlag: return ("Would flag", .yellow)
+        case .spam:      return ("Spam", .red)
+        case .summary:   return ("Summary", .secondary)
+        case .error:     return ("Error", .gray)
+        }
+    }
+}
+
 private struct ActivityRow: View {
     let entry: LLMActivity
     var isRetrying = false
@@ -584,6 +628,7 @@ private struct ActivityRow: View {
                 case .ok:        markSpamChip
                 case .wouldFlag: markSpamChip; notSpamChip
                 case .spam:      notSpamChip
+                case .summary:   EmptyView()   // a summary isn't a decision — nothing to act on
                 case .error:     if isRetrying { retryingIndicator } else { retryChip }
                 }
             }
@@ -592,14 +637,8 @@ private struct ActivityRow: View {
         }
     }
 
-    private enum VerdictKind { case ok, trusted, wouldFlag, spam, error }
     private var verdictKind: VerdictKind {
-        if effectivelyTrusted { return .trusted }
-        switch entry.verdict {
-        case "ham":  return .ok
-        case "spam": return entry.applied == true ? .spam : .wouldFlag
-        default:     return .error
-        }
+        VerdictKind.from(verdict: entry.verdict, applied: entry.applied, trusted: isTrusted)
     }
 
     /// File it as spam (the mail-event listeners handle training + correcting the model).
@@ -664,21 +703,8 @@ private struct ActivityRow: View {
         .padding(12)
     }
 
-    /// A trusted sender (or an entry the assistant recorded as `trusted`) supersedes any
-    /// stale per-message verdict — trusted mail is never spam/error.
-    private var effectivelyTrusted: Bool { isTrusted || entry.verdict == "trusted" }
-
     @ViewBuilder private var badge: some View {
-        let (label, color): (String, Color) = {
-            if effectivelyTrusted { return ("Trusted", .blue) }
-            switch entry.verdict {
-            // Severity gradient: yellow "Would flag" → (orange "Move to Spam"
-            // action) → red "Spam" once it's actually moved.
-            case "spam":  return entry.applied == true ? ("Spam", .red) : ("Would flag", .yellow)
-            case "ham":   return ("OK", .green)
-            default:      return ("Error", .gray)
-            }
-        }()
+        let (label, color) = verdictKind.badge
         Text(label)
             .font(.caption2.weight(.semibold))
             .padding(.horizontal, 6).padding(.vertical, 2)

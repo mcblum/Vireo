@@ -20,6 +20,14 @@ struct ReleaseNote: Identifiable {
 enum ReleaseNotes {
     static let all: [ReleaseNote] = [
         ReleaseNote(
+            version: "0.0.41",
+            date: "July 2026",
+            headline: "No more phantom errors in the assistant",
+            changes: [
+                "Fixed the assistant panel showing your summarized mail as \u{201C}Error.\u{201D} The panel had no name for a summary-only entry, so it painted most of the list gray with a Retry button that had nothing to retry \u{2014} even though nothing had failed and the model\u{2019}s work was fine all along. The panel now lists just the real decisions \u{2014} spam, not-spam, trusted \u{2014} and never mistakes a summary for a failure.",
+                "Mail the assistant has summarized but not spam-checked now carries a subtle sparkles mark in the list, so a summarized message no longer looks untouched.",
+            ]),
+        ReleaseNote(
             version: "0.0.40",
             date: "July 2026",
             headline: "Apple Intelligence, meet your inbox",
