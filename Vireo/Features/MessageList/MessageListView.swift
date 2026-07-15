@@ -2400,6 +2400,11 @@ struct ThreadRow: View, Equatable {
                 }
             }
         }
+        // Fill the FIXED row height, content pinned to the top: a row whose
+        // summary hasn't landed yet is only two lines tall, and without the
+        // fill it floated vertically centered with a hover/selection box that
+        // hugged the shrunken content instead of the cell (field report).
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
         .padding(.vertical, 7)
         .padding(.horizontal, 4)
         .contentShape(Rectangle())

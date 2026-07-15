@@ -300,3 +300,24 @@ extension LLMParseTests {
         XCTAssertTrue(LLMClassifier.summaryNeedsShortening(rambler))
     }
 }
+
+/// cleanSummary strips schema punctuation the model echoed INTO the string
+/// (field report: a rendered summary ending in `}`), while leaving normal
+/// text — including internal punctuation and typographic quotes — intact.
+extension LLMParseTests {
+    func test_cleanSummary_stripsEchoedSchemaPunctuation() {
+        XCTAssertEqual(LLMClassifier.cleanSummary("Energy bill $142.60 due July 28}"),
+                       "Energy bill $142.60 due July 28")
+        XCTAssertEqual(LLMClassifier.cleanSummary("{\"Bill due Friday\"}"), "Bill due Friday")
+        XCTAssertEqual(LLMClassifier.cleanSummary("`Order shipped`"), "Order shipped")
+    }
+
+    func test_cleanSummary_leavesNormalTextAlone() {
+        XCTAssertEqual(LLMClassifier.cleanSummary("Class tonight 8:30; arrive early"),
+                       "Class tonight 8:30; arrive early")
+        XCTAssertEqual(LLMClassifier.cleanSummary("Says \u{201C}see you soon\u{201D}"),
+                       "Says \u{201C}see you soon\u{201D}")   // typographic quotes stay
+        XCTAssertNil(LLMClassifier.cleanSummary("  {} "))
+        XCTAssertNil(LLMClassifier.cleanSummary(nil))
+    }
+}

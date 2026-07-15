@@ -673,9 +673,16 @@ struct LLMClassifier: SpamClassifier {
     }
 
     /// Trim a model summary; treat empty/whitespace as nil so the UI shows nothing.
+    /// Also strips schema punctuation the model echoed INTO the string — a
+    /// summary arriving as `…due July 28}` or wrapped in stray ASCII quotes /
+    /// fence backticks (field report: a rendered summary ending in `}`). No
+    /// legitimate one-line preview starts or ends with these characters.
     static func cleanSummary(_ s: String?) -> String? {
-        let t = s?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        return t.isEmpty ? nil : t
+        let junk = CharacterSet(charactersIn: "{}\"`").union(.whitespacesAndNewlines)
+        var t = Substring(s ?? "")
+        while let first = t.unicodeScalars.first, junk.contains(first) { t.removeFirst() }
+        while let last = t.unicodeScalars.last, junk.contains(last) { t.removeLast() }
+        return t.isEmpty ? nil : String(t)
     }
 
     /// Coerce a JSON value into a Bool — accepts true bools, numbers, and common
