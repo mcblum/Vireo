@@ -20,6 +20,20 @@ struct ReleaseNote: Identifiable {
 enum ReleaseNotes {
     static let all: [ReleaseNote] = [
         ReleaseNote(
+            version: "0.0.44",
+            date: "July 2026",
+            headline: "The composer behaves \u{2014} and Vireo learns to explain itself",
+            changes: [
+                "Opening the composer no longer shoves the whole window up under the traffic lights. The sidebar, search bar, and message list stay exactly where they were while the panel slides over them.",
+                "The pointer stopped flickering in the composer. It was reading the message underneath the panel \u{2014} hover a link in your draft and the cursor flapped between hand and arrow a hundred times. The covered message now holds still (a frozen snapshot) until you close the composer.",
+                "New in Settings \u{25B8} Appearance: choose whether new messages open inline (the sliding composer) or in their own window. Replies stay inline \u{2014} they belong over the conversation they answer.",
+                "\u{201C}Not Spam\u{201D} finally appears when you\u{2019}re browsing an account\u{2019}s actual Spam folder \u{2014} not just Vireo\u{2019}s unified Spam view. And rescuing mail that Gmail\u{2019}s own filter caught now actually works; before, the menu item was missing and the rescue would have silently done nothing.",
+                "You can see a preview line under every message again \u{2014} even without the assistant configured. Rows show the message\u{2019}s opening text until AI summaries are available, and Settings \u{25B8} Appearance now tells the truth about which mode is in effect instead of showing a choice that was simultaneously selected and disabled.",
+                "Settings \u{25B8} Appearance was rebuilt as clean label-and-control rows \u{2014} two sections, no walls of explanatory text. It also gained a Default app row: see what owns your email links and make it Vireo with one click.",
+                "New in Settings \u{25B8} Diagnostics: \u{201C}Generate Troubleshooting Bundle\u{201D} packs everything needed to diagnose a problem \u{2014} settings, logs, connectivity checks, system facts \u{2014} into one zip you can attach to a bug report. The screen spells out exactly what\u{2019}s collected; message bodies, attachments, and passwords never are.",
+                "When the assistant skips reviewing new mail, it now says why in the diagnostic log (spam detection off, model unreachable, another pass running) instead of declining silently \u{2014} the difference between a five-minute diagnosis and an afternoon of guessing.",
+            ]),
+        ReleaseNote(
             version: "0.0.43",
             date: "July 2026",
             headline: "Tune the assistant\u{2019}s voice \u{2014} and summaries that get to the point",
