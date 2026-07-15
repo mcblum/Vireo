@@ -149,6 +149,36 @@ private struct SpamSettings: View {
     }
 }
 
+/// Multi-line prompt-guidance editor for Settings ▸ Assistant. A real
+/// TextEditor — Return inserts a newline; TextField's vertical axis SUBMITS
+/// on Return (field report: "hitting enter doesn't do anything"). Starts
+/// about eight lines tall, full width, placeholder overlay when empty.
+private struct GuidanceEditor: View {
+    @Binding var text: String
+    let placeholder: String
+    var disabled = false
+
+    var body: some View {
+        ZStack(alignment: .topLeading) {
+            TextEditor(text: $text)
+                .font(.body)
+                .scrollContentBackground(.hidden)
+                .padding(6)
+                .frame(maxWidth: .infinity, minHeight: 150)
+                .background(RoundedRectangle(cornerRadius: 6).fill(Color(nsColor: .textBackgroundColor)))
+                .overlay(RoundedRectangle(cornerRadius: 6).stroke(Color(nsColor: .separatorColor)))
+            if text.isEmpty {
+                Text(placeholder)
+                    .foregroundStyle(.tertiary)
+                    .padding(.horizontal, 12).padding(.top, 14)
+                    .allowsHitTesting(false)
+            }
+        }
+        .disabled(disabled)
+        .opacity(disabled ? 0.5 : 1)
+    }
+}
+
 // MARK: - Sender rules (the per-address ham/spam gate)
 
 /// Editable view of the sender rules — the user's per-address decisions, both
@@ -467,16 +497,10 @@ private struct AssistantSettings: View {
                 }
                 VStack(alignment: .leading, spacing: 6) {
                     Text("Judging guidance")
-                    TextField("Judging guidance", text: $draft.spamGuidance,
-                              prompt: Text("e.g. mail from *.nationalmachine.io is my own infrastructure \u{2014} never spam"),
-                              axis: .vertical)
-                        .labelsHidden()
-                        .textFieldStyle(.roundedBorder)
-                        .lineLimit(3...6)
-                        .multilineTextAlignment(.leading)
-                        .frame(maxWidth: .infinity)
+                    GuidanceEditor(text: $draft.spamGuidance,
+                                   placeholder: "e.g. mail from *.nationalmachine.io is my own infrastructure \u{2014} never spam",
+                                   disabled: !draft.enabled || !draft.spamDetection)
                         .onChange(of: draft.spamGuidance) { commit() }
-                        .disabled(!draft.enabled || !draft.spamDetection)
                     Tip("Added verbatim to the assistant\u{2019}s prompt on every spam judgment, alongside what it learns from your Spam / Not Spam corrections. It can steer decisions, never the app\u{2019}s output format.", icon: "text.badge.checkmark")
                 }
                 Button("Open Spam settings") { openSpam() }
@@ -492,16 +516,10 @@ private struct AssistantSettings: View {
                 if draft.summaries {
                     VStack(alignment: .leading, spacing: 6) {
                         Text("Summary style")
-                        TextField("Summary style", text: $draft.summaryStyle,
-                                  prompt: Text("e.g. max 10 words; always include dollar amounts and due dates"),
-                                  axis: .vertical)
-                            .labelsHidden()
-                            .textFieldStyle(.roundedBorder)
-                            .lineLimit(3...6)
-                            .multilineTextAlignment(.leading)
-                            .frame(maxWidth: .infinity)
+                        GuidanceEditor(text: $draft.summaryStyle,
+                                       placeholder: "e.g. max 10 words; always include dollar amounts and due dates",
+                                       disabled: !draft.enabled)
                             .onChange(of: draft.summaryStyle) { commit() }
-                            .disabled(!draft.enabled)
                         Tip("Added verbatim to the prompt behind every summary \u{2014} use it for phrasing, length, what to always include. Vireo\u{2019}s core rules (one line, no spam-analysis language, facts only) still apply on top. Takes effect on newly generated summaries; use Re-summarize in the reader to refresh an old one.", icon: "paintbrush.pointed")
                     }
                 }
