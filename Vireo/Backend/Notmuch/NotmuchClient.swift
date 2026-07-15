@@ -379,10 +379,20 @@ actor NotmuchClient {
     /// Served from `threadCache` on a hit (no child process at all).
     func showThread(messageID: String) async throws -> [ParsedMessage] {
         if let cached = threadCache[messageID] { return cached }
-        let args = ["show", "--format=json", "--include-html",
-                    "--entire-thread=true", Self.idTerm(messageID)]
         do {
-            let messages = try await parseThread(run(args), fallbackID: messageID)
+            // Bare id first (the common case, cheapest query). A spam/trash
+            // message is INVISIBLE to it — notmuch's exclude_tags apply to
+            // `show` too — which blanked the reader on exactly the rows the
+            // Spam/Trash folder views list (2026-07-14). An empty result
+            // retries with the excluded tags named (the View Raw Source
+            // trick), so the reader opens whatever the list shows.
+            var messages = try await parseThread(run(Self.showArgs(Self.idTerm(messageID))),
+                                                 fallbackID: messageID)
+            if messages.isEmpty {
+                messages = try await parseThread(
+                    run(Self.showArgs(Self.unexcludedSelector(forMessageID: messageID))),
+                    fallbackID: messageID)
+            }
             threadCache[messageID] = messages          // cache only COMPLETE results
             return messages
         } catch let error as NotmuchError where Self.isMissingFileError(error) {
@@ -396,6 +406,12 @@ actor NotmuchClient {
             let partial = (try? await parseThread(Self.stdout(of: error), fallbackID: messageID)) ?? []
             throw ShowError.staleIndex(partial: partial)
         }
+    }
+
+    /// The `notmuch show` invocation for a thread selector (JSON + HTML bodies +
+    /// the whole reply chain).
+    private static func showArgs(_ selector: String) -> [String] {
+        ["show", "--format=json", "--include-html", "--entire-thread=true", selector]
     }
 
     /// Parse a `notmuch show --format=json` forest into enriched, date-sorted messages.
