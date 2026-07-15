@@ -116,6 +116,13 @@ final class SpamPipeline {
             let q = junk.map { "folder:\"\($0)\"" }.joined(separator: " or ")
             try? await notmuch.tag(add: ["spam", "spam-checked"], remove: ["inbox"],
                                    matching: "(\(q)) and not tag:spam-checked", lane: .background)
+            // A junk-folder copy means any Vireo-owed spam move LANDED — clear the
+            // routing marker. From here on, this message reappearing in an INBOX
+            // folder means the server (another client's "Not spam") put it there,
+            // and the reconcile honors that instead of re-filing. `tag:spam` is
+            // named to lift notmuch's default exclusion.
+            try? await notmuch.tag(remove: ["spam-routing"],
+                                   matching: "(\(q)) and tag:spam and tag:spam-routing", lane: .background)
         }
         // 2.4 A completed restore self-cleans: `restore-pending` only means anything
         //     while the file still sits in a trash folder. Everywhere else it's done.
@@ -181,7 +188,9 @@ final class SpamPipeline {
         // subprocesses → ≤3). Chunked to stay under the command-line length limit.
         for start in stride(from: 0, to: spamIDs.count, by: 200) {
             let sel = AppState.idSelector(Array(spamIDs[start..<min(start + 200, spamIDs.count)]))
-            try? await notmuch.tag(add: ["spam", "spam-checked"], remove: ["inbox"], matching: sel, lane: .background)
+            // `spam-routing`: the reconcile owes the server this move — the marker is
+            // what lets it tell a pending filing from an external "Not spam" rescue.
+            try? await notmuch.tag(add: ["spam", "spam-checked", "spam-routing"], remove: ["inbox"], matching: sel, lane: .background)
         }
         for start in stride(from: 0, to: hamIDs.count, by: 200) {
             let sel = AppState.idSelector(Array(hamIDs[start..<min(start + 200, hamIDs.count)]))

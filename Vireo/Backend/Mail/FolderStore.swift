@@ -337,14 +337,29 @@ final class FolderStore: ObservableObject {
 
     // MARK: - Role-derived paths (what the other engines resolve here)
 
-    /// The account's Spam folder name (the one the server learns from). Prefers a
-    /// folder named exactly "Spam", else any junk-role folder, else "Spam".
+    /// The account's Spam folder name (the one the server learns from).
     func spamFolderName(for account: Account) -> String? {
-        let scanned = folders(forAccountID: account.id)
+        Self.preferredSpamFolder(from: folders(forAccountID: account.id))
+    }
+
+    /// Pick the Spam destination from an account's scanned folders. The junk-ROLE
+    /// folder wins, and within the role the provider container ("[Gmail]/Spam")
+    /// beats a bare same-named label: moving into a top-level "Spam" label does
+    /// NOT land in Gmail's Spam — the filing then never shows in Vireo's Spam
+    /// view (which reads the junk-role folders) OR in Gmail's own Spam. A folder
+    /// literally named "Spam" is only the fallback when no junk role resolved.
+    nonisolated static func preferredSpamFolder(from scanned: [MailFolder]) -> String {
+        let junk = scanned.filter { $0.common == .junk }
+        if let provider = junk.first(where: {
+            $0.relativePath.hasPrefix("[Gmail]/") || $0.relativePath.hasPrefix("[Google Mail]/")
+        }) {
+            return provider.relativePath
+        }
+        if let role = junk.first { return role.relativePath }
         if let exact = scanned.first(where: { $0.relativePath.caseInsensitiveCompare("Spam") == .orderedSame }) {
             return exact.relativePath
         }
-        return scanned.first(where: { $0.common == .junk })?.relativePath ?? "Spam"
+        return "Spam"
     }
 
     /// The account's Archive folder, if it has a real one (a literal "Archive"

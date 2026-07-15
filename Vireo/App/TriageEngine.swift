@@ -192,10 +192,15 @@ final class TriageEngine {
         Task {
             let files = await capturedFiles(matching: selector)
             // Tag immediately for instant feedback (mirrors trash/move).
+            // `spam-routing` marks a filing VIREO owes the server: the reconcile
+            // only re-routes marked files, and the junk mirror clears the marker
+            // once the move is observed to have landed. Without it, a Gmail-side
+            // "Not spam" is indistinguishable from a failed move and gets re-filed
+            // every sync forever.
             if spam {
-                try? await notmuch.tag(add: ["spam", "spam-checked"], remove: ["inbox"], matching: selector)
+                try? await notmuch.tag(add: ["spam", "spam-checked", "spam-routing"], remove: ["inbox"], matching: selector)
             } else {
-                try? await notmuch.tag(add: ["inbox", "spam-checked"], remove: ["spam"], matching: selector)
+                try? await notmuch.tag(add: ["inbox", "spam-checked"], remove: ["spam", "spam-routing"], matching: selector)
             }
             // A USER decision is ground truth — set the `llm-reviewed` watermark (+ verdict
             // tags) NOW, synchronously, BEFORE routeSpamFiles triggers a sync → catch-up.
@@ -480,13 +485,60 @@ final class TriageEngine {
 
     func reconcileSpamRouting() async {
         let inbox = folders.inboxFolderClause()
-        guard !inbox.isEmpty else { return }
-        let stuck = (try? await notmuch.files(matching: "tag:spam and (\(inbox))", lane: .background)) ?? []
+        guard let stranded = AppState.strandedSpamSelector(inboxClause: inbox) else { return }
+        // Only filings VIREO owes the server (`spam-routing` — set by every local
+        // filing, cleared once the junk mirror sees the move landed) may be
+        // re-routed. Spam-tagged INBOX files WITHOUT the marker are the server
+        // telling US something — handled below, the other direction.
+        let stuck = (try? await notmuch.files(matching: stranded, lane: .background)) ?? []
         let eligible = stuck.filter { spamReconcileAttempts[$0, default: 0] < Self.spamReconcileMaxAttempts }
-        guard !eligible.isEmpty else { return }
-        for f in eligible { spamReconcileAttempts[f, default: 0] += 1 }
-        DebugLog.log("spam reconcile: \(eligible.count) file(s) tagged spam still in INBOX — re-routing")
-        await routeSpamFiles(eligible, toSpam: true, purgeOrphans: true)
+        if !eligible.isEmpty {
+            for f in eligible { spamReconcileAttempts[f, default: 0] += 1 }
+            DebugLog.log("spam reconcile: \(eligible.count) file(s) tagged spam still in INBOX — re-routing")
+            await routeSpamFiles(eligible, toSpam: true, purgeOrphans: true)
+        }
+        await honorExternalSpamRescues(inboxClause: inbox)
+    }
+
+    /// The war-ending half (2026-07-14 field find): a spam-tagged message whose
+    /// live file is back in an INBOX folder with NO pending Vireo move can only
+    /// have been put there by the server — someone clicked "Not spam" in another
+    /// client (the Gmail web UI). Honor the rescue: clear `spam` locally instead
+    /// of re-filing. Re-filing is the move-it-back war — each rescue makes a
+    /// fresh file, so the per-file attempt cap never converges and every sync
+    /// re-spams the message forever. `spam-checked` stays so bogofilter doesn't
+    /// immediately re-flag the same message, and the assistant's pending flag
+    /// resolves as handled. Deliberately NO ham training and NO sender rule:
+    /// the signal is inferred from file location (not a click in our UI), and
+    /// pre-marker legacy filings land here once after updating — training on
+    /// those would teach bogofilter that real spam is ham.
+    private func honorExternalSpamRescues(inboxClause: String) async {
+        guard let selector = AppState.externalRescueSelector(inboxClause: inboxClause) else { return }
+        let candidates = (try? await notmuch.files(matching: selector, lane: .background)) ?? []
+        guard !candidates.isEmpty else { return }
+        // Mid-move a message briefly has BOTH its junk copy and a stale INBOX copy
+        // (Gmail expunge lag). A junk copy means the filing DID land — not a rescue;
+        // leave it for a later sync to expunge the stale INBOX file.
+        let junk = folders.junkFolderPaths()
+        var junkResident: Set<String> = []
+        if !junk.isEmpty {
+            let jq = junk.map { "folder:\"\($0)\"" }.joined(separator: " or ")
+            junkResident = Set((try? await notmuch.messageIDs(
+                matching: "tag:spam and not tag:spam-routing and (\(jq))", lane: .background)) ?? [])
+        }
+        let rescued = Array(Set(candidates.compactMap { AppState.messageID(fromFile: $0) })
+            .subtracting(junkResident))
+        guard !rescued.isEmpty else { return }
+        DebugLog.log("spam reconcile: honoring \(rescued.count) external rescue(s) — clearing the spam tag instead of re-filing")
+        for start in stride(from: 0, to: rescued.count, by: 200) {
+            let chunk = Array(rescued[start..<min(start + 200, rescued.count)])
+            // Name tag:spam so notmuch's exclude_tags can't hide the very
+            // messages this exists to fix.
+            try? await notmuch.tag(add: ["inbox", "spam-checked"], remove: ["spam"],
+                                   matching: "\(AppState.idSelector(chunk)) and tag:spam", lane: .background)
+        }
+        for mid in rescued { llmActivity.resolve(messageID: mid, applied: false) }
+        hooks.bumpInboxVersion()
     }
 
     /// The fourth self-heal direction (spam, not-spam, restore, TRASH): complete
@@ -654,7 +706,7 @@ final class TriageEngine {
                                               sourceFolder: m.from, kind: .moveBack(from: m.from, to: m.to)) }
             })
         case .markSpam:                                          // undo mark-spam → not spam
-            try? await notmuch.tag(add: ["inbox", "spam-checked"], remove: ["spam"], matching: sel)
+            try? await notmuch.tag(add: ["inbox", "spam-checked"], remove: ["spam", "spam-routing"], matching: sel)
             hooks.bumpInboxVersion()
             // rescueSpam is routeSpam's inverse — cancels a still-pending filing.
             await mailOps.enqueue(op.moves.flatMap { m in
@@ -663,7 +715,7 @@ final class TriageEngine {
             })
             retractRules(op, isSpam: true)
         case .markNotSpam:                                       // undo mark-not-spam → spam
-            try? await notmuch.tag(add: ["spam", "spam-checked"], remove: ["inbox"], matching: sel)
+            try? await notmuch.tag(add: ["spam", "spam-checked", "spam-routing"], remove: ["inbox"], matching: sel)
             hooks.bumpInboxVersion()
             await mailOps.enqueue(op.moves.flatMap { m in
                 m.messageIDs.map { MailIntent(accountMaildir: m.accountMaildir, messageID: $0,

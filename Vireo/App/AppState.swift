@@ -2542,6 +2542,27 @@ final class AppState: ObservableObject {
         }
     }
 
+    /// Selector for spam filings VIREO still owes the server: tagged `spam` with
+    /// the `spam-routing` marker (set by every local filing, cleared once a
+    /// junk-folder copy is observed) and a file still in an INBOX folder. Only
+    /// these may be re-routed — a spam-tagged INBOX file WITHOUT the marker is
+    /// the opposite situation (see `externalRescueSelector`). Naming `tag:spam`
+    /// lifts notmuch's default exclusion.
+    static func strandedSpamSelector(inboxClause: String) -> String? {
+        guard !inboxClause.isEmpty else { return nil }
+        return "tag:spam and tag:spam-routing and (\(inboxClause))"
+    }
+
+    /// Selector for external rescues: a spam-tagged message whose file is back in
+    /// an INBOX folder with NO pending Vireo move can only have been put there by
+    /// the server — someone clicked "Not spam" in another client. The reconcile
+    /// honors it (clears `spam`) instead of re-filing; re-filing is the move-it-back
+    /// war where every sync re-spams a Gmail rescue forever (2026-07-14 field find).
+    static func externalRescueSelector(inboxClause: String) -> String? {
+        guard !inboxClause.isEmpty else { return nil }
+        return "tag:spam and not tag:spam-routing and (\(inboxClause))"
+    }
+
     /// Selector for user deletes the server never heard about: tagged `deleted`
     /// but the file still sits in an INBOX folder (the trash move failed or the
     /// pre-queue app died first). Naming `tag:deleted` lifts notmuch's default

@@ -23,6 +23,30 @@ final class SpamReconcileTests: XCTestCase {
         XCTAssertEqual(sel, "(folder:\"work/Spam\" or folder:\"gmail/[Gmail]/Spam\") and tag:spam-checked and not tag:spam")
     }
 
+    // MARK: stranded-spam / external-rescue selectors (the move-it-back war fix)
+
+    func test_strandedSpamSelector_requiresTheRoutingMarker() {
+        XCTAssertNil(AppState.strandedSpamSelector(inboxClause: ""))
+        XCTAssertEqual(AppState.strandedSpamSelector(inboxClause: "folder:\"work/INBOX\""),
+                       "tag:spam and tag:spam-routing and (folder:\"work/INBOX\")")
+    }
+
+    func test_externalRescueSelector_matchesSpamWithoutTheMarker() {
+        XCTAssertNil(AppState.externalRescueSelector(inboxClause: ""))
+        XCTAssertEqual(AppState.externalRescueSelector(inboxClause: "folder:\"work/INBOX\" or folder:\"gmail/INBOX\""),
+                       "tag:spam and not tag:spam-routing and (folder:\"work/INBOX\" or folder:\"gmail/INBOX\")")
+    }
+
+    /// The two selectors partition spam-tagged inbox files: every such file is
+    /// either a filing Vireo owes the server (re-route) or an external rescue
+    /// (honor) — never both, so the reconcile can't fight itself.
+    func test_selectors_areMutuallyExclusiveOnTheMarker() {
+        let stranded = AppState.strandedSpamSelector(inboxClause: "folder:\"a/INBOX\"")!
+        let rescued = AppState.externalRescueSelector(inboxClause: "folder:\"a/INBOX\"")!
+        XCTAssertTrue(stranded.contains("tag:spam-routing"))
+        XCTAssertTrue(rescued.contains("not tag:spam-routing"))
+    }
+
     // MARK: junk-folder file filter
 
     override func tearDown() {
