@@ -16,7 +16,7 @@ APP="$DDIR/Build/Products/Release/Vireo.app"
 # used to surface only at the notarize step, after build+sign were already done
 # (2026-07-06: the profile silently vanished — likely an iCloud Local Items sync
 # casualty; store it pinned to the login keychain so sync can't eat it).
-echo "==> [0/5] Preflight: notary profile + signing identity"
+echo "==> [0/5] Preflight: notary profile + signing identity + GlitchTip disk space"
 # Distinguish "no keychain item" from "Apple's notary service is down" — a
 # transient 502 used to print the recreate-your-credentials advice, which is
 # exactly wrong (2026-07-08: creds were fine, Apple blipped for ~1 minute).
@@ -37,6 +37,27 @@ security find-identity -v -p codesigning | grep -qF "$SIGN_ID" || {
   echo "ERROR: signing identity not found in keychain: $SIGN_ID" >&2
   exit 1
 }
+
+# GlitchTip's uploads volume filling up kills the dSYM upload at the END of the
+# release (2026-07-15: 0.0.44 hit "No space left on device" after build+notarize;
+# DIFs accrue ~300MB/release and GlitchTip never prunes them). Check up front,
+# while there's still time to expand the PVC or prune old DIFs. Needs kubectl
+# access to the k3s cluster; skipped with a soft warning when unreachable.
+GLITCHTIP_MIN_FREE_MB="${GLITCHTIP_MIN_FREE_MB:-1024}"
+UPLOADS_FREE_KB="$(kubectl exec -n glitchtip deploy/glitchtip -- \
+  df -kP /code/uploads 2>/dev/null | awk 'NR==2 {print $4}')" || true
+if [ -n "${UPLOADS_FREE_KB:-}" ] && [ "$UPLOADS_FREE_KB" -eq "$UPLOADS_FREE_KB" ] 2>/dev/null; then
+  UPLOADS_FREE_MB=$((UPLOADS_FREE_KB / 1024))
+  if [ "$UPLOADS_FREE_MB" -lt "$GLITCHTIP_MIN_FREE_MB" ]; then
+    echo "!! [dSYMs] GlitchTip uploads volume: only ${UPLOADS_FREE_MB}MB free (< ${GLITCHTIP_MIN_FREE_MB}MB)." >&2
+    echo "   The dSYM upload will likely fail ENOSPC and crashes on this build will NOT" >&2
+    echo "   symbolicate. Expand glitchtip-uploads-pvc or prune old DIFs first. Release continues." >&2
+  else
+    echo "   [dSYMs] GlitchTip uploads volume OK (${UPLOADS_FREE_MB}MB free)"
+  fi
+else
+  echo "WARN: could not check GlitchTip uploads free space (kubectl unreachable?) — check skipped." >&2
+fi
 
 echo "==> [1/5] Regenerate project + build Release"
 command -v xcodegen >/dev/null && xcodegen generate >/dev/null
