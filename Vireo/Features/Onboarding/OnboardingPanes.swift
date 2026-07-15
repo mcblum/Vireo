@@ -233,16 +233,14 @@ struct DefaultMailClientPane: View {
     }
 
     private func refresh() {
-        guard let mailto = URL(string: "mailto:") else { return }
-        isDefault = NSWorkspace.shared.urlForApplication(toOpen: mailto) == Bundle.main.bundleURL
+        isDefault = DefaultMailClient.isDefault
     }
 
     private func setDefault() {
         status = .running("Asking macOS…")
         Task {
             do {
-                try await NSWorkspace.shared.setDefaultApplication(
-                    at: Bundle.main.bundleURL, toOpenURLsWithScheme: "mailto")
+                try await DefaultMailClient.makeDefault()
                 status = nil
                 isDefault = true
             } catch {

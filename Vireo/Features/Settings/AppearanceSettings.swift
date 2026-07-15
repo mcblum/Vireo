@@ -19,6 +19,11 @@ struct AppearanceSettings: View {
 
     private var summariesAvailable: Bool { state.llm.isConfigured && state.llm.summaries }
 
+    // Default-app row state (see DefaultMailClient).
+    @State private var isDefaultMailApp = false
+    @State private var mailtoHandlerName: String?
+    @State private var defaultAppNote: String?
+
     var body: some View {
         Form {
             Section("Appearance") {
@@ -101,7 +106,44 @@ struct AppearanceSettings: View {
                     state.rescheduleAutoSync()
                 }
             }
+
+            Section("Default app") {
+                HStack(spacing: 12) {
+                    Text("Default email app")
+                    Spacer(minLength: 12)
+                    if isDefaultMailApp {
+                        Label("Vireo", systemImage: "checkmark.circle.fill")
+                            .foregroundStyle(.secondary)
+                    } else {
+                        if let mailtoHandlerName {
+                            Text(mailtoHandlerName).foregroundStyle(.secondary)
+                        }
+                        Button("Use Vireo…") { makeDefaultMailApp() }
+                    }
+                }
+                if let defaultAppNote {
+                    Text(defaultAppNote).font(.caption).foregroundStyle(.secondary)
+                }
+            }
         }
         .formStyle(.grouped).padding()
+        .onAppear { refreshDefaultApp() }
+    }
+
+    private func refreshDefaultApp() {
+        isDefaultMailApp = DefaultMailClient.isDefault
+        mailtoHandlerName = isDefaultMailApp ? nil : DefaultMailClient.currentHandler?.name
+    }
+
+    private func makeDefaultMailApp() {
+        defaultAppNote = nil
+        Task {
+            do { try await DefaultMailClient.makeDefault() }
+            catch {
+                // The user declined macOS's confirmation, or LaunchServices refused.
+                defaultAppNote = "Not changed — you can also set this in System Settings › Desktop & Dock."
+            }
+            refreshDefaultApp()
+        }
     }
 }
