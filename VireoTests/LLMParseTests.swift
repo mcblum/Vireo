@@ -283,3 +283,20 @@ final class LLMParseTests: XCTestCase {
         XCTAssertTrue(out.contains("Lucia"), "pure-quote fallback lost the content: \(out)")
     }
 }
+
+/// The summary-shortening gate (LLMClassifier.summaryNeedsShortening): only a
+/// genuine rambler — well past the prompt's 20-word hard limit — costs the
+/// corrective second call; obedient output never re-asks.
+extension LLMParseTests {
+    func test_summaryNeedsShortening_passesObedientSummaries() {
+        XCTAssertFalse(LLMClassifier.summaryNeedsShortening(
+            "Invoice #482 due Friday; autopay off"))
+        XCTAssertFalse(LLMClassifier.summaryNeedsShortening(
+            "Class tonight at 8:30; arrive 10 minutes early; cancel at least 12 hours ahead to avoid a fee"))  // 19 words
+    }
+
+    func test_summaryNeedsShortening_flagsRamblers() {
+        let rambler = Array(repeating: "word", count: 30).joined(separator: " ")
+        XCTAssertTrue(LLMClassifier.summaryNeedsShortening(rambler))
+    }
+}

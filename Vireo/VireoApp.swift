@@ -744,9 +744,10 @@ struct RootView: View {
                     .navigationSplitViewColumnWidth(min: WindowFloors.sidebar, ideal: clampedSidebarWidth, max: 380)
                     // The launch splash hides the whole window toolbar, but the
                     // split view's own sidebar toggle rides the titlebar outside
-                    // it — remove it too while the splash is up (field report:
-                    // a lone toggle floating over the splash).
-                    .toolbar(removing: state.showLaunchOverlay ? .sidebarToggle : nil)
+                    // it — remove it while the splash OR the onboarding wizard
+                    // covers the window (field reports: a lone toggle floating
+                    // over both).
+                    .toolbar(removing: state.showLaunchOverlay || state.showOnboarding ? .sidebarToggle : nil)
             } detail: {
                 ContentUnavailableView {
                     Label("No mail accounts", systemImage: "tray")
@@ -762,9 +763,10 @@ struct RootView: View {
                     .navigationSplitViewColumnWidth(min: WindowFloors.sidebar, ideal: clampedSidebarWidth, max: 380)
                     // The launch splash hides the whole window toolbar, but the
                     // split view's own sidebar toggle rides the titlebar outside
-                    // it — remove it too while the splash is up (field report:
-                    // a lone toggle floating over the splash).
-                    .toolbar(removing: state.showLaunchOverlay ? .sidebarToggle : nil)
+                    // it — remove it while the splash OR the onboarding wizard
+                    // covers the window (field reports: a lone toggle floating
+                    // over both).
+                    .toolbar(removing: state.showLaunchOverlay || state.showOnboarding ? .sidebarToggle : nil)
             } content: {
                 MessageListView()
                     // Clamp the stored width into the column's real bounds: a corrupt/

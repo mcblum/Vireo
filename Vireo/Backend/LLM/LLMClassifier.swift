@@ -217,11 +217,16 @@ struct LLMClassifier: SpamClassifier {
     a phone, so the reader knows what it is without opening it. Reply with ONE JSON object \
     and NOTHING else: {"summary": "..."}.
     Rules:
-    - ~12-20 words, plain and factual. You may join two short clauses with a semicolon.
+    - HARD LIMIT: 20 words. Aim for 8–15. One line — NEVER a paragraph, NEVER a \
+    restatement of the message.
+    - Telegraphic fragments beat full sentences: drop articles, subjects, and filler. \
+    "Invoice #482 due Friday; autopay off" — NOT "Your invoice #482 is due on Friday \
+    and autopay is currently turned off."
+    - A semicolon may join at most two short facts. Pick the two MOST useful; discard the rest.
     - Lead with the SPECIFIC detail from the BODY: amounts, dates, order items, names, \
     deadlines, what action is needed. Do NOT just paraphrase the subject line.
-    - Also capture any important instruction or constraint the reader should know — e.g. \
-    "replies go to an unmonitored mailbox", "action needed by Friday", "link expires in 24h".
+    - Include a critical instruction or constraint when there is one — "replies \
+    unmonitored", "due Friday", "link expires 24h".
     - If the body genuinely adds nothing beyond the subject, give the single most useful \
     fact instead (a due date, an amount, who it's from) — never simply repeat the subject.
     - Summarize ONLY what THIS message's sender wrote. Anything under "EARLIER IN THIS \
@@ -231,7 +236,9 @@ struct LLMClassifier: SpamClassifier {
     message belongs to THAT sender — do not report it as something this sender said.
     - Use ONLY facts present in the text. NEVER invent or guess a date, amount, name, or number.
     - No URLs, no marketing fluff, no "this email is about…".
-    Example: "New secure message from your care team in MyChart; replies go to an unmonitored mailbox."
+    Example: "New MyChart message from care team; replies unmonitored."
+    Example: "Class tonight 8:30; arrive 10 min early."
+    Example: "Drive 3 bad sectors up; back up and run Extended Test."
     """
     private static let summarySchema: [String: Any] = [
         "type": "object",
@@ -355,12 +362,37 @@ struct LLMClassifier: SpamClassifier {
         do {
             let content = try await client.chat(system: Self.summarySystem, user: user, schema: Self.summarySchema)
             audit("summary", content)
-            guard let obj = Self.jsonObject(content) else { return nil }
-            return Self.cleanSummary(obj["summary"] as? String)
+            guard let obj = Self.jsonObject(content),
+                  let summary = Self.cleanSummary(obj["summary"] as? String) else { return nil }
+            // Some models — Apple Intelligence in the field — blow straight
+            // through the word budget and restate the whole message. One
+            // corrective retry demands the telegraphic version; keep whichever
+            // is shorter (a failed retry falls back to the original).
+            if Self.summaryNeedsShortening(summary) {
+                let nudge = "This summary is too long:\n\(summary)\n\nRewrite it in AT MOST "
+                    + "15 words as telegraphic fragments (drop articles and filler; keep the "
+                    + "two most useful facts). Reply with ONE JSON object: {\"summary\": \"...\"}."
+                if let retry = try? await client.chat(system: Self.summarySystem, user: nudge,
+                                                      schema: Self.summarySchema),
+                   let retryObj = Self.jsonObject(retry),
+                   let shorter = Self.cleanSummary(retryObj["summary"] as? String),
+                   shorter.count < summary.count {
+                    audit("summary", retry)
+                    return shorter
+                }
+            }
+            return summary
         } catch {
             audit("error", error.localizedDescription)
             return nil
         }
+    }
+
+    /// A summary that ignored the prompt's budget (a rambling restatement) —
+    /// the threshold sits above the prompt's 20-word hard limit so obedient
+    /// output is never re-asked, and only genuine ramblers cost a second call.
+    static func summaryNeedsShortening(_ s: String) -> Bool {
+        s.split(whereSeparator: \.isWhitespace).count > 24
     }
 
     /// The user message every call shares: headers + cleaned body, plus earlier
