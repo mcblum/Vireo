@@ -20,6 +20,18 @@ struct ReleaseNote: Identifiable {
 enum ReleaseNotes {
     static let all: [ReleaseNote] = [
         ReleaseNote(
+            version: "0.0.43",
+            date: "July 2026",
+            headline: "Tune the assistant\u{2019}s voice \u{2014} and summaries that get to the point",
+            changes: [
+                "Summaries are much tighter: short, telegraphic lines that lead with the concrete detail \u{2014} amounts, dates, deadlines \u{2014} instead of politely restating the whole message. A model that rambles anyway gets asked once to cut it down.",
+                "Two new boxes in Settings \u{25B8} Assistant put you in the prompt. \u{201C}Summary style\u{201D} is your taste \u{2014} phrasing, length, what to always include \u{2014} applied to every summary. \u{201C}Judging guidance\u{201D} is standing instruction for spam decisions, like telling it your own servers are never spam. Both are added verbatim to the prompt; Vireo\u{2019}s core rules still apply on top.",
+                "Fixed summaries sometimes leaking the spam checker\u{2019}s reasoning \u{2014} a bill summary should never start with \u{201C}Mismatch\u{201D}; the analysis now stays in the verdict\u{2019}s reason, where it belongs. Also stripped stray punctuation some models tacked onto the end.",
+                "Settings got simpler: the Folders and Groups panes are gone. Groups live where you use them \u{2014} the sidebar (create, rename, drag accounts in). Each account\u{2019}s special-folder roles (Sent, Trash, Drafts, Archive, Junk) moved onto the account\u{2019}s own edit sheet. Empty settings panes now share one clean, centered style.",
+                "A message that hasn\u{2019}t been summarized yet no longer floats mid-row with a shrunken hover box \u{2014} rows keep their full height with content at the top.",
+                "The sidebar toggle no longer floats over the launch splash or the first-run setup wizard.",
+            ]),
+        ReleaseNote(
             version: "0.0.42",
             date: "July 2026",
             headline: "Your Spam folder, actually visible \u{2014} and \u{201C}Not spam\u{201D} finally sticks",
