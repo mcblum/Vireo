@@ -163,14 +163,18 @@ private struct GuidanceEditor: View {
             TextEditor(text: $text)
                 .font(.body)
                 .scrollContentBackground(.hidden)
-                .padding(6)
+                .padding(8)
                 .frame(maxWidth: .infinity, minHeight: 150)
                 .background(RoundedRectangle(cornerRadius: 6).fill(Color(nsColor: .textBackgroundColor)))
                 .overlay(RoundedRectangle(cornerRadius: 6).stroke(Color(nsColor: .separatorColor)))
             if text.isEmpty {
+                // Same geometry as the editor's caret/text: the 8pt outer margin
+                // above, plus NSTextView's ~5pt line-fragment padding sideways.
                 Text(placeholder)
+                    .font(.body)
                     .foregroundStyle(.tertiary)
-                    .padding(.horizontal, 12).padding(.top, 14)
+                    .padding(8)
+                    .padding(.horizontal, 5)
                     .allowsHitTesting(false)
             }
         }
