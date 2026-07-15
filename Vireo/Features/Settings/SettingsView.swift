@@ -164,7 +164,7 @@ private struct GuidanceEditor: View {
                 .font(.body)
                 .scrollContentBackground(.hidden)
                 .padding(8)
-                .frame(maxWidth: .infinity, minHeight: 150)
+                .frame(maxWidth: .infinity, minHeight: 150, maxHeight: 350)   // ~8 to ~20 lines; scrolls beyond
                 .background(RoundedRectangle(cornerRadius: 6).fill(Color(nsColor: .textBackgroundColor)))
                 .overlay(RoundedRectangle(cornerRadius: 6).stroke(Color(nsColor: .separatorColor)))
             if text.isEmpty {
