@@ -2504,15 +2504,28 @@ private struct WindowXSpanReader: NSViewRepresentable {
 
     final class Tracker: NSView {
         var onChange: ((CGFloat, CGFloat) -> Void)?
-        private var observer: NSObjectProtocol?
+        private var observers: [NSObjectProtocol] = []
         override func viewDidMoveToWindow() {
             super.viewDidMoveToWindow()
-            if let observer { NotificationCenter.default.removeObserver(observer); self.observer = nil }
+            observers.forEach { NotificationCenter.default.removeObserver($0) }
+            observers = []
             guard let window else { return }
             report()
-            observer = NotificationCenter.default.addObserver(
+            observers.append(NotificationCenter.default.addObserver(
                 forName: NSWindow.didResizeNotification, object: window, queue: .main
-            ) { [weak self] _ in self?.report() }
+            ) { [weak self] _ in self?.report() })
+            // Sidebar collapse/expand moves the columns WITHOUT a window resize,
+            // and the titlebar-hosted tracker (the toolbar row) gets no layout
+            // pass for it either — the compose row froze over the reader when
+            // the sidebar closed (field report). The split view's own resize
+            // notification covers every column move; scoped to our window.
+            observers.append(NotificationCenter.default.addObserver(
+                forName: NSSplitView.didResizeSubviewsNotification, object: nil, queue: .main
+            ) { [weak self] note in
+                guard let self, let split = note.object as? NSSplitView,
+                      split.window === self.window else { return }
+                self.report()
+            })
         }
         override func layout() {
             super.layout()
@@ -2524,6 +2537,6 @@ private struct WindowXSpanReader: NSViewRepresentable {
             let lo = inWindow.minX, hi = inWindow.maxX
             DispatchQueue.main.async { [weak self] in self?.onChange?(lo, hi) }   // out of the layout pass
         }
-        deinit { if let observer { NotificationCenter.default.removeObserver(observer) } }
+        deinit { observers.forEach { NotificationCenter.default.removeObserver($0) } }
     }
 }
