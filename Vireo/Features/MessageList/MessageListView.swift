@@ -1814,6 +1814,9 @@ private struct ThreadTableView: NSViewRepresentable {
             }
         }
         private func persistColumnWidth() {
+            // Same gate as SplitColumnWidthPersister: the sidebar auto-collapse
+            // animation hands the list transient widths that must not persist.
+            guard !SplitWidthPersistenceGate.isSuppressed else { return }
             guard let w = contentPane?.frame.width, w > 100 else { return }
             // Clamp before persisting: during a transient layout overflow the pane can
             // briefly measure far wider than the column's real max, and saving THAT would

@@ -514,21 +514,29 @@ struct RootView: View {
         clampedSidebarWidth + clampedListWidth + WindowFloors.readerRoom + WindowFloors.splitDividers
     }
 
-    /// True while WE collapsed the sidebar for space (vs the user's own toggle),
-    /// so growing the window back restores only what auto-collapse took away.
-    @State private var sidebarAutoCollapsed = false
+    /// The width the window must GROW back past for an auto-collapsed sidebar to
+    /// restore — captured at collapse time. 0 = not auto-collapsed. The goalpost
+    /// is FROZEN on purpose: the collapse animation itself perturbs the persisted
+    /// column widths (and so the live threshold), and restoring against the live
+    /// value made the sidebar flap open/closed on every pixel of a shrink.
+    @State private var sidebarRestoreWidth: CGFloat = 0
 
     /// Collapse/restore the sidebar as the tracked window width crosses the fit
     /// threshold. Driven by `windowWidth` (the resize-notification mirror), so it
-    /// runs a beat after the live drag — fine for a visibility toggle. The +24
-    /// hysteresis keeps the boundary from flapping.
+    /// runs a beat after the live drag — fine for a visibility toggle. Both
+    /// transitions mute the width persisters (SplitWidthPersistenceGate) so the
+    /// animation's transient pane widths never overwrite the user's dragged
+    /// values. A sidebar the user manually reopens below the threshold stays
+    /// open until the next window resize.
     private func reconcileSidebarForWidth() {
         guard windowWidth > 1 else { return }
-        if windowWidth < sidebarFitThreshold, columnVisibilityRaw == "all" {
-            sidebarAutoCollapsed = true
+        if columnVisibilityRaw == "all", windowWidth < sidebarFitThreshold {
+            sidebarRestoreWidth = sidebarFitThreshold + 24   // +24: hysteresis
+            SplitWidthPersistenceGate.suppress(for: 1.5)
             columnVisibilityRaw = "doubleColumn"
-        } else if sidebarAutoCollapsed, windowWidth > sidebarFitThreshold + 24 {
-            sidebarAutoCollapsed = false
+        } else if sidebarRestoreWidth > 0, windowWidth > sidebarRestoreWidth {
+            sidebarRestoreWidth = 0
+            SplitWidthPersistenceGate.suppress(for: 1.5)
             if columnVisibilityRaw == "doubleColumn" { columnVisibilityRaw = "all" }
         }
     }

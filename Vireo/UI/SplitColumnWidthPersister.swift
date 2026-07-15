@@ -1,6 +1,20 @@
 import SwiftUI
 import AppKit
 
+/// Global mute for the split-width persisters, used by the sidebar auto-collapse
+/// (RootView.reconcileSidebarForWidth): the collapse/restore ANIMATION drags the
+/// panes through transient widths that must not overwrite the user's dragged
+/// values — they also feed the auto-collapse threshold, and persisting them made
+/// the sidebar flap open/closed on every pixel of a window resize (2026-07-15).
+enum SplitWidthPersistenceGate {
+    nonisolated(unsafe) private static var suppressedUntil: Date = .distantPast
+    /// Main-thread only (SwiftUI actions + main-queue notification handlers).
+    static func suppress(for seconds: TimeInterval) {
+        suppressedUntil = Date().addingTimeInterval(seconds)
+    }
+    static var isSuppressed: Bool { Date() < suppressedUntil }
+}
+
 /// Persists the width of the enclosing NSSplitView pane this view sits in, under `key`,
 /// as the user drags the divider — so column widths survive relaunch (SwiftUI keeps
 /// re-applying each column's `ideal`, so callers feed that `ideal` from the stored value;
@@ -45,6 +59,7 @@ struct SplitColumnWidthPersister: NSViewRepresentable {
             }
         }
         private func persist(key: String, range: ClosedRange<CGFloat>) {
+            guard !SplitWidthPersistenceGate.isSuppressed else { return }
             guard let w = pane?.frame.width, w > 60 else { return }
             let clamped = Double(min(max(w, range.lowerBound), range.upperBound))
             let prev = UserDefaults.standard.double(forKey: key)
