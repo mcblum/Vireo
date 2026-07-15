@@ -70,9 +70,15 @@ final class TroubleshootingBundleTests: XCTestCase {
         unzip.arguments = ["-x", "-k", dest.path, unpack.path]
         try unzip.run(); unzip.waitUntilExit()
         let names = Set(try FileManager.default.contentsOfDirectory(atPath: unpack.path))
-        for expected in ["manifest.json", "state.json", "llm-calls.metadata.jsonl", "README.txt"] {
+        for expected in ["manifest.json", "state.json", "llm-calls.metadata.jsonl",
+                         "AGENT-GUIDE.md", "README.txt"] {
             XCTAssertTrue(names.contains(expected), "bundle missing \(expected)")
         }
+        // The manifest stamps the format version the generating app was on.
+        let manifest = try XCTUnwrap(JSONSerialization.jsonObject(
+            with: Data(contentsOf: unpack.appendingPathComponent("manifest.json"))) as? [String: Any])
+        XCTAssertEqual(manifest["bundleFormat"] as? String,
+                       String(TroubleshootingBundle.formatVersion))
         // The privacy boundary holds in the PACKAGED artifact, not just the helper.
         let packagedLog = try String(contentsOf: unpack.appendingPathComponent("llm-calls.metadata.jsonl"),
                                      encoding: .utf8)
@@ -81,8 +87,29 @@ final class TroubleshootingBundleTests: XCTestCase {
         // state.json parses and carries the gate fields an agent reads first.
         let stateData = try Data(contentsOf: unpack.appendingPathComponent("state.json"))
         let obj = try XCTUnwrap(JSONSerialization.jsonObject(with: stateData) as? [String: Any])
-        for key in ["spamDetection", "classifyProbe", "inboxFolderClause", "tagCounts", "verdictCounts"] {
+        for key in ["system", "spamDetection", "classifyProbe", "inboxFolderClause",
+                    "tagCounts", "verdictCounts"] {
             XCTAssertNotNil(obj[key], "state.json missing \(key)")
         }
+        // The system section answers "where does the data live / what machine".
+        let system = try XCTUnwrap(obj["system"] as? [String: Any])
+        for key in ["supportDirectoryPath", "maildirRootPath", "physicalMemoryBytes",
+                    "processorCount", "notmuchPath", "mbsyncPath"] {
+            XCTAssertNotNil(system[key], "state.json system missing \(key)")
+        }
+        // The hermetic profile ran with an override — the bundle must say so.
+        XCTAssertEqual(system["supportDirectoryPath"] as? String, tempRoot.path)
+    }
+
+    /// The keep-in-step contract: the agent guide shipped in the app resource
+    /// states the SAME bundle format version the generator stamps. If this
+    /// fails, someone changed the bundle without updating TROUBLESHOOTING.md
+    /// (or vice versa).
+    func test_shippedAgentGuideStatesCurrentFormatVersion() throws {
+        let url = try XCTUnwrap(Bundle.main.url(forResource: "TROUBLESHOOTING", withExtension: "md"),
+                                "TROUBLESHOOTING.md is not bundled as an app resource")
+        let guide = try String(contentsOf: url, encoding: .utf8)
+        XCTAssertTrue(guide.contains("Bundle format: \(TroubleshootingBundle.formatVersion)"),
+                      "the shipped guide's 'Bundle format:' line must match formatVersion")
     }
 }

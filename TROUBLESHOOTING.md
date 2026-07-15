@@ -1,11 +1,36 @@
 # Troubleshooting Bundle
 
+**Bundle format: 2** — this line states the schema this guide documents; it must
+equal `TroubleshootingBundle.formatVersion` (a test pins the two together, and
+`manifest.json` in every bundle carries the version the user's app stamped).
+
 Settings ▸ Advanced ▸ **Generate Troubleshooting Bundle…** produces a zip a user
 can attach to a bug report — enough to diagnose assistant/spam/badge/sync-class
 issues without interactive back-and-forth on their machine. This document is the
-contract for what's inside and how to read it. If you change what the bundle
-collects (`Vireo/Backend/Diagnostics/TroubleshootingBundle.swift`), update this
-file AND the disclosure text in the Advanced pane — the three must agree.
+contract for what's inside and how to read it — and a copy ships INSIDE every
+bundle as `AGENT-GUIDE.md` (bundled as an app resource), so the instructions an
+agent reads always match the app version that generated the bundle. If you
+change what the bundle collects
+(`Vireo/Backend/Diagnostics/TroubleshootingBundle.swift`), bump `formatVersion`
+and update this file AND the disclosure text in the Advanced pane — all three
+must agree.
+
+## Where Vireo's data lives
+
+Two places, by design (this regularly surprises people):
+
+- **`~/Library/Application Support/Vireo`** — config.json, the verdict store,
+  the model-call log, mbsyncrc, notmuch-config, OAuth token files. NOTE:
+  `~/Library` is **hidden in Finder** by default (Go ▸ Library, or ⌘⇧. in a
+  file dialog) — "the folder isn't there" almost always means this. Before the
+  2026-06-29 rename the directory was `…/PureMail` (auto-migrated on first run).
+- **`~/Mail`** — the maildir (the actual mail files) and the notmuch database.
+  This one IS visible in the user's home folder.
+- The `VIREO_DATA_DIR` environment variable relocates the support directory
+  (dev/QA profiles only — never set for normal users).
+
+Every bundle records the resolved paths in `state.json → system`
+(`supportDirectoryPath`, `maildirRootPath`, `dataDirOverride`), so never guess.
 
 ## Privacy boundaries
 
@@ -25,10 +50,19 @@ Keychain and are never read), or the raw request/response text of model calls
 | `vireo.log` | The app's diagnostic log (bounded; includes sender/subject lines) | verbatim copy |
 | `llm-verdicts.json` | The assistant's durable per-message verdict store — what the list badges render from | verbatim copy |
 | `llm-calls.metadata.jsonl` | Every model call: date, model, service, verdict, latency, from, subject. `request`/`response` fields stripped | filtered copy |
-| `README.txt` | Pointer back to this document | static |
+| `AGENT-GUIDE.md` | This document, as shipped in the generating app version | app resource copy |
+| `README.txt` | Pointer to the guide | static |
 
 ## `state.json` field guide
 
+- **`system`** — machine + storage facts: macOS version, hardware model,
+  architecture, CPU count, physical memory, free/total disk on the data volume,
+  the resolved `supportDirectoryPath` and `maildirRootPath` (see "Where Vireo's
+  data lives"), any `dataDirOverride`, the support-dir and maildir sizes (KB),
+  and which `notmuch`/`mbsync` binaries resolve (bundled `Contents/Helpers/…`
+  vs a Homebrew fallback — dev builds without bundled helpers behave
+  differently). Check disk free first on any "sync stopped/index corrupt"
+  report; check the paths first whenever files seem missing.
 - **Assistant gates** — `llmEnabled`, `spamDetection`, `llmMode`, `summaries`,
   `llmBackend`, `llmModel`, `llmSummaryModel`, `llmBaseURL`. The auto catch-up
   pass (the ONLY thing that classifies new arrivals) requires `llmEnabled`,

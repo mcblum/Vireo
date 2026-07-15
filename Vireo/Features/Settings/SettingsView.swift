@@ -959,12 +959,14 @@ private struct AdvancedSettings: View {
             Text("Troubleshooting").font(.headline)
             Text("""
             Creates a zip you can attach to a bug report. It collects: app and macOS versions; \
-            your account/server configuration (addresses and hostnames — passwords stay in Keychain \
-            and are never included); folder-role resolution; mailbox tag counts (numbers only); the \
-            assistant's settings, decision log, and AI summaries (these include sender names and \
-            subject lines); a live connectivity check of your model server; the app's diagnostic \
-            log; and recent model-call records with timing and verdicts. Message bodies and \
-            attachments are never included.
+            basic system information (hardware model, memory, free disk space, where your mail \
+            data lives on disk and how large it is); your account/server configuration (addresses \
+            and hostnames — passwords stay in Keychain and are never included); folder-role \
+            resolution; mailbox tag counts (numbers only); the assistant's settings, decision log, \
+            and AI summaries (these include sender names and subject lines); a live connectivity \
+            check of your model server; the app's diagnostic log; and recent model-call records \
+            with timing and verdicts. A debugging guide is included in the zip. Message bodies \
+            and attachments are never included.
             """)
             .font(.caption).foregroundStyle(.secondary)
             .fixedSize(horizontal: false, vertical: true)

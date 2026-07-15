@@ -33,6 +33,11 @@ targets:
     platform: macOS
     sources:
       - path: Vireo
+      # The troubleshooting bundle ships this doc as AGENT-GUIDE.md inside
+      # every generated zip (see TroubleshootingBundle) — the debugging
+      # instructions travel with the app version that produced the bundle.
+      - path: TROUBLESHOOTING.md
+        buildPhase: resources
     dependencies:
       - package: SwiftSoup
       - package: Sparkle

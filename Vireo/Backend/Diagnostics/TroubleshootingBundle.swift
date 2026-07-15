@@ -13,6 +13,13 @@ import AppKit
 @MainActor
 enum TroubleshootingBundle {
 
+    /// The bundle format version — stamped into manifest.json and stated in the
+    /// packaged agent guide, so whoever reads a bundle knows which schema the
+    /// user's app was on when they generated it. Bump when contents change, and
+    /// update TROUBLESHOOTING.md's "Bundle format" line to match (a test pins
+    /// the two together).
+    static let formatVersion = 2
+
     // MARK: - Call-log stripping (pure — tests pin it)
 
     /// One JSONL line of llm-calls.jsonl → the same record without the
@@ -42,7 +49,34 @@ enum TroubleshootingBundle {
         let error: String?
     }
 
+    /// Machine + storage facts an agent needs before anything else: where the
+    /// data actually lives on THIS machine (the support dir and the maildir are
+    /// intentionally separate places, and ~/Library is hidden in Finder — both
+    /// have burned live debugging sessions), whether a dev override relocated
+    /// it, and whether the machine is starved for disk or memory.
+    struct SystemReport: Codable {
+        let macOS: String
+        let hardwareModel: String?
+        let architecture: String?
+        let processorCount: Int
+        let physicalMemoryBytes: UInt64
+        let diskFreeBytes: Int64?
+        let diskTotalBytes: Int?
+        // Where the data lives (the answer to "her data folder isn't there").
+        let supportDirectoryPath: String
+        let maildirRootPath: String
+        let dataDirOverride: String?     // VIREO_DATA_DIR, when set (dev/QA)
+        let supportDirSizeKB: Int?
+        let maildirSizeKB: Int?
+        // Which helper binaries resolve (bundled vs Homebrew fallback — a dev
+        // build without the bundled helpers behaves differently).
+        let notmuchPath: String
+        let mbsyncPath: String
+    }
+
     struct StateReport: Codable {
+        // Machine + storage facts (see SystemReport).
+        let system: SystemReport
         // Assistant configuration (the gates that decide whether passes run).
         let llmEnabled: Bool
         let llmBackend: String
@@ -92,7 +126,7 @@ enum TroubleshootingBundle {
         // 1. Manifest.
         let bundleInfo = Bundle.main.infoDictionary ?? [:]
         let manifest: [String: String] = [
-            "bundleFormat": "1",
+            "bundleFormat": String(formatVersion),
             "generatedAt": ISO8601DateFormatter().string(from: Date()),
             "appVersion": bundleInfo["CFBundleShortVersionString"] as? String ?? "?",
             "appBuild": bundleInfo["CFBundleVersion"] as? String ?? "?",
@@ -125,11 +159,18 @@ enum TroubleshootingBundle {
             try strippedCallLog(raw).write(to: work.appendingPathComponent("llm-calls.metadata.jsonl"),
                                            atomically: true, encoding: .utf8)
         }
-        // 5. In-bundle pointer for whoever opens the zip cold.
+        // 5. The agent debugging guide travels IN the bundle (a copy of the
+        //    repo's TROUBLESHOOTING.md, shipped as an app resource), so the
+        //    instructions an agent reads are the ones matching the app version
+        //    that generated the bundle — not whatever the repo says today.
+        if let guide = Bundle.main.url(forResource: "TROUBLESHOOTING", withExtension: "md") {
+            try? fm.copyItem(at: guide, to: work.appendingPathComponent("AGENT-GUIDE.md"))
+        }
         let readme = """
-        Vireo troubleshooting bundle. Contents and a debugging guide are documented
-        in TROUBLESHOOTING.md in the Vireo repository. Start with state.json (live
-        gates + connectivity probes), then vireo.log (grep "assistant:" and "llm:").
+        Vireo troubleshooting bundle (format \(formatVersion)). AGENT-GUIDE.md in this
+        zip documents every file and how to debug from it — start with state.json
+        (live gates + connectivity probes + system/data-location facts), then
+        vireo.log (grep "assistant:" and "llm:").
         No message bodies, attachments, or passwords are included.
         """
         try readme.write(to: work.appendingPathComponent("README.txt"), atomically: true, encoding: .utf8)
@@ -145,6 +186,68 @@ enum TroubleshootingBundle {
             throw NSError(domain: "Vireo.TroubleshootingBundle", code: Int(zip.terminationStatus),
                           userInfo: [NSLocalizedDescriptionKey: "Couldn't create the zip archive."])
         }
+    }
+
+    // MARK: - System facts
+
+    nonisolated private static func sysctlString(_ name: String) -> String? {
+        var size = 0
+        guard sysctlbyname(name, nil, &size, nil, 0) == 0, size > 0 else { return nil }
+        var buf = [CChar](repeating: 0, count: size)
+        guard sysctlbyname(name, &buf, &size, nil, 0) == 0 else { return nil }
+        return String(cString: buf)
+    }
+
+    /// `du -sk` — the C walk; a Swift enumerator over a multi-GB maildir is
+    /// dramatically slower. nil when the path doesn't exist or du fails.
+    nonisolated private static func directorySizeKB(_ path: String) async -> Int? {
+        guard FileManager.default.fileExists(atPath: path) else { return nil }
+        return await withCheckedContinuation { cont in
+            DispatchQueue.global(qos: .utility).async {
+                let p = Process()
+                p.executableURL = URL(fileURLWithPath: "/usr/bin/du")
+                p.arguments = ["-sk", path]
+                let out = Pipe()
+                p.standardOutput = out
+                p.standardError = FileHandle.nullDevice
+                guard (try? p.run()) != nil else { cont.resume(returning: nil); return }
+                let data = out.fileHandleForReading.readDataToEndOfFile()
+                p.waitUntilExit()
+                let first = String(decoding: data, as: UTF8.self)
+                    .split(separator: "\t").first.map(String.init) ?? ""
+                cont.resume(returning: Int(first.trimmingCharacters(in: .whitespacesAndNewlines)))
+            }
+        }
+    }
+
+    private static func buildSystemReport() async -> SystemReport {
+        let support = BundledTools.supportDirectory
+        let maildir = MbsyncConfig.maildirRoot
+        var arch: String? = nil
+        var un = utsname()
+        if uname(&un) == 0 {
+            arch = withUnsafeBytes(of: &un.machine) { raw in
+                String(cString: raw.bindMemory(to: CChar.self).baseAddress!)
+            }
+        }
+        let volume = try? support.resourceValues(forKeys: [
+            .volumeAvailableCapacityForImportantUsageKey, .volumeTotalCapacityKey])
+        return SystemReport(
+            macOS: ProcessInfo.processInfo.operatingSystemVersionString,
+            hardwareModel: sysctlString("hw.model"),
+            architecture: arch,
+            processorCount: ProcessInfo.processInfo.processorCount,
+            physicalMemoryBytes: ProcessInfo.processInfo.physicalMemory,
+            diskFreeBytes: volume?.volumeAvailableCapacityForImportantUsage,
+            diskTotalBytes: volume?.volumeTotalCapacity,
+            supportDirectoryPath: support.path,
+            maildirRootPath: maildir,
+            dataDirOverride: ProcessInfo.processInfo.environment["VIREO_DATA_DIR"],
+            supportDirSizeKB: await directorySizeKB(support.path),
+            maildirSizeKB: await directorySizeKB(maildir),
+            notmuchPath: BundledTools.path(for: "notmuch"),
+            mbsyncPath: BundledTools.path(for: "mbsync")
+        )
     }
 
     private static func buildStateReport(state: AppState, assistant: AssistantEngine) async -> StateReport {
@@ -195,6 +298,7 @@ enum TroubleshootingBundle {
         }
 
         return StateReport(
+            system: await buildSystemReport(),
             llmEnabled: llm.enabled,
             llmBackend: llm.backend.rawValue,
             llmBaseURL: llm.baseURL,
