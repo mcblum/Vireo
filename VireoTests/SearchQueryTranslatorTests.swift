@@ -66,7 +66,7 @@ final class SearchQueryTranslatorTests: XCTestCase {
 
     func test_starOnToField_degradesToPhrase() {
         // notmuch has no to-regex (verified: to:/x/ parses as a term) → phrase contains.
-        XCTAssertEqual(t("to:*nationalmachine.co"), "to:\"nationalmachine.co\"")
+        XCTAssertEqual(t("to:*birdsaregreat.com"), "to:\"birdsaregreat.com\"")
     }
 
     func test_explicitRegexValue_untouched() {

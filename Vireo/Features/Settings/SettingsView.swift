@@ -502,7 +502,7 @@ private struct AssistantSettings: View {
                 VStack(alignment: .leading, spacing: 6) {
                     Text("Judging guidance")
                     GuidanceEditor(text: $draft.spamGuidance,
-                                   placeholder: "e.g. mail from *.nationalmachine.io is my own infrastructure \u{2014} never spam",
+                                   placeholder: "e.g. mail from *.birdsaregreat.com is my own infrastructure \u{2014} never spam",
                                    disabled: !draft.enabled || !draft.spamDetection)
                         .onChange(of: draft.spamGuidance) { commit() }
                     Tip("Added verbatim to the assistant\u{2019}s prompt on every spam judgment, alongside what it learns from your Spam / Not Spam corrections. It can steer decisions, never the app\u{2019}s output format.", icon: "text.badge.checkmark")
