@@ -439,10 +439,13 @@ private struct HorizontalReaderScroller<Content: View>: NSViewRepresentable {
     func makeNSView(context: Context) -> MinWidthScrollView {
         let scroll = MinWidthScrollView()
         scroll.minContentWidth = minContentWidth
-        scroll.hasHorizontalScroller = true
+        // NO system scroller: macOS 26 renders the overlay scroller along the
+        // TOP edge of this pane (field report) and refuses .legacy anyway —
+        // ReaderScrollerBar is the one visible affordance. Wheel/trackpad pans
+        // still scroll the clip view; the bar mirrors and scrubs.
+        scroll.hasHorizontalScroller = false
         scroll.hasVerticalScroller = false
         scroll.autohidesScrollers = true
-        scroll.scrollerStyle = .legacy
         scroll.drawsBackground = false
         scroll.horizontalScrollElasticity = .none
         scroll.verticalScrollElasticity = .none
@@ -455,9 +458,6 @@ private struct HorizontalReaderScroller<Content: View>: NSViewRepresentable {
     func updateNSView(_ scroll: MinWidthScrollView, context: Context) {
         scroll.minContentWidth = minContentWidth
         (scroll.documentView as? NSHostingView<Content>)?.rootView = content()
-        // A system scroller-style broadcast (mouse plugged in/out) can flip the
-        // instance back to overlay — reassert.
-        if scroll.scrollerStyle != .legacy { scroll.scrollerStyle = .legacy }
         scroll.needsLayout = true
     }
 
@@ -503,6 +503,14 @@ private struct HorizontalReaderScroller<Content: View>: NSViewRepresentable {
             let h = contentSize.height - barSpace
             if abs(doc.frame.width - w) > 0.5 || abs(doc.frame.height - h) > 0.5 {
                 doc.frame = NSRect(x: 0, y: 0, width: w, height: h)
+            }
+            // Never leave the pane mid-scroll when the squeeze ends (or shrinks):
+            // clamp the offset into the new valid range, so growing the pane back
+            // always lands the content flush at its left edge.
+            let maxOffset = max(doc.frame.width - contentView.bounds.width, 0)
+            if contentView.bounds.origin.x > maxOffset {
+                contentView.scroll(to: NSPoint(x: maxOffset, y: contentView.bounds.origin.y))
+                reflectScrolledClipView(contentView)
             }
             bar.isHidden = !squeezed
             if squeezed {

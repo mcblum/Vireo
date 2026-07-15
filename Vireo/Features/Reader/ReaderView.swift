@@ -370,8 +370,14 @@ struct ReaderView: View {
     /// The buttons drop to icon-only (with .help tooltips, per the hover
     /// standard) instead of ever wrapping.
     private static let compactActionThreshold: CGFloat = 640
+    /// Below THIS width even icon-only buttons overflow the reader's 380pt
+    /// floor and shoved content past the pane's right edge (field report) —
+    /// every action collapses into one named "…" menu; only Load Images stays
+    /// out (icon-only), it's the action a narrow reader still needs one-click.
+    private static let overflowActionThreshold: CGFloat = 560
     @State private var toolbarWidth: CGFloat = .infinity
     private var compactActions: Bool { toolbarWidth < Self.compactActionThreshold }
+    private var overflowActions: Bool { toolbarWidth < Self.overflowActionThreshold }
 
     /// One reader action: full label when there's room, icon-only when the
     /// column is narrow. The tooltip always names the action.
@@ -389,7 +395,13 @@ struct ReaderView: View {
 
     private func toolbar(_ m: ParsedMessage?) -> some View {
         HStack(spacing: 14) {
-            if let m, m.isDraft {
+            if overflowActions, m?.isDraft != true {
+                // Narrow reader: one named "…" menu instead of the icon row,
+                // with Load Images kept out as the icon-only prominent action.
+                Spacer()
+                if m != nil, !loadRemote { loadImagesButton(iconOnly: true) }
+                overflowMenu(m)
+            } else if let m, m.isDraft {
                 // The displayed message is an UNSENT draft — its action surface
                 // collapses to Edit / Open in New Window / Discard. Edit is the
                 // primary action (the Load Images pattern).
@@ -453,14 +465,8 @@ struct ReaderView: View {
                 .padding(.leading, 4)
             }
             if m != nil, !loadRemote {
-                Button { loadRemote = true } label: {
-                    Label("Load Images", systemImage: "photo")
-                }
-                .buttonStyle(.borderedProminent)
-                .controlSize(.small)
-                .tint(Theme.accent)
-                .font(.callout)
-                .padding(.leading, 10)   // a little separation from the triage icons
+                loadImagesButton(iconOnly: false)
+                    .padding(.leading, 10)   // a little separation from the triage icons
             }
             // Assistant/inspector toggle — pops the right-side drawer. Shown regardless of
             // whether the AI assistant is enabled, because the drawer also hosts Logs and
@@ -570,6 +576,111 @@ struct ReaderView: View {
 
     /// Triage actions for the open message, mirroring the list-row cluster.
     /// Archive/trash clear the selection (the message leaves the current view).
+    /// The prominent (brand-pink) remote-images action. Icon-only in the narrow
+    /// reader (the "…" overflow mode), full label otherwise.
+    private func loadImagesButton(iconOnly: Bool) -> some View {
+        Button { loadRemote = true } label: {
+            if iconOnly {
+                Label("Load Images", systemImage: "photo").labelStyle(.iconOnly)
+            } else {
+                Label("Load Images", systemImage: "photo")
+            }
+        }
+        .buttonStyle(.borderedProminent)
+        .controlSize(.small)
+        .tint(Theme.accent)
+        .font(.callout)
+        .help("Load Images")
+    }
+
+    /// Every reader action by NAME behind one "…" — the narrow-pane toolbar
+    /// (below overflowActionThreshold). Mirrors the icon row's actions exactly;
+    /// only Load Images stays outside (see toolbar).
+    private func overflowMenu(_ m: ParsedMessage?) -> some View {
+        let focused = actsOnSingleMessage
+        let inSpam = state.sidebarSelection == "spam"
+        return Menu {
+            if let m {
+                Button("Reply") { if let t = replyTarget { state.reply(to: t, all: false) } }
+                Button("Reply All") { if let t = replyTarget { state.reply(to: t, all: true) } }
+                Button("Forward") { if let t = replyTarget { state.forward(t) } }
+                Divider()
+                if !isWindow {
+                    Button(focused ? "Open Message in New Window" : "Open Thread in New Window") {
+                        state.openMessageWindow?(MessageWindowRequest(messageID: m.id, solo: focused))
+                    }
+                }
+                Divider()
+                Button(flagged ? "Unflag" : "Flag") {
+                    flagged.toggle(); state.setFlag(flagged, messageID: m.id)
+                }
+                Button(unread ? "Mark as Read" : "Mark as Unread") {
+                    unread.toggle(); state.setUnread(unread, messageID: m.id)
+                }
+                Menu("Snooze or Remind") {
+                    Section("Snooze") {
+                        SnoozeMenuItems { date in
+                            state.snoozeThread(messageID: m.id, until: date,
+                                               subject: m.subject, sender: m.from.display)
+                            advancePastCurrent()
+                        } custom: {
+                            state.customSnoozeRequest = CustomSnoozeRequest(kind: .snooze) { [weak state] date in
+                                state?.snoozeThread(messageID: m.id, until: date,
+                                                    subject: m.subject, sender: m.from.display)
+                            }
+                        }
+                    }
+                    Section("Remind Me") {
+                        SnoozeMenuItems { date in
+                            state.remindThread(messageID: m.id, at: date,
+                                               subject: m.subject, sender: m.from.display)
+                        } custom: {
+                            state.customSnoozeRequest = CustomSnoozeRequest(kind: .reminder) { [weak state] date in
+                                state?.remindThread(messageID: m.id, at: date,
+                                                    subject: m.subject, sender: m.from.display)
+                            }
+                        }
+                    }
+                }
+                Menu(focused ? "Move Message to Folder" : "Move Thread to Folder") {
+                    MoveToFolderItems(state: state) { folder in
+                        if focused { state.move(messageID: m.id, to: folder) }
+                        else { state.moveThread(messageID: m.id, to: folder) }
+                        advancePastCurrent()
+                    }
+                }
+                Button(focused ? "Archive Message" : "Archive Thread") {
+                    if focused { state.archive(messageID: m.id) } else { state.archiveThread(messageID: m.id) }
+                    advancePastCurrent()
+                }
+                Button(focused ? "Trash Message" : "Trash Thread") {
+                    if focused { state.trash(messageID: m.id) } else { state.trashThread(messageID: m.id) }
+                    advancePastCurrent()
+                }
+                Button(inSpam ? "Not Spam" : "Mark as Spam") {
+                    if inSpam { state.markNotSpam(messageID: m.id) } else { state.markSpam(messageID: m.id) }
+                    advancePastCurrent()
+                }
+                if let info = m.unsubscribe {
+                    Divider()
+                    Button("Unsubscribe from This List") { state.unsubscribe(info, from: m.from) }
+                }
+            }
+            if !isWindow {
+                Divider()
+                Button(state.showAssistantDrawer ? "Hide Inspector" : "Show Inspector") {
+                    state.showAssistantDrawer.toggle()
+                }
+            }
+        } label: {
+            Image(systemName: "ellipsis.circle")
+        }
+        .buttonStyle(.borderless)
+        .font(.callout)
+        .tint(.primary)
+        .help("More actions")
+    }
+
     private func triageBar(_ m: ParsedMessage) -> some View {
         let focused = actsOnSingleMessage   // one message (collapsed focus or in-thread selection) vs whole thread
         return HStack(spacing: 2) {
