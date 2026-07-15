@@ -2897,20 +2897,39 @@ final class AppState: ObservableObject {
 
     // MARK: - Compose
 
+    /// Settings ▸ Appearance ▸ Messaging: where a brand-NEW message starts —
+    /// the slide-over compose panel (default) or its own window. Replies and
+    /// forwards always use the panel: they compose over the conversation they
+    /// answer.
+    static let composeNewInWindowKey = "pmComposeNewInWindow"
+
+    /// Present a fresh draft where the user asked new messages to start. The
+    /// window path parks the draft in `windowedDrafts` (same home as a
+    /// popped-out composer) and opens the compose window scene; it falls back
+    /// to the panel if the scene closure isn't wired yet (pre-RootView).
+    private func startNewDraft(_ d: ComposeDraft) {
+        if UserDefaults.standard.bool(forKey: Self.composeNewInWindowKey),
+           let openComposeWindow {
+            windowedDrafts[d.id] = d
+            openComposeWindow(d.id)
+        } else {
+            stashCurrent()
+            composeDraft = d
+        }
+    }
+
     func newDraft() {
-        stashCurrent()
         let account = sendingAccount
-        composeDraft = ComposeDraft(body: DraftBody.newMessage(signature: signatureBody(for: account)),
-                                    fromAddress: account?.address)
+        startNewDraft(ComposeDraft(body: DraftBody.newMessage(signature: signatureBody(for: account)),
+                                   fromAddress: account?.address))
     }
 
     /// Start a new message addressed to one person (contact-card action).
     func composeNew(to recipient: EmailAddress) {
-        stashCurrent()
         let account = sendingAccount
-        composeDraft = ComposeDraft(to: [recipient],
-                                    body: DraftBody.newMessage(signature: signatureBody(for: account)),
-                                    fromAddress: account?.address)
+        startNewDraft(ComposeDraft(to: [recipient],
+                                   body: DraftBody.newMessage(signature: signatureBody(for: account)),
+                                   fromAddress: account?.address))
     }
 
     /// System `mailto:` open (Vireo as the default email client) → a pre-filled
@@ -2919,19 +2938,18 @@ final class AppState: ObservableObject {
     /// shouldn't have a compose slab shoved over the wizard.
     func openMailto(_ url: URL) {
         guard let mailto = MailtoURL(url), !accounts.isEmpty, !showOnboarding else { return }
-        stashCurrent()
         let account = sendingAccount
         // DraftBody applies the editor's own body attributes to the prefill (a
         // bare NSAttributedString renders default-BLACK ink, unreadable in dark
         // mode) and appends the account's signature below it.
         let body = DraftBody.newMessage(signature: signatureBody(for: account), prefill: mailto.body)
-        composeDraft = ComposeDraft(
+        startNewDraft(ComposeDraft(
             to: mailto.to.map { EmailAddress(name: nil, address: $0) },
             cc: mailto.cc.map { EmailAddress(name: nil, address: $0) },
             bcc: mailto.bcc.map { EmailAddress(name: nil, address: $0) },
             subject: mailto.subject,
             body: body,
-            fromAddress: account?.address)
+            fromAddress: account?.address))
     }
 
     /// Reply to the current selection from anywhere (⌘R / ⇧⌘R): the sub-message
