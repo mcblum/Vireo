@@ -364,7 +364,17 @@ private struct WindowStatePersistence: NSViewRepresentable {
                 if item.holdingPriority.rawValue < 260 { item.holdingPriority = .init(260) }
                 if item.minimumThickness < WindowFloors.list { item.minimumThickness = WindowFloors.list }
             default:
-                break
+                // The DETAIL item (the reader). It needs a floor of its own: the raised
+                // sidebar/list holding priorities make it the column that yields on a
+                // window resize, and with no minimum it yielded PAST usable — the list
+                // kept its dragged width while the reader was shoved off the window's
+                // right edge. With the floor, hitting it forces the list back toward
+                // ITS minimum instead. The window floor (880 = 180+320+380) guarantees
+                // all three minimums always fit side by side. Guarded to the inner
+                // split (the one carrying .contentList) — container splits' detail
+                // item wraps the whole inner split and must stay the natural flex.
+                guard controller.splitViewItems.contains(where: { $0.behavior == .contentList }) else { break }
+                if item.minimumThickness < WindowFloors.readerRoom { item.minimumThickness = WindowFloors.readerRoom }
             }
         }
     }
@@ -727,6 +737,7 @@ struct RootView: View {
                     .frame(width: max(geo.size.width, WindowFloors.readerRoom),
                            height: geo.size.height)
                 }
+                .scrollIndicators(.visible)
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
 
