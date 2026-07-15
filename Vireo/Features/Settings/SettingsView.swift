@@ -902,9 +902,12 @@ private struct ServerForm: View {
 
 private struct AdvancedSettings: View {
     @EnvironmentObject var state: AppState
+    @EnvironmentObject var assistant: AssistantEngine
     @State private var text = ""
     @State private var error: String?
     @State private var saved = false
+    @State private var generatingBundle = false
+    @State private var bundleResult: String?
 
     var body: some View {
         // The WHOLE pane is pinned to the measured pane size (GeometryReader's
@@ -916,6 +919,8 @@ private struct AdvancedSettings: View {
         // space and scrolls its content internally.
         GeometryReader { proxy in
             VStack(alignment: .leading, spacing: 8) {
+                troubleshootingSection
+                Divider().padding(.vertical, 4)
                 Tip("Edit the configuration directly. Define a server once, then reuse it across accounts by name. Passwords live in Keychain, not here.", icon: "curlybraces")
                 TextEditor(text: $text)
                     .font(.system(.body, design: .monospaced))
@@ -944,5 +949,63 @@ private struct AdvancedSettings: View {
         } catch {
             self.error = "Invalid JSON: \(error.localizedDescription)"; saved = false
         }
+    }
+
+    /// "Generate Troubleshooting Bundle" — the disclosure text is the contract:
+    /// it must match what TroubleshootingBundle collects and TROUBLESHOOTING.md
+    /// documents. Change all three together.
+    @ViewBuilder private var troubleshootingSection: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text("Troubleshooting").font(.headline)
+            Text("""
+            Creates a zip you can attach to a bug report. It collects: app and macOS versions; \
+            your account/server configuration (addresses and hostnames — passwords stay in Keychain \
+            and are never included); folder-role resolution; mailbox tag counts (numbers only); the \
+            assistant's settings, decision log, and AI summaries (these include sender names and \
+            subject lines); a live connectivity check of your model server; the app's diagnostic \
+            log; and recent model-call records with timing and verdicts. Message bodies and \
+            attachments are never included.
+            """)
+            .font(.caption).foregroundStyle(.secondary)
+            .fixedSize(horizontal: false, vertical: true)
+            HStack(spacing: 10) {
+                Button("Generate Troubleshooting Bundle…") { generateBundle() }
+                    .disabled(generatingBundle)
+                if generatingBundle {
+                    ProgressView().controlSize(.small)
+                    Text("Collecting…").font(.caption).foregroundStyle(.secondary)
+                }
+                if let bundleResult {
+                    Text(bundleResult).font(.caption).foregroundStyle(.secondary)
+                }
+            }
+        }
+    }
+
+    private func generateBundle() {
+        let panel = NSSavePanel()
+        panel.nameFieldStringValue = "Vireo-Troubleshooting-\(Self.bundleStamp()).zip"
+        panel.directoryURL = FileManager.default.urls(for: .desktopDirectory, in: .userDomainMask).first
+        panel.title = "Save Troubleshooting Bundle"
+        guard panel.runModal() == .OK, let dest = panel.url else { return }
+        generatingBundle = true
+        bundleResult = nil
+        Task {
+            defer { generatingBundle = false }
+            do {
+                try await TroubleshootingBundle.generate(state: state, assistant: assistant,
+                                                         destination: dest)
+                bundleResult = "Saved ✓"
+                NSWorkspace.shared.activateFileViewerSelecting([dest])
+            } catch {
+                bundleResult = "Failed: \(error.localizedDescription)"
+            }
+        }
+    }
+
+    private static func bundleStamp() -> String {
+        let f = DateFormatter()
+        f.dateFormat = "yyyyMMdd-HHmmss"
+        return f.string(from: Date())
     }
 }

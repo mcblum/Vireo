@@ -1,0 +1,227 @@
+import Foundation
+import AppKit
+
+/// "Generate Troubleshooting Bundle" (Settings ▸ Advanced): one zip with
+/// everything needed to diagnose assistant/spam/sync issues WITHOUT
+/// back-and-forth on the user's machine — born from the 2026-07-15 "new mail
+/// gets no badge" hunt, where every relevant gate had declined silently and
+/// diagnosis needed four separate file reads plus a live model probe.
+///
+/// The bundle's contents (and what is deliberately EXCLUDED — message bodies,
+/// attachments, passwords) are documented in TROUBLESHOOTING.md at the repo
+/// root; the Advanced pane shows the same disclosure. Keep all three in step.
+@MainActor
+enum TroubleshootingBundle {
+
+    // MARK: - Call-log stripping (pure — tests pin it)
+
+    /// One JSONL line of llm-calls.jsonl → the same record without the
+    /// `request`/`response` fields, which carry full message text and prompt
+    /// content. Timing/verdict/subject metadata stays (subjects are disclosed).
+    /// Unparseable lines are dropped rather than leaked as-is.
+    nonisolated static func strippedCallLine(_ line: String) -> String? {
+        guard let data = line.data(using: .utf8),
+              var obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
+        else { return nil }
+        obj.removeValue(forKey: "request")
+        obj.removeValue(forKey: "response")
+        guard let out = try? JSONSerialization.data(withJSONObject: obj, options: [.sortedKeys]) else { return nil }
+        return String(decoding: out, as: UTF8.self)
+    }
+
+    nonisolated static func strippedCallLog(_ jsonl: String) -> String {
+        jsonl.split(separator: "\n").compactMap { strippedCallLine(String($0)) }.joined(separator: "\n")
+    }
+
+    // MARK: - The state report
+
+    struct ModelProbe: Codable {
+        let model: String
+        let reachable: Bool
+        let installedModelCount: Int?
+        let error: String?
+    }
+
+    struct StateReport: Codable {
+        // Assistant configuration (the gates that decide whether passes run).
+        let llmEnabled: Bool
+        let llmBackend: String
+        let llmBaseURL: String
+        let llmModel: String
+        let llmSummaryModel: String
+        let llmMode: String
+        let spamDetection: Bool
+        let summaries: Bool
+        // Engine + pipeline state at generation time.
+        let llmPreviewing: Bool
+        let llmSummarizing: Bool
+        let spamFilteringEnabled: Bool
+        let syncIntervalMinutes: Int
+        // Live connectivity probes — run at generation time.
+        let classifyProbe: ModelProbe
+        let summaryProbe: ModelProbe
+        // Folder-role resolution (an empty inbox clause silently disables passes).
+        let inboxFolderClause: String
+        let junkFolderPaths: [String]
+        let trashFolderPaths: [String]
+        let sentFolderPaths: [String]
+        let draftsFolderPaths: [String]
+        // The exact query the catch-up pass runs, and what it currently matches.
+        let catchUpWindowSelector: String?
+        let catchUpWindowMatchCount: Int?      // capped at 500
+        let catchUpWindowMatchesWithStoreEntry: Int?
+        // Mailbox tag counts (numbers only).
+        let tagCounts: [String: Int]
+        // Verdict-store shape: total + per-verdict counts, overall and last 48h.
+        let verdictStoreTotal: Int
+        let verdictCounts: [String: Int]
+        let verdictCountsLast48h: [String: Int]
+        let newestVerdictDate: Date?
+    }
+
+    // MARK: - Generation
+
+    /// Assemble the bundle into `destination` (a .zip path the user chose).
+    static func generate(state: AppState, assistant: AssistantEngine,
+                         destination: URL) async throws {
+        let fm = FileManager.default
+        let work = fm.temporaryDirectory.appendingPathComponent("vireo-bundle-\(UUID().uuidString)", isDirectory: true)
+        try fm.createDirectory(at: work, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: work) }
+
+        // 1. Manifest.
+        let bundleInfo = Bundle.main.infoDictionary ?? [:]
+        let manifest: [String: String] = [
+            "bundleFormat": "1",
+            "generatedAt": ISO8601DateFormatter().string(from: Date()),
+            "appVersion": bundleInfo["CFBundleShortVersionString"] as? String ?? "?",
+            "appBuild": bundleInfo["CFBundleVersion"] as? String ?? "?",
+            "macOS": ProcessInfo.processInfo.operatingSystemVersionString,
+        ]
+        let enc = JSONEncoder()
+        enc.outputFormatting = [.prettyPrinted, .sortedKeys]
+        enc.dateEncodingStrategy = .iso8601
+        try JSONSerialization.data(withJSONObject: manifest, options: [.prettyPrinted, .sortedKeys])
+            .write(to: work.appendingPathComponent("manifest.json"))
+
+        // 2. State report (includes the live model probes — the slow part).
+        let report = await buildStateReport(state: state, assistant: assistant)
+        try enc.encode(report).write(to: work.appendingPathComponent("state.json"))
+
+        // 3. File copies. config.json holds no secrets (passwords live in
+        //    Keychain); the log and verdict store carry sender names, subject
+        //    lines, and AI summaries — disclosed in the pane and the doc.
+        let support = BundledTools.supportDirectory
+        for (name, url) in [("config.json", ConfigFile.url),
+                            ("vireo.log", DebugLog.url),
+                            ("llm-verdicts.json", support.appendingPathComponent("llm-verdicts.json"))] {
+            if fm.fileExists(atPath: url.path) {
+                try? fm.copyItem(at: url, to: work.appendingPathComponent(name))
+            }
+        }
+        // 4. Model-call log, stripped to metadata (bodies/prompts removed).
+        let callLog = support.appendingPathComponent("llm-calls.jsonl")
+        if let raw = try? String(contentsOf: callLog, encoding: .utf8) {
+            try strippedCallLog(raw).write(to: work.appendingPathComponent("llm-calls.metadata.jsonl"),
+                                           atomically: true, encoding: .utf8)
+        }
+        // 5. In-bundle pointer for whoever opens the zip cold.
+        let readme = """
+        Vireo troubleshooting bundle. Contents and a debugging guide are documented
+        in TROUBLESHOOTING.md in the Vireo repository. Start with state.json (live
+        gates + connectivity probes), then vireo.log (grep "assistant:" and "llm:").
+        No message bodies, attachments, or passwords are included.
+        """
+        try readme.write(to: work.appendingPathComponent("README.txt"), atomically: true, encoding: .utf8)
+
+        // 6. Zip via ditto (always present; preserves nothing we don't add).
+        if fm.fileExists(atPath: destination.path) { try fm.removeItem(at: destination) }
+        let zip = Process()
+        zip.executableURL = URL(fileURLWithPath: "/usr/bin/ditto")
+        zip.arguments = ["-c", "-k", work.path, destination.path]
+        try zip.run()
+        zip.waitUntilExit()
+        guard zip.terminationStatus == 0 else {
+            throw NSError(domain: "Vireo.TroubleshootingBundle", code: Int(zip.terminationStatus),
+                          userInfo: [NSLocalizedDescriptionKey: "Couldn't create the zip archive."])
+        }
+    }
+
+    private static func buildStateReport(state: AppState, assistant: AssistantEngine) async -> StateReport {
+        let llm = state.llm
+
+        func probe(_ client: any LLMChatting, model: String) async -> ModelProbe {
+            do {
+                let count = try await client.test()
+                return ModelProbe(model: model, reachable: true, installedModelCount: count, error: nil)
+            } catch {
+                return ModelProbe(model: model, reachable: false, installedModelCount: nil,
+                                  error: String(describing: error))
+            }
+        }
+        let classifyProbe = await probe(llm.makeClient(), model: llm.model)
+        let summaryProbe = await probe(llm.makeSummaryClient(), model: llm.effectiveSummaryModel)
+
+        // Tag counts — numbers only. Each named tag lifts its own exclusion.
+        var tagCounts: [String: Int] = [:]
+        for tag in ["inbox", "unread", "spam", "spam-checked", "spam-routing",
+                    "llm-reviewed", "llm-error", "llm-spam", "llm-ham", "llm-user",
+                    "screened", "snoozed", "deleted"] {
+            tagCounts[tag] = (try? await state.notmuch.count(.freeText("tag:\(tag)"),
+                                                             includeSnoozed: true, lane: .background)) ?? -1
+        }
+
+        // The catch-up window: what the pass would see right now, and how many
+        // of those messages already have a verdict-store entry (a high overlap
+        // with only summary-verdict entries = the sparkles-but-no-badge shape).
+        let selector = assistant.catchUpWindowSelector()
+        var windowCount: Int?
+        var windowWithEntry: Int?
+        if let selector {
+            let ids = (try? await state.notmuch.messageIDs(matching: selector, limit: 500,
+                                                           lane: .background)) ?? []
+            windowCount = ids.count
+            windowWithEntry = ids.filter { state.llmActivity.byMessage[$0] != nil }.count
+        }
+
+        // Verdict-store shape.
+        let entries = state.llmActivity.byMessage.values
+        var counts: [String: Int] = [:]
+        var counts48: [String: Int] = [:]
+        let cutoff = Date().addingTimeInterval(-48 * 3600)
+        for e in entries {
+            counts[e.verdict, default: 0] += 1
+            if e.date > cutoff { counts48[e.verdict, default: 0] += 1 }
+        }
+
+        return StateReport(
+            llmEnabled: llm.enabled,
+            llmBackend: llm.backend.rawValue,
+            llmBaseURL: llm.baseURL,
+            llmModel: llm.model,
+            llmSummaryModel: llm.effectiveSummaryModel,
+            llmMode: llm.mode.rawValue,
+            spamDetection: llm.spamDetection,
+            summaries: llm.summaries,
+            llmPreviewing: assistant.llmPreviewing,
+            llmSummarizing: assistant.llmSummarizing,
+            spamFilteringEnabled: state.spamFilteringEnabled,
+            syncIntervalMinutes: SyncInterval.minutes(),
+            classifyProbe: classifyProbe,
+            summaryProbe: summaryProbe,
+            inboxFolderClause: state.folderStore.inboxFolderClause(),
+            junkFolderPaths: state.folderStore.junkFolderPaths(),
+            trashFolderPaths: state.folderStore.trashFolderPaths(),
+            sentFolderPaths: state.folderStore.sentFolderPaths(),
+            draftsFolderPaths: state.folderStore.draftsFolderPaths(),
+            catchUpWindowSelector: selector,
+            catchUpWindowMatchCount: windowCount,
+            catchUpWindowMatchesWithStoreEntry: windowWithEntry,
+            tagCounts: tagCounts,
+            verdictStoreTotal: entries.count,
+            verdictCounts: counts,
+            verdictCountsLast48h: counts48,
+            newestVerdictDate: entries.map(\.date).max()
+        )
+    }
+}

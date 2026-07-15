@@ -82,6 +82,17 @@ final class AssistantEngine: ObservableObject {
         AppState.assistantExclusionClause(draftsPaths: folders.draftsFolderPaths(),
                                           sentPaths: folders.sentFolderPaths())
     }
+
+    /// The exact notmuch selector the catch-up pass reviews: recent (30-day)
+    /// inbox mail the assistant hasn't seen. nil when no inbox-role folders
+    /// resolve (which also skips the pass). Shared with the troubleshooting
+    /// bundle so a diagnosis probes the very query the engine runs.
+    func catchUpWindowSelector(now: Date = Date()) -> String? {
+        let inboxClause = folders.inboxFolderClause()
+        guard !inboxClause.isEmpty else { return nil }
+        let since = Int(now.addingTimeInterval(-30 * 24 * 3600).timeIntervalSince1970)
+        return "tag:inbox and (\(inboxClause)) and not tag:llm-reviewed and not tag:llm-error and date:@\(since)..\(exclusionClause())"
+    }
     private func excludedFiles(_ files: [String]) -> Bool {
         AppState.isAuthoredMail(tags: [], files: files,
                                 draftsPaths: folders.draftsFolderPaths(),
@@ -406,13 +417,10 @@ final class AssistantEngine: ObservableObject {
             requeuedErrorsThisLaunch = true
             try? await notmuch.tag(remove: ["llm-error"], matching: "tag:llm-error", lane: .background)
         }
-        let inboxClause = folders.inboxFolderClause()
-        guard !inboxClause.isEmpty else {
+        guard let window = catchUpWindowSelector() else {
             DebugLog.log("assistant: catch-up skipped — no inbox-role folders resolved")
             return
         }
-        let since = Int(Date().addingTimeInterval(-30 * 24 * 3600).timeIntervalSince1970)   // last 30 days
-        let window = "tag:inbox and (\(inboxClause)) and not tag:llm-reviewed and not tag:llm-error and date:@\(since)..\(exclusionClause())"
         // Canonical message-ids, NOT files: Gmail keeps 2+ files per message
         // (INBOX + All Mail), and iterating files classified the same message once
         // per copy — a nondeterministic model then flipped its own verdict on the
