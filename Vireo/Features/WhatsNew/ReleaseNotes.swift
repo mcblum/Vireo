@@ -30,7 +30,8 @@ enum ReleaseNotes {
                 "\u{201C}Empty Folder\u{2026}\u{201D} now tells you how many messages it\u{2019}s about to delete. On a Spam or Trash folder it used to say \u{201C}0 messages\u{201D} \u{2014} and then empty the whole folder.",
                 "Searching for tag:deleted now finds your trashed mail instead of returning nothing, matching how tag:spam already behaved.",
                 "New in Settings \u{25B8} Appearance: hide the assistant\u{2019}s verdict pills on list rows if you prefer a quieter list. The summary line stays, and the Assistant panel still shows every decision.",
-                "The reader no longer gets crushed when the window runs out of room \u{2014} it keeps a readable width and scrolls sideways instead of wrapping its header into a sliver and clipping off the window\u{2019}s edge.",
+                "Small windows finally behave. When there isn\u{2019}t room for all three panes, the sidebar tucks itself away \u{2014} the toolbar button brings it back anytime, and it returns on its own when you widen. The reader keeps a readable width and pans sideways under a slim scroll bar instead of crushing its layout or spilling off the window\u{2019}s edge, including when the inspector squeezes it.",
+                "In a narrow reader, the triage icons gather into a single \u{201C}\u{2026}\u{201D} menu with every action by name. Reply, Reply All, and Forward stay put on the left; Load Images and the Inspector toggle stay put on the right.",
             ]),
         ReleaseNote(
             version: "0.0.41",
