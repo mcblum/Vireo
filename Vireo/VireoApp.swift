@@ -706,11 +706,26 @@ struct RootView: View {
     /// compresses only the reader; nothing to its left moves.
     @ViewBuilder private var detailPane: some View {
         HStack(spacing: 0) {
-            Group {
-                if state.queryWorkbenchActive {
-                    QueryWorkbenchView()
-                } else {
-                    ReaderView()
+            // The reader keeps a usable minimum width (readerRoom). When the
+            // available span drops below it — a small window, or the assistant
+            // drawer eating the leftover — the PANE scrolls horizontally
+            // instead of compressing: squeezing used to wrap the header into a
+            // sliver and shove/clip the content off the window's right edge.
+            // At or above the minimum the content width equals the available
+            // width, so nothing scrolls and layout is identical to before.
+            // (GeometryReader is layout-only here — no @State writes, which is
+            // what made the earlier window-width GeometryReader unsafe.)
+            GeometryReader { geo in
+                ScrollView(.horizontal, showsIndicators: true) {
+                    Group {
+                        if state.queryWorkbenchActive {
+                            QueryWorkbenchView()
+                        } else {
+                            ReaderView()
+                        }
+                    }
+                    .frame(width: max(geo.size.width, WindowFloors.readerRoom),
+                           height: geo.size.height)
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
