@@ -48,6 +48,49 @@ final class PMWebView: WKWebView {
     /// cleared when the view returns to the pool.
     var contextActions: MailContextActions?
 
+    // MARK: - Compose-cover snapshot (the Tahoe cursor-IPC off-switch)
+
+    /// While the compose panel covers the reader, macOS 26's WebKit keeps pushing
+    /// cursor updates FROM THE WEB PROCESS (IPC: WebPageProxy → PageClientImpl::
+    /// setCursor) with no z-order or hit-test respect — the pointer over the
+    /// compose editor flapped to whatever the covered page showed (verified live:
+    /// 143 arrow sets in seconds of hover, stacks straight from the IPC receive;
+    /// window hitTest at those points correctly resolved to the compose editor,
+    /// so the mouseMoved/mouseEntered oracle gates below never see these). The
+    /// new _NSTrackingAreaAKManager feeds WebKit internally, bypassing our
+    /// responder overrides. The only reliable off-switch is to stop being a live
+    /// tracking target at all: swap in a static snapshot and hide the web view —
+    /// hidden views receive no tracking events, so the web process goes quiet,
+    /// and the snapshot keeps the reader visually intact in the strip the panel
+    /// doesn't cover. Driven by `\.readerCoveredByCompose` via MailWebView.
+    private var coverSnapshotView: NSImageView?
+    private(set) var isCoveredByOverlay = false
+
+    func setCoveredByOverlay(_ covered: Bool) {
+        guard covered != isCoveredByOverlay else { return }
+        isCoveredByOverlay = covered
+        if covered {
+            takeSnapshot(with: nil) { [weak self] image, _ in
+                guard let self, self.isCoveredByOverlay, self.coverSnapshotView == nil else { return }
+                // A nil image (snapshot raced the load) still hides the view —
+                // killing the cursor fight outranks the strip's pixels.
+                if let superview = self.superview {
+                    let iv = NSImageView(frame: self.frame)
+                    iv.image = image
+                    iv.imageScaling = .scaleAxesIndependently
+                    iv.autoresizingMask = [.width, .height]
+                    superview.addSubview(iv, positioned: .above, relativeTo: self)
+                    self.coverSnapshotView = iv
+                }
+                self.isHidden = true
+            }
+        } else {
+            coverSnapshotView?.removeFromSuperview()
+            coverSnapshotView = nil
+            isHidden = false
+        }
+    }
+
     override func scrollWheel(with event: NSEvent) {
         if passesScrollToParent { nextResponder?.scrollWheel(with: event) }
         else { super.scrollWheel(with: event) }
@@ -138,6 +181,7 @@ final class WebViewPool {
         view.configuration.userContentController.removeAllContentRuleLists()  // drop blocking rules
         (view as? PMWebView)?.passesScrollToParent = false          // back to normal internal scroll
         (view as? PMWebView)?.contextActions = nil                  // drop the prior message's menu actions
+        (view as? PMWebView)?.setCoveredByOverlay(false)            // never pool a hidden/snapshotted view
         if available.count < warmCount { available.append(view) }
     }
 

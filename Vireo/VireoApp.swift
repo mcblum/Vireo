@@ -808,6 +808,11 @@ struct RootView: View {
             // Compose covers this pane — no hover/clicks from under the slab (gated
             // per-column, not on the split view — see ComposeCoveredGate).
             .modifier(ComposeCoveredGate())
+            // …and the reader's web views swap to snapshots while covered: Tahoe
+            // WebKit pushes web-process cursor IPC through the compose panel with
+            // no hit-test respect (see PMWebView.setCoveredByOverlay). Main-window
+            // detail pane ONLY — message windows keep live readers.
+            .environment(\.readerCoveredByCompose, state.composeDraft != nil)
     }
 
     @ViewBuilder private var detailPaneContent: some View {

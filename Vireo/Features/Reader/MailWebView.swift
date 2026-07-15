@@ -12,6 +12,21 @@ import AppKit
 ///
 /// Web views come from the pre-warmed `WebViewPool` so opening a message never
 /// pays cold-start cost.
+/// True while the main window's compose panel covers the reader — every hosted
+/// web view swaps to a static snapshot so Tahoe WebKit's web-process cursor IPC
+/// can't fight the compose editor's pointer (see PMWebView.setCoveredByOverlay).
+/// Set ONCE on the main window's detail pane; message windows never set it, so
+/// their readers stay live.
+private struct ReaderCoveredByComposeKey: EnvironmentKey {
+    static let defaultValue = false
+}
+extension EnvironmentValues {
+    var readerCoveredByCompose: Bool {
+        get { self[ReaderCoveredByComposeKey.self] }
+        set { self[ReaderCoveredByComposeKey.self] = newValue }
+    }
+}
+
 struct MailWebView: NSViewRepresentable {
     let html: String
     var readerCSS: String? = nil          // nil = Original mode (sender's own styling)
@@ -85,6 +100,8 @@ struct MailWebView: NSViewRepresentable {
         if view.appearance?.name != wantAppearance { view.appearance = NSAppearance(named: wantAppearance) }
         (view as? PMWebView)?.passesScrollToParent = compact   // block bodies don't trap conversation scroll
         (view as? PMWebView)?.contextActions = contextActions  // right-click menu reflects the current message
+        // Compose panel up → snapshot-swap (cursor-IPC off-switch); down → live again.
+        (view as? PMWebView)?.setCoveredByOverlay(context.environment.readerCoveredByCompose)
         let document = wrap(html)
         // SwiftUI calls updateNSView on EVERY re-render (selection change, hover,
         // any observed state). Reloading the web view each time is a heavy,
