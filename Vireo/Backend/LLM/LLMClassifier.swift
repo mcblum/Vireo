@@ -80,9 +80,16 @@ struct LLMClassifier: SpamClassifier {
     private static let summaryInstruction = """
 
 
-    ALSO include a "summary": an Apple-style one-line preview (~12-20 words; two short clauses \
-    joined by a semicolon are fine). Lead with the SPECIFIC detail from the BODY — amounts, \
-    dates, order items, names, deadlines, the action needed — NOT a paraphrase of the subject. \
+    ALSO include a "summary": an Apple-style one-line preview for the READER. HARD LIMIT \
+    20 words; aim for 8–15; telegraphic fragments over sentences (drop articles and \
+    filler); a semicolon may join at most two short facts.
+    The summary describes what the MESSAGE SAYS — never your analysis of it. NEVER \
+    mention spam, phishing, legitimacy, domains, senders matching or mismatching, "free \
+    provider", or why you decided anything — all of that belongs ONLY in "reason". A \
+    reader must not be able to tell from the summary alone whether you flagged the message. \
+    ("Energy bill $142.60 due July 28" — NOT "Mismatch; energy bill due July 28".)
+    Lead with the SPECIFIC detail from the BODY — amounts, dates, order items, names, \
+    deadlines, the action needed — NOT a paraphrase of the subject. \
     Also capture any important instruction or constraint ("replies go to an unmonitored mailbox", \
     "action needed by Friday"). If the body truly adds nothing beyond the subject, give the single \
     most useful fact instead. Never just restate the subject, never include URLs, and use ONLY \
