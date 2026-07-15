@@ -2525,11 +2525,23 @@ private struct WindowXSpanReader: NSViewRepresentable {
                 guard let self, let split = note.object as? NSSplitView,
                       split.window === self.window else { return }
                 self.report()
+                // The toggle ANIMATES: these notifications fire per frame, so the
+                // last report captures mid-flight geometry and the row lands one
+                // toggle behind (field report). A trailing settle pass re-reads
+                // the final positions after the animation is done.
+                self.scheduleSettledReport()
             })
         }
         override func layout() {
             super.layout()
             report()   // ancestor moves (divider drags) reach us through layout
+        }
+        private var pendingSettle: DispatchWorkItem?
+        private func scheduleSettledReport() {
+            pendingSettle?.cancel()
+            let work = DispatchWorkItem { [weak self] in self?.report() }
+            pendingSettle = work
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.3, execute: work)
         }
         private func report() {
             guard window != nil, bounds.width >= 0 else { return }
