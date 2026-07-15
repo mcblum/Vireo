@@ -18,7 +18,6 @@ struct ReaderView: View {
     @EnvironmentObject var assistant: AssistantEngine
     @EnvironmentObject var state: AppState
     @EnvironmentObject var activity: LLMActivityLog   // assistant verdict banner
-    @Environment(\.openWindow) private var openWindow
     /// The system appearance. Reader mode follows it (so a plain-text or restyled
     /// message goes dark with the rest of the app); Original mode stays on white.
     @Environment(\.colorScheme) private var colorScheme
@@ -322,8 +321,7 @@ struct ReaderView: View {
             archive:      { state.archive(messageID: m.id); leaveView() },
             trash:        { state.trash(messageID: m.id); leaveView() },
             spam:         { inSpam ? state.markNotSpam(messageID: m.id) : state.markSpam(messageID: m.id); leaveView() },
-            viewRawSource: { openWindow(id: "raw-source",
-                                        value: RawSourceRequest(messageID: m.id, subject: m.subject)) },
+            viewRawSource: { state.openRawSourceWindow?(RawSourceRequest(messageID: m.id, subject: m.subject)) },
             // A draft body's right-click collapses to the draft verbs (see
             // PMWebView.willOpenMenu); discard confirms via the reader's
             // shared dialog.
@@ -339,7 +337,7 @@ struct ReaderView: View {
     /// we front THAT window — never a second editor on the same draft.
     private func openDraftEditor(_ m: ParsedMessage) {
         if let windowID = state.editDraft(m) {
-            openWindow(id: "compose", value: windowID)
+            state.openComposeWindow?(windowID)
         }
     }
 
@@ -439,8 +437,7 @@ struct ReaderView: View {
                 TriageButton(systemName: "macwindow.on.rectangle",
                              help: actsOnSingleMessage ? "Open Message in New Window"
                                                        : "Open Thread in New Window") {
-                    openWindow(id: "message",
-                               value: MessageWindowRequest(messageID: m.id, solo: actsOnSingleMessage))
+                    state.openMessageWindow?(MessageWindowRequest(messageID: m.id, solo: actsOnSingleMessage))
                 }
             }
             // Triage (flag/unread/snooze/move/archive/trash) is for RECEIVED

@@ -2399,6 +2399,16 @@ final class AppState: ObservableObject {
     /// Legacy name — the "trusted senders" era spelling, kept for callers/tests.
     func untrustSender(_ address: String) { removeSenderRule(address) }
 
+    // MARK: - Scene window openers (injected by RootView)
+    //
+    // The reader tree is hosted inside an AppKit NSScrollView (the horizontal
+    // reader scroller in VireoApp.detailPane), where `@Environment(\.openWindow)`
+    // is DISCONNECTED from the scene and silently no-ops. RootView captures the
+    // real scene action and injects these; reader code calls them instead.
+    var openMessageWindow: ((MessageWindowRequest) -> Void)?
+    var openRawSourceWindow: ((RawSourceRequest) -> Void)?
+    var openComposeWindow: ((UUID) -> Void)?
+
     /// Bump to ask the message list to scroll to + open the current selection.
     @Published var revealTick = 0
 
