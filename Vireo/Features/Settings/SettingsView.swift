@@ -4,8 +4,7 @@ import SwiftUI
 /// for everyone, and a raw JSON editor for power users (the VSCode model).
 struct SettingsView: View {
     enum Tab: String, CaseIterable, Identifiable {
-        case accounts = "Accounts", servers = "Servers", folders = "Folders"
-        case groups = "Groups", signatures = "Signatures"
+        case accounts = "Accounts", servers = "Servers", signatures = "Signatures"
         case appearance = "Appearance", updates = "Updates"
         case spam = "Spam", assistant = "Assistant", workflows = "Workflows"
         case notifications = "Notifications", mcp = "MCP"
@@ -16,8 +15,6 @@ struct SettingsView: View {
             switch self {
             case .accounts:      "at"
             case .servers:       "server.rack"
-            case .folders:       "folder"
-            case .groups:        "rectangle.3.group"
             case .signatures:    "signature"
             case .appearance:    "circle.lefthalf.filled"
             case .updates:       "arrow.down.circle"
@@ -35,7 +32,7 @@ struct SettingsView: View {
         /// every case must appear in exactly one section (checked by SettingsTabTests).
         static let sections: [(title: String, tabs: [Tab])] = [
             ("App",                     [.appearance, .updates]),
-            ("Mail",                    [.accounts, .servers, .folders, .groups]),
+            ("Mail",                    [.accounts, .servers]),
             ("Composing",               [.signatures]),
             ("Filtering",               [.spam, .assistant, .workflows]),
             ("Notifications & Access",  [.notifications, .mcp]),
@@ -84,8 +81,6 @@ struct SettingsView: View {
         switch tab {
         case .accounts:  AccountsSettings()
         case .servers:   ServersSettings()
-        case .folders:   FoldersSettings()
-        case .groups:    GroupsSettings()
         case .signatures: SignaturesSettings()
         case .appearance: AppearanceSettings()
         case .updates:    UpdatesSettings()
@@ -581,53 +576,6 @@ private struct AssistantSettings: View {
     }
 }
 
-// MARK: - Folders (per-account special-folder overrides)
-
-private struct FoldersSettings: View {
-    @EnvironmentObject var folderStore: FolderStore
-    @EnvironmentObject var state: AppState
-    /// Roles a user might want to override; Sent/Trash matter most today.
-    private let roles: [CommonFolder] = [.sent, .trash, .drafts, .archive, .junk]
-
-    var body: some View {
-        Form {
-            if state.accounts.isEmpty {
-                Section {
-                    ContentUnavailableView {
-                        Label("No accounts yet", systemImage: "folder")
-                    } description: {
-                        Text("Add an account to configure its folders.")
-                    }
-                }
-            } else {
-                Section {
-                    Tip("Pick which folder Vireo uses for each role. **Automatic** chooses a sensible default (e.g. a folder named “Sent”).", icon: "folder")
-                }
-                ForEach(state.accounts) { account in
-                    Section(account.displayName) {
-                        let folders = folderStore.accountFolders[account.id] ?? []
-                        ForEach(roles, id: \.self) { role in
-                            Picker(selection: Binding(
-                                get: { account.folder(for: role) ?? "" },
-                                set: { state.setFolderRole(account: account.id, role: role,
-                                                           folder: $0.isEmpty ? nil : $0) }
-                            )) {
-                                Text("Automatic").tag("")
-                                ForEach(folders) { f in Text(f.display).tag(f.relativePath) }
-                            } label: {
-                                Label(role.rawValue, systemImage: role.icon)
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        .formStyle(.grouped)
-        .padding()
-        .onAppear { for account in state.accounts { state.loadFolders(for: account) } }
-    }
-}
-
 // MARK: - Accounts (GUI)
 
 private struct AccountsSettings: View {
@@ -637,18 +585,22 @@ private struct AccountsSettings: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
+            // Empty state renders CENTERED and box-free (the Signatures style —
+            // the settings-wide standard); the grouped form only exists once
+            // there are rows to put in it.
+            if state.accounts.isEmpty {
+                ContentUnavailableView {
+                    Label("No accounts yet", systemImage: "at")
+                } description: {
+                    Text("Add an account to start syncing your mail.")
+                } actions: {
+                    Button("Add Account") { addAccount() }
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else {
             Form {
                 Section {
-                    if state.accounts.isEmpty {
-                        ContentUnavailableView {
-                            Label("No accounts yet", systemImage: "at")
-                        } description: {
-                            Text("Add an account to start syncing your mail.")
-                        } actions: {
-                            Button("Add Account") { addAccount() }
-                        }
-                    } else {
-                        ForEach(state.accounts) { account in
+                    ForEach(state.accounts) { account in
                             HoverRow(onTap: { editing = account }) {
                                 VStack(alignment: .leading, spacing: 2) {
                                     HStack {
@@ -676,12 +628,12 @@ private struct AccountsSettings: View {
                                 }
                             }
                             .settingsRow()
-                        }
                     }
                 }
             }
             .formStyle(.grouped)
             .padding()
+            }
             SettingsActionBar(title: "Add Account", disabled: false) { addAccount() }
         }
         .sheet(item: $editing) { account in
@@ -755,18 +707,22 @@ private struct ServersSettings: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
+            // Empty state renders CENTERED and box-free (the Signatures style —
+            // the settings-wide standard); the grouped form only exists once
+            // there are rows to put in it.
+            if state.servers.isEmpty {
+                ContentUnavailableView {
+                    Label("No servers yet", systemImage: "server.rack")
+                } description: {
+                    Text("Define a server once, then reuse it across accounts.")
+                } actions: {
+                    Button("Add Server") { addServer() }
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else {
             Form {
                 Section {
-                    if state.servers.isEmpty {
-                        ContentUnavailableView {
-                            Label("No servers yet", systemImage: "server.rack")
-                        } description: {
-                            Text("Define a server once, then reuse it across accounts.")
-                        } actions: {
-                            Button("Add Server") { addServer() }
-                        }
-                    } else {
-                        ForEach(state.servers) { server in
+                    ForEach(state.servers) { server in
                             HoverRow(onTap: { editing = server }) {
                                 VStack(alignment: .leading, spacing: 6) {
                                     HStack {
@@ -791,12 +747,12 @@ private struct ServersSettings: View {
                                 }
                             }
                             .settingsRow()
-                        }
                     }
                 }
             }
             .formStyle(.grouped)
             .padding()
+            }
             SettingsActionBar(title: "Add Server", disabled: false) { addServer() }
         }
         .sheet(item: $editing) { server in
@@ -887,128 +843,6 @@ private struct ServerForm: View {
                 unreachableConfirm = true
             }
         }
-    }
-}
-
-// MARK: - Groups (GUI)
-
-private struct GroupsSettings: View {
-    @EnvironmentObject var state: AppState
-    @State private var editing: MailGroup?
-    @State private var toDelete: MailGroup?
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 0) {
-            Form {
-                Section {
-                    if state.groups.isEmpty {
-                        ContentUnavailableView {
-                            Label("No groups yet", systemImage: "rectangle.3.group")
-                        } description: {
-                            Text(state.accounts.isEmpty
-                                 ? "Add accounts first, then group them to view several at once."
-                                 : "Group accounts to view several mailboxes at once.")
-                        } actions: {
-                            Button("Add Group") { editing = MailGroup(name: "", accounts: []) }
-                                .disabled(state.accounts.isEmpty)
-                        }
-                    } else {
-                        ForEach(state.groups) { group in
-                            HoverRow(onTap: { editing = group }) {
-                                VStack(alignment: .leading, spacing: 2) {
-                                    Text(group.name).fontWeight(.medium)
-                                    Text(memberNames(group)).font(.caption).foregroundStyle(.secondary)
-                                }
-                            } trailing: {
-                                DeleteButton { toDelete = group }
-                            }
-                            .settingsRow()
-                        }
-                    }
-                }
-            }
-            .formStyle(.grouped)
-            .padding()
-            SettingsActionBar(title: "Add Group", disabled: state.accounts.isEmpty) {
-                editing = MailGroup(name: "", accounts: [])
-            }
-        }
-        .sheet(item: $editing) { group in
-            GroupForm(original: group, isNew: !state.groups.contains { $0.id == group.id })
-                .environmentObject(state)
-        }
-        .alert("Delete group “\(toDelete?.name ?? "")”?", isPresented: Binding(
-            get: { toDelete != nil }, set: { if !$0 { toDelete = nil } }
-        )) {
-            Button("Delete", role: .destructive) { if let g = toDelete { state.deleteGroup(g.name) }; toDelete = nil }
-            Button("Cancel", role: .cancel) { toDelete = nil }
-        } message: { Text("Member accounts move back to the top level; the mail isn't affected.") }
-    }
-
-    private func memberNames(_ group: MailGroup) -> String {
-        let names = group.accounts.compactMap { addr in
-            state.accounts.first(where: { $0.id == addr })?.displayName
-        }
-        return names.isEmpty ? "No accounts" : names.joined(separator: ", ")
-    }
-}
-
-private struct GroupForm: View {
-    @EnvironmentObject var state: AppState
-    @Environment(\.dismiss) private var dismiss
-    let original: MailGroup
-    let isNew: Bool
-    @State private var name: String
-    @State private var members: Set<String>
-
-    init(original: MailGroup, isNew: Bool) {
-        self.original = original; self.isNew = isNew
-        _name = State(initialValue: original.name)
-        _members = State(initialValue: Set(original.accounts))
-    }
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 0) {
-            Text(isNew ? "Add Group" : "Edit Group").font(.title3.weight(.semibold)).padding()
-            Divider()
-            VStack(spacing: 12) {
-                LabeledField(label: "Group name", text: $name)
-                Divider()
-                Text("Accounts in this group").font(.caption).foregroundStyle(.secondary)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                // Form convention (DESIGN.md): label LEFT, control RIGHT. A bare
-                // Toggle(label:) right-justifies its label against the switch,
-                // which read as a ragged right-aligned pile.
-                ForEach(state.accounts) { account in
-                    HStack(spacing: 12) {
-                        Text(account.displayName)
-                        Spacer(minLength: 12)
-                        Toggle("", isOn: Binding(
-                            get: { members.contains(account.id) },
-                            set: { on in if on { members.insert(account.id) } else { members.remove(account.id) } }
-                        ))
-                        .labelsHidden()
-                        .toggleStyle(.switch)
-                    }
-                }
-            }
-            .padding(20)
-            Divider()
-            HStack {
-                Spacer()
-                Button("Cancel") { dismiss() }
-                Button("Save") { save() }
-                    .buttonStyle(.borderedProminent).disabled(name.isEmpty)
-            }
-            .padding()
-        }
-        .frame(width: 440)
-    }
-
-    private func save() {
-        let group = MailGroup(name: name, accounts: Array(members))
-        state.upsertGroup(group, replacingID: isNew ? nil : original.id)
-        dismiss()
     }
 }
 

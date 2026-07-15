@@ -112,11 +112,43 @@ struct AccountForm: View {
                     imapServerSection
                 }
                 authSection
+                if !isNew { folderRolesSection }
             }
             .padding(20)
             Divider()
             footer.padding()
         }
+    }
+
+    /// Special-folder role overrides for THIS account (moved here from the old
+    /// Settings ▸ Folders pane, 2026-07-15 — per-account config belongs on the
+    /// account form). Automatic picks a sensible default (a folder named after
+    /// the role). New accounts have no scanned folders yet, so the pickers only
+    /// appear when editing an existing account. Changes apply immediately (they
+    /// write through setFolderRole), independent of the form's Save.
+    private static let folderRoles: [CommonFolder] = [.sent, .trash, .drafts, .archive, .junk]
+    /// Bumped when the folder scan lands, so the pickers refill — the store
+    /// isn't in the sheet's environment, so observe it directly.
+    @State private var folderScanTick = 0
+    @ViewBuilder private var folderRolesSection: some View {
+        Tip("Which folder Vireo uses for each role. Automatic chooses a sensible default (e.g. a folder named \u{201C}Sent\u{201D}). Changes apply immediately.", icon: "folder")
+            .frame(maxWidth: .infinity, alignment: .leading)
+        let folders = state.folderStore.accountFolders[original.id] ?? []
+        ForEach(Self.folderRoles, id: \.self) { role in
+            LabeledPicker(label: role.rawValue, selection: Binding(
+                // Read the LIVE account (not the captured `original`) so the
+                // picker reflects a role change without reopening the sheet.
+                get: { state.accounts.first(where: { $0.id == original.id })?.folder(for: role) ?? "" },
+                set: { state.setFolderRole(account: original.id, role: role,
+                                           folder: $0.isEmpty ? nil : $0) }
+            ), help: "Which folder acts as \(role.rawValue) for this account.") {
+                Text("Automatic").tag("")
+                ForEach(folders) { f in Text(f.display).tag(f.relativePath) }
+            }
+        }
+        .id(folderScanTick)
+        .onAppear { state.loadFolders(for: original) }
+        .onReceive(state.folderStore.objectWillChange) { Task { @MainActor in folderScanTick &+= 1 } }
     }
 
     /// Sheet: Cancel + Save. Embedded: one prominent continue button — the wizard
