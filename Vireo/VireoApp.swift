@@ -704,6 +704,17 @@ struct RootView: View {
                     .navigationSplitViewColumnWidth(min: WindowFloors.list, ideal: min(max(contentColWidth, WindowFloors.list), 560), max: 560)
             } detail: {
                 detailPane
+                    // The floor must be declared HERE: SwiftUI's split controller
+                    // re-writes every column's AppKit metrics from these modifiers
+                    // on each update, so a minimumThickness set from AppKit alone
+                    // (WindowStatePersistence) is clobbered back to automatic (-1)
+                    // — verified live via lldb. With no floor, the raised
+                    // sidebar/list holding priorities shoved the reader off the
+                    // window's right edge on shrink instead of compressing the
+                    // list back toward its own minimum. The window floor
+                    // (880 = 180+320+380) keeps the three minimums always fitting.
+                    .navigationSplitViewColumnWidth(min: WindowFloors.readerRoom,
+                                                    ideal: WindowFloors.readerRoom)
             }
         }
     }
