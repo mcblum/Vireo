@@ -395,13 +395,7 @@ struct ReaderView: View {
 
     private func toolbar(_ m: ParsedMessage?) -> some View {
         HStack(spacing: 14) {
-            if overflowActions, m?.isDraft != true {
-                // Narrow reader: one named "…" menu instead of the icon row,
-                // with Load Images kept out as the icon-only prominent action.
-                Spacer()
-                if m != nil, !loadRemote { loadImagesButton(iconOnly: true) }
-                overflowMenu(m)
-            } else if let m, m.isDraft {
+            if let m, m.isDraft {
                 // The displayed message is an UNSENT draft — its action surface
                 // collapses to Edit / Open in New Window / Discard. Edit is the
                 // primary action (the Load Images pattern).
@@ -442,31 +436,41 @@ struct ReaderView: View {
                 .disabled(m == nil)   // action buttons need a message; the Assistant toggle below doesn't
             }
             Spacer()
-            if !isWindow, let m {
-                // Acting-message semantics, like every other toolbar verb: a
-                // selected conversation block (or collapsed sub-message focus)
-                // opens THAT message solo; otherwise the whole thread.
-                TriageButton(systemName: "macwindow.on.rectangle",
-                             help: actsOnSingleMessage ? "Open Message in New Window"
-                                                       : "Open Thread in New Window") {
-                    state.openMessageWindow?(MessageWindowRequest(messageID: m.id, solo: actsOnSingleMessage))
+            // NARROW pane (overflowActions): the middle icon block — open-in-window,
+            // flag/unread/snooze/move/archive/trash/spam, unsubscribe — collapses
+            // into ONE triage-style "…" menu with the same operations by name.
+            // Reply/Reply All/Forward ALWAYS stay left-justified above; Load Images
+            // and the Inspector toggle ALWAYS keep their spots to the right (field
+            // spec, 2026-07-15). Drafts keep their two named buttons (they fit).
+            if let m, !m.isDraft, overflowActions {
+                overflowTriageMenu(m)
+            } else {
+                if !isWindow, let m {
+                    // Acting-message semantics, like every other toolbar verb: a
+                    // selected conversation block (or collapsed sub-message focus)
+                    // opens THAT message solo; otherwise the whole thread.
+                    TriageButton(systemName: "macwindow.on.rectangle",
+                                 help: actsOnSingleMessage ? "Open Message in New Window"
+                                                           : "Open Thread in New Window") {
+                        state.openMessageWindow?(MessageWindowRequest(messageID: m.id, solo: actsOnSingleMessage))
+                    }
                 }
-            }
-            // Triage (flag/unread/snooze/move/archive/trash) is for RECEIVED
-            // mail — on a draft the surface is Edit / Open in New Window /
-            // Discard only (trash folds into Discard, which also cleans up the
-            // server copy).
-            if let m, !m.isDraft { triageBar(m) }
-            // Unsubscribe — shown only when the message advertises a List-Unsubscribe.
-            if let m, let info = m.unsubscribe {
-                TriageButton(systemName: "bell.slash", help: "Unsubscribe from this list") {
-                    state.unsubscribe(info, from: m.from)
+                // Triage (flag/unread/snooze/move/archive/trash) is for RECEIVED
+                // mail — on a draft the surface is Edit / Open in New Window /
+                // Discard only (trash folds into Discard, which also cleans up the
+                // server copy).
+                if let m, !m.isDraft { triageBar(m) }
+                // Unsubscribe — shown only when the message advertises a List-Unsubscribe.
+                if let m, let info = m.unsubscribe {
+                    TriageButton(systemName: "bell.slash", help: "Unsubscribe from this list") {
+                        state.unsubscribe(info, from: m.from)
+                    }
+                    .padding(.leading, 4)
                 }
-                .padding(.leading, 4)
             }
             if m != nil, !loadRemote {
-                loadImagesButton(iconOnly: false)
-                    .padding(.leading, 10)   // a little separation from the triage icons
+                loadImagesButton(iconOnly: overflowActions)
+                    .padding(.leading, overflowActions ? 4 : 10)   // separation from the triage icons
             }
             // Assistant/inspector toggle — pops the right-side drawer. Shown regardless of
             // whether the AI assistant is enabled, because the drawer also hosts Logs and
@@ -593,92 +597,77 @@ struct ReaderView: View {
         .help("Load Images")
     }
 
-    /// Every reader action by NAME behind one "…" — the narrow-pane toolbar
-    /// (below overflowActionThreshold). Mirrors the icon row's actions exactly;
-    /// only Load Images stays outside (see toolbar).
-    private func overflowMenu(_ m: ParsedMessage?) -> some View {
+    /// The middle icon block by NAME behind one triage-style "…" — shown only
+    /// in the narrow reader (overflowActions). Contains exactly what it replaces:
+    /// open-in-window, flag, read/unread, snooze/remind, move, archive, trash,
+    /// spam, unsubscribe. Reply verbs stay left; Load Images and the Inspector
+    /// toggle keep their own spots (field spec).
+    private func overflowTriageMenu(_ m: ParsedMessage) -> some View {
         let focused = actsOnSingleMessage
         let inSpam = state.sidebarSelection == "spam"
-        return Menu {
-            if let m {
-                Button("Reply") { if let t = replyTarget { state.reply(to: t, all: false) } }
-                Button("Reply All") { if let t = replyTarget { state.reply(to: t, all: true) } }
-                Button("Forward") { if let t = replyTarget { state.forward(t) } }
-                Divider()
-                if !isWindow {
-                    Button(focused ? "Open Message in New Window" : "Open Thread in New Window") {
-                        state.openMessageWindow?(MessageWindowRequest(messageID: m.id, solo: focused))
-                    }
-                }
-                Divider()
-                Button(flagged ? "Unflag" : "Flag") {
-                    flagged.toggle(); state.setFlag(flagged, messageID: m.id)
-                }
-                Button(unread ? "Mark as Read" : "Mark as Unread") {
-                    unread.toggle(); state.setUnread(unread, messageID: m.id)
-                }
-                Menu("Snooze or Remind") {
-                    Section("Snooze") {
-                        SnoozeMenuItems { date in
-                            state.snoozeThread(messageID: m.id, until: date,
-                                               subject: m.subject, sender: m.from.display)
-                            advancePastCurrent()
-                        } custom: {
-                            state.customSnoozeRequest = CustomSnoozeRequest(kind: .snooze) { [weak state] date in
-                                state?.snoozeThread(messageID: m.id, until: date,
-                                                    subject: m.subject, sender: m.from.display)
-                            }
-                        }
-                    }
-                    Section("Remind Me") {
-                        SnoozeMenuItems { date in
-                            state.remindThread(messageID: m.id, at: date,
-                                               subject: m.subject, sender: m.from.display)
-                        } custom: {
-                            state.customSnoozeRequest = CustomSnoozeRequest(kind: .reminder) { [weak state] date in
-                                state?.remindThread(messageID: m.id, at: date,
-                                                    subject: m.subject, sender: m.from.display)
-                            }
-                        }
-                    }
-                }
-                Menu(focused ? "Move Message to Folder" : "Move Thread to Folder") {
-                    MoveToFolderItems(state: state) { folder in
-                        if focused { state.move(messageID: m.id, to: folder) }
-                        else { state.moveThread(messageID: m.id, to: folder) }
-                        advancePastCurrent()
-                    }
-                }
-                Button(focused ? "Archive Message" : "Archive Thread") {
-                    if focused { state.archive(messageID: m.id) } else { state.archiveThread(messageID: m.id) }
-                    advancePastCurrent()
-                }
-                Button(focused ? "Trash Message" : "Trash Thread") {
-                    if focused { state.trash(messageID: m.id) } else { state.trashThread(messageID: m.id) }
-                    advancePastCurrent()
-                }
-                Button(inSpam ? "Not Spam" : "Mark as Spam") {
-                    if inSpam { state.markNotSpam(messageID: m.id) } else { state.markSpam(messageID: m.id) }
-                    advancePastCurrent()
-                }
-                if let info = m.unsubscribe {
-                    Divider()
-                    Button("Unsubscribe from This List") { state.unsubscribe(info, from: m.from) }
-                }
-            }
+        return TriageMenu(systemName: "ellipsis.circle", help: "More actions") {
             if !isWindow {
+                Button(focused ? "Open Message in New Window" : "Open Thread in New Window") {
+                    state.openMessageWindow?(MessageWindowRequest(messageID: m.id, solo: focused))
+                }
                 Divider()
-                Button(state.showAssistantDrawer ? "Hide Inspector" : "Show Inspector") {
-                    state.showAssistantDrawer.toggle()
+            }
+            Button(flagged ? "Unflag" : "Flag") {
+                flagged.toggle(); state.setFlag(flagged, messageID: m.id)
+            }
+            Button(unread ? "Mark as Read" : "Mark as Unread") {
+                unread.toggle(); state.setUnread(unread, messageID: m.id)
+            }
+            Menu("Snooze or Remind") {
+                Section("Snooze") {
+                    SnoozeMenuItems { date in
+                        state.snoozeThread(messageID: m.id, until: date,
+                                           subject: m.subject, sender: m.from.display)
+                        advancePastCurrent()
+                    } custom: {
+                        state.customSnoozeRequest = CustomSnoozeRequest(kind: .snooze) { [weak state] date in
+                            state?.snoozeThread(messageID: m.id, until: date,
+                                                subject: m.subject, sender: m.from.display)
+                        }
+                    }
+                }
+                Section("Remind Me") {
+                    SnoozeMenuItems { date in
+                        state.remindThread(messageID: m.id, at: date,
+                                           subject: m.subject, sender: m.from.display)
+                    } custom: {
+                        state.customSnoozeRequest = CustomSnoozeRequest(kind: .reminder) { [weak state] date in
+                            state?.remindThread(messageID: m.id, at: date,
+                                                subject: m.subject, sender: m.from.display)
+                        }
+                    }
                 }
             }
-        } label: {
-            Image(systemName: "ellipsis.circle")
+            Menu(focused ? "Move Message to Folder" : "Move Thread to Folder") {
+                MoveToFolderItems(state: state) { folder in
+                    if focused { state.move(messageID: m.id, to: folder) }
+                    else { state.moveThread(messageID: m.id, to: folder) }
+                    advancePastCurrent()
+                }
+            }
+            Divider()
+            Button(focused ? "Archive Message" : "Archive Thread") {
+                if focused { state.archive(messageID: m.id) } else { state.archiveThread(messageID: m.id) }
+                advancePastCurrent()
+            }
+            Button(focused ? "Trash Message" : "Trash Thread") {
+                if focused { state.trash(messageID: m.id) } else { state.trashThread(messageID: m.id) }
+                advancePastCurrent()
+            }
+            Button(inSpam ? "Not Spam" : "Mark as Spam") {
+                if inSpam { state.markNotSpam(messageID: m.id) } else { state.markSpam(messageID: m.id) }
+                advancePastCurrent()
+            }
+            if let info = m.unsubscribe {
+                Divider()
+                Button("Unsubscribe from This List") { state.unsubscribe(info, from: m.from) }
+            }
         }
-        .buttonStyle(.borderless)
-        .font(.callout)
-        .tint(.primary)
-        .help("More actions")
     }
 
     private func triageBar(_ m: ParsedMessage) -> some View {

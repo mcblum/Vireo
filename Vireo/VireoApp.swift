@@ -514,7 +514,11 @@ private struct HorizontalReaderScroller<Content: View>: NSViewRepresentable {
             }
             bar.isHidden = !squeezed
             if squeezed {
-                bar.frame = NSRect(x: 0, y: 0, width: bounds.width, height: ReaderScrollerBar.height)
+                // NSScrollView is FLIPPED (y=0 is the TOP) — placing the bar at
+                // y:0 drew it across the toolbar at the top of the pane (field
+                // screenshot). The bar's strip is the BOTTOM edge.
+                bar.frame = NSRect(x: 0, y: bounds.height - ReaderScrollerBar.height,
+                                   width: bounds.width, height: ReaderScrollerBar.height)
             }
             syncBar()
         }
