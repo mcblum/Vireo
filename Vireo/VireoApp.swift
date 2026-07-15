@@ -293,7 +293,15 @@ enum WindowFloors {
     /// The assistant panel's minimum width.
     static let inspectorMin: CGFloat = 300
 
-    static let windowMinWidth: CGFloat = sidebar + list + readerRoom   // 880
+    /// Two 1pt NSSplitView dividers ride between the columns.
+    static let splitDividers: CGFloat = 2
+    /// The window floor. NOT the sum of the three column minimums: macOS 26's
+    /// split view cannot compress a live column (runtime ideal changes are
+    /// ignored; external metric/frame writes get clobbered), so three-column
+    /// fit is handled by AUTO-COLLAPSING the sidebar instead (RootView's
+    /// reconcileSidebarForWidth). 1024 always fits the collapsed worst case:
+    /// list at its 560 max + readerRoom + dividers = 942.
+    static let windowMinWidth: CGFloat = 1024
 }
 
 /// Restores/saves the window frame and the split-view divider positions across
@@ -492,6 +500,38 @@ struct RootView: View {
 
     private var clampedSidebarWidth: CGFloat { min(max(sidebarWidth, WindowFloors.sidebar), 380) }
     private var clampedListWidth: CGFloat { min(max(contentColWidth, WindowFloors.list), 560) }
+
+    /// The window width below which all three columns no longer fit (the user's
+    /// sidebar + list widths plus the reader's room). macOS 26's split view will
+    /// NOT compress a live column — runtime `ideal` changes are ignored at the
+    /// AppKit metric layer, external `minimumThickness`/frame writes get
+    /// clobbered by SwiftUI's next pass, and the platform host just OVERFLOWS
+    /// the window and clips (three field rounds + lldb verification, 2026-07-15).
+    /// So instead of compressing, the sidebar AUTO-COLLAPSES below this width —
+    /// two columns (list ≤ 560 + reader 380) always fit the 1024 window floor —
+    /// and returns when the window grows past it again.
+    private var sidebarFitThreshold: CGFloat {
+        clampedSidebarWidth + clampedListWidth + WindowFloors.readerRoom + WindowFloors.splitDividers
+    }
+
+    /// True while WE collapsed the sidebar for space (vs the user's own toggle),
+    /// so growing the window back restores only what auto-collapse took away.
+    @State private var sidebarAutoCollapsed = false
+
+    /// Collapse/restore the sidebar as the tracked window width crosses the fit
+    /// threshold. Driven by `windowWidth` (the resize-notification mirror), so it
+    /// runs a beat after the live drag — fine for a visibility toggle. The +24
+    /// hysteresis keeps the boundary from flapping.
+    private func reconcileSidebarForWidth() {
+        guard windowWidth > 1 else { return }
+        if windowWidth < sidebarFitThreshold, columnVisibilityRaw == "all" {
+            sidebarAutoCollapsed = true
+            columnVisibilityRaw = "doubleColumn"
+        } else if sidebarAutoCollapsed, windowWidth > sidebarFitThreshold + 24 {
+            sidebarAutoCollapsed = false
+            if columnVisibilityRaw == "doubleColumn" { columnVisibilityRaw = "all" }
+        }
+    }
     /// The width the inspector reserves for everything to its left: the columns (at their
     /// persisted widths, so they HOLD) plus the reader's floor. Reads the same values
     /// WindowStatePersistence reserves in AppKit, so SwiftUI's cap and the AppKit navContainer
@@ -672,6 +712,9 @@ struct RootView: View {
             // a GeometryReader here mutated @State mid-layout on every message-click/reader
             // relayout, which shoved the whole split view up off the top.
             .background(WindowWidthReader { windowWidth = $0 })
+            // Sidebar auto-collapse: below the fit threshold the three columns
+            // cannot coexist (see sidebarFitThreshold) — collapse instead of clip.
+            .onChange(of: windowWidth) { reconcileSidebarForWidth() }
     }
 
     /// Three-pane layout. NavigationSplitView (not HSplitView) because it's the
@@ -701,7 +744,7 @@ struct RootView: View {
                     // Clamp the stored width into the column's real bounds: a corrupt/
                     // oversized value (e.g. one saved during a transient overflow) must not
                     // make `ideal` exceed `max` — that's what shoved the sidebar off-canvas.
-                    .navigationSplitViewColumnWidth(min: WindowFloors.list, ideal: min(max(contentColWidth, WindowFloors.list), 560), max: 560)
+                    .navigationSplitViewColumnWidth(min: WindowFloors.list, ideal: clampedListWidth, max: 560)
             } detail: {
                 detailPane
                     // The floor must be declared HERE: SwiftUI's split controller

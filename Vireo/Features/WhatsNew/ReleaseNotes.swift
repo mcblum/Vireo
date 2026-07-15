@@ -20,6 +20,19 @@ struct ReleaseNote: Identifiable {
 enum ReleaseNotes {
     static let all: [ReleaseNote] = [
         ReleaseNote(
+            version: "0.0.42",
+            date: "July 2026",
+            headline: "Your Spam folder, actually visible \u{2014} and \u{201C}Not spam\u{201D} finally sticks",
+            changes: [
+                "Clicking a Spam, Junk, or Trash folder now shows what\u{2019}s actually in it. These folders\u{2019} contents were hidden from their own view \u{2014} a Spam folder holding thousands of messages showed an empty pane \u{2014} and during a background sync that empty pane claimed \u{201C}Performing initial sync,\u{201D} which read as the app eternally re-syncing. The unified group section\u{2019}s Junk and Trash items are fixed the same way, and opening a message from these folders now works too instead of a blank reader.",
+                "Rescuing a message from Spam in another app finally sticks. If you clicked \u{201C}Not spam\u{201D} in Gmail, Vireo\u{2019}s next sync would move the message right back \u{2014} it couldn\u{2019}t tell a rescue from one of its own unfinished filings, and the two of you could fight forever. Vireo now recognizes a rescue and honors it: the message stays in your inbox, and the pending flag in the assistant clears itself.",
+                "Spam filings on Gmail accounts now go to Gmail\u{2019}s real Spam folder even when a stray label named \u{201C}Spam\u{201D} exists \u{2014} filings used to land in the label, visible in neither Gmail\u{2019}s Spam nor Vireo\u{2019}s.",
+                "\u{201C}Empty Folder\u{2026}\u{201D} now tells you how many messages it\u{2019}s about to delete. On a Spam or Trash folder it used to say \u{201C}0 messages\u{201D} \u{2014} and then empty the whole folder.",
+                "Searching for tag:deleted now finds your trashed mail instead of returning nothing, matching how tag:spam already behaved.",
+                "New in Settings \u{25B8} Appearance: hide the assistant\u{2019}s verdict pills on list rows if you prefer a quieter list. The summary line stays, and the Assistant panel still shows every decision.",
+                "The reader no longer gets crushed when the window runs out of room \u{2014} it keeps a readable width and scrolls sideways instead of wrapping its header into a sliver and clipping off the window\u{2019}s edge.",
+            ]),
+        ReleaseNote(
             version: "0.0.41",
             date: "July 2026",
             headline: "No more phantom errors in the assistant",

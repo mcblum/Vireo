@@ -6,9 +6,23 @@ import XCTest
 /// would crush the reader; a lower list floor re-clips the compact header).
 final class WindowFloorsTests: XCTestCase {
 
-    func testWindowMinReservesAllThreePanes() {
-        XCTAssertEqual(WindowFloors.windowMinWidth,
-                       WindowFloors.sidebar + WindowFloors.list + WindowFloors.readerRoom)
+    func testWindowMinFitsTheCollapsedWorstCase() {
+        // macOS 26's split view can't compress a live column, so below the
+        // three-column fit the sidebar auto-collapses. The window floor must
+        // then fit the remaining two columns at their WORST case — the list at
+        // its 560 drag maximum plus the reader's room — or the overflow-clip
+        // bug returns with the sidebar already gone.
+        XCTAssertGreaterThanOrEqual(WindowFloors.windowMinWidth,
+                                    560 + WindowFloors.readerRoom + WindowFloors.splitDividers)
+    }
+
+    func testWindowMinStillFitsAllThreeFloors() {
+        // And with all three columns at their minimums the floor must fit too —
+        // the auto-collapse threshold uses the LIVE widths, so three columns can
+        // legitimately coexist right down to this sum.
+        XCTAssertGreaterThanOrEqual(WindowFloors.windowMinWidth,
+                                    WindowFloors.sidebar + WindowFloors.list
+                                        + WindowFloors.readerRoom + WindowFloors.splitDividers)
     }
 
     func testListFloorFitsTheCompactHeader() {
