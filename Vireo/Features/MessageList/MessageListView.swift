@@ -127,7 +127,11 @@ struct MessageListView: View {
         func bodyPreview(_ mid: String) -> String? {
             state.snippetStore.snippet(for: mid).map { String($0.prefix(chars)) }
         }
-        guard state.llm.isConfigured, !activity.byMessage.isEmpty || bodyPreviewMode else {
+        // Body previews need NO assistant (SnippetStore reads the maildir), so the
+        // llm gate applies only to the verdict/summary path — without this split,
+        // a machine that never configured the assistant rendered no preview lines
+        // at all, while Settings claimed a preview mode was selected.
+        guard (state.llm.isConfigured && !activity.byMessage.isEmpty) || bodyPreviewMode else {
             if !verdictsCache.isEmpty { verdictsCache = [:]; badgeVersion += 1 }
             return
         }
@@ -189,7 +193,12 @@ struct MessageListView: View {
                     reminders: reminderIDs,
                     version: listVersion,
                     badgeVersion: badgeVersion,
-                    rowHeight: Theme.listRowHeight(withSummary: state.llm.isConfigured && state.llm.summaries,
+                    // Every state renders a preview line now (AI summary when
+                    // available, else the body-snippet fallback — see
+                    // bodyPreviewMode), so every row gets the tall layout. The
+                    // old `llm.isConfigured && llm.summaries` condition left
+                    // body-preview rows 56pt with no room for their snippet.
+                    rowHeight: Theme.listRowHeight(withSummary: true,
                                                    textSize: TextSize.from(textSizeRaw)),
                     expanded: expanded,
                     previews: previews,

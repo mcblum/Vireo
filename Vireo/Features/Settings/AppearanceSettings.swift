@@ -40,13 +40,21 @@ struct AppearanceSettings: View {
                     Text("The composer").tag(false)
                     Text("A new window").tag(true)
                 }
-                Picker("Preview line", selection: $listPreview) {
+                // The picker shows the EFFECTIVE mode: without assistant summaries
+                // the list falls back to body snippets (see MessageListView.
+                // bodyPreviewMode), so the row must say "First characters" — a
+                // selected-but-greyed "Message summary" was a lie both ways. The
+                // stored pref survives, so enabling summaries later restores it.
+                Picker("Preview line", selection: Binding(
+                    get: { summariesAvailable ? listPreview : "body" },
+                    set: { listPreview = $0 }
+                )) {
                     Text("Message summary").tag("summary")
                         .selectionDisabled(!summariesAvailable)
                     Text("First characters of the message").tag("body")
                 }
-                // Subordinate to the picker's "body" choice.
-                if listPreview == "body" {
+                // Subordinate to the EFFECTIVE body choice.
+                if !summariesAvailable || listPreview == "body" {
                     HStack(spacing: 12) {
                         Text("Preview length")
                         Spacer(minLength: 12)
@@ -55,11 +63,11 @@ struct AppearanceSettings: View {
                         Text("characters").foregroundStyle(.secondary)
                     }
                 }
-                // The one affordance that can't speak for itself: summaries need
-                // the assistant configured before the picker's first choice works.
+                // The one affordance that can't speak for itself: why the first
+                // option is unavailable, and where to change that.
                 if !summariesAvailable {
                     HStack {
-                        Text("Summaries need the assistant's summaries turned on.")
+                        Text("Message summaries need the assistant's summaries turned on.")
                             .font(.caption).foregroundStyle(.secondary)
                         Spacer()
                         Button("Open Assistant settings") { state.requestedSettingsTab = .assistant }
