@@ -645,13 +645,17 @@ struct RootView: View {
             // Compose is a modal slab over the WHOLE window — placed AFTER the inspector
             // so its scrim + slab cover the assistant too. (Before the inspector, the
             // assistant column sat uncovered to the right of the compose panel.)
-            // While it's up, everything beneath goes hit-test-dead: SwiftUI `.onHover`
-            // fires for OVERLAPPED views too (overlays don't occlude hover the way they
-            // occlude clicks), so the covered reader/list/sidebar chrome kept pushing
-            // its hand/I-beam cursors under the panel. `.onHover` is documented to track
-            // the view's hit-testable area, so this is the supported off-switch — and
-            // clicks were already blocked by the scrim, so nothing interactive is lost.
-            .allowsHitTesting(state.composeDraft == nil)
+            // While it's up, everything beneath goes hit-test-dead (SwiftUI `.onHover`
+            // fires for OVERLAPPED views too, so covered chrome kept pushing its
+            // hand/I-beam cursors under the panel). The off-switch used to be ONE
+            // `.allowsHitTesting(composeDraft == nil)` right here on the whole split
+            // view — DON'T do that: on macOS 26 the window toolbar is built from
+            // items contributed by this subtree (the split view's sidebar toggle, the
+            // list column's narrow-mode strip), and toolbar items from a hit-test-dead
+            // tree get dropped, which collapses the unified titlebar — the whole UI
+            // slid up 52pt under the traffic lights whenever compose opened. The
+            // gate now lives INSIDE each column's content instead (SidebarView,
+            // MessageListView, detailPane), below the toolbar machinery.
             .overlay { composePanel }
             // Held sends ("Sending — Undo"), above the compose slab so the toast
             // survives the user opening another draft mid-hold.
@@ -756,6 +760,9 @@ struct RootView: View {
                 } actions: {
                     Button("Add Account") { state.presentAddAccount = true }
                 }
+                // Compose covers this pane — no hover/clicks from under the slab
+                // (see ComposeCoveredGate).
+                .modifier(ComposeCoveredGate())
             }
         } else {
             NavigationSplitView(columnVisibility: columnVisibility) {
@@ -797,6 +804,13 @@ struct RootView: View {
     /// (the landmine the old `.inspector`-on-detail placement hit). Opening the panel
     /// compresses only the reader; nothing to its left moves.
     @ViewBuilder private var detailPane: some View {
+        detailPaneContent
+            // Compose covers this pane — no hover/clicks from under the slab (gated
+            // per-column, not on the split view — see ComposeCoveredGate).
+            .modifier(ComposeCoveredGate())
+    }
+
+    @ViewBuilder private var detailPaneContent: some View {
         HStack(spacing: 0) {
             // The horizontal squeeze scroller lives INSIDE ReaderView (below its
             // toolbar), so the toolbar always lays out at the true pane width and

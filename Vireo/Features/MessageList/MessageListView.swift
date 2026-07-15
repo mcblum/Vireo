@@ -217,6 +217,11 @@ struct MessageListView: View {
             Divider()
             footer
         }
+        // The compose slab covers this column — no hover/clicks from under it.
+        // INNERMOST in the chain on purpose: the `.toolbar` attached further down
+        // must stay OUTSIDE the hit-test-dead region (see ComposeCoveredGate —
+        // dead toolbar items collapse the titlebar). The strip row gates itself.
+        .modifier(ComposeCoveredGate())
         // The system split divider to the reader is hidden (its color was too dark);
         // draw our own trailing hairline in the standard separator color so it matches
         // every other divider in the app.
@@ -285,6 +290,11 @@ struct MessageListView: View {
                 // Sit low in the strip, toward the search bar (system centers
                 // toolbar items high relative to our header underneath).
                 .offset(y: 6)
+                // Compose covers the strip too — the buttons go hover/click-dead
+                // with the rest of the column. Gated on the ITEM's content: the
+                // toolbar item itself must stay contributed, or the titlebar
+                // collapses (see ComposeCoveredGate).
+                .modifier(ComposeCoveredGate())
                 if #available(macOS 26.0, *) {
                     ToolbarItem(placement: .navigation) { row }
                         .sharedBackgroundVisibility(.hidden)

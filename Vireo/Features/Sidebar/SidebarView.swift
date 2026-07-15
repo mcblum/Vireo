@@ -84,6 +84,15 @@ struct SidebarView: View {
     @State private var deleteTarget: FolderConfirm?      // folder awaiting delete confirm (+count)
 
     var body: some View {
+        core
+            // The compose slab covers this column — no hover/clicks from under it
+            // (gated inside the column, not on the split view — see ComposeCoveredGate).
+            .modifier(ComposeCoveredGate())
+    }
+
+    // The column proper, split out of `body` so its (type-checker-limit) modifier
+    // chain type-checks as its own expression.
+    private var core: some View {
         VStack(spacing: 0) {
         ScrollView {
             VStack(alignment: .leading, spacing: 1) {
