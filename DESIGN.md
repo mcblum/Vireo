@@ -178,6 +178,16 @@ you right-click blank sidebar area, not on an account row).
 Share the menu items between the right-click `.contextMenu` and any hover ⋯
 button so both surfaces stay identical (factor them into a `@ViewBuilder`).
 
+**Message-action labels come from the oracle (0.0.46).** Every state-dependent
+decision on a message menu or triage icon — Mark Read/Unread, Flag/Unflag,
+Spam-vs-Not-Spam, the draft collapse, count/scope wording — is answered by
+`MessageActions` via `AppState.messageActions(for:)`, resolved **when the menu
+opens**, never from a render-time or load-time snapshot. Hand-rolled label
+branches are how the reader offered "Mark as Read" on the message being read
+and the sub-row menu offered "Mark as Spam" inside the Spam folder. New
+surfaces MUST route through the oracle; if it can't answer your case, extend
+it (with tests in `MessageActionsTests`), don't branch locally.
+
 ## Destructive actions (REQUIRED)
 
 - **Never delete without a confirmation.** Every delete (account, server, group,
