@@ -156,7 +156,7 @@ struct ReaderView: View {
         // Selecting a message in the conversation retargets the toolbar — keep the flag /
         // unread button state in sync with the now-active message.
         .onChange(of: selectedInThread) {
-            flagged = activeMessage?.isFlagged ?? false
+            flagged = activeMessage.map(state.effectiveIsFlagged) ?? false
             unread = activeMessage?.isUnread ?? false
         }
         // One dialog for every reader discard path (toolbar / Delete key /
@@ -339,26 +339,30 @@ struct ReaderView: View {
     /// Reply/triage actions for one message — shared by the reader body's right-click menu
     /// (single view and each conversation block). Mirrors the toolbar, scoped to `m`.
     private func contextActions(for m: ParsedMessage) -> MailContextActions {
-        let inSpam = state.isSpamContext(state.sidebarSelection)
         let leaveView = advancePastCurrent   // triage removes it from view → flow to the next
+        // Every state-dependent decision resolves at ACTION/OPEN time through
+        // the oracle — `m` is a load-time snapshot and must never decide a
+        // label or a toggle direction (it's how the body menu said "Mark as
+        // Read" on the message being read).
         return MailContextActions(
             reply:        { state.reply(to: m, all: false) },
             replyAll:     { state.reply(to: m, all: true) },
             forward:      { state.forward(m) },
-            toggleFlag:   { state.setFlag(!m.isFlagged, messageID: m.id) },
-            toggleUnread: { state.setUnread(!m.isUnread, messageID: m.id) },
+            toggleFlag:   { state.setFlag(state.messageActions(for: m).flagToggle.flag, messageID: m.id) },
+            toggleUnread: { state.setUnread(state.messageActions(for: m).readToggle.markUnread, messageID: m.id) },
             archive:      { state.archive(messageID: m.id); leaveView() },
             trash:        { state.trash(messageID: m.id); leaveView() },
-            spam:         { inSpam ? state.markNotSpam(messageID: m.id) : state.markSpam(messageID: m.id); leaveView() },
+            spam:         { state.messageActions(for: m).spamAction.isRescue
+                              ? state.markNotSpam(messageID: m.id)
+                              : state.markSpam(messageID: m.id)
+                            leaveView() },
             viewRawSource: { state.openRawSourceWindow?(RawSourceRequest(messageID: m.id, subject: m.subject)) },
             // A draft body's right-click collapses to the draft verbs (see
             // PMWebView.willOpenMenu); discard confirms via the reader's
             // shared dialog.
             editDraft:    m.isDraft ? { openDraftEditor(m) } : nil,
             discardDraft: m.isDraft ? { draftToDiscard = m } : nil,
-            isFlagged: m.isFlagged,
-            isUnread: m.isUnread,
-            inSpam: inSpam)
+            liveState:    { state.messageActions(for: m) })
     }
 
     /// Resume a draft in the composer. When the draft's compose session is
@@ -959,7 +963,7 @@ struct ReaderView: View {
             if !isWindow, let f = state.focusedMessageID, !thread.contains(where: { $0.id == f }) {
                 state.focusedMessageID = nil
             }
-            flagged = activeMessage?.isFlagged ?? false
+            flagged = activeMessage.map(state.effectiveIsFlagged) ?? false
             unread = false                       // opening it marks the thread read
             state.optimisticallyRead.insert(id)  // clear the list dot NOW; notmuch commits below
             state.markThreadRead(messageID: newest.id)

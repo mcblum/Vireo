@@ -1116,12 +1116,15 @@ final class AppState: ObservableObject {
         // pass after launch primes silently.
         if changed {
             Task { await nestNotifier.check(nests: savedSearches, notmuch: notmuch) }
-            // Workflows (incl. §8 notification pipelines): evaluate the lastmod
-            // window, at-most-once per message per workflow (durable
-            // seen-watermark), notify banners batched per workflow per tick.
-            // Detached like the nest notifier; self-guards overlap.
-            Task { await runWorkflows() }
         }
+        // Workflows (incl. §8 notification pipelines): evaluate the lastmod
+        // window, at-most-once per message per workflow (durable seen-watermark),
+        // notify banners batched per workflow per tick. Detached like the nest
+        // notifier; overlapped ticks coalesce into a follow-up pass. Runs on
+        // QUIET passes too (near-free: one revision read when nothing moved) so
+        // an arrival missed under an overlap is caught within one sync interval,
+        // not at the whim of the next changed pass.
+        Task { await runWorkflows() }
     }
 
     /// Reconcile the index when the reader hits a stale path (a message file renamed/moved
@@ -2344,6 +2347,8 @@ final class AppState: ObservableObject {
     let workflowActivity = WorkflowActivityLog()
     /// Engine overlap guard — one evaluation pass at a time.
     var workflowRunInFlight = false
+    /// A workflow tick arrived while a pass was running — re-run when it ends.
+    var workflowRerunRequested = false
     /// Test seam for the workflow `llm` action: substitute a fake model
     /// client (WorkflowEngineLLM.swift builds the real `LLMClient` otherwise).
     var workflowLLMChatOverride: ((_ model: String) -> LLMChatting)?
@@ -2766,7 +2771,56 @@ final class AppState: ObservableObject {
         Task { for o in ops { await self.triage.applyInverse(o) } }
     }
 
-    func setFlag(_ on: Bool, messageID id: String)   { applyTags(add: on ? ["flagged"] : [], remove: on ? [] : ["flagged"], to: selector(message: id)) }
+    func setFlag(_ on: Bool, messageID id: String) {
+        optimisticFlagState[id] = on   // menus read the effective state before notmuch commits
+        applyTags(add: on ? ["flagged"] : [], remove: on ? [] : ["flagged"], to: selector(message: id))
+    }
+
+    // MARK: - Live message-action state (the oracle's inputs)
+
+    /// Flag writes are async — this overlay is what a menu opening mid-write
+    /// sees. Keyed by message id; pruned on reload like `optimisticallyRead`.
+    @Published var optimisticFlagState: [String: Bool] = [:]
+
+    /// The message's CURRENT read state: loaded tags corrected by the
+    /// optimistic layer (opening a message marks it read at view time; the
+    /// loaded `ParsedMessage` snapshot never learns — the reader body menu
+    /// offered "Mark as Read" on the very message being read).
+    func effectiveIsUnread(_ m: ParsedMessage) -> Bool {
+        if optimisticallyRead.contains(m.id) { return false }
+        return m.isUnread
+    }
+    func effectiveIsFlagged(_ m: ParsedMessage) -> Bool {
+        optimisticFlagState[m.id] ?? m.isFlagged
+    }
+
+    /// THE way to build a menu/toolbar's decisions for one message: resolves
+    /// the live inputs (optimistic overlays, spam/snoozed context) and hands
+    /// back the pure oracle. Call it when the menu OPENS, not when the row
+    /// rendered — a frozen snapshot is how the stale labels happened.
+    func messageActions(for m: ParsedMessage,
+                        scope: MessageActions.Scope = .message) -> MessageActions {
+        MessageActions(isUnread: effectiveIsUnread(m),
+                       isFlagged: effectiveIsFlagged(m),
+                       isDraft: m.isDraft,
+                       inSpamContext: isSpamContext(sidebarSelection),
+                       inSnoozedContext: sidebarSelection == "snoozed",
+                       scope: scope)
+    }
+
+    /// Thread-row variant (list surfaces). The row's `ThreadSummary` already
+    /// carries the optimistic-read overlay when rebuilt on right-click; the
+    /// overlay is applied again here so a caller with a stale summary still
+    /// gets the live answer.
+    func messageActions(for t: ThreadSummary, count: Int = 1) -> MessageActions {
+        MessageActions(isUnread: optimisticallyRead.contains(t.id) ? false : t.isUnread,
+                       isFlagged: t.isFlagged,
+                       isDraft: t.isDraftOnly,
+                       inSpamContext: isSpamContext(sidebarSelection),
+                       inSnoozedContext: sidebarSelection == "snoozed",
+                       scope: .thread,
+                       count: count)
+    }
     func setUnread(_ on: Bool, messageID id: String) {
         if on { optimisticallyRead.remove(id) }   // explicit "mark unread" wins over an optimistic read
         applyTags(add: on ? ["unread"] : [], remove: on ? [] : ["unread"], to: selector(message: id))

@@ -738,6 +738,8 @@ struct MessageListView: View {
         // Guarded: assigning an unchanged set still publishes app-wide.
         if queryChanged {
             if !state.optimisticallyRead.isEmpty { state.optimisticallyRead = [] }
+            // Flag overlay too: committed reloads are authoritative.
+            if !state.optimisticFlagState.isEmpty { state.optimisticFlagState = [:] }
         } else {
             let pruned = state.optimisticallyRead.intersection(Set(fresh.filter(\.isUnread).map(\.id)))
             if pruned != state.optimisticallyRead { state.optimisticallyRead = pruned }
@@ -1040,12 +1042,14 @@ struct MessageListView: View {
 
     @ViewBuilder private func standardContextMenu(for thread: ThreadSummary,
                                                   targets: [ThreadSummary], n: Int) -> some View {
+        // Labels come from the shared oracle (live state + one wording),
+        // rebuilt fresh on right-click via the eager-menu rebuild seam.
+        let actions = state.messageActions(for: thread, count: n)
         Button { perform(.toggleFlag, on: targets) } label: {
-            Label(thread.isFlagged ? "Unflag" : "Flag", systemImage: thread.isFlagged ? "star.slash" : "star")
+            Label(actions.flagToggle.label, systemImage: actions.flagToggle.systemImage)
         }
         Button { perform(.toggleUnread, on: targets) } label: {
-            Label(thread.isUnread ? "Mark as Read" : "Mark as Unread",
-                  systemImage: thread.isUnread ? "envelope.open" : "envelope.badge")
+            Label(actions.readToggle.label, systemImage: actions.readToggle.systemImage)
         }
         if n == 1 {
             Divider()
@@ -1171,21 +1175,22 @@ struct MessageListView: View {
             }
         }
         Divider()
-        Button { perform(.archive, on: targets) } label: { Label(n > 1 ? "Archive \(n)" : "Archive", systemImage: "archivebox") }
+        Button { perform(.archive, on: targets) } label: { Label(actions.archiveLabel, systemImage: "archivebox") }
         Menu {
             MoveToFolderItems(state: state) { folder in perform(.move(folder), on: targets) }
         } label: {
-            Label(n > 1 ? "Move \(n) to Folder" : "Move to Folder", systemImage: "folder")
+            Label(actions.moveLabel, systemImage: "folder")
         }
-        if state.isSpamContext(state.sidebarSelection) {
+        let spam = actions.spamAction
+        if spam.isRescue {
             // In any spam view (smart view OR a junk-role folder) the only
             // meaningful move is rescuing it.
             Button { perform(.notSpam, on: targets) } label: {
-                Label(n > 1 ? "Not Spam (\(n))" : "Not Spam", systemImage: "checkmark.shield")
+                Label(spam.label, systemImage: spam.systemImage)
             }
         } else {
             Button { perform(.markSpam, on: targets) } label: {
-                Label(n > 1 ? "Mark \(n) as Spam" : "Mark as Spam", systemImage: "xmark.bin")
+                Label(spam.label, systemImage: spam.systemImage)
             }
             // The assistant flagged one of these (Flag?) but it's still in the inbox —
             // it's unsure, so also offer to dismiss the flag as not spam.
@@ -1195,7 +1200,7 @@ struct MessageListView: View {
                 }
             }
         }
-        Button(role: .destructive) { perform(.trash, on: targets) } label: { Label(n > 1 ? "Trash \(n)" : "Trash", systemImage: "trash") }
+        Button(role: .destructive) { perform(.trash, on: targets) } label: { Label(actions.trashLabel, systemImage: "trash") }
         // Manual "run on selection" (WORKFLOWS.md §3 "manual"): every eligible
         // workflow — including disabled ones, the "macro that never
         // auto-fires" pattern — runs its actions on the selection as-is; the

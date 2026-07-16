@@ -189,10 +189,27 @@ extension AppState {
     /// passes (the NestNotifier cadence) and after a workflow is enabled (to
     /// prime its watermark). Self-guards overlap.
     func runWorkflows() async {
-        guard !workflowRunInFlight else { return }
+        // A tick that lands while a pass is running must NOT be dropped: the
+        // running pass captured its revision BEFORE this tick's mail was
+        // indexed, and quiet syncs used to never re-check — so an arrival could
+        // sit unprocessed until the NEXT changed pass, minutes later (field
+        // find 2026-07-16: a GlitchTip alert filed 6 minutes late because a
+        // post-launch screening backfill held the flag through its arrival
+        // tick). Coalesce instead: remember the tick, re-run when the pass ends.
+        guard !workflowRunInFlight else {
+            workflowRerunRequested = true
+            DebugLog.log("workflow: tick overlapped a running pass — follow-up queued")
+            return
+        }
         workflowRunInFlight = true
         defer { workflowRunInFlight = false }
+        repeat {
+            workflowRerunRequested = false
+            await runWorkflowsPass()
+        } while workflowRerunRequested
+    }
 
+    private func runWorkflowsPass() async {
         workflowState.retain(ids: workflows.map(\.id))
         let active = workflows.filter { $0.enabled && !$0.needsNewerVireo && $0.trigger.isIndexDriven }
         guard !active.isEmpty else { return }

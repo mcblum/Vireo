@@ -20,9 +20,10 @@ struct MailContextActions {
     /// signals intent; the owning view presents the confirmation.
     var editDraft: (() -> Void)? = nil
     var discardDraft: (() -> Void)? = nil
-    let isFlagged: Bool
-    let isUnread: Bool
-    let inSpam: Bool   // in the Spam view the spam action rescues (Not Spam) instead of filing
+    /// Resolved when the menu OPENS — frozen booleans here were how the body
+    /// menu offered "Mark as Read" on the very message being read (opening it
+    /// marks it read; the captured snapshot never learned).
+    let liveState: () -> MessageActions
 }
 
 /// An NSMenuItem backed by a closure (AppKit menu items otherwise need a target + selector).
@@ -137,20 +138,18 @@ final class PMWebView: WKWebView {
                 ClosureMenuItem("View Raw Source", symbol: "doc.plaintext", handler: a.viewRawSource),
             ]
         } else {
+            let s = a.liveState()   // labels from the oracle, at open time
             items = [
                 ClosureMenuItem("Reply", symbol: "arrowshape.turn.up.left", handler: a.reply),
                 ClosureMenuItem("Reply All", symbol: "arrowshape.turn.up.left.2", handler: a.replyAll),
                 ClosureMenuItem("Forward", symbol: "arrowshape.turn.up.right", handler: a.forward),
                 .separator(),
-                ClosureMenuItem(a.isFlagged ? "Unflag" : "Flag",
-                                symbol: a.isFlagged ? "star.slash" : "star", handler: a.toggleFlag),
-                ClosureMenuItem(a.isUnread ? "Mark as Read" : "Mark as Unread",
-                                symbol: a.isUnread ? "envelope.open" : "envelope.badge", handler: a.toggleUnread),
+                ClosureMenuItem(s.flagToggle.label, symbol: s.flagToggle.systemImage, handler: a.toggleFlag),
+                ClosureMenuItem(s.readToggle.label, symbol: s.readToggle.systemImage, handler: a.toggleUnread),
                 .separator(),
-                ClosureMenuItem("Archive", symbol: "archivebox", handler: a.archive),
-                ClosureMenuItem(a.inSpam ? "Not Spam" : "Mark as Spam",
-                                symbol: a.inSpam ? "checkmark.shield" : "xmark.bin", handler: a.spam),
-                ClosureMenuItem("Trash", symbol: "trash", handler: a.trash),
+                ClosureMenuItem(s.archiveLabel, symbol: "archivebox", handler: a.archive),
+                ClosureMenuItem(s.spamAction.label, symbol: s.spamAction.systemImage, handler: a.spam),
+                ClosureMenuItem(s.trashLabel, symbol: "trash", handler: a.trash),
                 .separator(),
                 ClosureMenuItem("View Raw Source", symbol: "doc.plaintext", handler: a.viewRawSource),
             ]

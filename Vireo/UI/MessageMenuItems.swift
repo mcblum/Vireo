@@ -47,6 +47,10 @@ struct MessageMenuItems: View {
     }
 
     @ViewBuilder private var standardItems: some View {
+        // ONE source for every state-dependent label/verb (the oracle): this
+        // menu used to hardcode "Mark as Spam" — no rescue inside the Spam
+        // folder — and read labels straight off a possibly-stale snapshot.
+        let actions = state.messageActions(for: message)
         Button { state.reply(to: message, all: false) } label: {
             Label("Reply", systemImage: "arrowshape.turn.up.left")
         }
@@ -57,13 +61,11 @@ struct MessageMenuItems: View {
             Label("Forward", systemImage: "arrowshape.turn.up.right")
         }
         Divider()
-        Button { state.setFlag(!message.isFlagged, messageID: message.id) } label: {
-            Label(message.isFlagged ? "Unflag" : "Flag",
-                  systemImage: message.isFlagged ? "star.slash" : "star")
+        Button { state.setFlag(actions.flagToggle.flag, messageID: message.id) } label: {
+            Label(actions.flagToggle.label, systemImage: actions.flagToggle.systemImage)
         }
-        Button { state.setUnread(!message.isUnread, messageID: message.id) } label: {
-            Label(message.isUnread ? "Mark as Read" : "Mark as Unread",
-                  systemImage: message.isUnread ? "envelope.open" : "envelope.badge")
+        Button { state.setUnread(actions.readToggle.markUnread, messageID: message.id) } label: {
+            Label(actions.readToggle.label, systemImage: actions.readToggle.systemImage)
         }
         // Export THIS message as a raw .eml (a copy of its maildir file).
         Button { state.exportMessage(message) } label: {
@@ -108,8 +110,13 @@ struct MessageMenuItems: View {
         } label: {
             Label("Move to Folder", systemImage: "folder")
         }
-        Button { state.markSpam(messageID: message.id) } label: {
-            Label("Mark as Spam", systemImage: "xmark.bin")
+        Button {
+            state.messageActions(for: message).spamAction.isRescue
+                ? state.markNotSpam(messageID: message.id)
+                : state.markSpam(messageID: message.id)
+        } label: {
+            let spam = state.messageActions(for: message).spamAction
+            Label(spam.label, systemImage: spam.systemImage)
         }
         Button(role: .destructive) { state.trash(messageID: message.id) } label: {
             Label("Trash", systemImage: "trash")
