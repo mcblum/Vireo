@@ -20,6 +20,16 @@ struct ReleaseNote: Identifiable {
 enum ReleaseNotes {
     static let all: [ReleaseNote] = [
         ReleaseNote(
+            version: "0.0.45",
+            date: "July 2026",
+            headline: "Your own words, not your echoes \u{2014} and spam decisions that finally stick",
+            changes: [
+                "Reading a thread no longer shows you your own reply twice. Some mail apps (iPhone Mail among them) quote the previous message without marking it as a quote, so the reader displayed the sender\u{2019}s two lines \u{2014} followed by your entire last message. Vireo now recognizes the \u{201C}On \u{2026} wrote:\u{201D} line and trims everything after it, while replies typed below a proper quote are left alone.",
+                "Send now asks before delivering an empty message. If the body adds nothing of your own \u{2014} just the quoted conversation, your signature, or a few stray blank lines \u{2014} a quick \u{201C}Send anyway / Keep editing\u{201D} catches the premature \u{2318}\u{21A9}. Attaching a file, typing a single word, or pasting an image counts as content; deliberately empty sends (like one-click unsubscribe mails) are never questioned.",
+                "Fixed a bug where spam decisions never stuck to certain messages \u{2014} anything whose sender wrote a malformed message ID (no angle brackets, a spammer favorite) was silently re-scanned by the junk filter on every sync, forever, and could never be filed. Those messages now get correctly identified, filed, and left alone. If a batch of old junk finally lands in your Spam folder after this update, that\u{2019}s the backlog clearing \u{2014} check it once for false positives.",
+                "The troubleshooting bundle digs deeper: it now counts the assistant\u{2019}s new-mail query one condition at a time, so \u{201C}new mail never gets a verdict\u{201D} problems point at their exact cause. The assistant also logs when it finds nothing to review and when its mail query fails outright \u{2014} two silences that used to be indistinguishable.",
+            ]),
+        ReleaseNote(
             version: "0.0.44",
             date: "July 2026",
             headline: "The composer behaves \u{2014} and Vireo learns to explain itself",
