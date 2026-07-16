@@ -54,6 +54,50 @@ final class ComposeDraft: ObservableObject, Identifiable {
         body.string.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
 
+    /// Plain text of the auto-inserted furniture — caret paragraphs, signature,
+    /// and (reply/forward) the attribution + quoted history — captured at draft
+    /// creation. The blank-send check compares against this. Nil = unknown
+    /// (a draft resumed from disk): only a genuinely empty body reads as blank.
+    var prefillFurniturePlain: String?
+    /// Attachments staged by the prefill (a forward's carried files). Not "new"
+    /// to the blank-send check — only user-added files rescue a textless send.
+    var prefillAttachmentIDs: Set<UUID> = []
+
+    /// Capture the just-assembled body as the prefill baseline. Call at draft
+    /// creation, BEFORE the user can type.
+    func markBodyAsPrefill() { prefillFurniturePlain = body.string }
+
+    /// Deliberately-empty sends (the unsubscribe-by-mail compose) skip the
+    /// blank-send confirmation.
+    var allowsBlankSend = false
+
+    /// TRUE when sending this draft would deliver nothing of the user's own:
+    /// no attachments beyond the prefill's, and body text that is (ignoring
+    /// whitespace) just the prefilled furniture or a trimmed-down remainder of
+    /// it — quoted replies, signature, blank lines. Word-subsequence rather
+    /// than equality, so deleting part of the quote doesn't read as authored
+    /// text, while any typed word (or a pasted inline image) does.
+    var isBlankSend: Bool {
+        guard !allowsBlankSend else { return false }
+        guard !attachments.contains(where: { !prefillAttachmentIDs.contains($0.id) }) else { return false }
+        let bodyWords = Self.contentWords(body.string)
+        if bodyWords.isEmpty { return true }
+        guard let furniture = prefillFurniturePlain else { return false }
+        return Self.isWordSubsequence(bodyWords, of: Self.contentWords(furniture))
+    }
+
+    static func contentWords(_ s: String) -> [String] {
+        s.components(separatedBy: .whitespacesAndNewlines).filter { !$0.isEmpty }
+    }
+
+    static func isWordSubsequence(_ needle: [String], of haystack: [String]) -> Bool {
+        var matched = 0
+        for word in haystack where matched < needle.count {
+            if needle[matched] == word { matched += 1 }
+        }
+        return matched == needle.count
+    }
+
     init(id: UUID = UUID(), to: [EmailAddress] = [], cc: [EmailAddress] = [],
          bcc: [EmailAddress] = [], subject: String = "",
          body: NSAttributedString = NSAttributedString(string: ""),
@@ -108,6 +152,7 @@ struct ComposeView: View {
     @State private var ccInput = ""
     @State private var bccInput = ""
     @State private var confirmingDiscard = false
+    @State private var confirmingBlankSend = false
     @State private var discardHover = false
     @FocusState private var focusedField: Field?
 
@@ -384,6 +429,13 @@ struct ComposeView: View {
             Button("Send") { send() }
                 .keyboardShortcut(.return, modifiers: .command)
                 .buttonStyle(.borderedProminent)
+                // Own node — stacked presenters on one view drop all but the
+                // last on macOS (the workflow-delete lesson).
+                .confirmationDialog("Send an empty message?", isPresented: $confirmingBlankSend,
+                                    titleVisibility: .visible) {
+                    Button("Send Anyway") { send(confirmedBlank: true) }
+                    Button("Keep Editing", role: .cancel) {}
+                } message: { Text("It adds no text or attachments of its own.") }
         }
         .padding(.horizontal, 24).padding(.vertical, 14)
     }
@@ -396,7 +448,7 @@ struct ComposeView: View {
         draft.attachments.append(contentsOf: panel.urls.compactMap(ComposeAttachment.init(url:)))
     }
 
-    private func send() {
+    private func send(confirmedBlank: Bool = false) {
         editor.syncToDraft()
         // Fold any typed-but-unchipped addresses in: pasting into To and hitting
         // Send without pressing Return must still send to that address.
@@ -419,6 +471,13 @@ struct ComposeView: View {
         let account = state.accounts.first { $0.id == draft.fromAddress } ?? state.sendingAccount
         guard let account, state.mailServer(for: account) != nil else {
             status = "No account configured — add one in Settings (⌘,)."
+            return
+        }
+        // An empty send — no text of the user's own, no new attachments, just
+        // the quoted history / signature / blank lines — is usually a stray
+        // ⌘↩. Confirm it while the composer is still open.
+        if !confirmedBlank, draft.isBlankSend {
+            confirmingBlankSend = true
             return
         }
         let (html, inline) = RichTextSerializer.htmlWithInline(from: draft.body)

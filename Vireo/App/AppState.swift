@@ -2920,16 +2920,20 @@ final class AppState: ObservableObject {
 
     func newDraft() {
         let account = sendingAccount
-        startNewDraft(ComposeDraft(body: DraftBody.newMessage(signature: signatureBody(for: account)),
-                                   fromAddress: account?.address))
+        let draft = ComposeDraft(body: DraftBody.newMessage(signature: signatureBody(for: account)),
+                                 fromAddress: account?.address)
+        draft.markBodyAsPrefill()
+        startNewDraft(draft)
     }
 
     /// Start a new message addressed to one person (contact-card action).
     func composeNew(to recipient: EmailAddress) {
         let account = sendingAccount
-        startNewDraft(ComposeDraft(to: [recipient],
-                                   body: DraftBody.newMessage(signature: signatureBody(for: account)),
-                                   fromAddress: account?.address))
+        let draft = ComposeDraft(to: [recipient],
+                                 body: DraftBody.newMessage(signature: signatureBody(for: account)),
+                                 fromAddress: account?.address)
+        draft.markBodyAsPrefill()
+        startNewDraft(draft)
     }
 
     /// System `mailto:` open (Vireo as the default email client) → a pre-filled
@@ -2943,13 +2947,17 @@ final class AppState: ObservableObject {
         // bare NSAttributedString renders default-BLACK ink, unreadable in dark
         // mode) and appends the account's signature below it.
         let body = DraftBody.newMessage(signature: signatureBody(for: account), prefill: mailto.body)
-        startNewDraft(ComposeDraft(
+        let draft = ComposeDraft(
             to: mailto.to.map { EmailAddress(name: nil, address: $0) },
             cc: mailto.cc.map { EmailAddress(name: nil, address: $0) },
             bcc: mailto.bcc.map { EmailAddress(name: nil, address: $0) },
             subject: mailto.subject,
             body: body,
-            fromAddress: account?.address))
+            fromAddress: account?.address)
+        // The mailto's own body text is caller content, not furniture — the
+        // blank-send baseline is what the assembly ADDS around it.
+        draft.prefillFurniturePlain = DraftBody.newMessage(signature: signatureBody(for: account)).string
+        startNewDraft(draft)
     }
 
     /// Reply to the current selection from anywhere (⌘R / ⇧⌘R): the sub-message
@@ -2996,9 +3004,11 @@ final class AppState: ObservableObject {
             NSWorkspace.shared.open(url)   // open the page; the user confirms there
         } else if let mailto = info.mailto {
             stashCurrent()
-            composeDraft = ComposeDraft(to: [EmailAddress(name: nil, address: mailto)],
-                                        subject: info.mailtoSubject ?? "unsubscribe",
-                                        fromAddress: sendingAccount?.address)
+            let draft = ComposeDraft(to: [EmailAddress(name: nil, address: mailto)],
+                                     subject: info.mailtoSubject ?? "unsubscribe",
+                                     fromAddress: sendingAccount?.address)
+            draft.allowsBlankSend = true   // unsubscribe mails are empty by convention
+            composeDraft = draft
         }
         subscriptions.markUnsubscribed(sender.address.lowercased())
     }
@@ -3064,7 +3074,7 @@ final class AppState: ObservableObject {
             if all { cc = clean(m.to + m.cc) }
         }
 
-        composeDraft = ComposeDraft(
+        let draft = ComposeDraft(
             to: to,
             cc: cc,
             subject: subject,
@@ -3073,6 +3083,8 @@ final class AppState: ObservableObject {
             fromAddress: fromAccount?.address,
             inReplyTo: m.id,
             references: m.references.isEmpty ? [m.id] : m.references + [m.id])
+        draft.markBodyAsPrefill()
+        composeDraft = draft
     }
 
     func forward(_ m: ParsedMessage) {
@@ -3083,6 +3095,7 @@ final class AppState: ObservableObject {
                                  body: DraftBody.replyOrForward(signature: signatureBody(for: account),
                                                                 quote: quotedHeader(for: m)),
                                  fromAddress: account?.address)
+        draft.markBodyAsPrefill()
         composeDraft = draft
         // A forward carries the original's file attachments (inline images the
         // quoted body renders are already excluded from `attachments`). Bytes
@@ -3093,6 +3106,9 @@ final class AppState: ObservableObject {
             let attachments = await Self.forwardedAttachments(of: m) { id, part in
                 try await notmuch.attachmentData(messageID: id, partID: part)
             }
+            // Carried files are prefill, not user content — a comment-less
+            // forward still reads as blank to the send confirmation.
+            draft.prefillAttachmentIDs.formUnion(attachments.map(\.id))
             draft.attachments.append(contentsOf: attachments)
         }
     }
