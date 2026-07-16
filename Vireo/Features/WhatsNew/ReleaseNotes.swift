@@ -20,6 +20,16 @@ struct ReleaseNote: Identifiable {
 enum ReleaseNotes {
     static let all: [ReleaseNote] = [
         ReleaseNote(
+            version: "0.0.46",
+            date: "July 2026",
+            headline: "Menus that tell the truth \u{2014} and a launch crash, caught and killed",
+            changes: [
+                "Right-click menus now describe the message as it is right now. Reading a message marks it read \u{2014} but the menu on that very message still offered \u{201C}Mark as Read.\u{201D} Every context menu and triage icon now asks one shared source at the moment it opens, so labels like Read/Unread, Flag/Unflag, and Spam always match reality and always do what they say.",
+                "\u{201C}Not Spam\u{201D} now appears everywhere it should: the right-click menu on a conversation\u{2019}s individual messages offered only \u{201C}Mark as Spam\u{201D} \u{2014} even inside the Spam folder, where rescuing is the only sensible move.",
+                "Workflows no longer miss a beat. A message that arrived while a workflow pass was already running had its turn silently skipped \u{2014} and quiet syncs never re-checked, so the workflow could fire minutes late (right after an update, when the app is busiest, was the likeliest time). Skipped turns now queue an immediate follow-up, and every sync checks for missed work.",
+                "Fixed a crash at launch that hit Macs using always-visible scroll bars \u{2014} including \u{201C}automatically\u{201D} mode with a mouse plugged in. The system\u{2019}s scroll-bar layout could chase its own tail until the app died before the window finished opening. Vireo now keeps its scroll bars in overlay style; your system-wide setting is untouched.",
+            ]),
+        ReleaseNote(
             version: "0.0.45",
             date: "July 2026",
             headline: "Your own words, not your echoes \u{2014} and spam decisions that finally stick",
