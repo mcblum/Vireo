@@ -1,6 +1,6 @@
 # Troubleshooting Bundle
 
-**Bundle format: 2** — this line states the schema this guide documents; it must
+**Bundle format: 3** — this line states the schema this guide documents; it must
 equal `TroubleshootingBundle.formatVersion` (a test pins the two together, and
 `manifest.json` in every bundle carries the version the user's app stamped).
 
@@ -87,6 +87,12 @@ Keychain and are never read), or the raw request/response text of model calls
   shrinks between two bundles = the pass isn't consuming its window. Matches
   that have store entries which are summary-only = the
   sparkles-but-no-badge shape (see below).
+- **`catchUpWindowClauseCounts`** (format 3) — the same window built up clause by
+  clause, each entry ANDing one more onto the last, with a live count per step.
+  Read top to bottom: the step where the count collapses names the clause that
+  emptied the window. (Added after a field bundle showed
+  `catchUpWindowMatchCount: 0` over a store with visibly-unbadged inbox mail and
+  nothing else in the bundle could say which clause was responsible.)
 - **`tagCounts`** — raw counts for the pipeline's working tags. Sanity checks:
   `llm-reviewed` ≈ `llm-spam + llm-ham + trusted-skips`; a big `llm-error` count
   = chronic model failures; `spam-routing` stuck high = filings the server never

@@ -18,7 +18,7 @@ enum TroubleshootingBundle {
     /// user's app was on when they generated it. Bump when contents change, and
     /// update TROUBLESHOOTING.md's "Bundle format" line to match (a test pins
     /// the two together).
-    static let formatVersion = 2
+    static let formatVersion = 3
 
     // MARK: - Call-log stripping (pure — tests pin it)
 
@@ -104,6 +104,13 @@ enum TroubleshootingBundle {
         let catchUpWindowSelector: String?
         let catchUpWindowMatchCount: Int?      // capped at 500
         let catchUpWindowMatchesWithStoreEntry: Int?
+        /// Cumulative per-clause counts of the catch-up window (format 3): each
+        /// step ANDs one more clause, so a collapse to 0 names its clause.
+        struct ClauseCount: Codable {
+            let clause: String
+            let count: Int
+        }
+        let catchUpWindowClauseCounts: [ClauseCount]?
         // Mailbox tag counts (numbers only).
         let tagCounts: [String: Int]
         // Verdict-store shape: total + per-verdict counts, overall and last 48h.
@@ -286,6 +293,17 @@ enum TroubleshootingBundle {
             windowCount = ids.count
             windowWithEntry = ids.filter { state.llmActivity.byMessage[$0] != nil }.count
         }
+        // Per-clause counts: when the full window is 0 over a store that plainly
+        // has unbadged inbox mail, these name the clause that zeroed it.
+        var clauseCounts: [StateReport.ClauseCount]?
+        if let steps = assistant.catchUpWindowClauses() {
+            clauseCounts = []
+            for (label, stepSelector) in steps {
+                let n = (try? await state.notmuch.count(.freeText(stepSelector),
+                                                        includeSnoozed: true, lane: .background)) ?? -1
+                clauseCounts?.append(.init(clause: label, count: n))
+            }
+        }
 
         // Verdict-store shape.
         let entries = state.llmActivity.byMessage.values
@@ -321,6 +339,7 @@ enum TroubleshootingBundle {
             catchUpWindowSelector: selector,
             catchUpWindowMatchCount: windowCount,
             catchUpWindowMatchesWithStoreEntry: windowWithEntry,
+            catchUpWindowClauseCounts: clauseCounts,
             tagCounts: tagCounts,
             verdictStoreTotal: entries.count,
             verdictCounts: counts,

@@ -2182,21 +2182,43 @@ final class AppState: ObservableObject {
                     value = String(line.dropFirst("message-id:".count)); capturing = true
                 }
             }
-            if let v = value, let lt = v.firstIndex(of: "<"),
-               let gt = v[lt...].firstIndex(of: ">"), v.index(after: lt) <= gt {
-                // notmuch normalizes message-ids by stripping internal whitespace — some
-                // malformed senders emit e.g. `<a."LOCAL SERVICE"@b>`, and notmuch indexes it as
-                // `a."LOCALSERVICE"@b`. Match that, or our id ≠ notmuch's id and every id:-keyed
-                // lookup (tag writes, the assistant log key, the inline badge) silently misses.
-                return String(v[v.index(after: lt)..<gt]).filter { !$0.isWhitespace }
+            if let v = value {
+                let id: String
+                if let lt = v.firstIndex(of: "<"),
+                   let gt = v[lt...].firstIndex(of: ">"), v.index(after: lt) <= gt {
+                    // notmuch normalizes bracketed ids by stripping internal whitespace —
+                    // some malformed senders emit e.g. `<a."LOCAL SERVICE"@b>`, and notmuch
+                    // indexes it as `a."LOCALSERVICE"@b`.
+                    id = String(v[v.index(after: lt)..<gt]).filter { !$0.isWhitespace }
+                } else {
+                    // NO angle brackets: notmuch does NOT fall back to the file hash —
+                    // it indexes the raw trimmed value verbatim (spaces and case kept).
+                    // Hashing here instead gave an id the DB doesn't know, so every
+                    // id:-keyed tag write silently no-opped and bogofilter re-classified
+                    // the same bracket-less-id spam every sync, forever (field find
+                    // 2026-07-16: 448 messages × 12 passes/day on Kess's machine).
+                    id = v.trimmingCharacters(in: .whitespaces)
+                }
+                if !id.isEmpty { return normalizedNotmuchID(id) }
             }
         }
-        // No usable Message-ID header (absent or malformed — common in spam and
-        // misconfigured senders). notmuch synthesizes a stable id for these as
+        // No usable Message-ID header at all. notmuch synthesizes a stable id as
         // "notmuch-sha1-<sha1 of the whole file>", so we reproduce that EXACT scheme:
         // our id then equals the DB's id, and tag writes, the assistant verdict store,
         // and the inline badge all resolve instead of silently dropping the message.
         let digest = Insecure.SHA1.hash(data: data)
+        return "notmuch-sha1-" + digest.map { String(format: "%02x", $0) }.joined()
+    }
+
+    /// notmuch caps message-id terms: an id longer than 189 bytes is stored as
+    /// "notmuch-sha1-<sha1 of the id INCLUDING its trailing NUL>" (the C
+    /// `_notmuch_sha1_of_string` hashes strlen+1 bytes). Verified against the
+    /// bundled notmuch: ≤189 kept verbatim, ≥190 compressed.
+    nonisolated static func normalizedNotmuchID(_ id: String) -> String {
+        var bytes = Array(id.utf8)
+        guard bytes.count > 189 else { return id }
+        bytes.append(0)
+        let digest = Insecure.SHA1.hash(data: Data(bytes))
         return "notmuch-sha1-" + digest.map { String(format: "%02x", $0) }.joined()
     }
 

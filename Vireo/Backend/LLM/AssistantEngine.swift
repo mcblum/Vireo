@@ -61,6 +61,8 @@ final class AssistantEngine: ObservableObject {
     private var requeuedErrorsThisLaunch = false
     /// See catchUpAssistant: the spam-detection-off skip logs once per launch.
     private var loggedSpamDetectionOff = false
+    /// See catchUpAssistant: the empty-window state logs once per launch.
+    private var loggedEmptyWindow = false
     /// Test seam: lets the E2E suite simulate "next launch" without a relaunch.
     func resetErrorRequeueForTesting() { requeuedErrorsThisLaunch = false }
     private var llm: LLMConfig { hooks.llm() }
@@ -88,10 +90,31 @@ final class AssistantEngine: ObservableObject {
     /// resolve (which also skips the pass). Shared with the troubleshooting
     /// bundle so a diagnosis probes the very query the engine runs.
     func catchUpWindowSelector(now: Date = Date()) -> String? {
+        catchUpWindowClauses(now: now)?.last?.selector
+    }
+
+    /// The catch-up window as labeled CUMULATIVE selectors — each entry ANDs one
+    /// more clause onto the last. The troubleshooting bundle counts every step,
+    /// so a zero-matching window names the clause that zeroed it (2026-07-16
+    /// bundle hunt: the full selector counted 0 against visibly-unbadged inbox
+    /// mail, and nothing in the bundle could say which clause was responsible).
+    func catchUpWindowClauses(now: Date = Date()) -> [(label: String, selector: String)]? {
         let inboxClause = folders.inboxFolderClause()
         guard !inboxClause.isEmpty else { return nil }
         let since = Int(now.addingTimeInterval(-30 * 24 * 3600).timeIntervalSince1970)
-        return "tag:inbox and (\(inboxClause)) and not tag:llm-reviewed and not tag:llm-error and date:@\(since)..\(exclusionClause())"
+        var selector = "tag:inbox"
+        var steps: [(String, String)] = [("tag:inbox", selector)]
+        for (label, clause) in [
+            ("+ inbox folders", " and (\(inboxClause))"),
+            ("+ not llm-reviewed", " and not tag:llm-reviewed"),
+            ("+ not llm-error", " and not tag:llm-error"),
+            ("+ last 30 days", " and date:@\(since).."),
+            ("+ drafts/sent exclusions", exclusionClause()),
+        ] {
+            selector += clause
+            steps.append((label, selector))
+        }
+        return steps
     }
     private func excludedFiles(_ files: [String]) -> Bool {
         AppState.isAuthoredMail(tags: [], files: files,
@@ -426,13 +449,32 @@ final class AssistantEngine: ObservableObject {
         // per copy — a nondeterministic model then flipped its own verdict on the
         // second call, silently overwriting the first (and looking like it
         // "forgot" a correction). One id = one review.
-        let unreviewed = (try? await notmuch.messageIDs(matching: window, lane: .background)) ?? []   // newest-first
-        guard !unreviewed.isEmpty else { return }
+        let unreviewed: [String]   // newest-first
+        do {
+            unreviewed = try await notmuch.messageIDs(matching: window, lane: .background)
+        } catch {
+            // A failing window query used to collapse to "empty" and exit without a
+            // trace — indistinguishable from a clean zero (the 2026-07-16 bundle hunt).
+            DebugLog.log("assistant: catch-up skipped — window query failed: \(error)")
+            return
+        }
+        guard !unreviewed.isEmpty else {
+            // Steady state on a caught-up store — log once per launch, not per sync.
+            if !loggedEmptyWindow {
+                loggedEmptyWindow = true
+                DebugLog.log("assistant: catch-up window matched 0 unreviewed message(s) — nothing to classify (logged once per launch)")
+            }
+            return
+        }
+        loggedEmptyWindow = false   // work appeared — a later persistent 0 is news again
         // Self-heal from the persisted verdict store first (no model calls): mail
         // that was already reviewed but lost its tags (a maildir re-download wipes
         // every notmuch tag) is re-tagged from llm-verdicts.json, not re-classified.
         var pending = await healPersistedVerdicts(unreviewed)
-        guard !pending.isEmpty else { return }
+        guard !pending.isEmpty else {
+            DebugLog.log("assistant: catch-up — all \(unreviewed.count) unreviewed message(s) healed from the verdict store, no model calls")
+            return
+        }
         // Draw a HARD line on the backlog. Newest-first, so when the un-reviewed pile is
         // bigger than the cap (first enable, a reset, or a long sleep), only the most
         // recent `assistantBacklogCap` are ever sent to the model — everything older is

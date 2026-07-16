@@ -67,10 +67,51 @@ final class MessageIDTests: XCTestCase {
                        "notmuch-sha1-8d51786385016cc5ceec7a2d9eb138e6fd5a7b7d")
     }
 
-    func test_fallsBackToSyntheticID_whenMessageIDMalformed() throws {
-        // Header present but not wrapped in angle brackets → unusable → synthetic id.
-        let raw = "From: spammer@example.com\nMessage-ID: bare-no-brackets@example.com\n\nx\n"
-        let url = dir.appendingPathComponent("malformed.eml")
+    // The behaviors below were verified EMPIRICALLY against the bundled notmuch
+    // (scratch maildir + `notmuch new`, 2026-07-16). The old assumption — that a
+    // bracket-less Message-ID falls back to the file hash — was WRONG: notmuch
+    // keeps the raw value verbatim. Hashing instead gave an id the DB doesn't
+    // know, every id:-keyed tag write silently no-opped, and bogofilter
+    // re-classified the same bracket-less-id spam every sync forever (Kess's
+    // machine: 448 messages × 12 passes/day; spam senders love malformed ids).
+
+    func test_bareMessageID_keptVerbatim_notHashed() throws {
+        let path = try writeFixture(
+            "From: spammer@example.com\nMessage-ID: bare-no-brackets@example.com\n\nx\n",
+            name: "bare.eml")
+        XCTAssertEqual(AppState.messageID(fromFile: path), "bare-no-brackets@example.com")
+    }
+
+    func test_bareMessageID_keepsInternalSpacesAndCase() throws {
+        // Contrast with the bracketed path, where notmuch strips whitespace.
+        let path = try writeFixture(
+            "From: a@b.c\nMessage-ID: Bare With Spaces@X.Y\n\nx\n", name: "spaces.eml")
+        XCTAssertEqual(AppState.messageID(fromFile: path), "Bare With Spaces@X.Y")
+    }
+
+    func test_overlongID_compressedToSha1OfIDPlusNul() throws {
+        // notmuch caps ids at 189 bytes; longer ones become
+        // "notmuch-sha1-<sha1 of the id INCLUDING its trailing NUL>" (the C
+        // `_notmuch_sha1_of_string` hashes strlen+1 bytes). Oracles from the
+        // bundled binary + `hashlib.sha1(id + b'\x00')`.
+        let long = String(repeating: "u", count: 250) + "@e.x"   // 254 bytes
+        let path = try writeFixture(
+            "From: a@b.c\nMessage-ID: <\(long)>\n\nb\n", name: "long.eml")
+        XCTAssertEqual(AppState.messageID(fromFile: path),
+                       "notmuch-sha1-074279da7d0fbb73b51431f3ac2083529962ad16")
+        // Boundary: 189 bytes kept verbatim, 190 compressed.
+        let keep = String(repeating: "v", count: 185) + "@e.x"   // 189 bytes
+        XCTAssertEqual(AppState.normalizedNotmuchID(keep), keep)
+        let compress = String(repeating: "v", count: 186) + "@e.x"   // 190 bytes
+        XCTAssertEqual(AppState.normalizedNotmuchID(compress),
+                       "notmuch-sha1-064ee9ec98dcf39d645669a41b34fa61d1c4afc7")
+    }
+
+    func test_emptyMessageIDHeader_fallsBackToFileHash() throws {
+        // A present-but-empty header is the one malformed shape that DOES hash
+        // the file (matches notmuch).
+        let raw = "From: a@b.c\nMessage-ID: \n\nx\n"
+        let url = dir.appendingPathComponent("empty.eml")
         try Data(raw.utf8).write(to: url)
         let id = AppState.messageID(fromFile: url.path)
         XCTAssertEqual(id?.hasPrefix("notmuch-sha1-"), true)
