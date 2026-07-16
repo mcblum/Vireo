@@ -20,9 +20,27 @@ struct VireoApp: App {
         // (SwiftUI builds @StateObject wrappers before init's body, so `state` gets an
         // explicit initializer rather than an inline default to guarantee this ordering.)
         SingleInstanceLock.acquire()   // FIRST: two Vireos on one mail store corrupt it
+        Self.enforceOverlayScrollers() // before any window/scroll view exists
         Telemetry.startIfEnabled()
         MainThreadWatchdog.start()   // stall tripwire — see ARCHITECTURE.md
         _state = StateObject(wrappedValue: AppState())
+    }
+
+    /// Force overlay scroll bars inside Vireo regardless of the system setting.
+    ///
+    /// Legacy (always-visible) scrollers — "Show scroll bars: Always", or
+    /// "Automatically" with a scroll-wheel mouse attached — drive SwiftUI's
+    /// hosting scroll view and AppKit tiling into infinite layout recursion at
+    /// launch: `_layoutSubtreeWithOldSize:` ↔ `-[NSScrollView tile]` via
+    /// `_updateBetweenScrollersView` until the stack dies (EXC_BAD_ACCESS).
+    /// GlitchTip issue 40 — six launch crashes across 0.0.37–0.0.45, only on
+    /// the one beta machine that pairs a mouse with a big store. Writing the
+    /// app's own defaults domain outranks NSGlobalDomain, so this pins Vireo
+    /// to overlay style without touching the system-wide preference. Ruled
+    /// 2026-07-16: a launch crash outweighs scroller aesthetics; revisit if
+    /// always-visible fans object.
+    static func enforceOverlayScrollers() {
+        UserDefaults.standard.set("WhenScrolling", forKey: "AppleShowScrollBars")
     }
 
     var body: some Scene {
