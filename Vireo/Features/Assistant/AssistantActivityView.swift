@@ -787,13 +787,23 @@ private struct SubscriptionRow: View {
     var onUnsubscribe: () -> Void
     var onForget: () -> Void
     @State private var hovering = false
+    @State private var showingAttempts = false
+    @State private var pushedCursor = false
+
+    private var lastAttempt: UnsubscribeAttempt? { sub.attemptLog.last }
+    private var lastFailed: Bool { lastAttempt?.succeeded == false }
+    private var hasAttempts: Bool { !sub.attemptLog.isEmpty }
 
     var body: some View {
         HStack(spacing: 10) {
             VStack(alignment: .leading, spacing: 2) {
                 Text(MIMEHeader.decode(sub.senderName)).font(.subheadline).lineLimit(1)
                 Text(sub.senderEmail).font(.caption).foregroundStyle(.secondary).lineLimit(1)
-                if !sub.lastSubject.isEmpty {
+                if lastFailed, let a = lastAttempt {
+                    // Surface the failure inline; the click-through has the raw result.
+                    Text("Unsubscribe failed · \(a.httpStatus.map { "HTTP \($0)" } ?? (a.error ?? "no response"))")
+                        .font(.caption2).foregroundStyle(.orange).lineLimit(1)
+                } else if !sub.lastSubject.isEmpty {
                     Text(MIMEHeader.decode(sub.lastSubject)).font(.caption2).foregroundStyle(.tertiary).lineLimit(1)
                 }
             }
@@ -801,7 +811,7 @@ private struct SubscriptionRow: View {
             if sub.unsubscribed {
                 Label("Unsubscribed", systemImage: "checkmark").font(.caption2).foregroundStyle(.secondary)
             } else {
-                TextPillButton(title: "Unsubscribe", tint: .orange, filled: true) { onUnsubscribe() }
+                TextPillButton(title: lastFailed ? "Retry" : "Unsubscribe", tint: .orange, filled: true) { onUnsubscribe() }
             }
         }
         // Full-width hover (side to side) — the cell spans the column.
@@ -809,8 +819,77 @@ private struct SubscriptionRow: View {
         .frame(maxWidth: .infinity, alignment: .leading)
         .contentShape(Rectangle())
         .background(hovering ? Color.secondary.opacity(0.10) : Color.clear)
-        .onHover { hovering = $0 }
-        .contextMenu { Button("Forget this entry") { onForget() } }
+        .onHover { over in
+            hovering = over
+            // Attempt history makes the row itself clickable → hand cursor.
+            if over, hasAttempts, !pushedCursor { NSCursor.pointingHand.push(); pushedCursor = true }
+            else if !over, pushedCursor { NSCursor.pop(); pushedCursor = false }
+        }
+        .onTapGesture { if hasAttempts { showingAttempts = true } }
+        .popover(isPresented: $showingAttempts, arrowEdge: .trailing) {
+            UnsubscribeAttemptsDetail(sub: sub)
+        }
+        .contextMenu {
+            if hasAttempts { Button("Show Unsubscribe Attempts") { showingAttempts = true } }
+            Button("Forget this entry") { onForget() }
+        }
+    }
+}
+
+/// Raw per-attempt record for one subscription — timestamp, method, target, HTTP
+/// status / transport error, and the (bounded) response body exactly as the server
+/// sent it. This is the "is it actually working?" view.
+private struct UnsubscribeAttemptsDetail: View {
+    let sub: Subscription
+
+    var body: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 12) {
+                Text("Unsubscribe attempts — \(sub.senderEmail)").font(.headline)
+                ForEach(Array(sub.attemptLog.reversed().enumerated()), id: \.offset) { _, a in
+                    VStack(alignment: .leading, spacing: 3) {
+                        HStack(spacing: 6) {
+                            Circle().fill(color(for: a)).frame(width: 7, height: 7)
+                            Text(a.method.label).font(.caption.weight(.semibold))
+                            Text(a.date.formatted(date: .abbreviated, time: .shortened))
+                                .font(.caption).foregroundStyle(.secondary)
+                            Spacer()
+                            Text(outcome(for: a)).font(.caption).foregroundStyle(color(for: a))
+                        }
+                        Text(a.target).font(.caption2.monospaced()).foregroundStyle(.secondary)
+                            .textSelection(.enabled).lineLimit(3)
+                        if let err = a.error {
+                            Text(err).font(.caption2).foregroundStyle(.orange).textSelection(.enabled)
+                        }
+                        if let body = a.responseSnippet {
+                            Text(body).font(.caption2.monospaced()).textSelection(.enabled)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .padding(6)
+                                .background(Color.secondary.opacity(0.08), in: RoundedRectangle(cornerRadius: 5))
+                        }
+                    }
+                }
+            }
+            .padding(14)
+        }
+        .frame(width: 400)
+        .frame(minHeight: 120, maxHeight: 420)
+    }
+
+    private func outcome(for a: UnsubscribeAttempt) -> String {
+        switch a.succeeded {
+        case true?:  "HTTP \(a.httpStatus ?? 0) ✓"
+        case false?: a.httpStatus.map { "HTTP \($0)" } ?? "failed"
+        case nil:    "handed off"
+        }
+    }
+
+    private func color(for a: UnsubscribeAttempt) -> Color {
+        switch a.succeeded {
+        case true?:  .green
+        case false?: .orange
+        case nil:    .secondary
+        }
     }
 }
 

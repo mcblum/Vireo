@@ -3066,18 +3066,44 @@ final class AppState: ObservableObject {
 
     /// Unsubscribe from a list: prefer RFC 8058 one-click (a silent POST), else open
     /// the https page in the browser, else open a pre-filled unsubscribe email the
-    /// user sends. Marks the subscription handled either way.
+    /// user sends. Every attempt is recorded on the subscription — the drawer row
+    /// shows the raw result — and one-click only marks unsubscribed on a 2xx, so a
+    /// failed POST leaves the button in place to retry.
     func unsubscribe(_ info: UnsubscribeInfo, from sender: EmailAddress) {
+        let key = sender.address.lowercased()
         if info.oneClick, let s = info.httpURL, let url = URL(string: s) {
-            Task {
+            DebugLog.info("unsubscribe: one-click POST \(s) (\(key))")
+            Task { [weak self] in
                 var req = URLRequest(url: url)
                 req.httpMethod = "POST"
                 req.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
                 req.httpBody = Data("List-Unsubscribe=One-Click".utf8)
-                _ = try? await URLSession.shared.data(for: req)
+                req.timeoutInterval = 20
+                var attempt = UnsubscribeAttempt(date: Date(), method: .oneClick, target: s)
+                do {
+                    let (body, resp) = try await URLSession.shared.data(for: req)
+                    let code = (resp as? HTTPURLResponse)?.statusCode
+                    attempt.httpStatus = code
+                    attempt.responseSnippet = Self.responseSnippet(body)
+                    attempt.succeeded = code.map { (200..<300).contains($0) } ?? false
+                } catch {
+                    attempt.error = error.localizedDescription
+                    attempt.succeeded = false
+                }
+                let ok = attempt.succeeded == true
+                if ok {
+                    DebugLog.info("unsubscribe: \(key) HTTP \(attempt.httpStatus ?? 0) — marked unsubscribed")
+                } else {
+                    let why = attempt.httpStatus.map { "HTTP \($0)" } ?? (attempt.error ?? "no response")
+                    DebugLog.warn("unsubscribe FAILED: \(key) — \(why); left subscribed for retry")
+                }
+                self?.subscriptions.recordAttempt(attempt, for: key, markUnsubscribed: ok)
             }
         } else if let s = info.httpURL, let url = URL(string: s) {
             NSWorkspace.shared.open(url)   // open the page; the user confirms there
+            DebugLog.info("unsubscribe: opened \(s) in browser (\(key))")
+            subscriptions.recordAttempt(UnsubscribeAttempt(date: Date(), method: .browser, target: s),
+                                        for: key, markUnsubscribed: true)
         } else if let mailto = info.mailto {
             stashCurrent()
             let draft = ComposeDraft(to: [EmailAddress(name: nil, address: mailto)],
@@ -3085,8 +3111,20 @@ final class AppState: ObservableObject {
                                      fromAddress: sendingAccount?.address)
             draft.allowsBlankSend = true   // unsubscribe mails are empty by convention
             composeDraft = draft
+            DebugLog.info("unsubscribe: drafted mailto \(mailto) (\(key))")
+            subscriptions.recordAttempt(UnsubscribeAttempt(date: Date(), method: .mailto, target: mailto),
+                                        for: key, markUnsubscribed: true)
         }
-        subscriptions.markUnsubscribed(sender.address.lowercased())
+    }
+
+    /// First ~2 KB of an unsubscribe response, printable text only — enough to see
+    /// "you have been removed" vs an error page in the attempt detail, bounded so
+    /// the subscriptions store can't bloat.
+    private static func responseSnippet(_ body: Data) -> String? {
+        guard !body.isEmpty else { return nil }
+        let text = String(decoding: body.prefix(2048), as: UTF8.self)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        return text.isEmpty ? nil : text
     }
 
     // MARK: - Contact cards
@@ -3589,6 +3627,22 @@ final class SubscriptionStore: ObservableObject {
     func markUnsubscribed(_ key: String) {
         guard var s = items[key.lowercased()] else { return }
         s.unsubscribed = true
+        items[key.lowercased()] = s
+        revision += 1
+        persist()
+    }
+
+    /// Keep the last N attempts per subscription — enough history to debug a
+    /// flaky endpoint without the store growing forever.
+    static let attemptCap = 10
+
+    /// Append an unsubscribe attempt (the row's detail popover shows it raw) and
+    /// optionally flip the unsubscribed flag — one-click success, or the hand-off
+    /// paths where the user finishes elsewhere.
+    func recordAttempt(_ attempt: UnsubscribeAttempt, for key: String, markUnsubscribed: Bool) {
+        guard var s = items[key.lowercased()] else { return }
+        s.attempts = Array((s.attemptLog + [attempt]).suffix(Self.attemptCap))
+        if markUnsubscribed { s.unsubscribed = true }
         items[key.lowercased()] = s
         revision += 1
         persist()

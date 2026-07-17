@@ -136,6 +136,33 @@ struct UnsubscribeInfo: Hashable, Codable {
     }
 }
 
+/// One unsubscribe attempt and its raw outcome — kept on the subscription so the
+/// row in the drawer can show exactly what the server said (or that we only
+/// handed off to the browser / a mailto draft and can't know).
+struct UnsubscribeAttempt: Codable, Hashable {
+    enum Method: String, Codable {
+        case oneClick = "one-click"   // RFC 8058 silent POST — outcome is knowable
+        case browser  = "browser"     // opened the https page; user confirms there
+        case mailto   = "mailto"      // opened a pre-filled unsubscribe draft
+
+        var label: String {
+            switch self {
+            case .oneClick: "One-click POST"
+            case .browser:  "Opened in browser"
+            case .mailto:   "Unsubscribe email drafted"
+            }
+        }
+    }
+
+    var date: Date
+    var method: Method
+    var target: String              // URL or mailto address the attempt went to
+    var httpStatus: Int? = nil      // one-click only
+    var error: String? = nil        // transport-level failure, if any
+    var responseSnippet: String? = nil   // first ~2 KB of the response body
+    var succeeded: Bool? = nil      // nil = unknowable (browser / mailto hand-off)
+}
+
 /// A mailing list the user is on, harvested from messages that carry a
 /// `List-Unsubscribe`. Keyed by sender address so repeats collapse to one entry.
 struct Subscription: Codable, Identifiable {
@@ -146,6 +173,10 @@ struct Subscription: Codable, Identifiable {
     var lastSubject: String
     var lastSeen: Date
     var unsubscribed: Bool = false
+    /// Attempt history, newest last. Optional so pre-0.0.47 stores decode.
+    var attempts: [UnsubscribeAttempt]? = nil
+
+    var attemptLog: [UnsubscribeAttempt] { attempts ?? [] }
 }
 
 /// One downloadable attachment, identified by its notmuch part number (used to
