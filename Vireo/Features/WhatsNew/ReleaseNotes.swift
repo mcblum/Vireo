@@ -20,6 +20,16 @@ struct ReleaseNote: Identifiable {
 enum ReleaseNotes {
     static let all: [ReleaseNote] = [
         ReleaseNote(
+            version: "0.0.47",
+            date: "July 2026",
+            headline: "Forwards worth forwarding \u{2014} and a deep fix for macOS 14 and 15",
+            changes: [
+                "Forwarding now sends the original email \u{2014} formatting, layout, and embedded images intact \u{2014} instead of Vireo\u{2019}s plain-text rendering of it. The composer shows a \u{201C}Forwarding the original message\u{201D} band below your note, and the recipient sees the message the way its sender designed it. (Plain-text originals keep the old editable quote.)",
+                "A major fix for Macs running macOS 14 or 15: the tools Vireo bundles for mail sync and search were being built for the newest macOS only, and on older systems the search engine could crash on the most ordinary operations \u{2014} silently, dozens of times a day, taking contact suggestions and mail-catch-up accuracy down with it. Every bundled tool is now built to run on every macOS Vireo supports, and the release process refuses to ship one that isn\u{2019}t.",
+                "Unsubscribe now tells you whether it actually worked. Before, clicking Unsubscribe reported success no matter what the mailing list\u{2019}s server said. Now Vireo checks the answer: failures show up right on the subscription with a Retry button, and clicking any subscription opens its attempt history \u{2014} including the server\u{2019}s raw response \u{2014} so you can see exactly what happened.",
+                "For diagnostics volunteers: crash reports now arrive with the complete picture \u{2014} every thread, not just the one that crashed \u{2014} which turns \u{201C}we think we know\u{201D} into \u{201C}we know\u{201D} for the hardest bugs. As always, this only applies if you\u{2019}ve opted into Diagnostics, and never includes mail content.",
+            ]),
+        ReleaseNote(
             version: "0.0.46",
             date: "July 2026",
             headline: "Menus that tell the truth \u{2014} and a launch crash, caught and killed",
