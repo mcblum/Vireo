@@ -85,6 +85,14 @@ final class UnsubscribeRoutingTests: XCTestCase {
         XCTAssertNil(UnsubscribeDNS.customResolver(from: "1.1.1.1:notaport"))
         XCTAssertNil(UnsubscribeDNS.customResolver(from: "http://insecure.example.com/dns-query"))
 
+        // Hostname entries bootstrap through system DNS; bare IPs don't.
+        XCTAssertTrue(UnsubscribeDNS.customEntryNeedsBootstrap("dns.quad9.net"))
+        XCTAssertTrue(UnsubscribeDNS.customEntryNeedsBootstrap("https://doh.example.com/dns-query"))
+        XCTAssertFalse(UnsubscribeDNS.customEntryNeedsBootstrap("1.1.1.1"))
+        XCTAssertFalse(UnsubscribeDNS.customEntryNeedsBootstrap("9.9.9.9:8853"))
+        XCTAssertFalse(UnsubscribeDNS.customEntryNeedsBootstrap("junk entry"),
+                       "invalid entries get the validation caption, not the bootstrap note")
+
         // The stored preference feeds the same parser.
         let defaults = UserDefaults.standard
         let saved = defaults.string(forKey: UnsubscribeDNS.customURLKey)

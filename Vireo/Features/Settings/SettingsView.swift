@@ -918,9 +918,6 @@ private struct SubscriptionsSettings: View {
 
     var body: some View {
         Form {
-            Section {
-                Tip("Vireo collects the mailing lists you're on in the Subscriptions tab of the assistant panel — from List-Unsubscribe headers and from unsubscribe links found in message footers — and can unsubscribe you with one click. None of this uses the AI assistant.", icon: "bell.slash")
-            }
             Section("Unsubscribe requests") {
                 VStack(alignment: .leading, spacing: 6) {
                     Picker("DNS for unsubscribe requests", selection: $unsubscribeDNSRaw) {
@@ -932,6 +929,13 @@ private struct SubscriptionsSettings: View {
                         if UnsubscribeDNS.customResolver(from: customResolverText) == nil {
                             Text("Enter a DNS-over-HTTPS URL (https://…) or a DNS-over-TLS host like 1.1.1.1 (port 853, or host:port) — until then the system resolver is used. Plain port-53 DNS servers can't be used here.")
                                 .font(.caption).foregroundStyle(.orange)
+                                .fixedSize(horizontal: false, vertical: true)
+                        } else if UnsubscribeDNS.customEntryNeedsBootstrap(customResolverText) {
+                            // A named resolver's own address still comes from the
+                            // system resolver once (bootstrap) — worth saying, since
+                            // the whole point here is dodging a hostile system DNS.
+                            Text("This resolver's own name is looked up once through your normal DNS. If even that lookup is blocked, use a bare IP like 1.1.1.1.")
+                                .font(.caption).foregroundStyle(.secondary)
                                 .fixedSize(horizontal: false, vertical: true)
                         }
                     }

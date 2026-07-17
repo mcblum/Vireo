@@ -82,6 +82,22 @@ enum UnsubscribeDNS: String, CaseIterable, Identifiable {
         return .tls(.hostPort(host: .init(host), port: nwPort), serverAddresses: [])
     }
 
+    /// True when the custom entry names its resolver by HOSTNAME (or a DoH URL
+    /// with one) — meaning that name itself needs one bootstrap lookup through
+    /// the system resolver. False for bare-IP entries, which need no DNS at all.
+    static func customEntryNeedsBootstrap(_ raw: String) -> Bool {
+        guard customResolver(from: raw) != nil else { return false }
+        let text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        var host = text
+        if text.lowercased().hasPrefix("https://") {
+            guard let h = URL(string: text)?.host else { return false }
+            host = h
+        } else if text.filter({ $0 == ":" }).count == 1, let colon = text.firstIndex(of: ":") {
+            host = String(text[..<colon])
+        }
+        return IPv4Address(host) == nil && IPv6Address(host) == nil
+    }
+
     /// Short provenance note stored on the attempt ("via Cloudflare DNS") so the
     /// attempt log shows which resolver a result came through. Nil for system.
     var attemptNote: String? {
