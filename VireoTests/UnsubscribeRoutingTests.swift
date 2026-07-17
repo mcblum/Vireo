@@ -72,35 +72,14 @@ final class UnsubscribeRoutingTests: XCTestCase {
         XCTAssertEqual(UnsubscribeDNS.cloudflare.attemptNote, "via Cloudflare DNS")
     }
 
-    func testCustomResolverParsing() {
-        // DoH: any https URL.
-        XCTAssertNotNil(UnsubscribeDNS.customResolver(from: "https://doh.example.com/dns-query"))
-        // DoT: bare IP or host, default port 853, or an explicit host:port.
-        XCTAssertNotNil(UnsubscribeDNS.customResolver(from: "1.1.1.1"))
-        XCTAssertNotNil(UnsubscribeDNS.customResolver(from: "dns.quad9.net"))
-        XCTAssertNotNil(UnsubscribeDNS.customResolver(from: " 9.9.9.9:8853 "))
-        // Junk falls back to the system path.
-        XCTAssertNil(UnsubscribeDNS.customResolver(from: ""))
-        XCTAssertNil(UnsubscribeDNS.customResolver(from: "not a resolver"))
-        XCTAssertNil(UnsubscribeDNS.customResolver(from: "1.1.1.1:notaport"))
-        XCTAssertNil(UnsubscribeDNS.customResolver(from: "http://insecure.example.com/dns-query"))
-
-        // Hostname entries bootstrap through system DNS; bare IPs don't.
-        XCTAssertTrue(UnsubscribeDNS.customEntryNeedsBootstrap("dns.quad9.net"))
-        XCTAssertTrue(UnsubscribeDNS.customEntryNeedsBootstrap("https://doh.example.com/dns-query"))
-        XCTAssertFalse(UnsubscribeDNS.customEntryNeedsBootstrap("1.1.1.1"))
-        XCTAssertFalse(UnsubscribeDNS.customEntryNeedsBootstrap("9.9.9.9:8853"))
-        XCTAssertFalse(UnsubscribeDNS.customEntryNeedsBootstrap("junk entry"),
-                       "invalid entries get the validation caption, not the bootstrap note")
-
-        // The stored preference feeds the same parser.
+    func testUnknownStoredPreferenceFallsBackToSystem() {
+        // The briefly-shipped "custom" case (and any future junk) must decode
+        // to the system path, not crash or wedge the picker.
         let defaults = UserDefaults.standard
-        let saved = defaults.string(forKey: UnsubscribeDNS.customURLKey)
-        defer { defaults.set(saved, forKey: UnsubscribeDNS.customURLKey) }
-        defaults.set("not a resolver", forKey: UnsubscribeDNS.customURLKey)
-        XCTAssertNil(UnsubscribeDNS.custom.resolver)
-        defaults.set("1.1.1.1", forKey: UnsubscribeDNS.customURLKey)
-        XCTAssertNotNil(UnsubscribeDNS.custom.resolver)
+        let saved = defaults.string(forKey: UnsubscribeDNS.storageKey)
+        defer { defaults.set(saved, forKey: UnsubscribeDNS.storageKey) }
+        defaults.set("custom", forKey: UnsubscribeDNS.storageKey)
+        XCTAssertEqual(UnsubscribeDNS.current, .system)
     }
 
     // MARK: - Body-link scanning

@@ -914,7 +914,6 @@ private struct ServerForm: View {
 private struct SubscriptionsSettings: View {
     // Read by AppState.unsubscribe via UnsubscribeDNS.current.
     @AppStorage(UnsubscribeDNS.storageKey) private var unsubscribeDNSRaw = UnsubscribeDNS.system.rawValue
-    @AppStorage(UnsubscribeDNS.customURLKey) private var customResolverText = ""
 
     var body: some View {
         Form {
@@ -923,23 +922,7 @@ private struct SubscriptionsSettings: View {
                     Picker("DNS for unsubscribe requests", selection: $unsubscribeDNSRaw) {
                         ForEach(UnsubscribeDNS.allCases) { Text($0.label).tag($0.rawValue) }
                     }
-                    if unsubscribeDNSRaw == UnsubscribeDNS.custom.rawValue {
-                        TextField("Resolver", text: $customResolverText,
-                                  prompt: Text("1.1.1.1  or  https://doh.example.com/dns-query"))
-                        if UnsubscribeDNS.customResolver(from: customResolverText) == nil {
-                            Text("Enter a DNS-over-HTTPS URL (https://…) or a DNS-over-TLS host like 1.1.1.1 (port 853, or host:port) — until then the system resolver is used. Plain port-53 DNS servers can't be used here.")
-                                .font(.caption).foregroundStyle(.orange)
-                                .fixedSize(horizontal: false, vertical: true)
-                        } else if UnsubscribeDNS.customEntryNeedsBootstrap(customResolverText) {
-                            // A named resolver's own address still comes from the
-                            // system resolver once (bootstrap) — worth saying, since
-                            // the whole point here is dodging a hostile system DNS.
-                            Text("This resolver's own name is looked up once through your normal DNS. If even that lookup is blocked, use a bare IP like 1.1.1.1.")
-                                .font(.caption).foregroundStyle(.secondary)
-                                .fixedSize(horizontal: false, vertical: true)
-                        }
-                    }
-                    Tip("One-click unsubscribe endpoints are usually marketing/tracking domains — exactly what network-wide ad blockers (Pi-hole, AdGuard Home) blackhole, which makes the unsubscribe fail with “could not connect”. Pick a public resolver and Vireo routes only its unsubscribe requests through it, over encrypted DNS. Everything else keeps using your normal DNS.", icon: "network.badge.shield.half.filled")
+                    Tip("Unsubscribe links usually point at marketing domains, which network-wide ad blockers (Pi-hole, AdGuard Home) often block — the unsubscribe then fails with “could not connect”. If you'd like unsubscribe requests to bypass your network's ad blocking, choose a different DNS server here. Only unsubscribe requests use it; everything else keeps using your normal DNS.", icon: "network.badge.shield.half.filled")
                 }
             }
         }

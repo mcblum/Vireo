@@ -9,10 +9,9 @@ import Network
 /// requests around the local blocker, via DNS-over-HTTPS on that one connection
 /// (Network.framework privacy context — SNI and certificate checks stay intact).
 enum UnsubscribeDNS: String, CaseIterable, Identifiable {
-    case system, cloudflare, google, quad9, custom
+    case system, cloudflare, google, quad9
 
     static let storageKey = "pmUnsubscribeDNS"
-    static let customURLKey = "pmUnsubscribeDoHURL"
 
     var id: String { rawValue }
 
@@ -22,11 +21,11 @@ enum UnsubscribeDNS: String, CaseIterable, Identifiable {
         case .cloudflare: "Cloudflare (1.1.1.1)"
         case .google:     "Google (8.8.8.8)"
         case .quad9:      "Quad9 (9.9.9.9)"
-        case .custom:     "Custom resolver…"
         }
     }
 
-    /// The user's current choice (Settings ▸ Subscriptions).
+    /// The user's current choice (Settings ▸ Subscriptions). Unknown stored
+    /// values (e.g. the briefly-shipped "custom") fall back to system.
     static var current: UnsubscribeDNS {
         UserDefaults.standard.string(forKey: storageKey).flatMap(UnsubscribeDNS.init) ?? .system
     }
@@ -50,52 +49,7 @@ enum UnsubscribeDNS: String, CaseIterable, Identifiable {
         case .quad9:
             return .https(URL(string: "https://dns.quad9.net/dns-query")!,
                           serverAddresses: endpoints(["9.9.9.9", "149.112.112.112"]))
-        case .custom:
-            return Self.customResolver(from: UserDefaults.standard.string(forKey: Self.customURLKey) ?? "")
         }
-    }
-
-    /// Parse the custom-resolver field: an `https://` URL is DNS-over-HTTPS; a
-    /// bare host or IP (optionally `host:port`) is DNS-over-TLS, port 853 by
-    /// default — which is what every public resolver speaks at its plain address
-    /// (1.1.1.1, 8.8.8.8, 9.9.9.9…). Plain port-53 DNS can't be used here:
-    /// Network.framework's per-connection resolver override is encrypted-only.
-    /// Anything unparsable returns nil and the system path is used.
-    static func customResolver(from raw: String) -> NWParameters.PrivacyContext.ResolverConfiguration? {
-        let text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !text.isEmpty else { return nil }
-        if text.lowercased().hasPrefix("https://") {
-            guard let url = URL(string: text), url.host != nil else { return nil }
-            return .https(url, serverAddresses: [])
-        }
-        guard !text.contains("/"), !text.contains(" "), !text.contains("@") else { return nil }
-        var host = text
-        var port: UInt16 = 853
-        // host:port — a single colon only, so an IPv6 literal (rare in a hand-typed
-        // field) isn't mangled into host+port.
-        if text.filter({ $0 == ":" }).count == 1, let colon = text.firstIndex(of: ":") {
-            guard let parsed = UInt16(text[text.index(after: colon)...]) else { return nil }
-            host = String(text[..<colon])
-            port = parsed
-        }
-        guard !host.isEmpty, let nwPort = NWEndpoint.Port(rawValue: port) else { return nil }
-        return .tls(.hostPort(host: .init(host), port: nwPort), serverAddresses: [])
-    }
-
-    /// True when the custom entry names its resolver by HOSTNAME (or a DoH URL
-    /// with one) — meaning that name itself needs one bootstrap lookup through
-    /// the system resolver. False for bare-IP entries, which need no DNS at all.
-    static func customEntryNeedsBootstrap(_ raw: String) -> Bool {
-        guard customResolver(from: raw) != nil else { return false }
-        let text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        var host = text
-        if text.lowercased().hasPrefix("https://") {
-            guard let h = URL(string: text)?.host else { return false }
-            host = h
-        } else if text.filter({ $0 == ":" }).count == 1, let colon = text.firstIndex(of: ":") {
-            host = String(text[..<colon])
-        }
-        return IPv4Address(host) == nil && IPv6Address(host) == nil
     }
 
     /// Short provenance note stored on the attempt ("via Cloudflare DNS") so the
@@ -106,7 +60,6 @@ enum UnsubscribeDNS: String, CaseIterable, Identifiable {
         case .cloudflare: "via Cloudflare DNS"
         case .google:     "via Google DNS"
         case .quad9:      "via Quad9 DNS"
-        case .custom:     "via custom resolver"
         }
     }
 }
