@@ -30,9 +30,17 @@ user's `~/.mbsyncrc` or global notmuch config.
 
 ## Pipeline (one-time to set up, scripted thereafter)
 
-1. **Build/obtain the tools** as universal binaries (arm64 + x86_64).
-   - Simplest start: copy from Homebrew (`$(brew --prefix)/bin/{mbsync,notmuch}`),
-     arm64-only, to ship fast. Add Intel via a from-source `lipo` build later.
+1. **Build the tools from source** with `Packaging/build-tools-src.sh` (pinned
+   versions, cached in `~/Code/Vireo/.tools/`, resumable per-package).
+
+   **Never copy binaries from Homebrew.** Homebrew targets the *build machine's*
+   OS: in 0.0.37–0.0.46 that shipped `minos 26.0` helpers inside a
+   `LSMinimumSystemVersion 14.0` app, and on macOS 15 xapian's query parser
+   called a libc++ symbol that OS doesn't have — a NULL jump on every
+   range-bearing notmuch query (the 2026-07-16 crash storm). The script builds
+   everything with `MACOSX_DEPLOYMENT_TARGET=14.0`; both `build-helpers.sh` and
+   `make-release.sh` verify `minos` on every staged binary and refuse to ship
+   otherwise. (Still arm64-only; Intel would add a second slice + `lipo` here.)
 
 2. **Vendor + relink dylibs** with `dylibbundler`:
    ```bash

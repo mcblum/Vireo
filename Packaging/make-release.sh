@@ -72,6 +72,29 @@ xcodebuild -project Vireo.xcodeproj -scheme Vireo -configuration Release \
 echo "==> [2/5] Stage bundled helpers (mbsync, notmuch + libs)"
 bash Packaging/build-helpers.sh "$APP" >/dev/null
 
+# Every bundled Mach-O must run on the OS the app CLAIMS to support. Homebrew
+# binaries target the build machine's OS — copying them once shipped minos=26.0
+# helpers into a "macOS 14+" app, and on macOS 15 xapian jumped through a NULL
+# libc++ symbol on every range query (the Kess crash storm, 2026-07-16). Gate on
+# it forever: a helper newer than LSMinimumSystemVersion never leaves this Mac.
+MIN_OS="$(defaults read "$ROOT/$APP/Contents/Info.plist" LSMinimumSystemVersion)"
+echo "==> [2b/5] Preflight: all bundled binaries must have minos <= $MIN_OS"
+BAD_MINOS=0
+while IFS= read -r -d '' BIN; do
+  file -b "$BIN" | grep -q Mach-O || continue
+  BIN_MINOS="$(otool -l "$BIN" 2>/dev/null | awk '/LC_BUILD_VERSION/{f=1} f && /minos/{print $2; exit}')"
+  [ -z "$BIN_MINOS" ] && continue
+  if [ "$(printf '%s\n' "$BIN_MINOS" "$MIN_OS" | sort -V | tail -1)" != "$MIN_OS" ]; then
+    echo "ERROR: ${BIN#"$ROOT/"} has minos $BIN_MINOS > LSMinimumSystemVersion $MIN_OS" >&2
+    BAD_MINOS=1
+  fi
+done < <(find "$APP/Contents/Helpers" "$APP/Contents/libs" -type f -print0 2>/dev/null)
+if [ "$BAD_MINOS" != 0 ]; then
+  echo "A user on an older macOS would hit NULL-symbol crashes. Rebuild the tools:" >&2
+  echo "  bash Packaging/build-tools-src.sh   (see that script's header)" >&2
+  exit 1
+fi
+
 echo "==> [3/5] Sign + notarize + staple the app (incl. Sparkle's nested helpers)"
 bash Packaging/sign-and-notarize.sh "$APP"
 
