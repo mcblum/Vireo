@@ -131,6 +131,7 @@ enum Telemetry {
             options.beforeSend = { event in
                 event.user = nil                    // never identify the person
                 event.request = nil                 // no URLs / query strings
+                attachRawCrashDetail(to: event)
                 return event
             }
 
@@ -191,5 +192,70 @@ enum Telemetry {
         started = false
         DebugLog.info("Telemetry: crash reporting disabled")
         #endif
+    }
+
+    #if canImport(Sentry)
+    /// GlitchTip's event storage DROPS the `threads` and `debug_meta` interfaces —
+    /// verified 2026-07-17 against a real crash event: the stored payload has
+    /// neither, which is why every macOS crash on the server shows only the
+    /// crashed thread and left us reconstructing the rest from local .ips files
+    /// during the July-16 crash storm. Scope extras, by contrast, demonstrably
+    /// survive (the stall reports' fields all display). Until GlitchTip keeps the
+    /// real interfaces, mirror a compact JSON form of both into `extra` so every
+    /// crash arrives with the full thread list + image table for offline
+    /// symbolication. Addresses and symbol names only — no mail content.
+    private static func attachRawCrashDetail(to event: Event) {
+        let threads = (event.threads ?? []).map { $0.serialize() }
+        let images = (event.debugMeta ?? []).map { $0.serialize() }
+        guard !threads.isEmpty || !images.isEmpty else { return }
+        var extra = event.extra ?? [:]
+        if !threads.isEmpty, let json = Self.compactJSON(threadDicts: threads) {
+            extra["all_threads_json"] = json
+        }
+        if !images.isEmpty, let json = Self.compactJSON(imageDicts: images) {
+            extra["debug_images_json"] = json
+        }
+        event.extra = extra
+    }
+    #endif
+
+    /// Trim serialized SentryThread dicts to the symbolication essentials and
+    /// bound the payload: per-thread frame cap keeps a pathological stack from
+    /// bloating the event past ingest limits. Internal for tests.
+    static let maxThreads = 48
+    static let maxFramesPerThread = 80
+
+    static func compactJSON(threadDicts: [[String: Any]]) -> String? {
+        let slim: [[String: Any]] = threadDicts.prefix(maxThreads).map { t in
+            var out: [String: Any] = [:]
+            for k in ["id", "name", "crashed", "current"] where t[k] != nil { out[k] = t[k] }
+            if let st = t["stacktrace"] as? [String: Any],
+               let frames = st["frames"] as? [[String: Any]] {
+                out["frames"] = frames.suffix(maxFramesPerThread).map { f -> [String: Any] in
+                    var slimFrame: [String: Any] = [:]
+                    for k in ["instruction_addr", "image_addr", "symbol_addr", "function", "package"]
+                    where f[k] != nil { slimFrame[k] = f[k] }
+                    return slimFrame
+                }
+            }
+            return out
+        }
+        return jsonString(slim)
+    }
+
+    static func compactJSON(imageDicts: [[String: Any]]) -> String? {
+        let slim: [[String: Any]] = imageDicts.map { img in
+            var out: [String: Any] = [:]
+            for k in ["debug_id", "uuid", "image_addr", "image_size", "code_file", "name", "type"]
+            where img[k] != nil { out[k] = img[k] }
+            return out
+        }
+        return jsonString(slim)
+    }
+
+    private static func jsonString(_ obj: Any) -> String? {
+        guard JSONSerialization.isValidJSONObject(obj),
+              let data = try? JSONSerialization.data(withJSONObject: obj, options: [.sortedKeys]) else { return nil }
+        return String(decoding: data, as: UTF8.self)
     }
 }
