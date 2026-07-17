@@ -72,14 +72,26 @@ final class UnsubscribeRoutingTests: XCTestCase {
         XCTAssertEqual(UnsubscribeDNS.cloudflare.attemptNote, "via Cloudflare DNS")
     }
 
-    func testCustomResolverRequiresHTTPSURL() {
+    func testCustomResolverParsing() {
+        // DoH: any https URL.
+        XCTAssertNotNil(UnsubscribeDNS.customResolver(from: "https://doh.example.com/dns-query"))
+        // DoT: bare IP or host, default port 853, or an explicit host:port.
+        XCTAssertNotNil(UnsubscribeDNS.customResolver(from: "1.1.1.1"))
+        XCTAssertNotNil(UnsubscribeDNS.customResolver(from: "dns.quad9.net"))
+        XCTAssertNotNil(UnsubscribeDNS.customResolver(from: " 9.9.9.9:8853 "))
+        // Junk falls back to the system path.
+        XCTAssertNil(UnsubscribeDNS.customResolver(from: ""))
+        XCTAssertNil(UnsubscribeDNS.customResolver(from: "not a resolver"))
+        XCTAssertNil(UnsubscribeDNS.customResolver(from: "1.1.1.1:notaport"))
+        XCTAssertNil(UnsubscribeDNS.customResolver(from: "http://insecure.example.com/dns-query"))
+
+        // The stored preference feeds the same parser.
         let defaults = UserDefaults.standard
         let saved = defaults.string(forKey: UnsubscribeDNS.customURLKey)
         defer { defaults.set(saved, forKey: UnsubscribeDNS.customURLKey) }
-
-        defaults.set("not a url", forKey: UnsubscribeDNS.customURLKey)
-        XCTAssertNil(UnsubscribeDNS.custom.resolver, "junk custom URL falls back to the system path")
-        defaults.set("https://doh.example.com/dns-query", forKey: UnsubscribeDNS.customURLKey)
+        defaults.set("not a resolver", forKey: UnsubscribeDNS.customURLKey)
+        XCTAssertNil(UnsubscribeDNS.custom.resolver)
+        defaults.set("1.1.1.1", forKey: UnsubscribeDNS.customURLKey)
         XCTAssertNotNil(UnsubscribeDNS.custom.resolver)
     }
 

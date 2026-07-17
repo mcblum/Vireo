@@ -22,11 +22,11 @@ enum UnsubscribeDNS: String, CaseIterable, Identifiable {
         case .cloudflare: "Cloudflare (1.1.1.1)"
         case .google:     "Google (8.8.8.8)"
         case .quad9:      "Quad9 (9.9.9.9)"
-        case .custom:     "Custom DoH server…"
+        case .custom:     "Custom resolver…"
         }
     }
 
-    /// The user's current choice (Settings ▸ Assistant ▸ Subscriptions).
+    /// The user's current choice (Settings ▸ Subscriptions).
     static var current: UnsubscribeDNS {
         UserDefaults.standard.string(forKey: storageKey).flatMap(UnsubscribeDNS.init) ?? .system
     }
@@ -51,11 +51,35 @@ enum UnsubscribeDNS: String, CaseIterable, Identifiable {
             return .https(URL(string: "https://dns.quad9.net/dns-query")!,
                           serverAddresses: endpoints(["9.9.9.9", "149.112.112.112"]))
         case .custom:
-            let raw = UserDefaults.standard.string(forKey: Self.customURLKey)?
-                .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-            guard let url = URL(string: raw), url.scheme?.lowercased() == "https" else { return nil }
+            return Self.customResolver(from: UserDefaults.standard.string(forKey: Self.customURLKey) ?? "")
+        }
+    }
+
+    /// Parse the custom-resolver field: an `https://` URL is DNS-over-HTTPS; a
+    /// bare host or IP (optionally `host:port`) is DNS-over-TLS, port 853 by
+    /// default — which is what every public resolver speaks at its plain address
+    /// (1.1.1.1, 8.8.8.8, 9.9.9.9…). Plain port-53 DNS can't be used here:
+    /// Network.framework's per-connection resolver override is encrypted-only.
+    /// Anything unparsable returns nil and the system path is used.
+    static func customResolver(from raw: String) -> NWParameters.PrivacyContext.ResolverConfiguration? {
+        let text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty else { return nil }
+        if text.lowercased().hasPrefix("https://") {
+            guard let url = URL(string: text), url.host != nil else { return nil }
             return .https(url, serverAddresses: [])
         }
+        guard !text.contains("/"), !text.contains(" "), !text.contains("@") else { return nil }
+        var host = text
+        var port: UInt16 = 853
+        // host:port — a single colon only, so an IPv6 literal (rare in a hand-typed
+        // field) isn't mangled into host+port.
+        if text.filter({ $0 == ":" }).count == 1, let colon = text.firstIndex(of: ":") {
+            guard let parsed = UInt16(text[text.index(after: colon)...]) else { return nil }
+            host = String(text[..<colon])
+            port = parsed
+        }
+        guard !host.isEmpty, let nwPort = NWEndpoint.Port(rawValue: port) else { return nil }
+        return .tls(.hostPort(host: .init(host), port: nwPort), serverAddresses: [])
     }
 
     /// Short provenance note stored on the attempt ("via Cloudflare DNS") so the
@@ -66,7 +90,7 @@ enum UnsubscribeDNS: String, CaseIterable, Identifiable {
         case .cloudflare: "via Cloudflare DNS"
         case .google:     "via Google DNS"
         case .quad9:      "via Quad9 DNS"
-        case .custom:     "via custom DoH"
+        case .custom:     "via custom resolver"
         }
     }
 }

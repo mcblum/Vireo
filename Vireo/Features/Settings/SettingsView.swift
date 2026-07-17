@@ -6,7 +6,8 @@ struct SettingsView: View {
     enum Tab: String, CaseIterable, Identifiable {
         case accounts = "Accounts", servers = "Servers", signatures = "Signatures"
         case appearance = "Appearance", updates = "Updates"
-        case spam = "Spam", assistant = "Assistant", workflows = "Workflows"
+        case spam = "Spam", subscriptions = "Subscriptions"
+        case assistant = "Assistant", workflows = "Workflows"
         case notifications = "Notifications", mcp = "MCP"
         case diagnostics = "Diagnostics", advanced = "Advanced"
         var id: String { rawValue }
@@ -19,6 +20,7 @@ struct SettingsView: View {
             case .appearance:    "circle.lefthalf.filled"
             case .updates:       "arrow.down.circle"
             case .spam:          "hand.raised"
+            case .subscriptions: "bell.slash"
             case .assistant:     "sparkles"
             case .workflows:     "arrow.trianglehead.branch"
             case .notifications: "bell"
@@ -34,7 +36,7 @@ struct SettingsView: View {
             ("App",                     [.appearance, .updates]),
             ("Mail",                    [.accounts, .servers]),
             ("Composing",               [.signatures]),
-            ("Filtering",               [.spam, .assistant, .workflows]),
+            ("Filtering",               [.spam, .subscriptions, .assistant, .workflows]),
             ("Notifications & Access",  [.notifications, .mcp]),
             ("Privacy & Advanced",      [.diagnostics, .advanced]),
         ]
@@ -85,6 +87,7 @@ struct SettingsView: View {
         case .appearance: AppearanceSettings()
         case .updates:    UpdatesSettings()
         case .spam:      SpamSettings(openAssistant: { tab = .assistant })
+        case .subscriptions: SubscriptionsSettings()
         case .assistant: AssistantSettings(openSpam: { tab = .spam })
         case .workflows: WorkflowsSettings()
         case .notifications: NotificationSettings()
@@ -391,9 +394,6 @@ private struct AssistantSettings: View {
     /// Probed once per pane appearance — availability can change (the user
     /// flips Apple Intelligence on in System Settings and comes back).
     @State private var aiAvailability = AppleIntelligenceAvailability.probe()
-    // Unsubscribe DNS routing (read by AppState.unsubscribe via UnsubscribeDNS.current).
-    @AppStorage(UnsubscribeDNS.storageKey) private var unsubscribeDNSRaw = UnsubscribeDNS.system.rawValue
-    @AppStorage(UnsubscribeDNS.customURLKey) private var unsubscribeDoHURL = ""
 
     var body: some View {
         Form {
@@ -597,25 +597,6 @@ private struct AssistantSettings: View {
                 }
             }
 
-            // Not LLM-backed — lives here because Subscriptions is a tab of the
-            // assistant panel, and this is where users go looking for it.
-            Section("Subscriptions") {
-                VStack(alignment: .leading, spacing: 6) {
-                    Picker("DNS for unsubscribe requests", selection: $unsubscribeDNSRaw) {
-                        ForEach(UnsubscribeDNS.allCases) { Text($0.label).tag($0.rawValue) }
-                    }
-                    if unsubscribeDNSRaw == UnsubscribeDNS.custom.rawValue {
-                        TextField("DoH server URL", text: $unsubscribeDoHURL,
-                                  prompt: Text("https://doh.example.com/dns-query"))
-                        if URL(string: unsubscribeDoHURL.trimmingCharacters(in: .whitespaces))?.scheme?.lowercased() != "https" {
-                            Text("Enter an https:// DNS-over-HTTPS endpoint — until then the system resolver is used.")
-                                .font(.caption).foregroundStyle(.orange)
-                                .fixedSize(horizontal: false, vertical: true)
-                        }
-                    }
-                    Tip("One-click unsubscribe endpoints are usually marketing/tracking domains — exactly what network-wide ad blockers (Pi-hole, AdGuard Home) blackhole, which makes the unsubscribe fail with “could not connect”. Pick a public resolver and Vireo routes only its unsubscribe requests through it, over encrypted DNS. Everything else keeps using your normal DNS.", icon: "network.badge.shield.half.filled")
-                }
-            }
         }
         .formStyle(.grouped)
         .padding()
@@ -922,6 +903,46 @@ private struct ServerForm: View {
 }
 
 // MARK: - Advanced (raw JSON)
+
+// MARK: - Subscriptions
+
+/// Settings for the assistant panel's Subscriptions tab. Deliberately its OWN
+/// pane, not a section under Assistant: nothing here needs the AI assistant —
+/// harvesting List-Unsubscribe headers, body links, and the one-click POST all
+/// run with the assistant off, and parking them under an "Enable AI" toggle
+/// reads as if that toggle gates them.
+private struct SubscriptionsSettings: View {
+    // Read by AppState.unsubscribe via UnsubscribeDNS.current.
+    @AppStorage(UnsubscribeDNS.storageKey) private var unsubscribeDNSRaw = UnsubscribeDNS.system.rawValue
+    @AppStorage(UnsubscribeDNS.customURLKey) private var customResolverText = ""
+
+    var body: some View {
+        Form {
+            Section {
+                Tip("Vireo collects the mailing lists you're on in the Subscriptions tab of the assistant panel — from List-Unsubscribe headers and from unsubscribe links found in message footers — and can unsubscribe you with one click. None of this uses the AI assistant.", icon: "bell.slash")
+            }
+            Section("Unsubscribe requests") {
+                VStack(alignment: .leading, spacing: 6) {
+                    Picker("DNS for unsubscribe requests", selection: $unsubscribeDNSRaw) {
+                        ForEach(UnsubscribeDNS.allCases) { Text($0.label).tag($0.rawValue) }
+                    }
+                    if unsubscribeDNSRaw == UnsubscribeDNS.custom.rawValue {
+                        TextField("Resolver", text: $customResolverText,
+                                  prompt: Text("1.1.1.1  or  https://doh.example.com/dns-query"))
+                        if UnsubscribeDNS.customResolver(from: customResolverText) == nil {
+                            Text("Enter a DNS-over-HTTPS URL (https://…) or a DNS-over-TLS host like 1.1.1.1 (port 853, or host:port) — until then the system resolver is used. Plain port-53 DNS servers can't be used here.")
+                                .font(.caption).foregroundStyle(.orange)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                    }
+                    Tip("One-click unsubscribe endpoints are usually marketing/tracking domains — exactly what network-wide ad blockers (Pi-hole, AdGuard Home) blackhole, which makes the unsubscribe fail with “could not connect”. Pick a public resolver and Vireo routes only its unsubscribe requests through it, over encrypted DNS. Everything else keeps using your normal DNS.", icon: "network.badge.shield.half.filled")
+                }
+            }
+        }
+        .formStyle(.grouped)
+        .padding()
+    }
+}
 
 private struct AdvancedSettings: View {
     @EnvironmentObject var state: AppState

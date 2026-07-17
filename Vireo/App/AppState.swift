@@ -3138,7 +3138,7 @@ final class AppState: ObservableObject {
     }
 
     /// The RFC 8058 silent POST itself. System DNS goes through URLSession; an
-    /// alternate resolver (Settings ▸ Assistant ▸ Subscriptions) goes through
+    /// alternate resolver (Settings ▸ Subscriptions) goes through
     /// `UnsubscribeHTTP`, whose connection resolves names via DNS-over-HTTPS —
     /// the fix for Pi-hole-style blockers blackholing unsubscribe domains.
     private static func performOneClick(_ url: URL, dns: UnsubscribeDNS) async -> UnsubscribeAttempt {
