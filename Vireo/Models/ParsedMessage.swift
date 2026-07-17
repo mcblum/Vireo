@@ -99,6 +99,18 @@ struct UnsubscribeInfo: Hashable, Codable {
     var mailto: String?         // a mailto: unsubscribe address (no "mailto:" prefix)
     var mailtoSubject: String?  // subject the mailto: specified, if any
     var oneClick: Bool          // RFC 8058: POST to httpURL with List-Unsubscribe=One-Click
+    /// True when the link was scavenged from the message BODY (no header) —
+    /// browser hand-off only, never a silent POST. Optional so old stores decode.
+    var fromBody: Bool? = nil
+
+    init(httpURL: String? = nil, mailto: String? = nil, mailtoSubject: String? = nil,
+         oneClick: Bool = false, fromBody: Bool? = nil) {
+        self.httpURL = httpURL
+        self.mailto = mailto
+        self.mailtoSubject = mailtoSubject
+        self.oneClick = oneClick
+        self.fromBody = fromBody
+    }
 
     init?(listUnsubscribe raw: String?, post: String?) {
         guard let raw, !raw.isEmpty else { return nil }
@@ -161,6 +173,9 @@ struct UnsubscribeAttempt: Codable, Hashable {
     var error: String? = nil        // transport-level failure, if any
     var responseSnippet: String? = nil   // first ~2 KB of the response body
     var succeeded: Bool? = nil      // nil = unknowable (browser / mailto hand-off)
+    /// Resolver provenance ("via Cloudflare DNS") when the POST bypassed the
+    /// system DNS. Optional so pre-0.0.48 stores decode.
+    var via: String? = nil
 }
 
 /// A mailing list the user is on, harvested from messages that carry a
@@ -177,6 +192,26 @@ struct Subscription: Codable, Identifiable {
     var attempts: [UnsubscribeAttempt]? = nil
 
     var attemptLog: [UnsubscribeAttempt] { attempts ?? [] }
+
+    /// The most recent attempt failed and the list is still subscribed — the
+    /// "needs another go" state the drawer's Failed filter and Retry button key on.
+    var lastAttemptFailed: Bool { !unsubscribed && attemptLog.last?.succeeded == false }
+}
+
+/// The Subscriptions tab's state filter (segmented control above the list).
+enum SubscriptionFilter: String, CaseIterable, Identifiable {
+    case all = "All", subscribed = "Subscribed", unsubscribed = "Unsubscribed", failed = "Failed"
+
+    var id: String { rawValue }
+
+    func matches(_ s: Subscription) -> Bool {
+        switch self {
+        case .all:          true
+        case .subscribed:   !s.unsubscribed
+        case .unsubscribed: s.unsubscribed
+        case .failed:       s.lastAttemptFailed
+        }
+    }
 }
 
 /// One downloadable attachment, identified by its notmuch part number (used to

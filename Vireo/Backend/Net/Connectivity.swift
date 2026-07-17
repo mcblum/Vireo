@@ -47,4 +47,6 @@ final class Locked<Value>: @unchecked Sendable {
     init(_ value: Value) { self.value = value }
     /// Set and return the previous value.
     func swap(_ new: Value) -> Value { lock.lock(); defer { lock.unlock() }; let old = value; value = new; return old }
+    /// Run a mutation under the lock.
+    func mutate(_ body: (inout Value) -> Void) { lock.lock(); defer { lock.unlock() }; body(&value) }
 }

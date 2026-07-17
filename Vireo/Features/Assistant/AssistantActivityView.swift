@@ -748,12 +748,15 @@ private struct SubscriptionsList: View {
     @ObservedObject var store: SubscriptionStore
     var onUnsubscribe: (Subscription) -> Void
     @State private var search = ""
+    @State private var filter: SubscriptionFilter = .all
 
-    /// Filter by sender name / email / the last subject seen from them.
+    /// State filter first, then the search text over sender name / email / the
+    /// last subject seen from them.
     private var filtered: [Subscription] {
+        let byState = store.all.filter { filter.matches($0) }
         let q = search.trimmingCharacters(in: .whitespaces).lowercased()
-        guard !q.isEmpty else { return store.all }
-        return store.all.filter { s in
+        guard !q.isEmpty else { return byState }
+        return byState.filter { s in
             MIMEHeader.decode(s.senderName).lowercased().contains(q)
                 || s.senderEmail.lowercased().contains(q)
                 || MIMEHeader.decode(s.lastSubject).lowercased().contains(q)
@@ -762,7 +765,14 @@ private struct SubscriptionsList: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            if !store.all.isEmpty { AssistantSearchBar(text: $search, prompt: "Search subscriptions") }
+            if !store.all.isEmpty {
+                AssistantSearchBar(text: $search, prompt: "Search subscriptions")
+                Picker("", selection: $filter) {
+                    ForEach(SubscriptionFilter.allCases) { Text($0.rawValue).tag($0) }
+                }
+                .pickerStyle(.segmented).labelsHidden().controlSize(.small)
+                .padding(.horizontal, 10).padding(.bottom, 8)
+            }
             listContent.frame(maxWidth: .infinity, maxHeight: .infinity)
         }
     }
@@ -773,11 +783,24 @@ private struct SubscriptionsList: View {
                 description: Text("Mailing lists show up here as you open mail that includes an unsubscribe link."))
         } else if filtered.isEmpty {
             ContentUnavailableView("No matches", systemImage: "magnifyingglass",
-                description: Text("No subscriptions match “\(search)”."))
+                description: Text(emptyDescription))
         } else {
-            NativeList(items: filtered, version: store.revision &+ search.hashValue, rowHeight: 70) { sub in
+            NativeList(items: filtered,
+                       version: store.revision &+ search.hashValue &+ filter.rawValue.hashValue,
+                       rowHeight: 70) { sub in
                 SubscriptionRow(sub: sub, onUnsubscribe: { onUnsubscribe(sub) }, onForget: { store.remove(sub.id) })
             }
+        }
+    }
+
+    private var emptyDescription: String {
+        let q = search.trimmingCharacters(in: .whitespaces)
+        if !q.isEmpty { return "No subscriptions match “\(q)”." }
+        switch filter {
+        case .all:          return "No subscriptions."
+        case .subscribed:   return "Nothing still subscribed — nice."
+        case .unsubscribed: return "Nothing unsubscribed yet."
+        case .failed:       return "No failed unsubscribes."
         }
     }
 }
@@ -851,6 +874,9 @@ private struct UnsubscribeAttemptsDetail: View {
                         HStack(spacing: 6) {
                             Circle().fill(color(for: a)).frame(width: 7, height: 7)
                             Text(a.method.label).font(.caption.weight(.semibold))
+                            if let via = a.via {
+                                Text(via).font(.caption).foregroundStyle(.secondary)
+                            }
                             Text(a.date.formatted(date: .abbreviated, time: .shortened))
                                 .font(.caption).foregroundStyle(.secondary)
                             Spacer()

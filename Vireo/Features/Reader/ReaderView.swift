@@ -300,10 +300,12 @@ struct ReaderView: View {
                 MailWebView(html: doc, readerCSS: Self.readerCSS,
                             themeVars: Theme.cssVariables(for: colorScheme, textSize: textSize),
                             prefersDark: colorScheme == .dark, allowRemote: loadRemote,
+                            onExternalLink: { state.noteUnsubscribeClick($0, in: single) },
                             contextActions: contextActions(for: single),
                             printTarget: true)
             case .original:
                 MailWebView(html: doc, allowRemote: loadRemote,
+                            onExternalLink: { state.noteUnsubscribeClick($0, in: single) },
                             contextActions: contextActions(for: single),
                             printTarget: true)
             }

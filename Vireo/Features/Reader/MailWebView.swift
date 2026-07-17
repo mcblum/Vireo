@@ -39,6 +39,9 @@ struct MailWebView: NSViewRepresentable {
     /// timeline (a `pmfocus:` link). JS is disabled in the web view, so selection rides
     /// on link navigation, not a script bridge.
     var onPick: ((String) -> Void)? = nil
+    /// Called with every http(s) link the view hands to the system browser —
+    /// lets the app notice things like a click on the message's unsubscribe link.
+    var onExternalLink: ((URL) -> Void)? = nil
     /// When set, the view reports its rendered content height (so a per-message block in
     /// the conversation can size to its message). Measured via host-initiated
     /// `evaluateJavaScript` — which works even though *content* JS is disabled.
@@ -88,6 +91,7 @@ struct MailWebView: NSViewRepresentable {
 
     func updateNSView(_ view: WKWebView, context: Context) {
         context.coordinator.onPick = onPick       // keep current even when the document is unchanged
+        context.coordinator.onExternalLink = onExternalLink
         context.coordinator.onHeight = onHeight
         // Keep the ⌘P target tracking the active message (before the document
         // guard — the flag can flip without the document changing).
@@ -214,6 +218,7 @@ struct MailWebView: NSViewRepresentable {
         var lastDocument: String?
         var lastAllowRemote: Bool?
         var onPick: ((String) -> Void)?
+        var onExternalLink: ((URL) -> Void)?
         var onHeight: ((CGFloat) -> Void)?
         var frameObserver: NSObjectProtocol?
         private var lastHeight: CGFloat = 0
@@ -272,6 +277,7 @@ struct MailWebView: NSViewRepresentable {
                     return
                 }
                 if url.scheme == "http" || url.scheme == "https" || url.scheme == "mailto" {
+                    if url.scheme != "mailto" { onExternalLink?(url) }
                     NSWorkspace.shared.open(url)
                     decisionHandler(.cancel)
                     return

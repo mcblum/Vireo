@@ -141,6 +141,7 @@ private struct MessageBlock: View {
                             ? Theme.cssVariables(for: colorScheme, textSize: TextSize.from(textSizeRaw)) : [:],
                         prefersDark: mode == .reader && colorScheme == .dark,
                         allowRemote: loadRemote,
+                        onExternalLink: { state.noteUnsubscribeClick($0, in: message) },
                         onHeight: { bodyHeight = max($0, 16) },
                         compact: true,
                         contextActions: contextActions,

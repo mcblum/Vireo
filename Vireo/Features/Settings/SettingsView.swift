@@ -391,6 +391,9 @@ private struct AssistantSettings: View {
     /// Probed once per pane appearance — availability can change (the user
     /// flips Apple Intelligence on in System Settings and comes back).
     @State private var aiAvailability = AppleIntelligenceAvailability.probe()
+    // Unsubscribe DNS routing (read by AppState.unsubscribe via UnsubscribeDNS.current).
+    @AppStorage(UnsubscribeDNS.storageKey) private var unsubscribeDNSRaw = UnsubscribeDNS.system.rawValue
+    @AppStorage(UnsubscribeDNS.customURLKey) private var unsubscribeDoHURL = ""
 
     var body: some View {
         Form {
@@ -591,6 +594,26 @@ private struct AssistantSettings: View {
                         Spacer()
                         Button("Clear") { assistant.clearAssistantCorrections() }
                     }
+                }
+            }
+
+            // Not LLM-backed — lives here because Subscriptions is a tab of the
+            // assistant panel, and this is where users go looking for it.
+            Section("Subscriptions") {
+                VStack(alignment: .leading, spacing: 6) {
+                    Picker("DNS for unsubscribe requests", selection: $unsubscribeDNSRaw) {
+                        ForEach(UnsubscribeDNS.allCases) { Text($0.label).tag($0.rawValue) }
+                    }
+                    if unsubscribeDNSRaw == UnsubscribeDNS.custom.rawValue {
+                        TextField("DoH server URL", text: $unsubscribeDoHURL,
+                                  prompt: Text("https://doh.example.com/dns-query"))
+                        if URL(string: unsubscribeDoHURL.trimmingCharacters(in: .whitespaces))?.scheme?.lowercased() != "https" {
+                            Text("Enter an https:// DNS-over-HTTPS endpoint — until then the system resolver is used.")
+                                .font(.caption).foregroundStyle(.orange)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                    }
+                    Tip("One-click unsubscribe endpoints are usually marketing/tracking domains — exactly what network-wide ad blockers (Pi-hole, AdGuard Home) blackhole, which makes the unsubscribe fail with “could not connect”. Pick a public resolver and Vireo routes only its unsubscribe requests through it, over encrypted DNS. Everything else keeps using your normal DNS.", icon: "network.badge.shield.half.filled")
                 }
             }
         }

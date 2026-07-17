@@ -3055,13 +3055,47 @@ final class AppState: ObservableObject {
 
     /// Remember a list the user is on, when a message advertises List-Unsubscribe.
     /// Called as mail is opened; repeats from the same sender collapse to one entry.
+    /// No header? Scavenge the body for an unsubscribe link (footer links are
+    /// common on senders that skip the header) — browser hand-off only.
     func noteSubscription(_ m: ParsedMessage) {
-        guard let info = m.unsubscribe else { return }
+        var info = m.unsubscribe
+        if info == nil, m.isHTML, let link = UnsubscribeLinkScanner.scan(html: m.body) {
+            info = UnsubscribeInfo(httpURL: link, fromBody: true)
+        }
+        guard let info else { return }
         let key = m.from.address.lowercased()
         guard !key.isEmpty else { return }
         subscriptions.record(Subscription(id: key, senderName: m.from.name ?? m.from.address,
                                           senderEmail: m.from.address, info: info,
                                           lastSubject: m.subject, lastSeen: m.date))
+    }
+
+    /// A link the reader just handed to the browser. If it's the sender's known
+    /// unsubscribe target, that click IS the unsubscribe hand-off — record it
+    /// exactly like the Unsubscribe button's browser path. A merely
+    /// unsubscribe-looking link still gets an attempt on the log, but doesn't
+    /// flip the flag: "manage preferences" clicks aren't proof of intent.
+    func noteUnsubscribeClick(_ url: URL, in message: ParsedMessage?) {
+        guard let message else { return }
+        let key = message.from.address.lowercased()
+        guard let sub = subscriptions.items[key], !sub.unsubscribed else { return }
+        let clicked = url.absoluteString
+        let attempt = UnsubscribeAttempt(date: Date(), method: .browser, target: clicked)
+        if let target = sub.info.httpURL, Self.sameUnsubscribeTarget(clicked, target) {
+            DebugLog.info("unsubscribe: reader click on known target \(clicked) (\(key))")
+            subscriptions.recordAttempt(attempt, for: key, markUnsubscribed: true)
+        } else if UnsubscribeLinkScanner.hrefMatches(clicked) {
+            DebugLog.info("unsubscribe: reader click on unsubscribe-looking link \(clicked) (\(key))")
+            subscriptions.recordAttempt(attempt, for: key, markUnsubscribed: false)
+        }
+    }
+
+    /// Same endpoint, tolerant of query-string differences (per-message tokens).
+    nonisolated static func sameUnsubscribeTarget(_ a: String, _ b: String) -> Bool {
+        if a == b { return true }
+        guard let ua = URL(string: a), let ub = URL(string: b),
+              let ha = ua.host?.lowercased(), let hb = ub.host?.lowercased() else { return false }
+        return ha == hb && ua.path == ub.path
     }
 
     /// Unsubscribe from a list: prefer RFC 8058 one-click (a silent POST), else open
@@ -3072,24 +3106,10 @@ final class AppState: ObservableObject {
     func unsubscribe(_ info: UnsubscribeInfo, from sender: EmailAddress) {
         let key = sender.address.lowercased()
         if info.oneClick, let s = info.httpURL, let url = URL(string: s) {
-            DebugLog.info("unsubscribe: one-click POST \(s) (\(key))")
+            let dns = UnsubscribeDNS.current
+            DebugLog.info("unsubscribe: one-click POST \(s) (\(key))\(dns.attemptNote.map { " \($0)" } ?? "")")
             Task { [weak self] in
-                var req = URLRequest(url: url)
-                req.httpMethod = "POST"
-                req.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
-                req.httpBody = Data("List-Unsubscribe=One-Click".utf8)
-                req.timeoutInterval = 20
-                var attempt = UnsubscribeAttempt(date: Date(), method: .oneClick, target: s)
-                do {
-                    let (body, resp) = try await URLSession.shared.data(for: req)
-                    let code = (resp as? HTTPURLResponse)?.statusCode
-                    attempt.httpStatus = code
-                    attempt.responseSnippet = Self.responseSnippet(body)
-                    attempt.succeeded = code.map { (200..<300).contains($0) } ?? false
-                } catch {
-                    attempt.error = error.localizedDescription
-                    attempt.succeeded = false
-                }
+                let attempt = await Self.performOneClick(url, dns: dns)
                 let ok = attempt.succeeded == true
                 if ok {
                     DebugLog.info("unsubscribe: \(key) HTTP \(attempt.httpStatus ?? 0) — marked unsubscribed")
@@ -3115,6 +3135,46 @@ final class AppState: ObservableObject {
             subscriptions.recordAttempt(UnsubscribeAttempt(date: Date(), method: .mailto, target: mailto),
                                         for: key, markUnsubscribed: true)
         }
+    }
+
+    /// The RFC 8058 silent POST itself. System DNS goes through URLSession; an
+    /// alternate resolver (Settings ▸ Assistant ▸ Subscriptions) goes through
+    /// `UnsubscribeHTTP`, whose connection resolves names via DNS-over-HTTPS —
+    /// the fix for Pi-hole-style blockers blackholing unsubscribe domains.
+    private static func performOneClick(_ url: URL, dns: UnsubscribeDNS) async -> UnsubscribeAttempt {
+        let body = Data("List-Unsubscribe=One-Click".utf8)
+        let contentType = "application/x-www-form-urlencoded"
+        var attempt = UnsubscribeAttempt(date: Date(), method: .oneClick, target: url.absoluteString)
+        attempt.via = dns.attemptNote
+        if let resolver = dns.resolver {
+            do {
+                let resp = try await UnsubscribeHTTP.post(url, body: body, contentType: contentType,
+                                                          resolver: resolver)
+                attempt.httpStatus = resp.status
+                attempt.responseSnippet = responseSnippet(resp.body)
+                attempt.succeeded = (200..<300).contains(resp.status)
+            } catch {
+                attempt.error = error.localizedDescription
+                attempt.succeeded = false
+            }
+        } else {
+            var req = URLRequest(url: url)
+            req.httpMethod = "POST"
+            req.setValue(contentType, forHTTPHeaderField: "Content-Type")
+            req.httpBody = body
+            req.timeoutInterval = 20
+            do {
+                let (data, resp) = try await URLSession.shared.data(for: req)
+                let code = (resp as? HTTPURLResponse)?.statusCode
+                attempt.httpStatus = code
+                attempt.responseSnippet = responseSnippet(data)
+                attempt.succeeded = code.map { (200..<300).contains($0) } ?? false
+            } catch {
+                attempt.error = error.localizedDescription
+                attempt.succeeded = false
+            }
+        }
+        return attempt
     }
 
     /// First ~2 KB of an unsubscribe response, printable text only — enough to see
@@ -3612,7 +3672,12 @@ final class SubscriptionStore: ObservableObject {
 
     func record(_ sub: Subscription) {
         if var existing = items[sub.id] {
-            existing.info = sub.info
+            // Never downgrade real List-Unsubscribe header info to a scavenged
+            // body link — one HTML-only mail from the sender must not cost the
+            // one-click POST every other mail advertises.
+            if sub.info.fromBody != true || existing.info.fromBody == true {
+                existing.info = sub.info
+            }
             existing.senderName = sub.senderName
             existing.lastSubject = sub.lastSubject
             existing.lastSeen = sub.lastSeen
