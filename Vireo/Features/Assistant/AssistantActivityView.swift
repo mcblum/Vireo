@@ -540,8 +540,12 @@ private struct ActivityRow: View {
                             .strikethrough(entry.outcome != nil, color: .secondary)
                         Text(MIMEHeader.decode(entry.from)).font(.caption).foregroundStyle(.secondary).lineLimit(1)
                         if let reason = entry.reason, !reason.isEmpty {
+                            // Rows are FIXED height (NativeList) — an essay of a
+                            // reason must truncate, not paint past the row bounds.
+                            // Hover shows the full text.
                             Text(reason).font(.caption).foregroundStyle(.secondary)
-                                .fixedSize(horizontal: false, vertical: true)
+                                .lineLimit(2)
+                                .help(reason)
                         }
                         HStack(spacing: 6) {
                             Text(entry.model)
