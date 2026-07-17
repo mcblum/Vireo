@@ -31,6 +31,10 @@ struct DraftStore {
         var references: [String]
         var bodyRTF: Data?       // legacy (lossy) — read-only fallback
         var bodyArchive: Data?   // keyed archive — full editor fidelity
+        /// A forward's carried original (optional: predates most drafts). The
+        /// bytes ride the record — a restored forward must still send the real
+        /// message, not a husk with dangling cid: references.
+        var forwarded: ForwardedOriginal?
     }
 
     func save(_ draft: ComposeDraft) {
@@ -38,7 +42,8 @@ struct DraftStore {
                          subject: draft.subject,
                          fromAddress: draft.fromAddress, inReplyTo: draft.inReplyTo,
                          references: draft.references, bodyRTF: nil,
-                         bodyArchive: Self.encodeBody(draft.body))
+                         bodyArchive: Self.encodeBody(draft.body),
+                         forwarded: draft.forwardedOriginal)
         if let data = try? JSONEncoder().encode(rec) {
             try? data.write(to: url(draft.id), options: .atomic)
         }
@@ -55,10 +60,12 @@ struct DraftStore {
                   let rec = try? JSONDecoder().decode(Record.self, from: data) else { return nil }
             let body = Self.decodeBody(archive: rec.bodyArchive, rtf: rec.bodyRTF)
                 ?? NSAttributedString(string: "")
-            return ComposeDraft(id: rec.id, to: rec.to, cc: rec.cc, bcc: rec.bcc ?? [],
-                                subject: rec.subject,
-                                body: body, fromAddress: rec.fromAddress,
-                                inReplyTo: rec.inReplyTo, references: rec.references)
+            let draft = ComposeDraft(id: rec.id, to: rec.to, cc: rec.cc, bcc: rec.bcc ?? [],
+                                     subject: rec.subject,
+                                     body: body, fromAddress: rec.fromAddress,
+                                     inReplyTo: rec.inReplyTo, references: rec.references)
+            draft.forwardedOriginal = rec.forwarded
+            return draft
         }
     }
 

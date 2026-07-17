@@ -3167,12 +3167,42 @@ final class AppState: ObservableObject {
         stashCurrent()
         let account = sendingAccount
         let subject = m.subject.lowercased().hasPrefix("fwd:") ? m.subject : "Fwd: \(m.subject)"
-        let draft = ComposeDraft(subject: subject,
+        let draft: ComposeDraft
+        if m.isHTML {
+            // An HTML original rides the draft opaquely and goes out VERBATIM
+            // (see ForwardedOriginal) — flattening it into editable quote text
+            // forwarded Vireo's *view* of the message, not the message. The
+            // editor holds only the user's own words + signature.
+            draft = ComposeDraft(subject: subject,
+                                 body: DraftBody.newMessage(signature: signatureBody(for: account)),
+                                 fromAddress: account?.address)
+            draft.forwardedOriginal = ForwardedOriginal(
+                of: m,
+                html: HTMLSanitizer.forwardableHTML(m.body),
+                plain: HTMLSanitizer.plainText(from: m.body))
+        } else {
+            // A plain-text original: the quoted text IS the original, so it
+            // stays in the editor where the user can trim it.
+            draft = ComposeDraft(subject: subject,
                                  body: DraftBody.replyOrForward(signature: signatureBody(for: account),
                                                                 quote: quotedHeader(for: m)),
                                  fromAddress: account?.address)
+        }
         draft.markBodyAsPrefill()
         composeDraft = draft
+        // Embedded images the original's HTML shows via cid: — loaded async
+        // like the file attachments below, then merged into the outgoing
+        // message as inline parts under their original Content-IDs.
+        if let fwd = draft.forwardedOriginal, !m.inlineParts.isEmpty {
+            Task {
+                let images = await Self.forwardedInlineImages(of: m, referencedIn: fwd.html) { id, part in
+                    try await notmuch.attachmentData(messageID: id, partID: part)
+                }
+                guard !images.isEmpty, var updated = draft.forwardedOriginal else { return }
+                updated.inlineImages = images
+                draft.forwardedOriginal = updated
+            }
+        }
         // A forward carries the original's file attachments (inline images the
         // quoted body renders are already excluded from `attachments`). Bytes
         // load async via notmuch; the draft is a reference type, so the chips
@@ -3201,6 +3231,26 @@ final class AppState: ObservableObject {
         for att in m.attachments {
             guard let data = try? await dataFor(m.id, att.partID), !data.isEmpty else { continue }
             result.append(ComposeAttachment(filename: att.filename, mimeType: att.mimeType, data: data))
+        }
+        return result
+    }
+
+    /// Assemble a forward's inline images: only parts the carried HTML actually
+    /// references (via `cid:`), deduped by Content-ID, bytes loaded per part.
+    /// A part whose bytes can't load is skipped — a missing image beats a
+    /// zero-byte one. Pure for tests, like `forwardedAttachments`.
+    nonisolated static func forwardedInlineImages(
+        of m: ParsedMessage,
+        referencedIn html: String,
+        dataFor: (String, Int) async throws -> Data
+    ) async -> [ForwardedOriginal.InlineImage] {
+        var result: [ForwardedOriginal.InlineImage] = []
+        var seen = Set<String>()
+        for part in m.inlineParts
+        where html.contains("cid:\(part.contentID)") && seen.insert(part.contentID).inserted {
+            guard let data = try? await dataFor(m.id, part.partID), !data.isEmpty else { continue }
+            result.append(ForwardedOriginal.InlineImage(cid: part.contentID,
+                                                        mimeType: part.mimeType, data: data))
         }
         return result
     }

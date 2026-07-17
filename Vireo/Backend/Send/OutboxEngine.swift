@@ -203,14 +203,14 @@ final class OutboxEngine {
         guard !draft.isEmpty, let account = draftAccount(for: draft),
               let server = hooks.mailServer(account) else { return }
         let mid = AppState.draftMessageID(for: draft)
-        let (html, inline) = RichTextSerializer.htmlWithInline(from: draft.body)
+        let (html, plain, inline) = OutgoingContent.assemble(from: draft)
         let outgoing = Mailer.Outgoing(
             from: EmailAddress(name: account.outgoingName, address: account.address),
             to: draft.to, cc: draft.cc, subject: draft.subject,
-            html: html, plain: RichTextSerializer.plain(from: draft.body),
+            html: html, plain: plain,
             inReplyTo: draft.inReplyTo, references: draft.references,
             attachments: draft.attachments.map { .init(filename: $0.filename, mimeType: $0.mimeType, data: $0.data) },
-            inlineImages: inline.map { .init(cid: $0.cid, mimeType: $0.mimeType, data: $0.data) },
+            inlineImages: inline,
             messageID: mid)
         Task {
             guard let auth = try? await smtpAuth(for: account, server: server) else { return }

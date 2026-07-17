@@ -19,6 +19,19 @@ struct ParsedMessage: Identifiable, Hashable {
     /// body already renders are excluded.
     var attachments: [Attachment] = []
 
+    /// Inline body parts (rendered via `cid:` references in an HTML body).
+    /// Excluded from `attachments`; carried by Forward so the original's
+    /// embedded images ride the outgoing message (see ForwardedOriginal).
+    var inlineParts: [InlinePart] = []
+
+    /// One inline part: the notmuch part number to fetch its bytes, plus the
+    /// Content-ID (bare, no angle brackets — the form `cid:` URLs reference).
+    struct InlinePart: Hashable {
+        let partID: Int
+        let contentID: String
+        let mimeType: String
+    }
+
     /// The maildir file(s) backing this message. notmuch dedups by Message-ID, so
     /// a message can have several files (e.g. a draft re-saved to the server before
     /// the old copy was expunged) — and `body` comes from only ONE of them.

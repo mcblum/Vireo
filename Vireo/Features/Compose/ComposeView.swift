@@ -15,6 +15,11 @@ final class ComposeDraft: ObservableObject, Identifiable {
     @Published var body: NSAttributedString
     @Published var fromAddress: String?   // sending account (nil = default)
     @Published var attachments: [ComposeAttachment] = []
+    /// A forwarded HTML original, carried opaquely — appended verbatim below
+    /// the user's text at send, never flattened into the editor. Published so
+    /// the composer's "forwarding the original" band tracks it. See
+    /// ForwardedOriginal for the why.
+    @Published var forwardedOriginal: ForwardedOriginal?
     var inReplyTo: String?
     var references: [String]
     /// The server/maildir draft this session was opened from, when its
@@ -47,9 +52,11 @@ final class ComposeDraft: ObservableObject, Identifiable {
     var editorFrame: CGRect = .zero                  // editor area, in "composeDrop" space
     var dropHandler: (([URL], CGPoint) -> Void)?     // set by ComposeView, called by the panel target
 
-    /// Nothing worth keeping — used to drop blank drafts on minimize.
+    /// Nothing worth keeping — used to drop blank drafts on minimize. A carried
+    /// forward original counts as content: it lives outside the body text.
     var isEmpty: Bool {
         to.isEmpty && cc.isEmpty && bcc.isEmpty && attachments.isEmpty &&
+        forwardedOriginal == nil &&
         subject.trimmingCharacters(in: .whitespaces).isEmpty &&
         body.string.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
@@ -186,6 +193,10 @@ struct ComposeView: View {
             }
             Divider()
             editorArea
+            if let fwd = draft.forwardedOriginal {
+                Divider()
+                forwardedBand(fwd)
+            }
             if !draft.attachments.isEmpty {
                 Divider()
                 attachmentDrawer
@@ -378,6 +389,30 @@ struct ComposeView: View {
                 .foregroundStyle(active ? AnyShapeStyle(Theme.accent) : AnyShapeStyle(.secondary)))
     }
 
+    /// Stand-in for the carried original of a forward. The message itself rides
+    /// the draft verbatim (HTML + inline images — see ForwardedOriginal) and is
+    /// appended below the user's text at send; it can't be rendered editable in
+    /// the constrained editor, and a live web view inside the composer would
+    /// reintroduce the WebKit cursor fight the reader-snapshot mechanism exists
+    /// to avoid (MailWebView.setCoveredByOverlay). So: a quiet band that says
+    /// what's going out.
+    private func forwardedBand(_ fwd: ForwardedOriginal) -> some View {
+        HStack(spacing: 10) {
+            Image(systemName: "arrowshape.turn.up.right")
+                .font(.body).foregroundStyle(.secondary)
+            VStack(alignment: .leading, spacing: 2) {
+                Text("Forwarding the original message").font(.callout)
+                Text("\(fwd.subject.isEmpty ? "(no subject)" : fwd.subject) — \(fwd.fromDisplay), \(fwd.date.formatted(date: .abbreviated, time: .shortened))")
+                    .font(.caption).foregroundStyle(.secondary).lineLimit(1)
+            }
+            Spacer(minLength: 0)
+        }
+        .padding(.horizontal, 24).padding(.vertical, 10)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Color.secondary.opacity(0.05))
+        .help("The original email is included below your text exactly as you received it — formatting and images intact.")
+    }
+
     /// Staged attachments, each removable. Wraps to multiple rows when full.
     private var attachmentDrawer: some View {
         FlowLayout(spacing: 8) {
@@ -480,7 +515,7 @@ struct ComposeView: View {
             confirmingBlankSend = true
             return
         }
-        let (html, inline) = RichTextSerializer.htmlWithInline(from: draft.body)
+        let (html, plain, inline) = OutgoingContent.assemble(from: draft)
         let outgoing = Mailer.Outgoing(
             from: EmailAddress(name: account.outgoingName, address: account.address),
             to: draft.to,
@@ -488,15 +523,13 @@ struct ComposeView: View {
             bcc: draft.bcc,
             subject: draft.subject,
             html: html,
-            plain: RichTextSerializer.plain(from: draft.body),
+            plain: plain,
             inReplyTo: draft.inReplyTo,
             references: draft.references,
             attachments: draft.attachments.map {
                 Mailer.Outgoing.Attachment(filename: $0.filename, mimeType: $0.mimeType, data: $0.data)
             },
-            inlineImages: inline.map {
-                Mailer.Outgoing.Inline(cid: $0.cid, mimeType: $0.mimeType, data: $0.data)
-            })
+            inlineImages: inline)
         // The composer closes immediately; the message rides a ~10s undo hold
         // (the "Sending — Undo" toast) before SMTP actually fires.
         state.queueSend(outgoing, account: account, draft: draft)

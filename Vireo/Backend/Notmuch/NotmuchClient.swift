@@ -537,6 +537,7 @@ actor NotmuchClient {
             body: body,
             isHTML: isHTML,
             attachments: attachments(from: msg["body"] as? [Any] ?? []),
+            inlineParts: inlineParts(from: msg["body"] as? [Any] ?? []),
             filenames: filenames(msg["filename"])
         )
     }
@@ -565,6 +566,30 @@ actor NotmuchClient {
                         filename: filename,
                         mimeType: (p["content-type"] as? String) ?? "application/octet-stream",
                         byteSize: p["content-length"] as? Int))
+                }
+            }
+        }
+        walk(parts)
+        return result
+    }
+
+    /// Collect inline parts: leaves carrying a Content-ID (what an HTML body's
+    /// `cid:` references point at). notmuch may emit the id with or without
+    /// angle brackets — store it bare, the way `cid:` URLs spell it.
+    private static func inlineParts(from parts: [Any]) -> [ParsedMessage.InlinePart] {
+        var result: [ParsedMessage.InlinePart] = []
+        func walk(_ ps: [Any]) {
+            for case let p as [String: Any] in ps {
+                if let sub = p["content"] as? [Any] {
+                    walk(sub)                                    // multipart container
+                } else if let rawCID = p["content-id"] as? String,
+                          let partID = p["id"] as? Int {
+                    let cid = rawCID.trimmingCharacters(in: CharacterSet(charactersIn: "<>"))
+                    guard !cid.isEmpty else { continue }
+                    result.append(ParsedMessage.InlinePart(
+                        partID: partID,
+                        contentID: cid,
+                        mimeType: (p["content-type"] as? String) ?? "application/octet-stream"))
                 }
             }
         }

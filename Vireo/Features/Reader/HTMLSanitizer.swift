@@ -48,6 +48,26 @@ enum HTMLSanitizer {
         #endif
     }
 
+    /// Prepare an original message's HTML for FORWARDING. A forward must go out
+    /// as received — sanitize()/plainText() are view-only passes and must never
+    /// shape outgoing mail. Only scripts are dropped (mail clients won't run
+    /// them; they just trip spam filters), and `<style>` blocks in the head are
+    /// hoisted into the fragment so the original's look survives being embedded
+    /// in the outgoing body.
+    static func forwardableHTML(_ rawHTML: String) -> String {
+        #if canImport(SwiftSoup)
+        guard let doc = try? SwiftSoup.parse(rawHTML) else { return rawHTML }
+        try? doc.select("script").remove()
+        let headStyles = ((try? doc.head()?.select("style").array()) ?? [])
+            .compactMap { try? $0.outerHtml() }
+            .joined()
+        let body = (try? doc.body()?.html()) ?? rawHTML
+        return headStyles + body
+        #else
+        return rawHTML
+        #endif
+    }
+
     /// Strip quoted text from raw HTML without otherwise altering it (Original
     /// mode, thread view).
     static func stripQuotesHTML(_ html: String) -> String {
