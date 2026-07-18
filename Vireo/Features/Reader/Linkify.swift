@@ -48,6 +48,7 @@ enum Linkify {
     /// skeleton; anchors are built as SwiftSoup nodes, never string-spliced.
     static func linkify(inSanitizedHTML html: String) -> String {
         #if canImport(SwiftSoup)
+        return HTMLGate.locked {
         guard let detector, let doc = try? SwiftSoup.parse(html), let body = doc.body() else { return html }
         // Serialize exactly what we built — pretty-printing inserts newlines and
         // indentation, which shifts rendered whitespace around the new anchors.
@@ -87,6 +88,7 @@ enum Linkify {
             try? node.remove()
         }
         return (try? body.html()) ?? html
+        }
         #else
         return html
         #endif

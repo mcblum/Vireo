@@ -9,8 +9,14 @@ options:
 
 packages:
   SwiftSoup:
+    # PINNED EXACTLY (2026-07-17): `from:` floated every clean resolve to the
+    # newest 2.x, so releases silently picked up SwiftSoup rewrites nobody
+    # reviewed (Package.resolved isn't tracked — the generated xcodeproj is
+    # gitignored). 2.13.x keeps global mutable parser state; Vireo serializes
+    # every call behind HTMLGate. Bump DELIBERATELY: change this version, then
+    # re-audit HTMLGate's assumptions against the new source.
     url: https://github.com/scinfu/SwiftSoup.git
-    from: "2.6.0"
+    exactVersion: "2.13.5"
   Sparkle:
     url: https://github.com/sparkle-project/Sparkle.git
     from: "2.9.0"
@@ -47,7 +53,7 @@ targets:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: io.nationalmachine.vireo
         SWIFT_VERSION: "5.10"
-        MARKETING_VERSION: "0.0.47"
+        MARKETING_VERSION: "0.0.48"
         CURRENT_PROJECT_VERSION: "47"   # CFBundleVersion — bump every release; Sparkle compares it
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
         # Brand accent (violet on light, raspberry on dark) for every `Color.accentColor`

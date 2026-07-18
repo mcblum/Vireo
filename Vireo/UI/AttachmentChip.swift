@@ -48,9 +48,11 @@ enum AttachmentOpener {
 }
 
 /// A received-attachment chip (icon + filename + size). Click = open; the ⋯ menu
-/// offers Open, Open With…, and Save As… (see STYLEGUIDE.md).
+/// offers Open, Open With…, and Save As…; drag the chip onto the Desktop, a
+/// folder, or another app to save/open a copy (see STYLEGUIDE.md).
 struct AttachmentChip: View {
     let attachment: Attachment
+    let dragItem: AttachmentDragItem
     let onOpen: () -> Void
     let onOpenWith: () -> Void
     let onSave: () -> Void
@@ -86,6 +88,7 @@ struct AttachmentChip: View {
         .padding(.horizontal, 9).padding(.vertical, 6)
         .background(RoundedRectangle(cornerRadius: Theme.controlRadius)
             .fill(hovering ? Color.secondary.opacity(0.18) : Color.secondary.opacity(0.08)))
+        .draggable(dragItem)
         .onHover { inside in
             withAnimation(.easeInOut(duration: 0.12)) { hovering = inside }
             if inside {

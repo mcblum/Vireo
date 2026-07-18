@@ -11,6 +11,8 @@ struct MailContextActions {
     let toggleUnread: () -> Void
     let archive: () -> Void
     let trash: () -> Void
+    /// Un-delete — shown in place of `trash` when `liveState().isTrashed`.
+    let restore: () -> Void
     let spam: () -> Void
     /// Open the message's raw RFC822 source (inspection — shown on drafts too).
     let viewRawSource: () -> Void
@@ -149,7 +151,9 @@ final class PMWebView: WKWebView {
                 .separator(),
                 ClosureMenuItem(s.archiveLabel, symbol: "archivebox", handler: a.archive),
                 ClosureMenuItem(s.spamAction.label, symbol: s.spamAction.systemImage, handler: a.spam),
-                ClosureMenuItem(s.trashLabel, symbol: "trash", handler: a.trash),
+                s.isTrashed
+                    ? ClosureMenuItem(s.restoreLabel, symbol: "arrow.uturn.backward", handler: a.restore)
+                    : ClosureMenuItem(s.trashLabel, symbol: "trash", handler: a.trash),
                 .separator(),
                 ClosureMenuItem("View Raw Source", symbol: "doc.plaintext", handler: a.viewRawSource),
             ]

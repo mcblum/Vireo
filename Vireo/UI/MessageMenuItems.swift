@@ -118,8 +118,14 @@ struct MessageMenuItems: View {
             let spam = state.messageActions(for: message).spamAction
             Label(spam.label, systemImage: spam.systemImage)
         }
-        Button(role: .destructive) { state.trash(messageID: message.id) } label: {
-            Label("Trash", systemImage: "trash")
+        if actions.isTrashed {
+            Button { state.restore(messageID: message.id) } label: {
+                Label("Restore to Inbox", systemImage: "arrow.uturn.backward")
+            }
+        } else {
+            Button(role: .destructive) { state.trash(messageID: message.id) } label: {
+                Label("Trash", systemImage: "trash")
+            }
         }
     }
 

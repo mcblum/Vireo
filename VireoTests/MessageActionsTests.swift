@@ -23,11 +23,11 @@ final class MessageActionsTests: XCTestCase {
     }
 
     private func oracle(unread: Bool = false, flagged: Bool = false, draft: Bool = false,
-                        spamContext: Bool = false, snoozed: Bool = false,
+                        spamContext: Bool = false, snoozed: Bool = false, trashed: Bool = false,
                         scope: MessageActions.Scope = .message, count: Int = 1) -> MessageActions {
         MessageActions(isUnread: unread, isFlagged: flagged, isDraft: draft,
                        inSpamContext: spamContext, inSnoozedContext: snoozed,
-                       scope: scope, count: count)
+                       isTrashed: trashed, scope: scope, count: count)
     }
 
     // MARK: - Pure decisions
@@ -64,6 +64,48 @@ final class MessageActionsTests: XCTestCase {
         XCTAssertEqual(five.moveLabel, "Move 5 to Folder")
         XCTAssertEqual(five.spamAction.label, "Mark 5 as Spam")
         XCTAssertEqual(oracle(spamContext: true, count: 3).spamAction.label, "Not Spam (3)")
+    }
+
+    func test_restoreLabel_isCountAware() {
+        XCTAssertEqual(oracle().restoreLabel, "Restore")
+        XCTAssertEqual(oracle(scope: .thread, count: 4).restoreLabel, "Restore 4")
+    }
+
+    func test_trashedMessage_flagsTheOracleForRestore() {
+        let state = AppState()
+        state.sidebarSelection = "inbox"   // pin: the selection RESTORES across launches (and tests)
+        let deleted = message(id: "d1", tags: ["deleted"])
+        XCTAssertTrue(state.messageActions(for: deleted).isTrashed)
+        let live = message(id: "d2", tags: ["inbox"])
+        XCTAssertFalse(state.messageActions(for: live).isTrashed)
+    }
+
+    func test_trashContext_matchesTrashRoleFoldersAndGroupTrash() {
+        let paths = ["work/Trash", "gmail/[Gmail]/Trash"]
+        XCTAssertTrue(AppState.isTrashContext("folder:gmail/[Gmail]/Trash", trashPaths: paths))
+        XCTAssertTrue(AppState.isTrashContext("gfolder:Trash:Personal", trashPaths: paths))
+        XCTAssertFalse(AppState.isTrashContext("folder:work/Receipts", trashPaths: paths))
+        XCTAssertFalse(AppState.isTrashContext("gfolder:Junk:Personal", trashPaths: paths))
+        XCTAssertFalse(AppState.isTrashContext("inbox", trashPaths: paths))
+        XCTAssertFalse(AppState.isTrashContext(nil, trashPaths: paths))
+    }
+
+    func test_trashContext_flagsTheOracleEvenWithoutTheDeletedTag() {
+        let state = AppState()
+        // Externally-trashed mail carries no local `deleted` tag — the VIEW
+        // context alone must flip the trash slot to Restore.
+        let m = message(id: "x1", tags: [])
+        state.sidebarSelection = "gfolder:Trash:Personal"
+        // The selection persists via UserDefaults — put it back so it can't
+        // leak into other tests (or the next run).
+        addTeardownBlock { @MainActor in state.sidebarSelection = "inbox" }
+        XCTAssertTrue(state.messageActions(for: m).isTrashed)
+    }
+
+    func test_trashSideClause_namesDeletedAndTrashFolders() {
+        let clause = AppState.trashSideClause(trashPaths: ["work/Trash"])
+        XCTAssertEqual(clause, "(tag:deleted or folder:\"work/Trash\")")
+        XCTAssertEqual(AppState.trashSideClause(trashPaths: []), "(tag:deleted)")
     }
 
     func test_draftCollapse() {

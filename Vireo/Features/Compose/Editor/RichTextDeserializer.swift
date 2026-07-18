@@ -33,11 +33,14 @@ enum RichTextDeserializer {
     static func attributedString(fromHTML html: String,
                                  inlineImage: @escaping InlineImageResolver = { _ in nil }) -> NSAttributedString? {
         #if canImport(SwiftSoup)
-        guard let doc = try? SwiftSoup.parseBodyFragment(html), let body = doc.body() else { return nil }
-        let builder = Builder(inlineImage: inlineImage)
-        builder.walkChildren(of: body, inline: InlineState())
-        builder.flushParagraph()   // trailing text with no closing block
-        let out = builder.output
+        let out: NSMutableAttributedString? = HTMLGate.locked {
+            guard let doc = try? SwiftSoup.parseBodyFragment(html), let body = doc.body() else { return nil }
+            let builder = Builder(inlineImage: inlineImage)
+            builder.walkChildren(of: body, inline: InlineState())
+            builder.flushParagraph()   // trailing text with no closing block
+            return builder.output
+        }
+        guard let out else { return nil }
         // Normalize: the editor's model never ends with a dangling newline.
         if out.string.hasSuffix("\n") { out.deleteCharacters(in: NSRange(location: out.length - 1, length: 1)) }
         return out.length > 0 ? out : nil

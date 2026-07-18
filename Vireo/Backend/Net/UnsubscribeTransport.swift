@@ -64,6 +64,41 @@ enum UnsubscribeDNS: String, CaseIterable, Identifiable {
     }
 }
 
+/// The user's blocked-page webhook (Settings ▸ Subscriptions): called — only on
+/// an explicit click in the blocked sheet, never silently — when a DNS filter
+/// blackholes an unsubscribe page, so home automation (n8n, Home Assistant, a
+/// Pi-hole API script) can whitelist the domain; the sheet then polls until the
+/// host resolves and opens the page in the browser. Typing the URL here IS the
+/// egress authorization (the workflow-webhook model). Plain system DNS on
+/// purpose: the webhook target is typically ON the filtered LAN.
+enum UnsubscribeWebhook {
+    static let storageKey = "pmUnsubscribeBlockedWebhook"
+
+    /// The configured endpoint, or nil when unset/invalid. http(s) only.
+    static var url: URL? {
+        let raw = UserDefaults.standard.string(forKey: storageKey)?
+            .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        guard let url = URL(string: raw), let scheme = url.scheme?.lowercased(),
+              scheme == "http" || scheme == "https", url.host != nil else { return nil }
+        return url
+    }
+
+    /// The exact request the webhook receives — shown in Settings ▸
+    /// Subscriptions so an endpoint can be built against it without reading
+    /// Vireo's source. A test pins its keys to `AppState.blockedWebhookPayload`.
+    static let payloadExample = """
+    POST <your webhook URL>
+    Content-Type: application/json
+
+    {
+      "event": "unsubscribe-page-blocked",
+      "host": "pages.example.com",
+      "sender": "news@example.com",
+      "url": "https://pages.example.com/unsubscribe?token=abc123"
+    }
+    """
+}
+
 /// Minimal HTTP client over NWConnection for the one-click unsubscribe POST —
 /// exists ONLY because URLSession cannot use a per-request DNS resolver. The
 /// connection's privacy context requires encrypted name resolution with the
@@ -115,6 +150,25 @@ enum UnsubscribeHTTP {
                   let next = URL(string: location, relativeTo: target) else { return resp }
             target = next.absoluteURL
             if action == .get { method = "GET"; payload = nil }
+        }
+        throw FetchError.tooManyRedirects
+    }
+
+    /// Plain GET of an unsubscribe page through the given resolver — the
+    /// blocked-page sheet's "fetch it for me" action, for targets with no RFC
+    /// 8058 one-click promise. Same connection/redirect/parse machinery as the
+    /// POST; many header-derived unsubscribe links complete on a bare GET.
+    static func get(_ url: URL,
+                    resolver: NWParameters.PrivacyContext.ResolverConfiguration,
+                    timeout: TimeInterval = defaultTimeout) async throws -> Response {
+        var target = url
+        for _ in 0...maxRedirects {
+            let resp = try await fetchOnce(method: "GET", url: target, body: nil,
+                                           contentType: "", resolver: resolver, timeout: timeout)
+            guard redirectAction(status: resp.status, method: "GET") != nil,
+                  let location = resp.headers["location"],
+                  let next = URL(string: location, relativeTo: target) else { return resp }
+            target = next.absoluteURL
         }
         throw FetchError.tooManyRedirects
     }
@@ -286,5 +340,51 @@ private extension Locked where Value == Data {
         var copy = Data()
         mutate { copy = $0 }
         return copy
+    }
+}
+
+/// Detects a local DNS filter blackholing a host BEFORE we hand the URL to the
+/// browser: Pi-hole's default "null blocking" answers `0.0.0.0`/`::` (some
+/// blockers use loopback), and a browser tab opened on such a host dies with a
+/// connection error the user can't interpret. Resolution FAILURE is not
+/// "blocked" — a genuinely dead domain should still take the normal browser
+/// path (and fail there honestly).
+enum UnsubscribePreflight {
+    /// True when the system resolver answers ONLY blackhole addresses for the host.
+    static func hostBlackholed(_ host: String) async -> Bool {
+        let answers = await systemAddresses(for: host)
+        return !answers.isEmpty && answers.allSatisfy(isBlackholeAddress)
+    }
+
+    /// A blackhole answer: unspecified (0.0.0.0 / ::) or loopback (127/8 / ::1).
+    /// Pure so tests can pin the classification.
+    static func isBlackholeAddress(_ ip: String) -> Bool {
+        if ip == "0.0.0.0" || ip == "::" || ip == "::1" { return true }
+        if ip.hasPrefix("127.") { return true }
+        return false
+    }
+
+    /// The system resolver's A/AAAA answers, as strings. Blocking getaddrinfo
+    /// runs off the cooperative pool.
+    private static func systemAddresses(for host: String) async -> [String] {
+        await Task.detached(priority: .userInitiated) {
+            var hints = addrinfo(ai_flags: 0, ai_family: AF_UNSPEC,
+                                 ai_socktype: SOCK_STREAM, ai_protocol: 0,
+                                 ai_addrlen: 0, ai_canonname: nil, ai_addr: nil, ai_next: nil)
+            var result: UnsafeMutablePointer<addrinfo>?
+            guard getaddrinfo(host, nil, &hints, &result) == 0, let first = result else { return [] }
+            defer { freeaddrinfo(first) }
+            var out: [String] = []
+            var node: UnsafeMutablePointer<addrinfo>? = first
+            while let info = node {
+                var buffer = [CChar](repeating: 0, count: Int(NI_MAXHOST))
+                if getnameinfo(info.pointee.ai_addr, info.pointee.ai_addrlen,
+                               &buffer, socklen_t(buffer.count), nil, 0, NI_NUMERICHOST) == 0 {
+                    out.append(String(cString: buffer))
+                }
+                node = info.pointee.ai_next
+            }
+            return out
+        }.value
     }
 }

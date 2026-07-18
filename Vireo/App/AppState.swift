@@ -1423,6 +1423,30 @@ final class AppState: ObservableObject {
         return false
     }
 
+    /// True when a sidebar selection shows trashed mail: an account's trash-ROLE
+    /// folder or a group's common Trash view (there is no smart Trash mailbox).
+    /// The spam-context twin: in a trash view the triage surfaces offer Restore
+    /// instead of Trash — trashing what's already in the Trash is meaningless,
+    /// and this catches EXTERNALLY-trashed mail too (moved there by another
+    /// client, so it carries no local `deleted` tag for `isTrashed` to see).
+    func isTrashContext(_ id: String?) -> Bool {
+        Self.isTrashContext(id, trashPaths: trashFolderPaths())
+    }
+    /// Pure core (tests pin it): `trashPaths` = the accounts' trash-role folder paths.
+    nonisolated static func isTrashContext(_ id: String?, trashPaths: [String]) -> Bool {
+        guard let id else { return false }
+        if id.hasPrefix("folder:") {
+            return trashPaths.contains(String(id.dropFirst("folder:".count)))
+        }
+        if id.hasPrefix("gfolder:") {
+            let rest = id.dropFirst("gfolder:".count)
+            if let colon = rest.firstIndex(of: ":") {
+                return CommonFolder(rawValue: String(rest[..<colon])) == .trash
+            }
+        }
+        return false
+    }
+
     func query(forSidebarID id: String?) -> NotmuchQuery {
         // A specific account folder: "folder:<maildir>/<relpath>". Junk/Trash
         // folder views show their PHYSICAL contents — their mail carries the
@@ -2318,6 +2342,28 @@ final class AppState: ObservableObject {
     func trash(messageID id: String, source: MailEventSource = .user) {
         trashWithMove(selector: selector(message: id), source: source)
     }
+    /// Un-delete a trashed message back to the Inbox. Scoped to the trash-side
+    /// copies: locally soft-deleted (`tag:deleted` — named, which also lifts
+    /// notmuch's exclusion so the capture resolves files at all) OR physically
+    /// in a trash-role folder (externally trashed by another client, which
+    /// leaves no local tag).
+    func restore(messageID id: String, source: MailEventSource = .user) {
+        restoreWithMove(selector: "(\(selector(message: id))) and \(trashSideClause())", source: source)
+    }
+    /// Thread-level restore (list rows in a Trash view).
+    func restore(_ threads: [ThreadSummary]) {
+        guard !threads.isEmpty else { return }
+        restoreWithMove(selector: "(\(selector(threads: threads))) and \(trashSideClause())")
+    }
+    /// The clause selecting a message's trash-side copies — see `restore`.
+    private func trashSideClause() -> String {
+        Self.trashSideClause(trashPaths: trashFolderPaths())
+    }
+    /// Pure core (tests pin it) — `tag:deleted` plus the trash-role folder arms.
+    nonisolated static func trashSideClause(trashPaths: [String]) -> String {
+        let arms = ["tag:deleted"] + trashPaths.map { "folder:\"\($0)\"" }
+        return "(" + arms.joined(separator: " or ") + ")"
+    }
     func move(messageID id: String, to folder: MailFolder, source: MailEventSource = .user) {
         moveToFolder(selector: selector(message: id), to: folder, source: source)
     }
@@ -2717,6 +2763,9 @@ final class AppState: ObservableObject {
     private func trashWithMove(selector: String, source: MailEventSource = .user) {
         triage.trashWithMove(selector: selector, source: source)
     }
+    private func restoreWithMove(selector: String, source: MailEventSource = .user) {
+        triage.restoreWithMove(selector: selector, source: source)
+    }
     private func archiveWithMove(selector: String, source: MailEventSource = .user) {
         triage.archiveWithMove(selector: selector, source: source)
     }
@@ -2805,6 +2854,9 @@ final class AppState: ObservableObject {
                        isDraft: m.isDraft,
                        inSpamContext: isSpamContext(sidebarSelection),
                        inSnoozedContext: sidebarSelection == "snoozed",
+                       // Message state OR view context: a Trash-folder view shows
+                       // externally-trashed mail with no local `deleted` tag.
+                       isTrashed: m.isTrashed || isTrashContext(sidebarSelection),
                        scope: scope)
     }
 
@@ -2818,6 +2870,7 @@ final class AppState: ObservableObject {
                        isDraft: t.isDraftOnly,
                        inSpamContext: isSpamContext(sidebarSelection),
                        inSnoozedContext: sidebarSelection == "snoozed",
+                       isTrashed: t.tags.contains("deleted") || isTrashContext(sidebarSelection),
                        scope: .thread,
                        count: count)
     }
@@ -2884,6 +2937,14 @@ final class AppState: ObservableObject {
         Task {
             guard let data = try? await notmuch.attachmentData(messageID: messageID, partID: att.partID) else { return }
             AttachmentOpener.openWith(data: data, filename: att.filename)
+        }
+    }
+
+    /// Drag-out payload for an attachment chip — the destination (Finder,
+    /// another app) redeems the file promise on drop, fetching the bytes then.
+    func attachmentDragItem(_ att: Attachment, of messageID: String) -> AttachmentDragItem {
+        AttachmentDragItem(filename: att.filename, mimeType: att.mimeType) { [notmuch] in
+            try await notmuch.attachmentData(messageID: messageID, partID: att.partID)
         }
     }
 
@@ -3098,6 +3159,18 @@ final class AppState: ObservableObject {
         return ha == hb && ua.path == ub.path
     }
 
+    /// A browser unsubscribe hand-off whose host the SYSTEM DNS blackholes
+    /// (Pi-hole & friends) — the sheet at the window root offers alternatives
+    /// instead of opening a browser tab that's doomed to a connection error.
+    struct UnsubscribeBlockedRequest: Identifiable {
+        let id = UUID()
+        let info: UnsubscribeInfo
+        let sender: EmailAddress
+        let url: URL
+        var host: String { url.host ?? "" }
+    }
+    @Published var unsubscribeBlockedRequest: UnsubscribeBlockedRequest?
+
     /// Unsubscribe from a list: prefer RFC 8058 one-click (a silent POST), else open
     /// the https page in the browser, else open a pre-filled unsubscribe email the
     /// user sends. Every attempt is recorded on the subscription — the drawer row
@@ -3120,21 +3193,58 @@ final class AppState: ObservableObject {
                 self?.subscriptions.recordAttempt(attempt, for: key, markUnsubscribed: ok)
             }
         } else if let s = info.httpURL, let url = URL(string: s) {
-            NSWorkspace.shared.open(url)   // open the page; the user confirms there
-            DebugLog.info("unsubscribe: opened \(s) in browser (\(key))")
-            subscriptions.recordAttempt(UnsubscribeAttempt(date: Date(), method: .browser, target: s),
-                                        for: key, markUnsubscribed: true)
-        } else if let mailto = info.mailto {
-            stashCurrent()
-            let draft = ComposeDraft(to: [EmailAddress(name: nil, address: mailto)],
-                                     subject: info.mailtoSubject ?? "unsubscribe",
-                                     fromAddress: sendingAccount?.address)
-            draft.allowsBlankSend = true   // unsubscribe mails are empty by convention
-            composeDraft = draft
-            DebugLog.info("unsubscribe: drafted mailto \(mailto) (\(key))")
-            subscriptions.recordAttempt(UnsubscribeAttempt(date: Date(), method: .mailto, target: mailto),
-                                        for: key, markUnsubscribed: true)
+            // Preflight the hand-off: if the system DNS blackholes the host, a
+            // browser tab dies with an inscrutable connection error — surface
+            // the block and offer real alternatives instead (the DoH fetch /
+            // browser-anyway / mailto sheet). Milliseconds when unblocked.
+            Task { [weak self] in
+                guard let self else { return }
+                if let host = url.host, await UnsubscribePreflight.hostBlackholed(host) {
+                    DebugLog.warn("unsubscribe: \(host) blackholed by system DNS — offering alternatives (\(key))")
+                    var attempt = UnsubscribeAttempt(date: Date(), method: .browser, target: s)
+                    attempt.error = "Blocked by the network's DNS filter"
+                    attempt.succeeded = false
+                    self.subscriptions.recordAttempt(attempt, for: key, markUnsubscribed: false)
+                    self.unsubscribeBlockedRequest = UnsubscribeBlockedRequest(info: info, sender: sender, url: url)
+                } else {
+                    NSWorkspace.shared.open(url)   // open the page; the user confirms there
+                    DebugLog.info("unsubscribe: opened \(s) in browser (\(key))")
+                    self.subscriptions.recordAttempt(UnsubscribeAttempt(date: Date(), method: .browser, target: s),
+                                                     for: key, markUnsubscribed: true)
+                }
+            }
+        } else if info.mailto != nil {
+            draftUnsubscribeEmail(info, key: key)
         }
+    }
+
+    /// The mailto path: open a pre-filled unsubscribe draft. Shared by the
+    /// normal fallback chain and the DNS-blocked sheet's "email instead".
+    private func draftUnsubscribeEmail(_ info: UnsubscribeInfo, key: String) {
+        guard let mailto = info.mailto else { return }
+        stashCurrent()
+        let draft = ComposeDraft(to: [EmailAddress(name: nil, address: mailto)],
+                                 subject: info.mailtoSubject ?? "unsubscribe",
+                                 fromAddress: sendingAccount?.address)
+        draft.allowsBlankSend = true   // unsubscribe mails are empty by convention
+        composeDraft = draft
+        DebugLog.info("unsubscribe: drafted mailto \(mailto) (\(key))")
+        subscriptions.recordAttempt(UnsubscribeAttempt(date: Date(), method: .mailto, target: mailto),
+                                    for: key, markUnsubscribed: true)
+    }
+
+    /// Blocked-sheet escape hatches: the user overrides the preflight (maybe
+    /// they're off the filtered network), or falls back to the mailto draft.
+    func openUnsubscribeInBrowserAnyway(_ request: UnsubscribeBlockedRequest) {
+        let key = request.sender.address.lowercased()
+        NSWorkspace.shared.open(request.url)
+        DebugLog.info("unsubscribe: opened \(request.url.absoluteString) in browser DESPITE DNS block (\(key))")
+        subscriptions.recordAttempt(UnsubscribeAttempt(date: Date(), method: .browser,
+                                                       target: request.url.absoluteString),
+                                    for: key, markUnsubscribed: true)
+    }
+    func draftUnsubscribeEmail(for request: UnsubscribeBlockedRequest) {
+        draftUnsubscribeEmail(request.info, key: request.sender.address.lowercased())
     }
 
     /// The RFC 8058 silent POST itself. System DNS goes through URLSession; an
@@ -3175,6 +3285,141 @@ final class AppState: ObservableObject {
             }
         }
         return attempt
+    }
+
+    /// The blocked-page sheet's "fetch it for me" action: GET the unsubscribe
+    /// page through `dns`'s DoH resolver and record the honest result. Marked
+    /// unsubscribed ONLY when the response actually READS as a completed
+    /// unsubscribe — a bare 200 may just be the confirmation form, and claiming
+    /// success on it would be the dishonesty the attempt log exists to prevent.
+    /// When the page ISN'T confirmed done, the fetched HTML is scanned for a
+    /// simple confirm form (`UnsubscribeLinkScanner.confirmForm`) so the sheet
+    /// can offer "Confirm for Me". Returns both for inline display.
+    func fetchUnsubscribePage(_ request: UnsubscribeBlockedRequest,
+                              dns: UnsubscribeDNS) async -> (attempt: UnsubscribeAttempt, confirmForm: UnsubscribeForm?) {
+        let key = request.sender.address.lowercased()
+        var attempt = UnsubscribeAttempt(date: Date(), method: .dohFetch, target: request.url.absoluteString)
+        attempt.via = dns.attemptNote
+        guard let resolver = dns.resolver else {
+            attempt.error = "No DoH resolver selected"
+            attempt.succeeded = false
+            subscriptions.recordAttempt(attempt, for: key, markUnsubscribed: false)
+            return (attempt, nil)
+        }
+        var form: UnsubscribeForm?
+        do {
+            let resp = try await UnsubscribeHTTP.get(request.url, resolver: resolver)
+            attempt.httpStatus = resp.status
+            attempt.responseSnippet = Self.responseSnippet(resp.body)
+            if (200..<300).contains(resp.status) {
+                if Self.readsAsUnsubscribed(html: resp.body) {
+                    attempt.succeeded = true
+                } else {
+                    // nil = fetched but unknowable; a detected confirm form is
+                    // the sheet's next move.
+                    attempt.succeeded = nil
+                    form = UnsubscribeLinkScanner.confirmForm(
+                        inHTML: String(decoding: resp.body, as: UTF8.self), pageURL: request.url)
+                }
+            } else {
+                attempt.succeeded = false
+            }
+        } catch {
+            attempt.error = error.localizedDescription
+            attempt.succeeded = false
+        }
+        let ok = attempt.succeeded == true
+        DebugLog.info("unsubscribe: DoH fetch \(request.url.absoluteString) (\(key)) → "
+                      + (attempt.httpStatus.map { "HTTP \($0)" } ?? (attempt.error ?? "?"))
+                      + (ok ? " — confirmed unsubscribed" : form != nil ? " — confirm form found" : ""))
+        subscriptions.recordAttempt(attempt, for: key, markUnsubscribed: ok)
+        return (attempt, form)
+    }
+
+    /// "Confirm for Me": submit the detected confirm form through DoH — what a
+    /// browser would do on that one click, nothing more. Same honesty rule and
+    /// logging as the fetch.
+    func submitUnsubscribeForm(_ form: UnsubscribeForm, for request: UnsubscribeBlockedRequest,
+                               dns: UnsubscribeDNS) async -> UnsubscribeAttempt {
+        let key = request.sender.address.lowercased()
+        var attempt = UnsubscribeAttempt(date: Date(), method: .dohFetch, target: form.action.absoluteString)
+        attempt.via = dns.attemptNote
+        guard let resolver = dns.resolver else {
+            attempt.error = "No DoH resolver selected"
+            attempt.succeeded = false
+            subscriptions.recordAttempt(attempt, for: key, markUnsubscribed: false)
+            return attempt
+        }
+        do {
+            let resp = form.method == "POST"
+                ? try await UnsubscribeHTTP.post(form.action, body: Data(form.encodedFields.utf8),
+                                                 contentType: "application/x-www-form-urlencoded",
+                                                 resolver: resolver)
+                : try await UnsubscribeHTTP.get(form.getURL, resolver: resolver)
+            attempt.httpStatus = resp.status
+            attempt.responseSnippet = Self.responseSnippet(resp.body)
+            if (200..<300).contains(resp.status) {
+                attempt.succeeded = Self.readsAsUnsubscribed(html: resp.body) ? true : nil
+            } else {
+                attempt.succeeded = false
+            }
+        } catch {
+            attempt.error = error.localizedDescription
+            attempt.succeeded = false
+        }
+        let ok = attempt.succeeded == true
+        DebugLog.info("unsubscribe: confirm-form \(form.method) \(form.action.absoluteString) (\(key)) → "
+                      + (attempt.httpStatus.map { "HTTP \($0)" } ?? (attempt.error ?? "?"))
+                      + (ok ? " — confirmed unsubscribed" : ""))
+        subscriptions.recordAttempt(attempt, for: key, markUnsubscribed: ok)
+        return attempt
+    }
+
+    /// Fire the user's blocked-page webhook (Settings ▸ Subscriptions) so home
+    /// automation can whitelist the domain. Explicit-click only; plain
+    /// URLSession/system DNS — the target is typically ON the filtered LAN.
+    /// Returns whether the webhook answered 2xx.
+    func fireUnsubscribeBlockedWebhook(_ request: UnsubscribeBlockedRequest) async -> Bool {
+        guard let endpoint = UnsubscribeWebhook.url else { return false }
+        var req = URLRequest(url: endpoint)
+        req.httpMethod = "POST"
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.httpBody = Self.blockedWebhookPayload(host: request.host,
+                                                  url: request.url.absoluteString,
+                                                  sender: request.sender.address)
+        req.timeoutInterval = 10
+        do {
+            let (_, resp) = try await URLSession.shared.data(for: req)
+            let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
+            DebugLog.info("unsubscribe: blocked-page webhook → HTTP \(code) (\(request.host))")
+            return (200..<300).contains(code)
+        } catch {
+            DebugLog.warn("unsubscribe: blocked-page webhook failed — \(error.localizedDescription)")
+            return false
+        }
+    }
+
+    /// The webhook's JSON body. Pure (tests pin the shape).
+    nonisolated static func blockedWebhookPayload(host: String, url: String, sender: String) -> Data {
+        let payload: [String: String] = ["event": "unsubscribe-page-blocked",
+                                         "host": host, "url": url, "sender": sender]
+        return (try? JSONSerialization.data(withJSONObject: payload, options: [.sortedKeys])) ?? Data()
+    }
+
+    /// Does a fetched unsubscribe page SAY the unsubscribe completed? Positive
+    /// phrases only, matched on the page's visible text — conservative on
+    /// purpose: false negatives leave the row subscribed with the snippet to
+    /// judge by; a false positive silently lies.
+    nonisolated static func readsAsUnsubscribed(html body: Data) -> Bool {
+        guard !body.isEmpty else { return false }
+        let text = HTMLSanitizer.plainText(from: String(decoding: body.prefix(64 * 1024), as: UTF8.self))
+            .lowercased()
+        // Past/completed formulations only — "click here to be removed from
+        // this list" is an INSTRUCTION and must not read as done.
+        let phrases = ["unsubscribed", "been removed", "successfully removed",
+                       "no longer receive", "opt-out successful",
+                       "successfully opted out", "unsubscribe successful"]
+        return phrases.contains { text.contains($0) }
     }
 
     /// First ~2 KB of an unsubscribe response, printable text only — enough to see

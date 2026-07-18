@@ -914,6 +914,9 @@ private struct ServerForm: View {
 private struct SubscriptionsSettings: View {
     // Read by AppState.unsubscribe via UnsubscribeDNS.current.
     @AppStorage(UnsubscribeDNS.storageKey) private var unsubscribeDNSRaw = UnsubscribeDNS.system.rawValue
+    // Read by the blocked-page sheet via UnsubscribeWebhook.url.
+    @AppStorage(UnsubscribeWebhook.storageKey) private var blockedWebhookRaw = ""
+
 
     var body: some View {
         Form {
@@ -923,6 +926,27 @@ private struct SubscriptionsSettings: View {
                         ForEach(UnsubscribeDNS.allCases) { Text($0.label).tag($0.rawValue) }
                     }
                     Tip("Unsubscribe links usually point at marketing domains, which network-wide ad blockers (Pi-hole, AdGuard Home) often block — the unsubscribe then fails with “could not connect”. If you'd like unsubscribe requests to bypass your network's ad blocking, choose a different DNS server here. Only unsubscribe requests use it; everything else keeps using your normal DNS.", icon: "network.badge.shield.half.filled")
+                }
+            }
+            Section("When a page is blocked") {
+                VStack(alignment: .leading, spacing: 6) {
+                    TextField("Blocked-page webhook", text: $blockedWebhookRaw, prompt: Text("https://…"))
+                        .autocorrectionDisabled()
+                    if !blockedWebhookRaw.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+                       UnsubscribeWebhook.url == nil {
+                        Text("Enter a full http(s) URL.").font(.caption).foregroundStyle(.orange)
+                    }
+                    Tip("When your DNS filter blocks an unsubscribe page, Vireo can call this webhook with the blocked domain — point it at n8n, Home Assistant, or a Pi-hole script that whitelists the domain. Vireo then waits for the page to become reachable and opens it in your browser. Only called when you click “Unblock via Webhook” on the blocked-page dialog, never automatically.", icon: "bolt.horizontal")
+                    // The exact request the webhook receives, so an endpoint can be
+                    // built against it without reading Vireo's source. Keys mirror
+                    // AppState.blockedWebhookPayload (JSON keys are sorted).
+                    Text(UnsubscribeWebhook.payloadExample)
+                        .font(.system(.caption, design: .monospaced))
+                        .textSelection(.enabled)
+                        .padding(8)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .background(RoundedRectangle(cornerRadius: Theme.controlRadius).fill(Color.secondary.opacity(0.06)))
+                        .overlay(RoundedRectangle(cornerRadius: Theme.controlRadius).stroke(.quaternary))
                 }
             }
         }

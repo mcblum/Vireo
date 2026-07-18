@@ -1,0 +1,249 @@
+import SwiftUI
+
+/// Shown when an unsubscribe page's host is blackholed by the network's DNS
+/// filter (Pi-hole & friends): instead of a browser tab dying with a connection
+/// error, offer real ways out — fetch the page in-app through DoH (many
+/// unsubscribe links complete on a bare GET), submit a detected confirm form
+/// ("Confirm for Me" — the one click a human would have made), call the user's
+/// unblock webhook and open the browser once the host resolves, open the
+/// browser anyway, or fall back to the mailto draft. Every network path records
+/// an honest attempt on the subscription's log.
+///
+/// Root-attachment host: parks the sheet on its own clear background node
+/// (one sheet-family modifier per node), and keeps the window root's already
+/// enormous expression small enough for the type checker.
+struct UnsubscribeBlockedSheetHost: View {
+    @ObservedObject var state: AppState
+
+    var body: some View {
+        Color.clear.sheet(item: $state.unsubscribeBlockedRequest) { request in
+            UnsubscribeBlockedSheet(request: request, state: state) {
+                state.unsubscribeBlockedRequest = nil
+            }
+        }
+    }
+}
+
+struct UnsubscribeBlockedSheet: View {
+    let request: AppState.UnsubscribeBlockedRequest
+    let state: AppState
+    let dismiss: () -> Void
+
+    private enum Phase {
+        case idle
+        case fetching
+        /// Fetched; when not confirmed done, a detected confirm form enables
+        /// "Confirm for Me".
+        case fetched(UnsubscribeAttempt, UnsubscribeForm?)
+        case submitting
+        case submitted(UnsubscribeAttempt)
+        /// Webhook fired — polling system DNS until the host resolves, then
+        /// the page opens in the browser.
+        case waitingUnblock
+        case stillBlocked
+    }
+    @State private var phase: Phase = .idle
+    @State private var pollTask: Task<Void, Never>?
+
+    /// How long the unblock wait polls before giving up (webhook → Pi-hole
+    /// whitelist → DNS TTL expiry usually lands well inside this).
+    private static let unblockPolls = 40          // × pollInterval ≈ 2 min
+    private static let pollInterval: Duration = .seconds(3)
+
+    /// The resolver the fetch will use: the Settings choice, or Cloudflare when
+    /// Settings says "system" (system DNS is exactly what's blocking us).
+    private var dns: UnsubscribeDNS {
+        UnsubscribeDNS.current == .system ? .cloudflare : UnsubscribeDNS.current
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack(spacing: 10) {
+                Image(systemName: "network.badge.shield.half.filled")
+                    .font(.title2).foregroundStyle(.orange)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Unsubscribe page is blocked").font(.headline)
+                    Text("Your network's DNS filter blocks **\(request.host)**, so this page won't load in your browser.")
+                        .font(.callout).foregroundStyle(.secondary)
+                }
+            }
+
+            statusArea
+
+            HStack(spacing: 8) {
+                Spacer()
+                buttons
+            }
+        }
+        .padding(18)
+        .frame(width: 520)
+        .onDisappear { pollTask?.cancel() }
+    }
+
+    // MARK: - Status
+
+    @ViewBuilder private var statusArea: some View {
+        switch phase {
+        case .idle:
+            Text("Vireo can fetch the page for you through \(dns.label), which bypasses the filter for just this request.")
+                .font(.callout)
+        case .fetching:
+            progressLine("Fetching via \(dns.label)…")
+        case .submitting:
+            progressLine("Submitting the confirmation via \(dns.label)…")
+        case .fetched(let attempt, let form):
+            VStack(alignment: .leading, spacing: 6) {
+                resultView(attempt)
+                if attempt.succeeded != true, let form {
+                    Label("The page has a “\(form.submitLabel)” button — Vireo can press it for you.",
+                          systemImage: "hand.point.up.left")
+                        .font(.callout)
+                }
+            }
+        case .submitted(let attempt):
+            resultView(attempt)
+        case .waitingUnblock:
+            progressLine("Webhook called — waiting for \(request.host) to become reachable, then it opens in your browser…")
+        case .stillBlocked:
+            Label("Still blocked after two minutes. If your automation allowed the domain, DNS caches may need longer — or open the filter's admin page and allow \(request.host) yourself.",
+                  systemImage: "hourglass")
+                .font(.callout).foregroundStyle(.orange)
+        }
+    }
+
+    private func progressLine(_ text: String) -> some View {
+        HStack(spacing: 8) {
+            ProgressView().controlSize(.small)
+            Text(text).font(.callout).foregroundStyle(.secondary)
+        }
+    }
+
+    /// Honest outcome line, in the attempt log's vocabulary: confirmed success,
+    /// fetched-but-unknowable (a page that needs a human), or failure.
+    @ViewBuilder private func resultView(_ attempt: UnsubscribeAttempt) -> some View {
+        switch attempt.succeeded {
+        case .some(true):
+            Label("Unsubscribed — the server confirmed it.", systemImage: "checkmark.circle.fill")
+                .font(.callout).foregroundStyle(.green)
+        case .none:
+            VStack(alignment: .leading, spacing: 4) {
+                Label("Fetched the page (HTTP \(attempt.httpStatus.map(String.init) ?? "?")), but it didn't confirm an unsubscribe.",
+                      systemImage: "questionmark.circle")
+                    .font(.callout).foregroundStyle(.orange)
+                Text("It may need something Vireo can't do for you. "
+                     + (request.info.mailto != nil
+                        ? "Try the email option, or allow \(request.host) in your DNS filter."
+                        : "Allow \(request.host) in your DNS filter, then open it in your browser."))
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+        case .some(false):
+            Label(attempt.error ?? attempt.httpStatus.map { "The server answered HTTP \($0)." } ?? "The request failed.",
+                  systemImage: "xmark.circle")
+                .font(.callout).foregroundStyle(.red)
+        }
+    }
+
+    // MARK: - Buttons
+
+    @ViewBuilder private var buttons: some View {
+        switch phase {
+        case .idle:
+            secondaryButtons
+            prominent("Fetch Page for Me") { fetch() }
+        case .fetching, .submitting:
+            Button("Cancel") { dismiss() }.keyboardShortcut(.cancelAction)
+        case .fetched(let attempt, let form):
+            if attempt.succeeded == true {
+                prominent("Done") { dismiss() }
+            } else {
+                secondaryButtons
+                if let form {
+                    prominent("Confirm for Me") { submit(form) }
+                } else {
+                    Button("Try Again") { fetch() }
+                }
+            }
+        case .submitted(let attempt):
+            if attempt.succeeded == true {
+                prominent("Done") { dismiss() }
+            } else {
+                secondaryButtons
+                Button("Try Again") { fetch() }
+            }
+        case .waitingUnblock:
+            Button("Cancel") { pollTask?.cancel(); dismiss() }.keyboardShortcut(.cancelAction)
+        case .stillBlocked:
+            secondaryButtons
+            Button("Keep Waiting") { waitForUnblock(fireWebhook: false) }
+        }
+    }
+
+    /// The always-available escape hatches (Cancel / mailto / browser-anyway /
+    /// webhook). One row; the phase-specific primary action sits to their right.
+    @ViewBuilder private var secondaryButtons: some View {
+        Button("Cancel") { dismiss() }.keyboardShortcut(.cancelAction)
+        if request.info.mailto != nil {
+            Button("Email Instead") {
+                state.draftUnsubscribeEmail(for: request)
+                dismiss()
+            }
+        }
+        Button("Open Anyway") {
+            state.openUnsubscribeInBrowserAnyway(request)
+            dismiss()
+        }
+        if UnsubscribeWebhook.url != nil {
+            Button("Unblock via Webhook") { waitForUnblock(fireWebhook: true) }
+        }
+    }
+
+    private func prominent(_ title: String, action: @escaping () -> Void) -> some View {
+        Button(title, action: action)
+            .keyboardShortcut(.defaultAction)
+            .buttonStyle(.borderedProminent)
+            .tint(Theme.accent)
+    }
+
+    // MARK: - Actions
+
+    private func fetch() {
+        phase = .fetching
+        Task {
+            let (attempt, form) = await state.fetchUnsubscribePage(request, dns: dns)
+            phase = .fetched(attempt, form)
+        }
+    }
+
+    private func submit(_ form: UnsubscribeForm) {
+        phase = .submitting
+        Task {
+            let attempt = await state.submitUnsubscribeForm(form, for: request, dns: dns)
+            phase = .submitted(attempt)
+        }
+    }
+
+    /// Fire the unblock webhook (optionally), then poll system DNS until the
+    /// host stops being blackholed — at which point the page opens in the
+    /// browser exactly as the original click intended, and the sheet closes.
+    private func waitForUnblock(fireWebhook: Bool) {
+        phase = .waitingUnblock
+        pollTask?.cancel()
+        pollTask = Task {
+            if fireWebhook {
+                _ = await state.fireUnsubscribeBlockedWebhook(request)
+                // A failed webhook still polls: the user may unblock by hand.
+            }
+            for _ in 0..<Self.unblockPolls {
+                guard !Task.isCancelled else { return }
+                if await !UnsubscribePreflight.hostBlackholed(request.host) {
+                    guard !Task.isCancelled else { return }
+                    state.openUnsubscribeInBrowserAnyway(request)
+                    dismiss()
+                    return
+                }
+                try? await Task.sleep(for: Self.pollInterval)
+            }
+            if !Task.isCancelled { phase = .stillBlocked }
+        }
+    }
+}

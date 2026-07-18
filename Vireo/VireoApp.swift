@@ -678,11 +678,11 @@ struct RootView: View {
             // Held sends ("Sending — Undo"), above the compose slab so the toast
             // survives the user opening another draft mid-hold.
             .overlay(alignment: .bottom) { sendToasts }
-            // Custom snooze/remind date+time pick — menus can't host pickers, so
-            // the Custom… items park a request here and this sheet resolves it.
-            .sheet(item: $state.customSnoozeRequest) { request in
-                CustomSnoozeSheet(request: request) { state.customSnoozeRequest = nil }
-            }
+            // Custom snooze/remind + DNS-blocked-unsubscribe sheets, extracted
+            // into one modifier: the root chain is at the type-checker's limit
+            // (adding ONE more link here failed to type-check), and each sheet
+            // needs its own node anyway (the stacked-alert-modifier lesson).
+            .modifier(RootSheets(state: state))
             // One-time crash-reporting consent for existing users (see
             // maybeAskDiagnosticsConsent). Either answer records that we've asked.
             .alert("Vireo can now report crashes", isPresented: $showDiagnosticsConsent) {
@@ -926,5 +926,24 @@ struct RootView: View {
             .padding(20)
             .transition(.move(edge: .bottom).combined(with: .opacity))
         }
+    }
+}
+
+/// The window root's request-driven sheets, extracted off the main modifier
+/// chain — the chain is at the type-checker's limit (one more inline link
+/// failed to type-check in reasonable time), and each sheet gets its own node
+/// (the stacked-alert-family-modifier lesson: only the last on a node presents).
+private struct RootSheets: ViewModifier {
+    @ObservedObject var state: AppState
+
+    func body(content: Content) -> some View {
+        content
+            // Custom snooze/remind date+time pick — menus can't host pickers, so
+            // the Custom… items park a request here and this sheet resolves it.
+            .sheet(item: $state.customSnoozeRequest) { request in
+                CustomSnoozeSheet(request: request) { state.customSnoozeRequest = nil }
+            }
+            // DNS-blocked unsubscribe hand-off (Pi-hole & friends).
+            .background { UnsubscribeBlockedSheetHost(state: state) }
     }
 }

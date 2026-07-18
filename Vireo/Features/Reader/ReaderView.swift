@@ -354,6 +354,7 @@ struct ReaderView: View {
             toggleUnread: { state.setUnread(state.messageActions(for: m).readToggle.markUnread, messageID: m.id) },
             archive:      { state.archive(messageID: m.id); leaveView() },
             trash:        { state.trash(messageID: m.id); leaveView() },
+            restore:      { state.restore(messageID: m.id); leaveView() },
             spam:         { state.messageActions(for: m).spamAction.isRescue
                               ? state.markNotSpam(messageID: m.id)
                               : state.markSpam(messageID: m.id)
@@ -603,6 +604,7 @@ struct ReaderView: View {
         FlowLayout(spacing: 8) {
             ForEach(Array(displayedAttachments.enumerated()), id: \.offset) { _, item in
                 AttachmentChip(attachment: item.att,
+                               dragItem: state.attachmentDragItem(item.att, of: item.messageID),
                                onOpen: { state.openAttachment(item.att, of: item.messageID) },
                                onOpenWith: { state.openAttachmentWith(item.att, of: item.messageID) },
                                onSave: { state.saveAttachment(item.att, of: item.messageID) })
@@ -690,9 +692,16 @@ struct ReaderView: View {
                 if focused { state.archive(messageID: m.id) } else { state.archiveThread(messageID: m.id) }
                 advancePastCurrent()
             }
-            Button(focused ? "Trash Message" : "Trash Thread") {
-                if focused { state.trash(messageID: m.id) } else { state.trashThread(messageID: m.id) }
-                advancePastCurrent()
+            if state.messageActions(for: m).isTrashed {
+                Button("Restore to Inbox") {
+                    state.restore(messageID: m.id)
+                    advancePastCurrent()
+                }
+            } else {
+                Button(focused ? "Trash Message" : "Trash Thread") {
+                    if focused { state.trash(messageID: m.id) } else { state.trashThread(messageID: m.id) }
+                    advancePastCurrent()
+                }
             }
             Button(inSpam ? "Not Spam" : "Mark as Spam") {
                 if inSpam { state.markNotSpam(messageID: m.id) } else { state.markSpam(messageID: m.id) }
@@ -761,9 +770,19 @@ struct ReaderView: View {
                 if focused { state.archive(messageID: m.id) } else { state.archiveThread(messageID: m.id) }
                 advancePastCurrent()
             }
-            TriageButton(systemName: "trash", help: focused ? "Trash message" : "Trash thread (#)") {
-                if focused { state.trash(messageID: m.id) } else { state.trashThread(messageID: m.id) }
-                advancePastCurrent()
+            // Already in Trash (the message's own state OR a Trash-folder view —
+            // the oracle folds both) → the trash slot becomes Restore (un-delete).
+            // Always message-scoped: you restore the copy you're looking at.
+            if state.messageActions(for: m).isTrashed {
+                TriageButton(systemName: "arrow.uturn.backward", help: "Restore to Inbox") {
+                    state.restore(messageID: m.id)
+                    advancePastCurrent()
+                }
+            } else {
+                TriageButton(systemName: "trash", help: focused ? "Trash message" : "Trash thread (#)") {
+                    if focused { state.trash(messageID: m.id) } else { state.trashThread(messageID: m.id) }
+                    advancePastCurrent()
+                }
             }
             // Spam: in the Spam view this rescues (Not Spam); elsewhere it files to spam.
             let inSpam = state.isSpamContext(state.sidebarSelection)

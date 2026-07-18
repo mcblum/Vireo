@@ -156,12 +156,14 @@ struct UnsubscribeAttempt: Codable, Hashable {
         case oneClick = "one-click"   // RFC 8058 silent POST — outcome is knowable
         case browser  = "browser"     // opened the https page; user confirms there
         case mailto   = "mailto"      // opened a pre-filled unsubscribe draft
+        case dohFetch = "doh-fetch"   // in-app page GET via DoH (DNS-blocked sheet)
 
         var label: String {
             switch self {
             case .oneClick: "One-click POST"
             case .browser:  "Opened in browser"
             case .mailto:   "Unsubscribe email drafted"
+            case .dohFetch: "Fetched via secure DNS"
             }
         }
     }

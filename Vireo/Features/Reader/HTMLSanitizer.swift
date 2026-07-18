@@ -23,22 +23,24 @@ enum HTMLSanitizer {
     static func sanitize(_ rawHTML: String, allowRemoteImages: Bool = false, stripQuotes: Bool = false) -> Result {
         #if canImport(SwiftSoup)
         do {
-            // Count remote images for a potential "load images" affordance.
-            let parsed = try SwiftSoup.parse(rawHTML)
-            let remoteImages = try parsed.select("img[src]").array().filter {
-                (try? $0.attr("src").hasPrefix("http")) ?? false
-            }.count
+            return try HTMLGate.locked {
+                // Count remote images for a potential "load images" affordance.
+                let parsed = try SwiftSoup.parse(rawHTML)
+                let remoteImages = try parsed.select("img[src]").array().filter {
+                    (try? $0.attr("src").hasPrefix("http")) ?? false
+                }.count
 
-            if stripQuotes { try removeQuotes(from: parsed) }
-            let source = stripQuotes ? ((try? parsed.body()?.html()) ?? rawHTML) : rawHTML
+                if stripQuotes { try removeQuotes(from: parsed) }
+                let source = stripQuotes ? ((try? parsed.body()?.html()) ?? rawHTML) : rawHTML
 
-            // Allowlist: relaxed semantic tags + a few we want to keep.
-            let allow = try Whitelist.relaxed()
-                .addTags("hr", "u", "s", "strike", "del", "span", "div", "br")
-                .addAttributes("a", "href")
-                .addAttributes("img", "src", "alt")
-            let cleaned = try SwiftSoup.clean(source, allow) ?? ""
-            return Result(html: cleaned, blockedRemoteImageCount: remoteImages)
+                // Allowlist: relaxed semantic tags + a few we want to keep.
+                let allow = try Whitelist.relaxed()
+                    .addTags("hr", "u", "s", "strike", "del", "span", "div", "br")
+                    .addAttributes("a", "href")
+                    .addAttributes("img", "src", "alt")
+                let cleaned = try SwiftSoup.clean(source, allow) ?? ""
+                return Result(html: cleaned, blockedRemoteImageCount: remoteImages)
+            }
         } catch {
             return Result(html: rawHTML, blockedRemoteImageCount: 0)
         }
@@ -56,13 +58,15 @@ enum HTMLSanitizer {
     /// in the outgoing body.
     static func forwardableHTML(_ rawHTML: String) -> String {
         #if canImport(SwiftSoup)
-        guard let doc = try? SwiftSoup.parse(rawHTML) else { return rawHTML }
-        try? doc.select("script").remove()
-        let headStyles = ((try? doc.head()?.select("style").array()) ?? [])
-            .compactMap { try? $0.outerHtml() }
-            .joined()
-        let body = (try? doc.body()?.html()) ?? rawHTML
-        return headStyles + body
+        return HTMLGate.locked {
+            guard let doc = try? SwiftSoup.parse(rawHTML) else { return rawHTML }
+            try? doc.select("script").remove()
+            let headStyles = ((try? doc.head()?.select("style").array()) ?? [])
+                .compactMap { try? $0.outerHtml() }
+                .joined()
+            let body = (try? doc.body()?.html()) ?? rawHTML
+            return headStyles + body
+        }
         #else
         return rawHTML
         #endif
@@ -72,9 +76,11 @@ enum HTMLSanitizer {
     /// mode, thread view).
     static func stripQuotesHTML(_ html: String) -> String {
         #if canImport(SwiftSoup)
-        guard let doc = try? SwiftSoup.parse(html) else { return html }
-        try? removeQuotes(from: doc)
-        return (try? doc.body()?.html()) ?? html
+        return HTMLGate.locked {
+            guard let doc = try? SwiftSoup.parse(html) else { return html }
+            try? removeQuotes(from: doc)
+            return (try? doc.body()?.html()) ?? html
+        }
         #else
         return html
         #endif
@@ -85,14 +91,15 @@ enum HTMLSanitizer {
     /// main-thread, and can hang for seconds on big marketing emails.
     static func plainText(from html: String) -> String {
         #if canImport(SwiftSoup)
-        guard let doc = try? SwiftSoup.parse(html) else { return strippedTags(html) }
-        // Mark line breaks before extraction: SwiftSoup's `text()` collapses
-        // whitespace, so insert a non-whitespace sentinel that survives, then
-        // turn it into newlines. (<br> and block-element ends become breaks.)
-        let nl = "\u{0001}"
-        try? doc.select("br").after(nl)
-        try? doc.select("p, div, li, tr, h1, h2, h3, h4, h5, h6, blockquote").after(nl)
-        let collapsed = (try? doc.text()) ?? strippedTags(html)
+        let collapsed: String = HTMLGate.locked {
+            guard let doc = try? SwiftSoup.parse(html) else { return strippedTags(html) }
+            // Mark line breaks before extraction: SwiftSoup's `text()` collapses
+            // whitespace, so insert a non-whitespace sentinel that survives, then
+            // turn it into newlines. (<br> and block-element ends become breaks.)
+            try? doc.select("br").after(nl)
+            try? doc.select("p, div, li, tr, h1, h2, h3, h4, h5, h6, blockquote").after(nl)
+            return (try? doc.text()) ?? strippedTags(html)
+        }
         var text = collapsed
             .replacingOccurrences(of: " \(nl)", with: nl)
             .replacingOccurrences(of: "\(nl) ", with: nl)
@@ -103,6 +110,9 @@ enum HTMLSanitizer {
         return strippedTags(html)
         #endif
     }
+
+    /// Line-break sentinel `plainText` plants before extraction (see above).
+    private static let nl = "\u{0001}"
 
     /// Bare-bones tag strip (dev harness / parse failure fallback).
     private static func strippedTags(_ html: String) -> String {

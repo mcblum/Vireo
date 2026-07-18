@@ -204,7 +204,7 @@ enum WorkflowTemplate {
         var text = body
         if isHTML {
             #if canImport(SwiftSoup)
-            text = (try? SwiftSoup.parse(body).text()) ?? body
+            text = HTMLGate.locked { (try? SwiftSoup.parse(body).text()) ?? body }
             #endif
         }
         if text.count > limit {
@@ -219,7 +219,7 @@ enum WorkflowTemplate {
         var text = body
         if isHTML {
             #if canImport(SwiftSoup)
-            text = (try? SwiftSoup.parse(body).text()) ?? body
+            text = HTMLGate.locked { (try? SwiftSoup.parse(body).text()) ?? body }
             #endif
         }
         let collapsed = text.components(separatedBy: .whitespacesAndNewlines)

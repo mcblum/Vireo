@@ -114,6 +114,28 @@ final class TriageEngine {
         }
     }
 
+    /// Restore trashed message(s) to the Inbox — the user-facing un-delete (the
+    /// Restore button when you're viewing mail in Trash). Same mechanics as
+    /// undoing a delete (⌘Z's `.trash` inverse): un-delete locally and mark the
+    /// Trash→INBOX move the server still owes (`restore-pending`, healed by
+    /// reconcileRestoreRouting if the queued move races Gmail's visibility), then
+    /// clear any assistant "Deleted" strike. The selector NAMES `tag:deleted` so
+    /// the capture lifts notmuch's exclusion (a bare id would resolve no files)
+    /// and scopes to the deleted copy. Not pushed on the undo stack — restore IS
+    /// the inverse of a delete, and re-trashing is one click.
+    func restoreWithMove(selector: String, source: MailEventSource = .user) {
+        Task {
+            let files = await capturedFiles(matching: selector)
+            do { try await notmuch.tag(add: ["inbox", "restore-pending"], remove: ["deleted"], matching: selector) }
+            catch { DebugLog.log("restore tag failed (\(selector)): \(error)") }
+            hooks.bumpInboxVersion()
+            let ids = files.compactMap { AppState.messageID(fromFile: $0) }
+            llmActivity.clearOutcome(ids)              // it's back — un-strike the assistant row
+            mailEvents.send(.undone(messageIDs: ids))  // the list lifts any optimistic hide
+            await mailOps.enqueue(Self.intents(from: files, kind: .restoreFromTrash(to: "INBOX")))
+        }
+    }
+
     /// Archive = move to the account's Archive folder when it has one (server move +
     /// undo via `moveToFolder`); otherwise just drop the `inbox` tag (the Gmail-style
     /// archive, which is also the right behavior for servers with no Archive folder).
@@ -190,7 +212,19 @@ final class TriageEngine {
     /// listeners (training, assistant sync, future plugins) each do their own thing.
     func applySpamLabel(selector: String, spam: Bool, reason: String? = nil, source: MailEventSource = .user) {
         Task {
-            let files = await capturedFiles(matching: selector)
+            // Capture with exclusions lifted: the message may itself be tag:spam (a
+            // rescue from the Spam folder) or tag:deleted (the user trashed it, then
+            // clicked "Not spam") — both are notmuch exclude_tags, so a bare
+            // selector's `files()` returns nothing and the decision silently skips
+            // training AND the server move. Naming the tags disables the exclusion
+            // without changing which message matches (see `unexcludedSelector`).
+            let files = await capturedFiles(
+                matching: "(\(selector)) and (tag:deleted or not tag:deleted) and (tag:spam or not tag:spam)")
+            // The subset a not-spam rescue MOVES: deleted copies stay in Trash (the
+            // ruling above), so the server rescue must skip them — `files` still
+            // carries them for training. Resolved here, before any tag changes.
+            let rescueFiles = spam ? files : (try? await notmuch.files(
+                matching: "(\(selector)) and not tag:deleted and (tag:spam or not tag:spam)")) ?? []
             // Tag immediately for instant feedback (mirrors trash/move).
             // `spam-routing` marks a filing VIREO owes the server: the reconcile
             // only re-routes marked files, and the junk mirror clears the marker
@@ -200,7 +234,14 @@ final class TriageEngine {
             if spam {
                 try? await notmuch.tag(add: ["spam", "spam-checked", "spam-routing"], remove: ["inbox"], matching: selector)
             } else {
-                try? await notmuch.tag(add: ["inbox", "spam-checked"], remove: ["spam", "spam-routing"], matching: selector)
+                // Not spam → clear the verdict; TRASHED mail stays trashed (field
+                // ruling 2026-07-17): "Not spam" on a message the user deliberately
+                // deleted means "trust this sender," not "bring it back" — Restore
+                // is the explicit un-delete. So `deleted` is untouched and `inbox`
+                // returns only to the non-deleted copies (a deleted message with a
+                // stray `inbox` tag would fight the trash reconcile).
+                try? await notmuch.tag(add: ["spam-checked"], remove: ["spam", "spam-routing"], matching: selector)
+                try? await notmuch.tag(add: ["inbox"], matching: "(\(selector)) and not tag:deleted")
             }
             // A USER decision is ground truth — set the `llm-reviewed` watermark (+ verdict
             // tags) NOW, synchronously, BEFORE routeSpamFiles triggers a sync → catch-up.
@@ -218,7 +259,8 @@ final class TriageEngine {
             // The physical move (spam → the account's Spam folder; ham → INBOX)
             // rides the op queue: spam→not-spam on the same message nets to zero
             // network, and a triage burst costs one sync, not one per decision.
-            await mailOps.enqueue(Self.intents(from: files, kind: spam ? .routeSpam : .rescueSpam))
+            await mailOps.enqueue(Self.intents(from: spam ? files : rescueFiles,
+                                               kind: spam ? .routeSpam : .rescueSpam))
         }
     }
 

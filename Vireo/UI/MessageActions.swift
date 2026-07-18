@@ -24,6 +24,10 @@ struct MessageActions {
     let inSpamContext: Bool
     /// The Snoozed smart view offers Wake instead of a new snooze.
     let inSnoozedContext: Bool
+    /// The message is soft-deleted (in Trash) — the triage surface offers
+    /// Restore (un-delete) in place of Trash. Thread-row surfaces don't know a
+    /// per-message deleted state, so they leave this false.
+    var isTrashed: Bool = false
     let scope: Scope
     /// Selection size (list multi-select); 1 everywhere else.
     var count: Int = 1
@@ -66,6 +70,8 @@ struct MessageActions {
     var archiveLabel: String { count > 1 ? "Archive \(count)" : "Archive" }
     var trashLabel: String { count > 1 ? "Trash \(count)" : "Trash" }
     var moveLabel: String { count > 1 ? "Move \(count) to Folder" : "Move to Folder" }
+    /// Un-delete: shown in place of Trash when the message is already trashed.
+    var restoreLabel: String { count > 1 ? "Restore \(count)" : "Restore" }
 
     /// Toolbar tooltips — scope names what the verb acts on.
     var archiveHelp: String { scope == .message ? "Archive message" : "Archive thread (e)" }

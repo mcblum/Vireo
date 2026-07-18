@@ -443,7 +443,7 @@ enum MCPTools {
     private static func plainText(of m: ParsedMessage) -> String {
         var text = m.body
         #if canImport(SwiftSoup)
-        if m.isHTML, let doc = try? SwiftSoup.parse(m.body), let t = try? doc.text() {
+        if m.isHTML, let t = HTMLGate.locked({ try? SwiftSoup.parse(m.body).text() }) {
             text = t
         }
         #endif

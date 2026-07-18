@@ -937,7 +937,7 @@ struct MessageListView: View {
 
     // MARK: - Triage actions
 
-    private enum Action { case archive, trash, move(MailFolder), markSpam, notSpam, toggleFlag, toggleUnread, reply, replyAll, forward, snooze(Date), remind(Date) }
+    private enum Action { case archive, trash, restore, move(MailFolder), markSpam, notSpam, toggleFlag, toggleUnread, reply, replyAll, forward, snooze(Date), remind(Date) }
 
     /// Run a triage verb on one or more threads (a single row, the whole
     /// selection, or a right-click target set). For actions that remove threads
@@ -959,6 +959,10 @@ struct MessageListView: View {
         case .trash:
             dismiss(targets)
             state.trash(targets)
+        case .restore:
+            // Un-delete: the thread leaves the Trash view for the Inbox.
+            dismiss(targets)
+            state.restore(targets)
         case .move(let folder):
             dismiss(targets)
             state.move(targets, to: folder)
@@ -1200,7 +1204,15 @@ struct MessageListView: View {
                 }
             }
         }
-        Button(role: .destructive) { perform(.trash, on: targets) } label: { Label(actions.trashLabel, systemImage: "trash") }
+        if actions.isTrashed {
+            // In a Trash view the destructive slot flips to rescue: trashing
+            // what's already trashed is meaningless — Restore un-deletes.
+            Button { perform(.restore, on: targets) } label: {
+                Label(actions.restoreLabel, systemImage: "arrow.uturn.backward")
+            }
+        } else {
+            Button(role: .destructive) { perform(.trash, on: targets) } label: { Label(actions.trashLabel, systemImage: "trash") }
+        }
         // Manual "run on selection" (WORKFLOWS.md §3 "manual"): every eligible
         // workflow — including disabled ones, the "macro that never
         // auto-fires" pattern — runs its actions on the selection as-is; the
