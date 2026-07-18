@@ -20,6 +20,17 @@ struct ReleaseNote: Identifiable {
 enum ReleaseNotes {
     static let all: [ReleaseNote] = [
         ReleaseNote(
+            version: "0.0.48",
+            date: "July 2026",
+            headline: "Restore from Trash \u{2014} and unsubscribes that fight back",
+            changes: [
+                "Trashed mail now shows a Restore button \u{2014} in the reader toolbar and every right-click menu \u{2014} wherever Trash used to be. One click returns the message to your inbox, and it works on mail that another app or device deleted too.",
+                "\u{201C}Not Spam\u{201D} is honest now. Clicking it on a message you\u{2019}d already deleted (or that sat in the Spam folder) used to silently do nothing \u{2014} the filter never learned, and the sender kept getting flagged. Now it always trains the filter and permanently trusts the sender \u{2014} while leaving deleted mail exactly where you put it. Restore is the way back; \u{201C}Not Spam\u{201D} is a verdict, not a move.",
+                "When your network\u{2019}s ad-blocker (Pi-hole, AdGuard Home) blocks an unsubscribe page, Vireo no longer opens a browser tab that\u{2019}s doomed to fail. A dialog names the block and offers real ways out: Vireo can fetch the page for you through secure DNS, press the page\u{2019}s confirm button on your behalf when there is one, fall back to an unsubscribe email \u{2014} or, with a webhook to your home automation, briefly unblock the domain and open the real page in your browser once it\u{2019}s reachable. Every path reports its true outcome on the subscription\u{2019}s attempt log, and Settings \u{25B8} Subscriptions documents the exact webhook request so you can build your own endpoint.",
+                "Attachments can now be dragged straight out of a message \u{2014} onto your Desktop, into a folder, or into another app.",
+                "Under the hood: all HTML parsing now runs through a single serialized gate, and the parsing library is pinned to an exact version \u{2014} defenses aimed at a rare crash pattern where memory corruption took the app down at random moments shortly after launch.",
+            ]),
+        ReleaseNote(
             version: "0.0.47",
             date: "July 2026",
             headline: "Forwards worth forwarding \u{2014} and a deep fix for macOS 14 and 15",
