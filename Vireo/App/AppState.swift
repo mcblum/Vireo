@@ -3144,7 +3144,9 @@ final class AppState: ObservableObject {
         let attempt = UnsubscribeAttempt(date: Date(), method: .browser, target: clicked)
         if let target = sub.info.httpURL, Self.sameUnsubscribeTarget(clicked, target) {
             DebugLog.info("unsubscribe: reader click on known target \(clicked) (\(key))")
-            subscriptions.recordAttempt(attempt, for: key, markUnsubscribed: true)
+            // A click is a hand-off, not a completion — the flag stays down until
+            // something knowable confirms it (or the user says so via the row menu).
+            subscriptions.recordAttempt(attempt, for: key, markUnsubscribed: false)
         } else if UnsubscribeLinkScanner.hrefMatches(clicked) {
             DebugLog.info("unsubscribe: reader click on unsubscribe-looking link \(clicked) (\(key))")
             subscriptions.recordAttempt(attempt, for: key, markUnsubscribed: false)
@@ -3209,8 +3211,9 @@ final class AppState: ObservableObject {
                 } else {
                     NSWorkspace.shared.open(url)   // open the page; the user confirms there
                     DebugLog.info("unsubscribe: opened \(s) in browser (\(key))")
+                    // Hand-off only — "opened the page" is not "unsubscribed".
                     self.subscriptions.recordAttempt(UnsubscribeAttempt(date: Date(), method: .browser, target: s),
-                                                     for: key, markUnsubscribed: true)
+                                                     for: key, markUnsubscribed: false)
                 }
             }
         } else if info.mailto != nil {
@@ -3229,8 +3232,9 @@ final class AppState: ObservableObject {
         draft.allowsBlankSend = true   // unsubscribe mails are empty by convention
         composeDraft = draft
         DebugLog.info("unsubscribe: drafted mailto \(mailto) (\(key))")
+        // Hand-off only — the draft may never be sent.
         subscriptions.recordAttempt(UnsubscribeAttempt(date: Date(), method: .mailto, target: mailto),
-                                    for: key, markUnsubscribed: true)
+                                    for: key, markUnsubscribed: false)
     }
 
     /// Blocked-sheet escape hatches: the user overrides the preflight (maybe
@@ -3241,7 +3245,7 @@ final class AppState: ObservableObject {
         DebugLog.info("unsubscribe: opened \(request.url.absoluteString) in browser DESPITE DNS block (\(key))")
         subscriptions.recordAttempt(UnsubscribeAttempt(date: Date(), method: .browser,
                                                        target: request.url.absoluteString),
-                                    for: key, markUnsubscribed: true)
+                                    for: key, markUnsubscribed: false)   // hand-off only
     }
     func draftUnsubscribeEmail(for request: UnsubscribeBlockedRequest) {
         draftUnsubscribeEmail(request.info, key: request.sender.address.lowercased())
@@ -3934,9 +3938,12 @@ final class SubscriptionStore: ObservableObject {
         persist()
     }
 
-    func markUnsubscribed(_ key: String) {
+    /// The user's manual override (row context menu): they finished — or undid —
+    /// an unsubscribe in the browser, and Vireo has no way to know. Their word
+    /// is recorded as their word, in both directions.
+    func setUnsubscribed(_ key: String, _ value: Bool) {
         guard var s = items[key.lowercased()] else { return }
-        s.unsubscribed = true
+        s.unsubscribed = value
         items[key.lowercased()] = s
         revision += 1
         persist()
@@ -3947,8 +3954,11 @@ final class SubscriptionStore: ObservableObject {
     static let attemptCap = 10
 
     /// Append an unsubscribe attempt (the row's detail popover shows it raw) and
-    /// optionally flip the unsubscribed flag — one-click success, or the hand-off
-    /// paths where the user finishes elsewhere.
+    /// optionally flip the unsubscribed flag. Since 0.0.49 the flag flips ONLY on
+    /// KNOWABLE success (a one-click 2xx, a DoH fetch whose page reads as done) —
+    /// hand-offs (browser, mailto) record the attempt and leave the row subscribed;
+    /// "opened the page" is not "unsubscribed" (field incident 2026-07-18: a
+    /// failed browser hand-off displayed as success and got the entry forgotten).
     func recordAttempt(_ attempt: UnsubscribeAttempt, for key: String, markUnsubscribed: Bool) {
         guard var s = items[key.lowercased()] else { return }
         s.attempts = Array((s.attemptLog + [attempt]).suffix(Self.attemptCap))

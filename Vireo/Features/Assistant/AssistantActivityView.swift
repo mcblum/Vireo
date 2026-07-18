@@ -792,7 +792,10 @@ private struct SubscriptionsList: View {
             NativeList(items: filtered,
                        version: store.revision &+ search.hashValue &+ filter.rawValue.hashValue,
                        rowHeight: 70) { sub in
-                SubscriptionRow(sub: sub, onUnsubscribe: { onUnsubscribe(sub) }, onForget: { store.remove(sub.id) })
+                SubscriptionRow(sub: sub,
+                                onUnsubscribe: { onUnsubscribe(sub) },
+                                onSetUnsubscribed: { store.setUnsubscribed(sub.id, $0) },
+                                onForget: { store.remove(sub.id) })
             }
         }
     }
@@ -812,14 +815,24 @@ private struct SubscriptionsList: View {
 private struct SubscriptionRow: View {
     let sub: Subscription
     var onUnsubscribe: () -> Void
+    /// The user's manual verdict — "I finished it in the browser" (or undid it).
+    var onSetUnsubscribed: (Bool) -> Void
     var onForget: () -> Void
     @State private var hovering = false
     @State private var showingAttempts = false
     @State private var pushedCursor = false
+    /// Forget is a deletion → always confirm (DESIGN.md; field incident
+    /// 2026-07-18: a mis-click silently dropped an entry).
+    @State private var confirmingForget = false
 
     private var lastAttempt: UnsubscribeAttempt? { sub.attemptLog.last }
     private var lastFailed: Bool { lastAttempt?.succeeded == false }
     private var hasAttempts: Bool { !sub.attemptLog.isEmpty }
+    /// Last attempt was a hand-off (browser/mailto) or an unconfirmed fetch —
+    /// Vireo can't know the outcome; surface that instead of implying success.
+    private var lastUnconfirmed: Bool {
+        !sub.unsubscribed && lastAttempt != nil && lastAttempt?.succeeded == nil
+    }
 
     var body: some View {
         HStack(spacing: 10) {
@@ -830,6 +843,11 @@ private struct SubscriptionRow: View {
                     // Surface the failure inline; the click-through has the raw result.
                     Text("Unsubscribe failed · \(a.httpStatus.map { "HTTP \($0)" } ?? (a.error ?? "no response"))")
                         .font(.caption2).foregroundStyle(.orange).lineLimit(1)
+                } else if lastUnconfirmed, let a = lastAttempt {
+                    // A hand-off isn't a result — say so, and point at the
+                    // manual confirm (right-click ▸ Mark as Unsubscribed).
+                    Text("\(a.method.label) · unconfirmed — right-click to mark done")
+                        .font(.caption2).foregroundStyle(.secondary).lineLimit(1)
                 } else if !sub.lastSubject.isEmpty {
                     Text(MIMEHeader.decode(sub.lastSubject)).font(.caption2).foregroundStyle(.tertiary).lineLimit(1)
                 }
@@ -858,7 +876,21 @@ private struct SubscriptionRow: View {
         }
         .contextMenu {
             if hasAttempts { Button("Show Unsubscribe Attempts") { showingAttempts = true } }
-            Button("Forget this entry") { onForget() }
+            // Manual verdict: hand-offs no longer flip the flag, so this is how
+            // "I finished it in the browser" gets recorded — as the user's word.
+            if sub.unsubscribed {
+                Button("Mark as Still Subscribed") { onSetUnsubscribed(false) }
+            } else {
+                Button("Mark as Unsubscribed") { onSetUnsubscribed(true) }
+            }
+            Button("Forget this entry…", role: .destructive) { confirmingForget = true }
+        }
+        .confirmationDialog("Forget \(MIMEHeader.decode(sub.senderName))?",
+                            isPresented: $confirmingForget, titleVisibility: .visible) {
+            Button("Forget Entry", role: .destructive) { onForget() }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text("Removes this subscription and its unsubscribe history from the list. It returns if another email from this sender is opened.")
         }
     }
 }

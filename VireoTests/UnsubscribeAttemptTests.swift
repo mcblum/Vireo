@@ -42,6 +42,22 @@ final class UnsubscribeAttemptTests: XCTestCase {
         XCTAssertEqual(sub?.attemptLog.last?.httpStatus, 500)
     }
 
+    func testManualVerdict_togglesBothDirections() {
+        // Hand-offs (browser/mailto) no longer flip the flag — the row's
+        // "Mark as Unsubscribed" is the user's word, recordable both ways.
+        let store = SubscriptionStore()
+        store.record(makeSubscription())
+        let handOff = UnsubscribeAttempt(date: Date(), method: .browser,
+                                         target: "https://example.com/unsub")
+        store.recordAttempt(handOff, for: "list@example.com", markUnsubscribed: false)
+        XCTAssertEqual(store.items["list@example.com"]?.unsubscribed, false,
+                       "a hand-off is not a completion")
+        store.setUnsubscribed("LIST@example.com", true)
+        XCTAssertEqual(store.items["list@example.com"]?.unsubscribed, true)
+        store.setUnsubscribed("list@example.com", false)
+        XCTAssertEqual(store.items["list@example.com"]?.unsubscribed, false)
+    }
+
     func testSuccessfulAttemptMarksUnsubscribedAndKeepsRecord() {
         let store = SubscriptionStore()
         store.record(makeSubscription())
