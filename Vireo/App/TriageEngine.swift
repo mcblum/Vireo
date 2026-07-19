@@ -9,11 +9,11 @@ import Combine
 /// directly.
 ///
 /// What stays in AppState: the thin public verb WRAPPERS (selector building +
-/// list UI state like `optimisticallyRead`), the undo STACK + toast (observed
-/// UI state — the Edit menu and the list toast watch AppState), and the
-/// mail-event subscribers. The engine records an undo by handing the op to
-/// `hooks.pushUndo`; AppState's `undo()` pops and hands ops back to
-/// `applyInverse`.
+/// list UI state like `optimisticallyRead`), the mail-event subscribers, and
+/// the undo() INTENT. The undo STACK + toast live on UndoModel (observed UI
+/// state — the Edit menu and the list toast watch the model). The engine
+/// records an undo by handing the op to `hooks.pushUndo`; AppState's `undo()`
+/// pops from the model and hands ops back to `applyInverse`.
 ///
 /// AppState-free: account/server/auth resolution, folder knowledge, and the
 /// sync triggers are injected as `Hooks`; the shared stores (notmuch, the
@@ -38,7 +38,7 @@ final class TriageEngine {
         var reindexAfterPurge: @MainActor () async -> Void
         /// Sender-rule snapshots changed (undo retracted a rule).
         var rebuildSpamFilter: @MainActor () -> Void
-        /// Record an operation on AppState's (observed) undo stack.
+        /// Record an operation on the (observed) UndoModel stack.
         var pushUndo: @MainActor (UndoableOperation) -> Void
     }
 

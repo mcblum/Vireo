@@ -17,6 +17,8 @@ struct MessageWindowRequest: Codable, Hashable {
 struct ReaderView: View {
     @EnvironmentObject var assistant: AssistantEngine
     @EnvironmentObject var state: AppState
+    @EnvironmentObject var selection: SelectionModel  // the reader FOLLOWS selection — observed
+                                                      // here, not via AppState (per-click isolation)
     @EnvironmentObject var activity: LLMActivityLog   // assistant verdict banner
     /// The system appearance. Reader mode follows it (so a plain-text or restyled
     /// message goes dark with the rest of the app); Original mode stays on white.
@@ -33,7 +35,7 @@ struct ReaderView: View {
     /// Standalone window opened on ONE message (a selected conversation block's
     /// "Open Message in New Window") — the thread is scoped to just that message.
     var soloMessage: Bool = false
-    private var sourceID: Message.ID? { overrideMessageID ?? state.selectedMessageID }
+    private var sourceID: Message.ID? { overrideMessageID ?? selection.selectedMessageID }
     private var isWindow: Bool { overrideMessageID != nil }
 
     @State private var messages: [ParsedMessage] = []   // the whole thread, oldest → newest
@@ -63,7 +65,7 @@ struct ReaderView: View {
 
     /// The message the user has singled out within the thread (nil = whole thread).
     private var focusedSingle: ParsedMessage? {
-        guard !isWindow, let fid = state.focusedMessageID else { return nil }
+        guard !isWindow, let fid = selection.focusedMessageID else { return nil }
         return messages.first { $0.id == fid }
     }
     /// The in-conversation selection, if it's still part of the open thread.
@@ -100,7 +102,7 @@ struct ReaderView: View {
             Divider()
             if sourceID == nil {
                 BirdOnWireEmptyState(
-                    message: state.selectedMessageIDs.count > 1 ? "\(state.selectedMessageIDs.count) messages selected" : "No message selected")
+                    message: selection.selectedMessageIDs.count > 1 ? "\(selection.selectedMessageIDs.count) messages selected" : "No message selected")
             } else {
                 // Everything below the toolbar rides the horizontal squeeze
                 // scroller: content holds the reader's minimum width and pans
@@ -113,6 +115,7 @@ struct ReaderView: View {
                 HorizontalReaderScroller(minContentWidth: WindowFloors.readerRoom) {
                     scrolledContent
                         .environmentObject(state)
+                        .environmentObject(selection)
                         .environmentObject(assistant)
                         .environmentObject(activity)
                         .environmentObject(state.unreadCounter)
@@ -391,8 +394,8 @@ struct ReaderView: View {
     /// A standalone message window has no list to advance, so it just clears.
     private func advancePastCurrent() {
         guard !isWindow else { return }
-        if let id = state.selectedMessageID { state.advanceSelection(pastThreadID: id) }
-        else { state.selectedMessageID = nil }
+        if let id = selection.selectedMessageID { selection.advanceSelection(pastThreadID: id) }
+        else { selection.selectedMessageID = nil }
     }
 
     static func dateString(_ d: Date) -> String { d.formatted(date: .abbreviated, time: .shortened) }
@@ -539,11 +542,11 @@ struct ReaderView: View {
                 VStack(alignment: .leading, spacing: 3) {
                     Text(m.subject.isEmpty ? "(no subject)" : m.subject)
                         .font(Theme.title).lineLimit(2)
-                    if let fid = state.focusedMessageID,
+                    if let fid = selection.focusedMessageID,
                        let idx = messages.firstIndex(where: { $0.id == fid }) {
                         // Single-message view: offer a way back to the full thread.
                         HStack(spacing: 8) {
-                            Button { state.focusedMessageID = nil } label: {
+                            Button { selection.focusedMessageID = nil } label: {
                                 Label("Conversation", systemImage: "chevron.left").font(.caption)
                             }
                             .buttonStyle(.borderless).foregroundStyle(.tint)
@@ -981,8 +984,8 @@ struct ReaderView: View {
             if let active = activeMessage { state.noteSubscription(active) }   // harvest List-Unsubscribe
             // Drop a focus that belongs to a different thread (e.g. after switching).
             // Only the main reader owns the global focus; windows leave it alone.
-            if !isWindow, let f = state.focusedMessageID, !thread.contains(where: { $0.id == f }) {
-                state.focusedMessageID = nil
+            if !isWindow, let f = selection.focusedMessageID, !thread.contains(where: { $0.id == f }) {
+                selection.focusedMessageID = nil
             }
             flagged = activeMessage.map(state.effectiveIsFlagged) ?? false
             unread = false                       // opening it marks the thread read

@@ -55,6 +55,8 @@ struct VireoApp: App {
                 .environmentObject(state.syncEngine)    // sync status/last-sync, isolated from AppState
                 .environmentObject(state.syncActivity)  // high-frequency sync progress, isolated from AppState
                 .environmentObject(state.searchField)  // live typing, isolated the same way
+                .environmentObject(state.selection)    // per-click selection churn, isolated the same way
+                .environmentObject(state.undoModel)    // undo stack/toast churn, isolated the same way
                 .environmentObject(state.unsubscribeEngine) // blocked-sheet request, isolated from AppState
                 .environmentObject(appUpdater)          // drives the sidebar "Relaunch to update" pill
                 // Floor only; the real min (WindowFloors) is enforced
@@ -73,18 +75,20 @@ struct VireoApp: App {
             // focused sub-message, else the newest of the thread) as a raw .eml.
             // Inserted after New (NOT `replacing: .saveItem`) — a non-document
             // SwiftUI app has no .saveItem group, so "replacing" renders nothing.
+            //
+            // The selection/undo-dependent menu items below live in their own
+            // observing views: selection and the undo stack moved off AppState
+            // (SelectionModel / UndoModel), so the App body no longer
+            // re-evaluates per click — each item view observes the model it
+            // reads, keeping enable/disable and the Undo title live.
             CommandGroup(after: .newItem) {
-                Button("Save As…") { state.exportSelectedMessage() }
-                    .keyboardShortcut("s", modifiers: [.command, .shift])
-                    .disabled(state.selectedMessageID == nil)
+                SaveAsCommand(state: state, selection: state.selection)
             }
             // File ▸ Print… — prints the reader's currently-displayed message via
             // the registered web view (see MessagePrinter). Disabled with nothing
             // selected; a no-op in DEV_NO_WEBKIT builds (no web view ever registers).
             CommandGroup(replacing: .printItem) {
-                Button("Print…") { MessagePrinter.printCurrentMessage() }
-                    .keyboardShortcut("p", modifiers: .command)
-                    .disabled(state.selectedMessageID == nil)
+                PrintCommand(selection: state.selection)
             }
             // ⌘Z is contextual: inside a text editor (the composer, the Query
             // Workbench) it drives that editor's own undo/redo via the focused
@@ -92,65 +96,13 @@ struct VireoApp: App {
             // mailbox op (trash / archive / move / mark spam) via AppState.undo().
             // See UndoableOperation.
             CommandGroup(replacing: .undoRedo) {
-                Button(state.composeDraft == nil && !state.queryWorkbenchActive
-                       ? (state.canUndoSend ? "Undo Send"
-                          : state.undoStack.last.map { "Undo \($0.menuName)" } ?? "Undo")
-                       : "Undo") {
-                    if let um = NSApplication.shared.keyWindow?.firstResponder?.undoManager, um.canUndo {
-                        um.undo()          // e.g. typing in the rich editor / workbench
-                    } else {
-                        state.undo()       // reversible mailbox op
-                    }
-                }
-                .keyboardShortcut("z", modifiers: .command)
-                .disabled(state.composeDraft == nil && !state.queryWorkbenchActive
-                          && !state.canUndo)
-
-                Button("Redo") {
-                    NSApplication.shared.keyWindow?.firstResponder?.undoManager?.redo()
-                }
-                .keyboardShortcut("z", modifiers: [.command, .shift])
-                // Mailbox ops have no redo; text editors do.
-                .disabled(state.composeDraft == nil && !state.queryWorkbenchActive)
+                UndoRedoCommands(state: state, undoModel: state.undoModel)
             }
             // Message menu — reply verbs for the current selection, Mail-style.
             // (⌘R is safe from the web view's reload: content JS/navigation are
             // ours, and menu key equivalents win over responder-chain handling.)
             CommandMenu("Message") {
-                Button("Reply") { state.replyToSelection(all: false) }
-                    .keyboardShortcut("r", modifiers: .command)
-                    .disabled(state.selectedMessageID == nil || state.composeDraft != nil)
-                Button("Reply All") { state.replyToSelection(all: true) }
-                    .keyboardShortcut("r", modifiers: [.command, .shift])
-                    .disabled(state.selectedMessageID == nil || state.composeDraft != nil)
-                Divider()
-                // Parity with the row / message context menus — every triage verb
-                // reachable from the menu bar, acting on the selected conversation.
-                Menu("Snooze") {
-                    SnoozeMenuItems { date in state.snoozeSelection(until: date) } custom: {
-                        state.customSnoozeRequest = CustomSnoozeRequest(kind: .snooze) { date in
-                            state.snoozeSelection(until: date)
-                        }
-                    }
-                }
-                .disabled(state.selectedMessageID == nil)
-                Menu("Remind Me") {
-                    SnoozeMenuItems { date in state.remindSelection(at: date) } custom: {
-                        state.customSnoozeRequest = CustomSnoozeRequest(kind: .reminder) { date in
-                            state.remindSelection(at: date)
-                        }
-                    }
-                }
-                .disabled(state.selectedMessageID == nil)
-                Divider()
-                Button("Archive") {
-                    if let id = state.selectedMessageID { state.archiveThread(messageID: id) }
-                }
-                .disabled(state.selectedMessageID == nil)
-                Button("Trash") {
-                    if let id = state.selectedMessageID { state.trashThread(messageID: id) }
-                }
-                .disabled(state.selectedMessageID == nil)
+                MessageMenuCommands(state: state, selection: state.selection)
             }
             CommandGroup(replacing: .appSettings) { SettingsMenuCommand() }
             // Custom About panel (app icon, version, developer credit) in place of the default.
@@ -176,6 +128,7 @@ struct VireoApp: App {
                     .environmentObject(state.assistant)      // scenes don't inherit RootView's env
                     .environmentObject(state.contactStore)   // contact cards from the header
                     .environmentObject(state.folderStore)    // Move to Folder menu items
+                    .environmentObject(state.selection)      // ReaderView declares it (windows ignore it)
                     .frame(minWidth: 620, minHeight: 440)
             }
         }
@@ -257,6 +210,108 @@ struct VireoApp: App {
         }
         .windowResizability(.contentSize)
         .defaultPosition(.center)
+    }
+}
+
+// MARK: - Observing menu-command views
+//
+// Selection and undo state live on their own ObservableObjects (SelectionModel /
+// UndoModel) so per-click churn doesn't re-evaluate the whole App body. Menu
+// items that READ that state must therefore observe the models themselves —
+// a plain closure capture would go stale (menus only re-render when an observed
+// object of THEIR view publishes). Each also observes AppState for the root
+// state it still reads (composeDraft, queryWorkbenchActive, pendingSends).
+
+/// File ▸ Save As… — enabled only with a selected conversation.
+private struct SaveAsCommand: View {
+    @ObservedObject var state: AppState
+    @ObservedObject var selection: SelectionModel
+    var body: some View {
+        Button("Save As…") { state.exportSelectedMessage() }
+            .keyboardShortcut("s", modifiers: [.command, .shift])
+            .disabled(selection.selectedMessageID == nil)
+    }
+}
+
+/// File ▸ Print… — enabled only with a selected conversation.
+private struct PrintCommand: View {
+    @ObservedObject var selection: SelectionModel
+    var body: some View {
+        Button("Print…") { MessagePrinter.printCurrentMessage() }
+            .keyboardShortcut("p", modifiers: .command)
+            .disabled(selection.selectedMessageID == nil)
+    }
+}
+
+/// Edit ▸ Undo/Redo — the Undo title names the top mailbox op ("Undo Delete")
+/// and enable/disable follows the stack, so this view observes UndoModel.
+private struct UndoRedoCommands: View {
+    @ObservedObject var state: AppState
+    @ObservedObject var undoModel: UndoModel
+    var body: some View {
+        Button(state.composeDraft == nil && !state.queryWorkbenchActive
+               ? (state.canUndoSend ? "Undo Send"
+                  : undoModel.stack.last.map { "Undo \($0.menuName)" } ?? "Undo")
+               : "Undo") {
+            if let um = NSApplication.shared.keyWindow?.firstResponder?.undoManager, um.canUndo {
+                um.undo()          // e.g. typing in the rich editor / workbench
+            } else {
+                state.undo()       // reversible mailbox op
+            }
+        }
+        .keyboardShortcut("z", modifiers: .command)
+        .disabled(state.composeDraft == nil && !state.queryWorkbenchActive
+                  && !state.canUndo)
+
+        Button("Redo") {
+            NSApplication.shared.keyWindow?.firstResponder?.undoManager?.redo()
+        }
+        .keyboardShortcut("z", modifiers: [.command, .shift])
+        // Mailbox ops have no redo; text editors do.
+        .disabled(state.composeDraft == nil && !state.queryWorkbenchActive)
+    }
+}
+
+/// The Message menu's items — reply/snooze/triage verbs for the current
+/// selection; every `.disabled` reads the live selection from the model.
+private struct MessageMenuCommands: View {
+    @ObservedObject var state: AppState
+    @ObservedObject var selection: SelectionModel
+    var body: some View {
+        Button("Reply") { state.replyToSelection(all: false) }
+            .keyboardShortcut("r", modifiers: .command)
+            .disabled(selection.selectedMessageID == nil || state.composeDraft != nil)
+        Button("Reply All") { state.replyToSelection(all: true) }
+            .keyboardShortcut("r", modifiers: [.command, .shift])
+            .disabled(selection.selectedMessageID == nil || state.composeDraft != nil)
+        Divider()
+        // Parity with the row / message context menus — every triage verb
+        // reachable from the menu bar, acting on the selected conversation.
+        Menu("Snooze") {
+            SnoozeMenuItems { date in state.snoozeSelection(until: date) } custom: {
+                state.customSnoozeRequest = CustomSnoozeRequest(kind: .snooze) { date in
+                    state.snoozeSelection(until: date)
+                }
+            }
+        }
+        .disabled(selection.selectedMessageID == nil)
+        Menu("Remind Me") {
+            SnoozeMenuItems { date in state.remindSelection(at: date) } custom: {
+                state.customSnoozeRequest = CustomSnoozeRequest(kind: .reminder) { date in
+                    state.remindSelection(at: date)
+                }
+            }
+        }
+        .disabled(selection.selectedMessageID == nil)
+        Divider()
+        Button("Archive") {
+            if let id = selection.selectedMessageID { state.archiveThread(messageID: id) }
+        }
+        .disabled(selection.selectedMessageID == nil)
+        Button("Trash") {
+            if let id = selection.selectedMessageID { state.trashThread(messageID: id) }
+        }
+        .disabled(selection.selectedMessageID == nil)
     }
 }
 

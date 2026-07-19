@@ -11,6 +11,8 @@ import AppKit
 struct MessageListView: View {
     @EnvironmentObject var assistant: AssistantEngine
     @EnvironmentObject var state: AppState
+    @EnvironmentObject var selection: SelectionModel  // per-click churn — observed here, not via AppState
+    @EnvironmentObject var undoModel: UndoModel       // undo stack/toast — same isolation
     @EnvironmentObject var syncEngine: SyncEngine
     @EnvironmentObject var activity: LLMActivityLog   // assistant verdicts, shown inline
     @Environment(\.openWindow) private var openWindow
@@ -202,23 +204,23 @@ struct MessageListView: View {
                                                    textSize: TextSize.from(textSizeRaw)),
                     expanded: expanded,
                     previews: previews,
-                    focusedID: state.focusedMessageID,
+                    focusedID: selection.focusedMessageID,
                     // Selecting a thread clears any single-message focus (back to the
                     // conversation); sub-message taps set focus instead.
                     selection: Binding(
-                        get: { state.selectedMessageIDs },
-                        set: { state.selectedMessageIDs = $0; state.focusedMessageID = nil }
+                        get: { selection.selectedMessageIDs },
+                        set: { selection.selectedMessageIDs = $0; selection.focusedMessageID = nil }
                     ),
                     scrollTargetID: scrollTarget,
                     onToggleExpand: { toggleExpand($0) },
                     onSelectChild: { top, id in state.focusMessage(top: top, id: id) },
-                    onClearFocus: { if state.focusedMessageID != nil { state.focusedMessageID = nil } },
+                    onClearFocus: { if selection.focusedMessageID != nil { selection.focusedMessageID = nil } },
                     menu: { AnyView(contextMenu(for: $0)) },
                     childMenu: { AnyView(childContextMenu(for: $0)) },
                     onMove: { moveSelection(by: $0) },
                     onChar: { handleTriageChar($0) },
                     onDelete: { deleteKeyPressed() },
-                    onSelectAll: { state.selectedMessageIDs = Set(displayedThreads.map(\.id)) }
+                    onSelectAll: { selection.selectedMessageIDs = Set(displayedThreads.map(\.id)) }
                 )
             }
             // Footer: sync status (left) + message count (right). Top stays reserved
@@ -241,15 +243,15 @@ struct MessageListView: View {
         // clears the optimistic-hide set so a just-undone row reappears immediately,
         // even if its triage reload hadn't committed yet.
         .overlay(alignment: .bottom) {
-            if let op = state.undoToast {
+            if let op = undoModel.toast {
                 UndoToast(operation: op,
                           onUndo: { optimisticallyHidden = []; state.undo() },
-                          onDismiss: { if state.undoToast?.id == op.id { state.undoToast = nil } })
+                          onDismiss: { if undoModel.toast?.id == op.id { undoModel.toast = nil } })
                     .padding(.bottom, Theme.bottomBarHeight + Theme.sidebarBottomInset + 10)
                     .transition(.move(edge: .bottom).combined(with: .opacity))
             }
         }
-        .animation(.spring(response: 0.32, dampingFraction: 0.86), value: state.undoToast?.id)
+        .animation(.spring(response: 0.32, dampingFraction: 0.86), value: undoModel.toast?.id)
         .task(id: state.reloadKey) { await reload() }
         .onChange(of: loadAll) { if loadAll { Task { await reload() } } }   // "Load all" → re-query uncapped
         // Recompute the cached view ONLY when an input changes (never on selection).
@@ -350,11 +352,11 @@ struct MessageListView: View {
         // dots survived the click (reads don't re-query by design, so nothing
         // refetched). Mirror the optimistic read overlay onto the cache.
         .onChange(of: state.optimisticallyRead) { syncPreviewReadState() }
-        .onChange(of: state.revealTick) { revealSelectedThread() }   // Assistant "open" → scroll to it
+        .onChange(of: selection.revealTick) { revealSelectedThread() }   // Assistant "open" → scroll to it
         // Reader triaged the open message → advance selection to the next one (+ hide it),
         // exactly like triaging from the list, so it flows to the next message.
-        .onChange(of: state.advanceTick) {
-            if let id = state.advancePastThreadID,
+        .onChange(of: selection.advanceTick) {
+            if let id = selection.advancePastThreadID,
                let t = displayedThreads.first(where: { $0.id == id }) { dismiss([t]) }
         }
         // Measure the COLUMN (not the window — the sidebar/reader widths are
@@ -884,7 +886,7 @@ struct MessageListView: View {
     /// Keep the selected thread visible across a query change: if it's in the new
     /// results, ask the list to scroll to it.
     private func revealSelectedThread() {
-        guard let sel = state.selectedMessageIDs.first,
+        guard let sel = selection.selectedMessageIDs.first,
               displayedThreads.contains(where: { $0.id == sel }) else { scrollTarget = nil; return }
         // Re-trigger even if the same row was the previous target.
         scrollTarget = nil
@@ -997,7 +999,7 @@ struct MessageListView: View {
     /// Right-click acts on the whole selection if the clicked row is part of it,
     /// otherwise just that row (standard macOS behaviour).
     private func contextTargets(_ thread: ThreadSummary) -> [ThreadSummary] {
-        let sel = state.selectedMessageIDs
+        let sel = selection.selectedMessageIDs
         // Only a genuine multi-selection needs the O(n) gather over all threads; the
         // common case (single selection, or right-clicking a non-selected row) is just
         // this one row. The context menu is built eagerly per cell on every rebuild, so
@@ -1365,7 +1367,7 @@ struct MessageListView: View {
         guard let last = visible.lastIndex(where: { ids.contains($0.id) }) else { return }
         let next = visible[(last + 1)...].first { !ids.contains($0.id) }
             ?? visible[..<last].last { !ids.contains($0.id) }
-        state.selectedMessageIDs = next.map { [$0.id] } ?? []
+        selection.selectedMessageIDs = next.map { [$0.id] } ?? []
     }
 
     /// Move the (collapsed) selection by `offset` from the last selected row (j/k).
@@ -1375,18 +1377,18 @@ struct MessageListView: View {
         let visible = displayedThreads
         guard !visible.isEmpty else { return }
         let targetID: String
-        if let idx = visible.lastIndex(where: { state.selectedMessageIDs.contains($0.id) }) {
+        if let idx = visible.lastIndex(where: { selection.selectedMessageIDs.contains($0.id) }) {
             targetID = visible[min(max(idx + offset, 0), visible.count - 1)].id
         } else {
             targetID = visible[0].id
         }
-        state.selectedMessageIDs = [targetID]
+        selection.selectedMessageIDs = [targetID]
         scrollTarget = nil
         DispatchQueue.main.async { scrollTarget = targetID }
     }
 
     private var selectedThreads: [ThreadSummary] {
-        displayedThreads.filter { state.selectedMessageIDs.contains($0.id) }
+        displayedThreads.filter { selection.selectedMessageIDs.contains($0.id) }
     }
 
     /// Single-key triage from the table (e/#/s/u/r/a/f), acting on the whole selection.

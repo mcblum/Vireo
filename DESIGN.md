@@ -80,7 +80,9 @@ remedy is the **numbered-cuts program** — engines extracted one responsibility
 a time on a single consistent pattern (SyncEngine #1, AssistantEngine #2,
 TriageEngine #3, FolderStore #4, SpamPipeline #5, OutboxEngine #6, ReminderEngine
 #7, ContactStore #8, UnreadCounter #9, UnsubscribeEngine #10, plus
-SearchFieldModel and SnippetStore). The rules that keep it spare:
+SearchFieldModel, SnippetStore, SelectionModel, and UndoModel — the last two
+carry the per-click message-selection churn and the undo stack/toast, so a click
+or a delete invalidates only their own observers). The rules that keep it spare:
 
 1. **New subsystems start as engines, never as AppState methods.** Build a class
    in `Backend/` (or `App/` for UI-adjacent models) with a **hooks struct** for
@@ -121,7 +123,7 @@ listeners subscribe in `subscribeToMailEvents()` and each does its own thing:
   it out to every classifier, so bogofilter learns and rules/LLM no-op).
 - The assistant reconciles its activity log + inline verdicts + `llm-*` tags, and
   teaches the model when it had disagreed.
-- The undo log (`AppState.undoStack` / `UndoableOperation`) records each user op with the
+- The undo log (`UndoModel` / `UndoableOperation`) records each user op with the
   inverse needed to reverse it (⌘Z). This is the canonical example of the rule paying off:
   Undo was added as **one more `sink`**, not by touching any triage verb. The `.outcome`
   event carries the pre-move `files` (so the source folder resolves) and the destination,

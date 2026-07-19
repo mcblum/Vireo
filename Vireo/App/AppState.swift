@@ -202,22 +202,36 @@ final class AppState: ObservableObject {
         }
     }
 
-    /// Multi-selection of thread rows (⌘-click, ⇧-click, ⌘A). Drives the list
-    /// highlight and bulk triage.
-    @Published var selectedMessageIDs: Set<Message.ID> = []
+    /// Message-selection state (selected rows, sub-message focus, reveal/advance
+    /// ticks) lives on its own ObservableObject — SelectionModel — because it
+    /// churns on every click and arrow-key step (see the model's doc). Views
+    /// that REACT to selection observe the model; the non-published forwarders
+    /// below keep pull readers (verbs, oracle inputs, export/reply) unchanged.
+    let selection = SelectionModel()
+
+    /// Forwarder — multi-selection of thread rows (⌘-click, ⇧-click, ⌘A).
+    /// Drives the list highlight and bulk triage. NOT @Published here on
+    /// purpose: selection churn must invalidate only the model's observers,
+    /// never every AppState observer in the window.
+    var selectedMessageIDs: Set<Message.ID> {
+        get { selection.selectedMessageIDs }
+        set { selection.selectedMessageIDs = newValue }
+    }
 
     /// The single open message — the reader opens one only when exactly one row
     /// is selected. Setting it replaces the whole selection (keeps existing
     /// single-selection call sites working).
     var selectedMessageID: Message.ID? {
-        get { selectedMessageIDs.count == 1 ? selectedMessageIDs.first : nil }
-        set { selectedMessageIDs = newValue.map { [$0] } ?? [] }
+        get { selection.selectedMessageID }
+        set { selection.selectedMessageID = newValue }
     }
 
-    /// A specific message *within* the open thread to view on its own (so you can
-    /// reply to a non-latest message). nil = show the whole conversation. Set by
-    /// clicking a sub-message in an expanded thread; cleared by selecting a thread.
-    @Published var focusedMessageID: Message.ID?
+    /// Forwarder — a specific message *within* the open thread to view on its
+    /// own (see SelectionModel.focusedMessageID).
+    var focusedMessageID: Message.ID? {
+        get { selection.focusedMessageID }
+        set { selection.focusedMessageID = newValue }
+    }
 
     /// Open `messageID` as a single message inside its thread `top`, keeping the
     /// parent thread row selected (pink).
@@ -377,15 +391,20 @@ final class AppState: ObservableObject {
     let mailEvents = PassthroughSubject<MailEvent, Never>()
     private var eventCancellables = Set<AnyCancellable>()
 
-    /// Undo stack of reversible mailbox operations (most recent last), recorded by the
-    /// mail-event subscriber and replayed by `undo()`. In-memory / session-only and
-    /// capped — server state can drift across launches, so cross-launch undo is out.
-    @Published private(set) var undoStack: [UndoableOperation] = []
-    /// The most recent op, surfaced as the list's "· Undo" toast. Cleared when the toast
-    /// is dismissed or times out; the op stays on `undoStack` for ⌘Z regardless.
-    @Published var undoToast: UndoableOperation?
-    private let undoStackLimit = 20
-    var canUndo: Bool { !undoStack.isEmpty || canUndoSend }
+    /// Undo bookkeeping (stack + toast) lives on its own ObservableObject —
+    /// UndoModel — because it churns on every reversible op (see the model's
+    /// doc). Views that react observe the model (Edit ▸ Undo, the list toast);
+    /// these non-published forwarders keep pull readers unchanged. The undo()
+    /// INTENT stays here: it consults pendingSends and applies inverses.
+    let undoModel = UndoModel()
+    /// Forwarder — the stack of reversible ops (most recent last).
+    var undoStack: [UndoableOperation] { undoModel.stack }
+    /// Forwarder — the list's "· Undo" toast.
+    var undoToast: UndoableOperation? {
+        get { undoModel.toast }
+        set { undoModel.toast = newValue }
+    }
+    var canUndo: Bool { undoModel.canUndo || canUndoSend }
     /// A send whose hold is still counting down — ⌘Z stops it (see `undo()`).
     var canUndoSend: Bool { pendingSends.contains { $0.canUndo } }
 
@@ -2310,24 +2329,17 @@ final class AppState: ObservableObject {
     var openRawSourceWindow: ((RawSourceRequest) -> Void)?
     var openComposeWindow: ((UUID) -> Void)?
 
-    /// Bump to ask the message list to scroll to + open the current selection.
-    @Published var revealTick = 0
-
-    /// Bump to ask the message list to advance the selection to the message AFTER the
-    /// given thread — used when triage (delete / spam / archive / move) happens from the
-    /// reader, which doesn't know the list order. Keeps triage flowing to the next
-    /// message (in both the list and the reader) instead of dumping you on empty.
-    @Published var advanceTick = 0
-    private(set) var advancePastThreadID: String?
-    func advanceSelection(pastThreadID id: String) { advancePastThreadID = id; advanceTick += 1 }
+    // The reveal/advance ticks live on SelectionModel (the message list is
+    // their one observer); `advanceSelection` forwards for reader/intent code.
+    func advanceSelection(pastThreadID id: String) { selection.advanceSelection(pastThreadID: id) }
     /// Open a message from the Assistant view: select it (the reader loads it) and
     /// scroll the list to it. Pass `in:` to first switch the sidebar to the mailbox
     /// that holds the message (e.g. "spam" for one that's already been moved), so it
     /// actually appears in the list to be highlighted — just like inbox reveals.
-    func revealMessage(_ id: String, in selection: String? = nil) {
-        if let selection, sidebarSelection != selection { sidebarSelection = selection }
+    func revealMessage(_ id: String, in sidebarID: String? = nil) {
+        if let sidebarID, sidebarSelection != sidebarID { sidebarSelection = sidebarID }
         selectThread(id)   // clears any sub-message focus + selects the thread
-        revealTick += 1
+        selection.revealTick += 1
     }
 
     // The Assistant-panel actions are just spam decisions from a different trigger —
@@ -2457,9 +2469,9 @@ final class AppState: ObservableObject {
 
     /// The triage machinery (decomposition cut #3): verb cores, the op queue,
     /// routing + the post-sync reconciles, and the undo inverses. The undo
-    /// STACK stays here (observed UI state — Edit menu + list toast); the
-    /// engine records via the pushUndo hook and AppState's undo() hands ops
-    /// back to applyInverse.
+    /// STACK lives on UndoModel (observed UI state — Edit menu + list toast
+    /// watch the model); the engine records via the pushUndo hook and
+    /// AppState's undo() hands popped ops back to applyInverse.
     private(set) lazy var triage = TriageEngine(
         notmuch: notmuch, llmActivity: llmActivity, senderRules: senderRules,
         folders: folderStore, mailEvents: mailEvents,
@@ -2481,7 +2493,7 @@ final class AppState: ObservableObject {
                 self.inboxVersion += 1
             },
             rebuildSpamFilter: { [weak self] in self?.rebuildSpamFilter() },
-            pushUndo: { [weak self] in self?.pushUndo($0) }))
+            pushUndo: { [weak self] in self?.undoModel.push($0) }))
 
     /// The op queue, owned by the triage engine (forwarded — the E2E harness
     /// quiesces it, and diagnostics read its pending count).
@@ -2506,27 +2518,6 @@ final class AppState: ObservableObject {
         triage.applySpamLabel(selector: selector, spam: spam, reason: reason, source: source)
     }
 
-    /// Push an op onto the (capped) stack and surface it as the list toast.
-    /// Grouped (workflow) ops MERGE into their group's existing entry of the
-    /// same kind — a 50-message firing is one stack slot, not 50 (the cap
-    /// would otherwise silently truncate the batch) — and never toast: the
-    /// user isn't mid-gesture; the activity log is their receipt.
-    private func pushUndo(_ op: UndoableOperation) {
-        guard !op.messageIDs.isEmpty else { return }
-        if let gid = op.groupID {
-            if let i = undoStack.lastIndex(where: { $0.groupID == gid && $0.kind == op.kind }) {
-                undoStack[i].merge(op)
-                return
-            }
-            undoStack.append(op)
-            if undoStack.count > undoStackLimit { undoStack.removeFirst(undoStack.count - undoStackLimit) }
-            return
-        }
-        undoStack.append(op)
-        if undoStack.count > undoStackLimit { undoStack.removeFirst(undoStack.count - undoStackLimit) }
-        undoToast = op
-    }
-
     /// Reverse the most recent reversible op (⌘Z / the list toast's Undo). LIFO.
     /// A held send outranks mailbox ops — ⌘Z right after clicking Send means
     /// "stop that email", not "un-archive something from earlier".
@@ -2537,14 +2528,8 @@ final class AppState: ObservableObject {
             undoSend(pending)
             return
         }
-        guard let op = undoStack.popLast() else { return }
-        var ops = [op]
-        if let gid = op.groupID {
-            while let i = undoStack.lastIndex(where: { $0.groupID == gid }) {
-                ops.append(undoStack.remove(at: i))
-            }
-        }
-        undoToast = nil
+        let ops = undoModel.popForUndo()
+        guard !ops.isEmpty else { return }
         Task { for o in ops { await self.triage.applyInverse(o) } }
     }
 

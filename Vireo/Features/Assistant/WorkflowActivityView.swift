@@ -11,6 +11,9 @@ import AppKit
 /// ("what touched this email"), with a one-click escape back to everything.
 struct WorkflowActivityView: View {
     @EnvironmentObject var state: AppState
+    /// The context scope follows the main window's selection — observed via the
+    /// model (selection moved off AppState; see SelectionModel).
+    @EnvironmentObject var selection: SelectionModel
     /// Observed directly (not through AppState) so a firing that lands while
     /// the panel is open republishes `entries`/`revision` and the list updates
     /// live — the same wiring as the assistant activity list beside it.
@@ -38,7 +41,7 @@ struct WorkflowActivityView: View {
     /// The message the main window has open: a focused sub-message wins, else
     /// the selected thread row. nil = no selection → the full stream.
     private var contextTarget: String? {
-        state.focusedMessageID ?? state.selectedMessageID
+        selection.focusedMessageID ?? selection.selectedMessageID
     }
 
     private var contextActive: Bool {
@@ -48,7 +51,7 @@ struct WorkflowActivityView: View {
 
     /// Equatable token for the `.task(id:)` that reloads the thread scope.
     private var contextKey: String {
-        "\(state.focusedMessageID ?? "")|\(state.selectedMessageID ?? "")"
+        "\(selection.focusedMessageID ?? "")|\(selection.selectedMessageID ?? "")"
     }
 
     // MARK: - Filtering
@@ -98,7 +101,7 @@ struct WorkflowActivityView: View {
             guard let target = contextTarget else { contextIDs = []; return }
             if contextDismissedFor != nil, contextDismissedFor != target { contextDismissedFor = nil }
             contextIDs = [target]
-            guard state.focusedMessageID == nil else { return }   // one message, not the thread
+            guard selection.focusedMessageID == nil else { return }   // one message, not the thread
             let selector = "(thread:{\(NotmuchClient.idTerm(target))})"
                 + " and (tag:deleted or not tag:deleted) and (tag:spam or not tag:spam)"
             let ids = (try? await state.notmuch.messageIDs(matching: selector,
