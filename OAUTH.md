@@ -12,7 +12,9 @@ client credentials are resolved in this order:
 2. Otherwise the **embedded default** in `Vireo/Resources/oauth-client.json`.
 
 The OAuth flow itself is Authorization Code + **PKCE** with a loopback redirect
-(`OAuthService.swift`). The refresh token is stored in Keychain
+(`OAuthService.swift`) — the redirect listener binds 127.0.0.1 only, and the
+authorization request carries a `state` nonce the redirect must echo (login-CSRF
+defense). The refresh token is stored in Keychain
 (`Vireo-oauth-refresh`); access tokens are minted on demand for SMTP and
 written to a token file mbsync reads before each sync.
 

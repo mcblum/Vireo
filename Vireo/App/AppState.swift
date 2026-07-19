@@ -3173,16 +3173,17 @@ final class AppState: ObservableObject {
     }
     @Published var unsubscribeBlockedRequest: UnsubscribeBlockedRequest?
 
-    /// Unsubscribe from a list: prefer RFC 8058 one-click (a silent POST), else open
-    /// the https page in the browser, else open a pre-filled unsubscribe email the
-    /// user sends. Every attempt is recorded on the subscription — the drawer row
-    /// shows the raw result — and one-click only marks unsubscribed on a 2xx, so a
-    /// failed POST leaves the button in place to retry.
+    /// Unsubscribe from a list: prefer RFC 8058 one-click (a silent POST — https
+    /// targets only, the RFC mandates it), else open the page in the browser
+    /// (this is where an http target lands), else open a pre-filled unsubscribe
+    /// email the user sends. Every attempt is recorded on the subscription — the
+    /// drawer row shows the raw result — and one-click only marks unsubscribed
+    /// on a 2xx, so a failed POST leaves the button in place to retry.
     func unsubscribe(_ info: UnsubscribeInfo, from sender: EmailAddress) {
         let key = sender.address.lowercased()
-        if info.oneClick, let s = info.httpURL, let url = URL(string: s) {
+        if let url = info.silentOneClickURL {
             let dns = UnsubscribeDNS.current
-            DebugLog.info("unsubscribe: one-click POST \(s) (\(key))\(dns.attemptNote.map { " \($0)" } ?? "")")
+            DebugLog.info("unsubscribe: one-click POST \(url.absoluteString) (\(key))\(dns.attemptNote.map { " \($0)" } ?? "")")
             Task { [weak self] in
                 let attempt = await Self.performOneClick(url, dns: dns)
                 let ok = attempt.succeeded == true

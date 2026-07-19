@@ -95,10 +95,10 @@ struct ParsedMessage: Identifiable, Hashable {
 /// How a message says you can unsubscribe — parsed from the `List-Unsubscribe`
 /// (RFC 2369) and `List-Unsubscribe-Post` (RFC 8058) headers.
 struct UnsubscribeInfo: Hashable, Codable {
-    var httpURL: String?        // an https unsubscribe endpoint
+    var httpURL: String?        // an http(s) unsubscribe endpoint (browser hand-off for http)
     var mailto: String?         // a mailto: unsubscribe address (no "mailto:" prefix)
     var mailtoSubject: String?  // subject the mailto: specified, if any
-    var oneClick: Bool          // RFC 8058: POST to httpURL with List-Unsubscribe=One-Click
+    var oneClick: Bool          // RFC 8058: POST to httpURL with List-Unsubscribe=One-Click (https only)
     /// True when the link was scavenged from the message BODY (no header) —
     /// browser hand-off only, never a silent POST. Optional so old stores decode.
     var fromBody: Bool? = nil
@@ -134,7 +134,27 @@ struct UnsubscribeInfo: Hashable, Codable {
                 mailto = mail
             }
         }
-        oneClick = (post?.lowercased().contains("one-click") ?? false) && http != nil
+        // RFC 8058 §3.1 mandates https for the one-click POST target. An http
+        // URL still records (the Unsubscribe button hands the page to the
+        // browser, where the user sees where they landed) — it just never gets
+        // the SILENT POST, which would leak the click to a network observer
+        // and can't authenticate the endpoint.
+        oneClick = (post?.lowercased().contains("one-click") ?? false) && Self.isHTTPS(http)
+    }
+
+    /// The target for the silent RFC 8058 POST — non-nil only when the header
+    /// promised one-click AND the URL is https. The scheme is re-checked here
+    /// (not just at parse time) because persisted pre-0.0.49 subscription
+    /// stores can carry `oneClick: true` alongside an http URL.
+    var silentOneClickURL: URL? {
+        guard oneClick, Self.isHTTPS(httpURL), let s = httpURL, let url = URL(string: s) else { return nil }
+        return url
+    }
+
+    /// True when the string parses as a URL with an https scheme.
+    static func isHTTPS(_ url: String?) -> Bool {
+        guard let url, let scheme = URL(string: url)?.scheme else { return false }
+        return scheme.lowercased() == "https"
     }
 
     private static func queryValue(_ key: String, in query: String) -> String? {

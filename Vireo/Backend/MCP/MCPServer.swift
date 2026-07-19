@@ -9,12 +9,16 @@ import Network
 /// this a few hundred lines with zero dependencies). Server-initiated streams
 /// (GET) are declined with 405, which spec-compliant clients handle.
 ///
-/// Two hard rules, enforced here:
+/// Three hard rules, enforced here:
 ///   • Binds 127.0.0.1 ONLY — never reachable off-box (the Ollama model).
 ///     `requiredLocalEndpoint` pins the loopback interface. Optionally
 ///     (Settings ▸ MCP ▸ Require authentication) every request must also carry
 ///     `Authorization: Bearer <token>` — defense against other local processes
 ///     driving your mail.
+///   • Any request carrying an `Origin` header is refused with 403 (the MCP
+///     spec's Origin validation, DNS-rebinding defense): a localhost transport
+///     has no legitimate browser clients — native MCP clients never send
+///     Origin, browsers always stamp cross-origin fetches with it.
 ///   • Tools run through AppState's own verbs on the main actor (see MCPTools)
 ///     — the mailEvents bus keeps undo, spam training, and the assistant's
 ///     reconcile working exactly as if the user clicked the button.
@@ -217,6 +221,17 @@ final class MCPServer {
     }
 
     private func handle(_ request: HTTPRequest, on conn: NWConnection) {
+        // DNS-rebinding / browser-CSRF gate, before auth and dispatch: a web
+        // page (whose DNS the attacker can point at 127.0.0.1 after the
+        // browser's origin check) always sends an Origin header; the real MCP
+        // clients (Claude Desktop / `claude mcp`, native processes) never do.
+        guard Self.allowsOrigin(request.headers["origin"]) else {
+            send(conn, status: "403 Forbidden",
+                 body: Self.encode(["jsonrpc": "2.0", "id": NSNull(),
+                                    "error": ["code": -32003,
+                                              "message": "forbidden: browser-originated requests are not accepted (Origin header present)"]]))
+            return
+        }
         if let token = requiredToken,
            !Self.authorized(header: request.headers["authorization"], token: token) {
             send(conn, status: "401 Unauthorized",
@@ -261,13 +276,32 @@ final class MCPServer {
         (try? JSONSerialization.data(withJSONObject: object)) ?? Data("{}".utf8)
     }
 
+    /// The MCP spec's Origin validation, in its stateless localhost form: this
+    /// transport has NO legitimate browser clients, so any Origin header at
+    /// all — including `null` — marks the request as browser-originated and
+    /// it is refused. Pure and unit-tested (MCPServerTests).
+    static func allowsOrigin(_ origin: String?) -> Bool { origin == nil }
+
     /// `Authorization: Bearer <token>` check — scheme case-insensitive, value
-    /// exact. Pure and unit-tested (MCPServerTests).
+    /// exact (constant-time). Pure and unit-tested (MCPServerTests).
     static func authorized(header: String?, token: String) -> Bool {
         guard let header else { return false }
         let parts = header.split(separator: " ", maxSplits: 1).map(String.init)
         guard parts.count == 2, parts[0].lowercased() == "bearer" else { return false }
-        return parts[1].trimmingCharacters(in: .whitespaces) == token
+        return constantTimeEquals(parts[1].trimmingCharacters(in: .whitespaces), token)
+    }
+
+    /// Constant-time byte comparison for the bearer token — `==` short-circuits
+    /// on the first differing byte, letting a local process measure how many
+    /// leading characters it has right. Length is still observable (inherent to
+    /// the guard), the content is not. Pure and unit-tested (MCPServerTests).
+    static func constantTimeEquals(_ a: String, _ b: String) -> Bool {
+        let lhs = Array(a.utf8)
+        let rhs = Array(b.utf8)
+        guard lhs.count == rhs.count else { return false }
+        var difference: UInt8 = 0
+        for index in lhs.indices { difference |= lhs[index] ^ rhs[index] }
+        return difference == 0
     }
 
     // MARK: - JSON-RPC / MCP dispatch
