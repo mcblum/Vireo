@@ -85,7 +85,7 @@ enum UnsubscribeWebhook {
 
     /// The exact request the webhook receives — shown in Settings ▸
     /// Subscriptions so an endpoint can be built against it without reading
-    /// Vireo's source. A test pins its keys to `AppState.blockedWebhookPayload`.
+    /// Vireo's source. A test pins its keys to `UnsubscribeEngine.blockedWebhookPayload`.
     static let payloadExample = """
     POST <your webhook URL>
     Content-Type: application/json

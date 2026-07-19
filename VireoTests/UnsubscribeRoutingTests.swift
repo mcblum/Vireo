@@ -107,11 +107,11 @@ final class UnsubscribeRoutingTests: XCTestCase {
     // MARK: - Click matching
 
     func testSameUnsubscribeTargetToleratesQueryDifferences() {
-        XCTAssertTrue(AppState.sameUnsubscribeTarget("https://a.com/unsub?token=1",
+        XCTAssertTrue(UnsubscribeEngine.sameUnsubscribeTarget("https://a.com/unsub?token=1",
                                                      "https://a.com/unsub?token=2"))
-        XCTAssertTrue(AppState.sameUnsubscribeTarget("https://a.com/unsub", "https://a.com/unsub"))
-        XCTAssertFalse(AppState.sameUnsubscribeTarget("https://a.com/unsub", "https://b.com/unsub"))
-        XCTAssertFalse(AppState.sameUnsubscribeTarget("https://a.com/unsub", "https://a.com/other"))
+        XCTAssertTrue(UnsubscribeEngine.sameUnsubscribeTarget("https://a.com/unsub", "https://a.com/unsub"))
+        XCTAssertFalse(UnsubscribeEngine.sameUnsubscribeTarget("https://a.com/unsub", "https://b.com/unsub"))
+        XCTAssertFalse(UnsubscribeEngine.sameUnsubscribeTarget("https://a.com/unsub", "https://a.com/other"))
     }
 
     // MARK: - Filter

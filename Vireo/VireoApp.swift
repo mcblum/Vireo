@@ -55,6 +55,7 @@ struct VireoApp: App {
                 .environmentObject(state.syncEngine)    // sync status/last-sync, isolated from AppState
                 .environmentObject(state.syncActivity)  // high-frequency sync progress, isolated from AppState
                 .environmentObject(state.searchField)  // live typing, isolated the same way
+                .environmentObject(state.unsubscribeEngine) // blocked-sheet request, isolated from AppState
                 .environmentObject(appUpdater)          // drives the sidebar "Relaunch to update" pill
                 // Floor only; the real min (WindowFloors) is enforced
                 // authoritatively on the window in WindowStatePersistence.
@@ -943,7 +944,8 @@ private struct RootSheets: ViewModifier {
             .sheet(item: $state.customSnoozeRequest) { request in
                 CustomSnoozeSheet(request: request) { state.customSnoozeRequest = nil }
             }
-            // DNS-blocked unsubscribe hand-off (Pi-hole & friends).
-            .background { UnsubscribeBlockedSheetHost(state: state) }
+            // DNS-blocked unsubscribe hand-off (Pi-hole & friends). The host
+            // observes the UnsubscribeEngine from the environment.
+            .background { UnsubscribeBlockedSheetHost() }
     }
 }

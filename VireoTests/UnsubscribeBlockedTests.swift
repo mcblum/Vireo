@@ -35,24 +35,24 @@ final class UnsubscribeBlockedTests: XCTestCase {
     private func data(_ s: String) -> Data { Data(s.utf8) }
 
     func test_confirmationPages_readAsUnsubscribed() {
-        XCTAssertTrue(AppState.readsAsUnsubscribed(html: data(
+        XCTAssertTrue(UnsubscribeEngine.readsAsUnsubscribed(html: data(
             "<html><body><h1>Unsubscribe Successful</h1></body></html>")))
-        XCTAssertTrue(AppState.readsAsUnsubscribed(html: data(
+        XCTAssertTrue(UnsubscribeEngine.readsAsUnsubscribed(html: data(
             "<html><body>You have been removed from our mailing list.</body></html>")))
-        XCTAssertTrue(AppState.readsAsUnsubscribed(html: data(
+        XCTAssertTrue(UnsubscribeEngine.readsAsUnsubscribed(html: data(
             "<p>You will no longer receive emails from Chewy.</p>")))
     }
 
     func test_formAndInstructionPages_doNotReadAsUnsubscribed() {
         // A confirm-form page: the verb appears, the completion doesn't.
-        XCTAssertFalse(AppState.readsAsUnsubscribed(html: data(
+        XCTAssertFalse(UnsubscribeEngine.readsAsUnsubscribed(html: data(
             "<html><body>Do you want to unsubscribe? <button>Confirm</button></body></html>")))
         // An instruction is not a completion.
-        XCTAssertFalse(AppState.readsAsUnsubscribed(html: data(
+        XCTAssertFalse(UnsubscribeEngine.readsAsUnsubscribed(html: data(
             "<p>Click here to be removed from this list.</p>")))
-        XCTAssertFalse(AppState.readsAsUnsubscribed(html: data("")))
+        XCTAssertFalse(UnsubscribeEngine.readsAsUnsubscribed(html: data("")))
         // Success words inside markup attributes don't count — only visible text.
-        XCTAssertFalse(AppState.readsAsUnsubscribed(html: data(
+        XCTAssertFalse(UnsubscribeEngine.readsAsUnsubscribed(html: data(
             "<a href=\"https://x.test/unsubscribed-page\">Manage preferences</a>")))
     }
 

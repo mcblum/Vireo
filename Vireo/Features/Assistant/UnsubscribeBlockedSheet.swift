@@ -13,20 +13,20 @@ import SwiftUI
 /// (one sheet-family modifier per node), and keeps the window root's already
 /// enormous expression small enough for the type checker.
 struct UnsubscribeBlockedSheetHost: View {
-    @ObservedObject var state: AppState
+    @EnvironmentObject private var engine: UnsubscribeEngine
 
     var body: some View {
-        Color.clear.sheet(item: $state.unsubscribeBlockedRequest) { request in
-            UnsubscribeBlockedSheet(request: request, state: state) {
-                state.unsubscribeBlockedRequest = nil
+        Color.clear.sheet(item: $engine.unsubscribeBlockedRequest) { request in
+            UnsubscribeBlockedSheet(request: request, engine: engine) {
+                engine.unsubscribeBlockedRequest = nil
             }
         }
     }
 }
 
 struct UnsubscribeBlockedSheet: View {
-    let request: AppState.UnsubscribeBlockedRequest
-    let state: AppState
+    let request: UnsubscribeEngine.UnsubscribeBlockedRequest
+    let engine: UnsubscribeEngine
     let dismiss: () -> Void
 
     private enum Phase {
@@ -184,12 +184,12 @@ struct UnsubscribeBlockedSheet: View {
         Button("Cancel") { dismiss() }.keyboardShortcut(.cancelAction)
         if request.info.mailto != nil {
             Button("Email Instead") {
-                state.draftUnsubscribeEmail(for: request)
+                engine.draftUnsubscribeEmail(for: request)
                 dismiss()
             }
         }
         Button("Open Anyway") {
-            state.openUnsubscribeInBrowserAnyway(request)
+            engine.openUnsubscribeInBrowserAnyway(request)
             dismiss()
         }
         if UnsubscribeWebhook.url != nil {
@@ -209,7 +209,7 @@ struct UnsubscribeBlockedSheet: View {
     private func fetch() {
         phase = .fetching
         Task {
-            let (attempt, form) = await state.fetchUnsubscribePage(request, dns: dns)
+            let (attempt, form) = await engine.fetchUnsubscribePage(request, dns: dns)
             phase = .fetched(attempt, form)
         }
     }
@@ -217,7 +217,7 @@ struct UnsubscribeBlockedSheet: View {
     private func submit(_ form: UnsubscribeForm) {
         phase = .submitting
         Task {
-            let attempt = await state.submitUnsubscribeForm(form, for: request, dns: dns)
+            let attempt = await engine.submitUnsubscribeForm(form, for: request, dns: dns)
             phase = .submitted(attempt)
         }
     }
@@ -230,14 +230,14 @@ struct UnsubscribeBlockedSheet: View {
         pollTask?.cancel()
         pollTask = Task {
             if fireWebhook {
-                _ = await state.fireUnsubscribeBlockedWebhook(request)
+                _ = await engine.fireUnsubscribeBlockedWebhook(request)
                 // A failed webhook still polls: the user may unblock by hand.
             }
             for _ in 0..<Self.unblockPolls {
                 guard !Task.isCancelled else { return }
                 if await !UnsubscribePreflight.hostBlackholed(request.host) {
                     guard !Task.isCancelled else { return }
-                    state.openUnsubscribeInBrowserAnyway(request)
+                    engine.openUnsubscribeInBrowserAnyway(request)
                     dismiss()
                     return
                 }

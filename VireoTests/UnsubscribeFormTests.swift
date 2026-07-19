@@ -119,13 +119,13 @@ final class UnsubscribeFormTests: XCTestCase {
         let exampleObj = try XCTUnwrap(try JSONSerialization.jsonObject(
             with: Data(json.utf8)) as? [String: String])
         let real = try XCTUnwrap(try JSONSerialization.jsonObject(
-            with: AppState.blockedWebhookPayload(host: "h", url: "u", sender: "s")) as? [String: String])
+            with: UnsubscribeEngine.blockedWebhookPayload(host: "h", url: "u", sender: "s")) as? [String: String])
         XCTAssertEqual(Set(exampleObj.keys), Set(real.keys))
         XCTAssertEqual(exampleObj["event"], real["event"])
     }
 
     func test_blockedWebhookPayload_shape() throws {
-        let data = AppState.blockedWebhookPayload(host: "pages.chewy.com",
+        let data = UnsubscribeEngine.blockedWebhookPayload(host: "pages.chewy.com",
                                                   url: "https://pages.chewy.com/unsub?x=1",
                                                   sender: "news@chewy.com")
         let obj = try XCTUnwrap(try JSONSerialization.jsonObject(with: data) as? [String: String])
