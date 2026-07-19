@@ -42,4 +42,12 @@ extension EmailAddress {
         guard let raw, !raw.isEmpty else { return [] }
         return raw.split(separator: ",").map { parse(String($0)) }
     }
+
+    /// True when the string is shaped like a deliverable address — exactly one
+    /// "@" with something on both sides. The single bar Send applies to
+    /// recipients and Settings applies to send-as identities.
+    static func isValidShape(_ address: String) -> Bool {
+        let parts = address.split(separator: "@")
+        return parts.count == 2 && !parts[0].isEmpty && !parts[1].isEmpty
+    }
 }

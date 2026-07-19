@@ -27,6 +27,7 @@ struct DraftStore {
         var bcc: [EmailAddress]?   // optional: drafts saved before Bcc existed
         var subject: String
         var fromAddress: String?
+        var fromIdentity: String?   // optional: drafts saved before send-as identities
         var inReplyTo: String?
         var references: [String]
         var bodyRTF: Data?       // legacy (lossy) — read-only fallback
@@ -40,7 +41,8 @@ struct DraftStore {
     func save(_ draft: ComposeDraft) {
         let rec = Record(id: draft.id, to: draft.to, cc: draft.cc, bcc: draft.bcc,
                          subject: draft.subject,
-                         fromAddress: draft.fromAddress, inReplyTo: draft.inReplyTo,
+                         fromAddress: draft.fromAddress, fromIdentity: draft.fromIdentity,
+                         inReplyTo: draft.inReplyTo,
                          references: draft.references, bodyRTF: nil,
                          bodyArchive: Self.encodeBody(draft.body),
                          forwarded: draft.forwardedOriginal)
@@ -63,6 +65,7 @@ struct DraftStore {
             let draft = ComposeDraft(id: rec.id, to: rec.to, cc: rec.cc, bcc: rec.bcc ?? [],
                                      subject: rec.subject,
                                      body: body, fromAddress: rec.fromAddress,
+                                     fromIdentity: rec.fromIdentity,
                                      inReplyTo: rec.inReplyTo, references: rec.references)
             draft.forwardedOriginal = rec.forwarded
             return draft

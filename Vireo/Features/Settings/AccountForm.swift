@@ -112,12 +112,90 @@ struct AccountForm: View {
                     imapServerSection
                 }
                 authSection
-                if !isNew { folderRolesSection }
+                // Per-account extras (identities, folder roles) appear when
+                // editing — the add flow (and the onboarding wizard's embedded
+                // form) stays lean.
+                if !isNew {
+                    identitiesSection
+                    folderRolesSection
+                }
             }
             .padding(20)
             Divider()
             footer.padding()
         }
+    }
+
+    // MARK: - Send-as identities
+
+    @State private var newIdentityAddress = ""
+    @State private var newIdentityName = ""
+    @State private var identityError: String?
+    @State private var identityToDelete: Account.Identity?
+
+    /// Additional "From" addresses this account can send as (Gmail "Send mail
+    /// as", plus-addresses, role addresses — see `Account.Identity`). Edits
+    /// ride the form's `draft` and commit on Save like the name fields.
+    @ViewBuilder private var identitiesSection: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Tip("Send as — extra addresses this account can use in the composer's From picker (aliases, plus-addresses, your own domain). Replies to mail addressed to one come from it automatically. Gmail rewrites the From header unless the alias is also registered under Gmail's own \u{201C}Send mail as\u{201D} settings.", icon: "person.crop.rectangle.stack")
+                .frame(maxWidth: .infinity, alignment: .leading)
+            ForEach(draft.identities) { identity in
+                HoverRow {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(identity.displayName.isEmpty ? identity.address : identity.displayName)
+                            .fontWeight(.medium)
+                        if !identity.displayName.isEmpty {
+                            Text(identity.address).font(.caption).foregroundStyle(.secondary)
+                        }
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                } trailing: {
+                    DeleteButton(help: "Remove this address") { identityToDelete = identity }
+                }
+            }
+            LabeledField(label: "Address", text: $newIdentityAddress,
+                         placeholder: "you+alias@example.com")
+            LabeledField(label: "Name", text: $newIdentityName, placeholder: "optional",
+                         help: "The name recipients see on mail sent as this address. Empty falls back to the account's sender name. The account's signature applies either way.")
+            HStack {
+                if let identityError {
+                    Text(identityError).font(.caption).foregroundStyle(.red)
+                }
+                Spacer()
+                Button { addIdentity() } label: { Label("Add Address", systemImage: "plus") }
+                    .disabled(newIdentityAddress.trimmingCharacters(in: .whitespaces).isEmpty)
+            }
+        }
+        // Own view node — the form's "Couldn't connect" alert lives on the
+        // root, and stacked alerts on one node silently drop all but the last.
+        .alert("Remove \u{201C}\(identityToDelete?.address ?? "")\u{201D}?", isPresented: Binding(
+            get: { identityToDelete != nil }, set: { if !$0 { identityToDelete = nil } }
+        )) {
+            Button("Remove", role: .destructive) {
+                if let identity = identityToDelete {
+                    draft.identities = draft.identities.filter { $0.id != identity.id }
+                }
+                identityToDelete = nil
+            }
+            Button("Cancel", role: .cancel) { identityToDelete = nil }
+        } message: {
+            Text("The composer stops offering it; drafts already using it fall back to the account's own address.")
+        }
+    }
+
+    private func addIdentity() {
+        let address = newIdentityAddress.trimmingCharacters(in: .whitespaces)
+        let name = newIdentityName.trimmingCharacters(in: .whitespaces)
+        if let error = Account.Identity.addError(address: address, ownAddress: draft.address,
+                                                 existing: draft.identities) {
+            identityError = error
+            return
+        }
+        identityError = nil
+        draft.identities = draft.identities + [Account.Identity(address: address, displayName: name)]
+        newIdentityAddress = ""
+        newIdentityName = ""
     }
 
     /// Special-folder role overrides for THIS account (moved here from the old
@@ -318,6 +396,10 @@ struct AccountForm: View {
         }
         if a.maildir.isEmpty { a.maildir = Self.slug(a.address) }
         if a.keychainService.isEmpty { a.keychainService = "Vireo" }
+        // Hygiene: an identity can't be the account's own (possibly re-typed)
+        // address, malformed, or a duplicate (the JSON editor can produce all
+        // three; the add flow can't).
+        a.identities = Account.Identity.sanitized(a.identities, ownAddress: a.address)
         return (a, inlineServer)
     }
 

@@ -739,9 +739,10 @@ private extension View {
     }
 }
 
-/// Small trash button used in HoverRow trailing slots. Disable (with a reason)
-/// to block deletion; the action should open a confirmation, never delete directly.
-private struct DeleteButton: View {
+/// Small trash button used in HoverRow trailing slots (Accounts / Servers /
+/// the account form's identities). Disable (with a reason) to block deletion;
+/// the action should open a confirmation, never delete directly.
+struct DeleteButton: View {
     var disabled = false
     var help = "Delete"
     let action: () -> Void

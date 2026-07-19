@@ -72,6 +72,55 @@ final class DraftFidelityTests: XCTestCase {
     }
 }
 
+/// DraftStore record persistence: the send-as identity rides the saved draft,
+/// and records written before the field existed still decode (tolerant, like
+/// the pre-Bcc records).
+final class DraftStorePersistenceTests: XCTestCase {
+
+    private var tempSupport: URL!
+
+    override func setUpWithError() throws {
+        tempSupport = FileManager.default.temporaryDirectory
+            .appendingPathComponent("draft-store-tests-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempSupport, withIntermediateDirectories: true)
+        BundledTools.supportDirectoryOverride = tempSupport
+    }
+
+    override func tearDownWithError() throws {
+        BundledTools.supportDirectoryOverride = nil
+        try? FileManager.default.removeItem(at: tempSupport)
+    }
+
+    func testFromIdentityRoundTrips() {
+        let draft = ComposeDraft(to: [EmailAddress(name: nil, address: "jane@example.com")],
+                                 subject: "Hi",
+                                 fromAddress: "matt@mattblum.com",
+                                 fromIdentity: "ops@mattblum.com")
+        DraftStore().save(draft)
+        let back = DraftStore().loadAll().first { $0.id == draft.id }
+        XCTAssertEqual(back?.fromAddress, "matt@mattblum.com")
+        XCTAssertEqual(back?.fromIdentity, "ops@mattblum.com")
+    }
+
+    func testPreIdentityRecord_decodesWithNilIdentity() throws {
+        // A record as written before send-as identities (and before Bcc) —
+        // both absent keys must decode tolerantly.
+        let id = UUID()
+        let old = """
+        {"id":"\(id.uuidString)","to":[{"address":"jane@example.com"}],"cc":[],
+         "subject":"Old draft","fromAddress":"matt@mattblum.com","references":[]}
+        """
+        let dir = tempSupport.appendingPathComponent("Drafts", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        try Data(old.utf8).write(to: dir.appendingPathComponent("\(id.uuidString).json"))
+
+        let back = try XCTUnwrap(DraftStore().loadAll().first { $0.id == id })
+        XCTAssertEqual(back.fromAddress, "matt@mattblum.com")
+        XCTAssertNil(back.fromIdentity)
+        XCTAssertEqual(back.bcc, [])
+    }
+}
+
 /// The write gate: notmuch writes must serialize FIFO instead of colliding on
 /// the single-writer lock (where the loser fails instantly and a swallowed
 /// error is a lost user action).

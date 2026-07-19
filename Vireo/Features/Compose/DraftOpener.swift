@@ -48,6 +48,9 @@ enum DraftOpener {
             subject: m.subject,
             body: body(from: m),
             fromAddress: account?.address,
+            // A draft written from a send-as identity resumes AS that
+            // identity — the From header names it, keep it.
+            fromIdentity: account?.identity(for: m.from.address)?.address,
             inReplyTo: messageIDList(headers["in-reply-to"]).first,
             references: references)
         if uuid == nil {
@@ -58,17 +61,16 @@ enum DraftOpener {
     }
 
     /// The sending account for a resumed draft: the account whose Drafts folder
-    /// holds the file, else the account matching the draft's From header, else
-    /// the default sending account.
+    /// holds the file, else the account matching the draft's From header (its
+    /// own address or one of its send-as identities), else the default
+    /// sending account.
     static func fromAccount(for m: ParsedMessage,
                             accounts: [Account],
                             accountMaildir: String?,
                             defaultAccount: Account?) -> Account? {
         if let maildir = accountMaildir,
            let byFolder = accounts.first(where: { $0.maildir == maildir }) { return byFolder }
-        if let byFrom = accounts.first(where: {
-            $0.address.lowercased() == m.from.address.lowercased()
-        }) { return byFrom }
+        if let byFrom = accounts.first(where: { $0.sends(as: m.from.address) }) { return byFrom }
         return defaultAccount
     }
 

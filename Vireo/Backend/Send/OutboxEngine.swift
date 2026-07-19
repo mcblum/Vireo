@@ -205,7 +205,9 @@ final class OutboxEngine {
         let mid = AppState.draftMessageID(for: draft)
         let (html, plain, inline) = OutgoingContent.assemble(from: draft)
         let outgoing = Mailer.Outgoing(
-            from: EmailAddress(name: account.outgoingName, address: account.address),
+            // The server copy carries the chosen send-as identity too, so a
+            // draft resumed on another client (or via DraftOpener) keeps it.
+            from: account.outgoingFrom(as: draft.fromIdentity),
             to: draft.to, cc: draft.cc, subject: draft.subject,
             html: html, plain: plain,
             inReplyTo: draft.inReplyTo, references: draft.references,

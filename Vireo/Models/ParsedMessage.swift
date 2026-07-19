@@ -7,6 +7,12 @@ struct ParsedMessage: Identifiable, Hashable {
     let from: EmailAddress
     let to: [EmailAddress]
     var cc: [EmailAddress]
+    /// The envelope recipient(s) from the topmost `Delivered-To` header, when
+    /// the raw-header enrichment saw one (see `NotmuchClient.applying`). This
+    /// is how mail addressed to an alias/plus-address that never appears in
+    /// To/Cc (a Bcc, a forwarding rule) still resolves to the right send-as
+    /// identity on reply.
+    var deliveredTo: [EmailAddress] = []
     let subject: String
     let date: Date
     var tags: [String]

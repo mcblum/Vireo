@@ -136,6 +136,28 @@ final class DraftOpenerTests: XCTestCase {
                        "matt@example.com")
     }
 
+    func testDraftFromAnAliasResumesAsThatIdentity() {
+        // A draft written from a send-as identity: the From header names the
+        // alias — the resolved account owns it, and the resumed draft keeps it.
+        var personal = account("matt@example.com", maildir: "personal")
+        personal.identities = [Account.Identity(address: "ops@example.com", displayName: "Ops")]
+        let m = message(id: "x@y", from: "OPS@example.com")
+        XCTAssertEqual(DraftOpener.fromAccount(for: m, accounts: [personal],
+                                               accountMaildir: nil,
+                                               defaultAccount: nil)?.address,
+                       "matt@example.com")
+        let draft = DraftOpener.compose(from: m, headers: [:], accounts: [personal],
+                                        accountMaildir: nil, defaultAccount: nil)
+        XCTAssertEqual(draft.fromAddress, "matt@example.com")
+        XCTAssertEqual(draft.fromIdentity, "ops@example.com")
+
+        // From the account's own address → no identity on the draft.
+        let own = DraftOpener.compose(from: message(id: "x@y", from: "matt@example.com"),
+                                      headers: [:], accounts: [personal],
+                                      accountMaildir: nil, defaultAccount: nil)
+        XCTAssertNil(own.fromIdentity)
+    }
+
     // MARK: - List action-surface decisioning
 
     private func thread(tags: [String], total: Int) -> ThreadSummary {

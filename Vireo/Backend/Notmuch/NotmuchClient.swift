@@ -339,14 +339,17 @@ actor NotmuchClient {
         return Self.applying(headers: headers, to: m)
     }
 
-    /// Backfill Cc (when `show`'s JSON gave none) and attach the unsubscribe
-    /// headers from a raw header map. Pure for tests.
+    /// Backfill Cc (when `show`'s JSON gave none), the envelope recipient
+    /// (`Delivered-To` — reply-from-identity matching needs it; the header
+    /// block keeps the FIRST occurrence, which is the final delivery hop), and
+    /// attach the unsubscribe headers from a raw header map. Pure for tests.
     static func applying(headers: [String: String], to m: ParsedMessage) -> ParsedMessage {
         var out = m
         if out.cc.isEmpty {
             let cc = EmailAddress.parseList(headers["cc"])
             if !cc.isEmpty { out = out.with(cc: cc) }
         }
+        out.deliveredTo = EmailAddress.parseList(headers["delivered-to"])
         out.unsubscribe = UnsubscribeInfo(listUnsubscribe: headers["list-unsubscribe"],
                                           post: headers["list-unsubscribe-post"])
         return out

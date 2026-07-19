@@ -14,6 +14,11 @@ final class ComposeDraft: ObservableObject, Identifiable {
     @Published var subject: String
     @Published var body: NSAttributedString
     @Published var fromAddress: String?   // sending account (nil = default)
+    /// The send-as identity address when the From picker chose one of the
+    /// account's identities (see `Account.Identity`); nil = the account's own
+    /// address. A stale value (identity deleted since the draft was saved)
+    /// falls back to the account's own address at send (`outgoingFrom(as:)`).
+    @Published var fromIdentity: String?
     @Published var attachments: [ComposeAttachment] = []
     /// A forwarded HTML original, carried opaquely — appended verbatim below
     /// the user's text at send, never flattened into the editor. Published so
@@ -108,7 +113,7 @@ final class ComposeDraft: ObservableObject, Identifiable {
     init(id: UUID = UUID(), to: [EmailAddress] = [], cc: [EmailAddress] = [],
          bcc: [EmailAddress] = [], subject: String = "",
          body: NSAttributedString = NSAttributedString(string: ""),
-         fromAddress: String? = nil,
+         fromAddress: String? = nil, fromIdentity: String? = nil,
          inReplyTo: String? = nil, references: [String] = []) {
         self.id = id
         self.to = to
@@ -119,6 +124,7 @@ final class ComposeDraft: ObservableObject, Identifiable {
         self.subject = subject
         self.body = body
         self.fromAddress = fromAddress
+        self.fromIdentity = fromIdentity
         self.inReplyTo = inReplyTo
         self.references = references
     }
@@ -246,16 +252,39 @@ struct ComposeView: View {
     }
 
     private var headerFields: some View {
-        VStack(spacing: 0) {
-            if state.accounts.count > 1 {
+        let fromOptions = FromOptions.options(for: state.accounts)
+        return VStack(spacing: 0) {
+            // One account with no identities = one option → no picker. Any
+            // second option — another account OR a send-as identity — earns it.
+            if fromOptions.count > 1 {
                 HStack(spacing: 0) {
                     Text("From").foregroundStyle(.secondary).frame(width: 56, alignment: .leading)
                     Picker("", selection: Binding(
-                        get: { draft.fromAddress ?? state.sendingAccount?.address ?? "" },
-                        set: { draft.fromAddress = $0 }
+                        get: {
+                            FromOptions.selected(in: fromOptions,
+                                                 accountAddress: draft.fromAddress ?? state.sendingAccount?.address,
+                                                 identityAddress: draft.fromIdentity)
+                            ?? fromOptions[0]
+                        },
+                        set: { option in
+                            draft.fromAddress = option.accountAddress
+                            draft.fromIdentity = option.identityAddress
+                        }
                     )) {
-                        ForEach(state.accounts) { account in
-                            Text("\(account.displayName)  <\(account.address)>").tag(account.address)
+                        if state.accounts.count > 1 {
+                            // Grouped per account: its own address first, then
+                            // its identities (FromOptions preserves that order).
+                            ForEach(state.accounts) { account in
+                                Section(account.displayName) {
+                                    ForEach(FromOptions.options(for: account)) { option in
+                                        Text(option.display).tag(option)
+                                    }
+                                }
+                            }
+                        } else {
+                            ForEach(fromOptions) { option in
+                                Text(option.display).tag(option)
+                            }
                         }
                     }
                     .labelsHidden()
@@ -517,7 +546,13 @@ struct ComposeView: View {
         }
         let (html, plain, inline) = OutgoingContent.assemble(from: draft)
         let outgoing = Mailer.Outgoing(
-            from: EmailAddress(name: account.outgoingName, address: account.address),
+            // The chosen send-as identity rides the From header AND (via
+            // Mailer.send) the SMTP MAIL FROM envelope. Gmail rewrites the
+            // header unless the alias is registered server-side — that's the
+            // provider's business; ours is to send it faithfully. The
+            // signature was inserted at draft creation from the ACCOUNT
+            // (identity-level signatures are a future feature).
+            from: account.outgoingFrom(as: draft.fromIdentity),
             to: draft.to,
             cc: draft.cc,
             bcc: draft.bcc,
@@ -546,10 +581,7 @@ struct ComposeView: View {
     /// The first recipient that can't be a deliverable address (no "@", or
     /// nothing around it) — caught before the undo hold, not after.
     static func firstInvalidRecipient(_ recipients: [EmailAddress]) -> EmailAddress? {
-        recipients.first { r in
-            let parts = r.address.split(separator: "@")
-            return parts.count != 2 || parts[0].isEmpty || parts[1].isEmpty
-        }
+        recipients.first { !EmailAddress.isValidShape($0.address) }
     }
 }
 

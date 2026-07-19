@@ -18,7 +18,9 @@ final class EnrichHeaderReadTests: XCTestCase {
     /// pure-CRLF file would NOT parse — Swift treats "\r\n" as one grapheme, so
     /// `headerBlock`'s split on "\n" never fires — but that's a pre-existing
     /// `headerBlock` trait shared by both paths, not a head-read regression.
-    private let raw = "From: News <news@example.com>\n" +
+    private let raw = "Delivered-To: matt+news@mattblum.com\n" +
+        "Delivered-To: earlier-hop@relay.example\n" +
+        "From: News <news@example.com>\n" +
         "To: matt@mattblum.com\n" +
         "Cc: Jane Doe <jane@example.com>,\n" +
         "  bob@example.org\n" +
@@ -86,6 +88,16 @@ final class EnrichHeaderReadTests: XCTestCase {
     func test_applying_noUnsubscribeHeaders_yieldsNilInfo() {
         let out = NotmuchClient.applying(headers: ["cc": "x@y.example"], to: parsedMessage())
         XCTAssertNil(out.unsubscribe)
+    }
+
+    func test_applying_backfillsDeliveredTo_topmostHeaderWins() throws {
+        // Delivered-To is prepended per hop; headerBlock keeps the FIRST
+        // occurrence — the final delivery, i.e. the alias/plus-address the
+        // reply-from-identity matching needs. Absent header → empty.
+        let out = NotmuchClient.applying(headers: try headersFromFixture(), to: parsedMessage())
+        XCTAssertEqual(out.deliveredTo.map(\.address), ["matt+news@mattblum.com"])
+        let none = NotmuchClient.applying(headers: [:], to: parsedMessage())
+        XCTAssertEqual(none.deliveredTo, [])
     }
 
     func test_headData_missingFile_isNil() {

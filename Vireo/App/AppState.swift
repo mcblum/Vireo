@@ -2948,11 +2948,12 @@ final class AppState: ObservableObject {
         commitSearchTextNow()
     }
 
-    /// True if the message was sent by one of the user's own accounts — so reply
-    /// targets the latest message from the *other* party, not your own last send.
+    /// True if the message was sent by one of the user's own accounts —
+    /// including their send-as identities, so mail sent as an alias still
+    /// reads as yours — and reply targets the latest message from the *other*
+    /// party, not your own last send.
     func isFromMe(_ m: ParsedMessage) -> Bool {
-        let mine = Set(accounts.map { $0.address.lowercased() })
-        return mine.contains(m.from.address.lowercased())
+        accounts.contains { $0.sends(as: m.from.address) }
     }
 
     /// The message a thread-level reply/forward should act on: the most recent
@@ -2965,49 +2966,35 @@ final class AppState: ObservableObject {
     func reply(to m: ParsedMessage, all: Bool) {
         stashCurrent()
         let subject = m.subject.lowercased().hasPrefix("re:") ? m.subject : "Re: \(m.subject)"
-        let own = Set(accounts.map { $0.address.lowercased() })   // every email registered in Vireo
-        // Reply FROM the account that SENT it (if it was one of mine) else the one that
-        // received it; fall back to the default sending account.
-        let recipientAddrs = Set((m.to + m.cc).map { $0.address.lowercased() })
-        let fromAccount = accounts.first { $0.address.lowercased() == m.from.address.lowercased() }
-            ?? accounts.first { recipientAddrs.contains($0.address.lowercased()) }
-            ?? sendingAccount
-
-        // Build To/Cc, never including any of my own accounts, deduped, order preserved.
-        var to: [EmailAddress]
-        var cc: [EmailAddress] = []
-        var seen = Set<String>()
-        func clean(_ list: [EmailAddress]) -> [EmailAddress] {
-            list.filter { p in
-                let a = p.address.lowercased()
-                guard !a.isEmpty, !own.contains(a) else { return false }   // drop my accounts + empties
-                return seen.insert(a).inserted                              // dedup across To+Cc
-            }
-        }
-
-        if own.contains(m.from.address.lowercased()) {
-            // I sent this message → don't reply to myself; address the original recipients.
-            // Reply-all keeps everyone (To + Cc); a plain reply targets the To line.
-            to = clean(m.to)
-            cc = all ? clean(m.cc) : []
-            if to.isEmpty {   // I only put people in Cc → promote one to be the addressee
-                if !cc.isEmpty { to = [cc.removeFirst()] }
-                else if let first = clean(m.cc).first { to = [first] }   // plain reply: pull from Cc
-            }
-        } else {
-            // Normal: reply to the sender; reply-all adds the rest, minus ALL my accounts.
-            to = [m.from]
-            seen.insert(m.from.address.lowercased())   // so the sender isn't duplicated into Cc
-            if all { cc = clean(m.to + m.cc) }
-        }
+        // The reply arithmetic is pure and pinned (ReplyBuilder /
+        // ReplyBuilderTests): reply FROM the account that SENT it (if it was
+        // one of mine) else the one that RECEIVED it — where "the account"
+        // now includes its send-as identities, so mail addressed to an alias
+        // replies AS that alias (To/Cc/Delivered-To, case-insensitive). Falls
+        // back to the default sending account. To/Cc never include any of my
+        // own addresses (identities included), deduped, order preserved.
+        let addressBook = accounts.map(ReplyBuilder.AccountAddresses.init)
+        let resolved = ReplyBuilder.resolveFrom(
+            accounts: addressBook,
+            sender: m.from.address,
+            recipients: (m.to + m.cc + m.deliveredTo).map(\.address))
+        let fromAccount = resolved.flatMap { r in
+            accounts.first { $0.address.caseInsensitiveCompare(r.primary) == .orderedSame }
+        } ?? sendingAccount
+        let recipients = ReplyBuilder.recipients(
+            replyingTo: m.from, to: m.to, cc: m.cc, all: all,
+            own: ReplyBuilder.ownAddresses(addressBook))
 
         let draft = ComposeDraft(
-            to: to,
-            cc: cc,
+            to: recipients.to,
+            cc: recipients.cc,
             subject: subject,
+            // The signature is the ACCOUNT's even when replying as an
+            // identity — identity-level signatures are a future feature.
             body: DraftBody.replyOrForward(signature: signatureBody(for: fromAccount),
                                            quote: quotedHeader(for: m)),
             fromAddress: fromAccount?.address,
+            fromIdentity: resolved?.identity,
             inReplyTo: m.id,
             references: m.references.isEmpty ? [m.id] : m.references + [m.id])
         draft.markBodyAsPrefill()
@@ -3391,16 +3378,19 @@ final class AppState: ObservableObject {
     func rsvp(_ response: CalendarInvite.Response, to invite: CalendarInvite, in message: ParsedMessage) {
         guard let organizer = invite.organizer, !organizer.address.isEmpty,
               !invite.uid.isEmpty else { return }
-        // Identity: the ATTENDEE-listed account, else the account that received
-        // the invite mail, else the default sender (forwarded invites — servers
-        // accept a REPLY from an unlisted attendee by adding them).
+        // Identity: the ATTENDEE-listed address — each account's own address
+        // or one of its send-as identities, account-major, primary first, so
+        // an invite sent to an alias RSVPs as that alias — else the address
+        // that received the invite mail, else the default sender (forwarded
+        // invites — servers accept a REPLY from an unlisted attendee by
+        // adding them).
         let resolved = CalendarInvite.rsvpAccountAddress(
-            accountAddresses: accounts.map(\.address),
+            accountAddresses: accounts.flatMap { [$0.address] + $0.identities.map(\.address) },
             attendees: invite.attendees,
-            messageRecipients: (message.to + message.cc).map(\.address),
+            messageRecipients: (message.to + message.cc + message.deliveredTo).map(\.address),
             defaultAddress: sendingAccount?.address)
         guard let address = resolved,
-              let account = accounts.first(where: { $0.address.lowercased() == address.lowercased() })
+              let account = accounts.first(where: { $0.sends(as: address) })
         else { return }
 
         let uid = invite.uid
@@ -3413,7 +3403,9 @@ final class AppState: ObservableObject {
 
         let outgoing = CalendarInvite.rsvpOutgoing(
             invite: invite, response: response,
-            from: EmailAddress(name: account.outgoingName, address: account.address),
+            // `address` may be a send-as identity — the REPLY's From and
+            // ATTENDEE line must match what the organizer invited.
+            from: account.outgoingFrom(as: address),
             organizer: EmailAddress(name: organizer.name, address: organizer.address),
             inReplyTo: message.id)
         let pending = PendingSend(outgoing: outgoing, account: account,

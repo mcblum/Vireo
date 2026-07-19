@@ -259,6 +259,33 @@ final class CalendarInviteTests: XCTestCase {
             "other@example.com")
     }
 
+    func test_rsvpAccountResolution_sendAsIdentitiesInCandidates() {
+        // The rsvp call site now folds each account's send-as identities into
+        // `accountAddresses` (account-major, primary before identities) — an
+        // invite sent to an alias RSVPs AS the alias, at both tiers.
+        let candidates = ["matt@mattblum.com", "ops@mattblum.com",   // account 1 + its identity
+                          "matt@work.com"]                            // account 2
+        // Tier 1: the ATTENDEE line names the alias.
+        let aliasAttendee = [CalendarInvite.Attendee(name: nil, address: "OPS@MattBlum.com",
+                                                     partstat: "NEEDS-ACTION")]
+        XCTAssertEqual(CalendarInvite.rsvpAccountAddress(
+            accountAddresses: candidates, attendees: aliasAttendee,
+            messageRecipients: ["matt@work.com"], defaultAddress: "matt@mattblum.com"),
+            "ops@mattblum.com")
+        // Primary beats the identity when BOTH are listed (candidate order).
+        let both = [CalendarInvite.Attendee(name: nil, address: "ops@mattblum.com", partstat: nil),
+                    CalendarInvite.Attendee(name: nil, address: "matt@mattblum.com", partstat: nil)]
+        XCTAssertEqual(CalendarInvite.rsvpAccountAddress(
+            accountAddresses: candidates, attendees: both,
+            messageRecipients: [], defaultAddress: nil),
+            "matt@mattblum.com")
+        // Tier 2: no attendee match — the alias RECEIVED the mail.
+        XCTAssertEqual(CalendarInvite.rsvpAccountAddress(
+            accountAddresses: candidates, attendees: [],
+            messageRecipients: ["ops@mattblum.com"], defaultAddress: "matt@work.com"),
+            "ops@mattblum.com")
+    }
+
     // MARK: - The bar's when-phrase
 
     private func time(_ y: Int, _ mo: Int, _ d: Int, _ h: Int, _ mi: Int,
