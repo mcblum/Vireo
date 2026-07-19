@@ -303,12 +303,12 @@ struct ReaderView: View {
                 MailWebView(html: doc, readerCSS: Self.readerCSS,
                             themeVars: Theme.cssVariables(for: colorScheme, textSize: textSize),
                             prefersDark: colorScheme == .dark, allowRemote: loadRemote,
-                            onExternalLink: { state.noteUnsubscribeClick($0, in: single) },
+                            onExternalLink: { state.handleUnsubscribeClick($0, in: single) },
                             contextActions: contextActions(for: single),
                             printTarget: true)
             case .original:
                 MailWebView(html: doc, allowRemote: loadRemote,
-                            onExternalLink: { state.noteUnsubscribeClick($0, in: single) },
+                            onExternalLink: { state.handleUnsubscribeClick($0, in: single) },
                             contextActions: contextActions(for: single),
                             printTarget: true)
             }
@@ -499,12 +499,12 @@ struct ReaderView: View {
                 // Discard only (trash folds into Discard, which also cleans up the
                 // server copy).
                 if let m, !m.isDraft { triageBar(m) }
-                // Unsubscribe — shown only when the message advertises a List-Unsubscribe.
-                if let m, let info = m.unsubscribe {
-                    TriageButton(systemName: "bell.slash", help: "Unsubscribe from this list") {
-                        state.unsubscribe(info, from: m.from)
-                    }
-                    .padding(.leading, 4)
+                // Unsubscribe — the oracle decides (known list sender, not a
+                // spam context); its own store-observing view so it appears as
+                // the open message is harvested and re-labels on state flips.
+                if let m {
+                    ReaderUnsubscribeAffordance(style: .triageIcon, state: state,
+                                                subscriptions: state.subscriptions, message: m)
                 }
             }
             if m != nil, !loadRemote {
@@ -565,7 +565,14 @@ struct ReaderView: View {
             }
             HStack(alignment: .top, spacing: 12) {
                 VStack(alignment: .leading, spacing: 5) {
-                    RecipientRow(label: "From", people: [m.from])
+                    // The quiet in-context Unsubscribe rides the From row as a
+                    // flow sibling of the sender chip (snug beside it, wraps
+                    // with it) — same oracle + engine flow as every other
+                    // entry point.
+                    RecipientRow(label: "From", people: [m.from]) {
+                        ReaderUnsubscribeAffordance(style: .headerPill, state: state,
+                                                    subscriptions: state.subscriptions, message: m)
+                    }
                     if !m.to.isEmpty { RecipientRow(label: "To", people: m.to) }
                     if !m.cc.isEmpty { RecipientRow(label: "Cc", people: m.cc) }
                 }
@@ -710,9 +717,12 @@ struct ReaderView: View {
                 if inSpam { state.markNotSpam(messageID: m.id) } else { state.markSpam(messageID: m.id) }
                 advancePastCurrent()
             }
-            if let info = m.unsubscribe {
+            // Same oracle-driven Unsubscribe as the expanded triage cluster —
+            // resolved when the menu opens (menu content builds lazily).
+            let actions = state.messageActions(for: m)
+            if actions.showsUnsubscribe, let sub = state.knownSubscription(for: m) {
                 Divider()
-                Button("Unsubscribe from This List") { state.unsubscribe(info, from: m.from) }
+                Button(actions.unsubscribeAction.label) { state.unsubscribe(sub) }
             }
         }
     }
@@ -1039,11 +1049,62 @@ struct ReaderView: View {
 
 /// One labelled line of recipient chips (From / To / Cc). Caps at 10 with an
 /// "and N more" chip that expands the rest in place.
-private struct RecipientRow: View {
+/// The reader's Unsubscribe entry points — the toolbar's triage-cluster icon
+/// and the metadata header's text pill — as ONE store-observing view: the
+/// oracle (`MessageActions.showsUnsubscribe` / `.unsubscribeAction`) decides
+/// visibility and label, and observing the `SubscriptionStore` directly means
+/// the affordance appears the moment the open message is harvested and
+/// re-labels when the unsubscribed flag flips (AppState publishes neither).
+/// Components per the STYLEGUIDE: `TriageButton` in the icon cluster,
+/// `TextPillButton` in the header (hover bg + hand cursor baked in).
+private struct ReaderUnsubscribeAffordance: View {
+    enum Style { case triageIcon, headerPill }
+    let style: Style
+    let state: AppState
+    @ObservedObject var subscriptions: SubscriptionStore
+    let message: ParsedMessage
+
+    var body: some View {
+        let actions = state.messageActions(for: message)
+        if actions.showsUnsubscribe, let sub = state.knownSubscription(for: message) {
+            switch style {
+            case .triageIcon:
+                TriageButton(systemName: actions.unsubscribeAction.systemImage,
+                             help: actions.unsubscribeAction.help) {
+                    state.unsubscribe(sub)
+                }
+                .padding(.leading, 4)
+            case .headerPill:
+                TextPillButton(title: actions.unsubscribeAction.label, filled: true) {
+                    state.unsubscribe(sub)
+                }
+                .help(actions.unsubscribeAction.help)
+            }
+        }
+    }
+}
+
+private struct RecipientRow<Trailing: View>: View {
     let label: String
     let people: [EmailAddress]
+    /// Optional extra chip(s) flowed AFTER the recipients (the From row's
+    /// Unsubscribe pill) — a flow sibling, so it sits snug beside the last
+    /// chip and wraps with the row instead of floating in the header's gap.
+    @ViewBuilder var trailing: Trailing
     @State private var expanded = false
     private let cap = 10
+
+    init(label: String, people: [EmailAddress]) where Trailing == EmptyView {
+        self.label = label
+        self.people = people
+        self.trailing = EmptyView()
+    }
+
+    init(label: String, people: [EmailAddress], @ViewBuilder trailing: () -> Trailing) {
+        self.label = label
+        self.people = people
+        self.trailing = trailing()
+    }
 
     var body: some View {
         let shown = expanded ? people : Array(people.prefix(cap))
@@ -1065,6 +1126,7 @@ private struct RecipientRow: View {
                     }
                     .buttonStyle(.plain).foregroundStyle(.secondary)
                 }
+                trailing
             }
         }
     }

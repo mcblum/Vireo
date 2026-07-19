@@ -127,6 +127,14 @@ struct MessageMenuItems: View {
                 Label("Trash", systemImage: "trash")
             }
         }
+        // Unsubscribe — the oracle decides (known list sender, not a spam
+        // context), same item as the thread-row menu and the reader surfaces.
+        if actions.showsUnsubscribe, let sub = state.knownSubscription(for: message) {
+            Divider()
+            Button { state.unsubscribe(sub) } label: {
+                Label(actions.unsubscribeAction.label, systemImage: actions.unsubscribeAction.systemImage)
+            }
+        }
     }
 
     /// Headers, body, MIME structure exactly as stored — see RawSourceView.

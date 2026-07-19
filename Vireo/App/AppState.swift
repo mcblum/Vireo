@@ -2562,7 +2562,8 @@ final class AppState: ObservableObject {
     /// rendered — a frozen snapshot is how the stale labels happened.
     func messageActions(for m: ParsedMessage,
                         scope: MessageActions.Scope = .message) -> MessageActions {
-        MessageActions(isUnread: effectiveIsUnread(m),
+        let sub = knownSubscription(for: m)
+        return MessageActions(isUnread: effectiveIsUnread(m),
                        isFlagged: effectiveIsFlagged(m),
                        isDraft: m.isDraft,
                        inSpamContext: isSpamContext(sidebarSelection),
@@ -2570,7 +2571,9 @@ final class AppState: ObservableObject {
                        // Message state OR view context: a Trash-folder view shows
                        // externally-trashed mail with no local `deleted` tag.
                        isTrashed: m.isTrashed || isTrashContext(sidebarSelection),
-                       scope: scope)
+                       scope: scope,
+                       hasKnownSubscription: sub != nil,
+                       isUnsubscribed: sub?.unsubscribed == true)
     }
 
     /// Thread-row variant (list surfaces). The row's `ThreadSummary` already
@@ -2578,14 +2581,34 @@ final class AppState: ObservableObject {
     /// overlay is applied again here so a caller with a stale summary still
     /// gets the live answer.
     func messageActions(for t: ThreadSummary, count: Int = 1) -> MessageActions {
-        MessageActions(isUnread: optimisticallyRead.contains(t.id) ? false : t.isUnread,
+        // A multi-selection spans many senders — there is no single list to
+        // leave, so Unsubscribe stays off the menu.
+        let sub = count == 1 ? knownSubscription(for: t) : nil
+        return MessageActions(isUnread: optimisticallyRead.contains(t.id) ? false : t.isUnread,
                        isFlagged: t.isFlagged,
                        isDraft: t.isDraftOnly,
                        inSpamContext: isSpamContext(sidebarSelection),
                        inSnoozedContext: sidebarSelection == "snoozed",
                        isTrashed: t.tags.contains("deleted") || isTrashContext(sidebarSelection),
                        scope: .thread,
-                       count: count)
+                       count: count,
+                       hasKnownSubscription: sub != nil,
+                       isUnsubscribed: sub?.unsubscribed == true)
+    }
+
+    /// The recorded subscription behind a message's sender (exact address
+    /// key) — the oracle's `hasKnownSubscription` input and the Unsubscribe
+    /// surfaces' action payload.
+    func knownSubscription(for m: ParsedMessage) -> Subscription? {
+        subscriptions.items[m.from.address.lowercased()]
+    }
+
+    /// Thread-row variant: summaries carry display AUTHORS, not addresses, so
+    /// match the recorded sender NAME against the author list (heuristic; only
+    /// senders the user has opened are in the store). Most-recently-seen wins
+    /// when several match.
+    func knownSubscription(for t: ThreadSummary) -> Subscription? {
+        subscriptions.all.first { t.authors.localizedCaseInsensitiveContains($0.senderName) }
     }
     func setUnread(_ on: Bool, messageID id: String) {
         if on { optimisticallyRead.remove(id) }   // explicit "mark unread" wins over an optimistic read
@@ -2844,11 +2867,20 @@ final class AppState: ObservableObject {
     // Verb forwarders to the engine (DESIGN.md blesses these) — the reader,
     // list, and Subscriptions tab keep dispatching through AppState.
     func noteSubscription(_ m: ParsedMessage) { unsubscribeEngine.noteSubscription(m) }
-    func noteUnsubscribeClick(_ url: URL, in message: ParsedMessage?) {
-        unsubscribeEngine.noteUnsubscribeClick(url, in: message)
+    /// Reader link clicks route through the engine BEFORE opening: a click on
+    /// the sender's known unsubscribe target IS the hand-off (preflight +
+    /// blocked sheet). Returns true when the engine consumed the click and
+    /// owns opening it — the web view must not also open a (possibly dead) tab.
+    @discardableResult
+    func handleUnsubscribeClick(_ url: URL, in message: ParsedMessage?) -> Bool {
+        unsubscribeEngine.handleUnsubscribeClick(url, in: message)
     }
-    func unsubscribe(_ info: UnsubscribeInfo, from sender: EmailAddress) {
-        unsubscribeEngine.unsubscribe(info, from: sender)
+    /// ONE unsubscribe implementation, N entry points (drawer row, message
+    /// menus, reader toolbar + header pill): one-click with preflight when the
+    /// list offers it, else the preflighted browser hand-off, else mailto.
+    func unsubscribe(_ sub: Subscription) {
+        unsubscribeEngine.unsubscribe(sub.info,
+                                      from: EmailAddress(name: sub.senderName, address: sub.senderEmail))
     }
 
     // MARK: - Contact cards

@@ -24,10 +24,12 @@ final class MessageActionsTests: XCTestCase {
 
     private func oracle(unread: Bool = false, flagged: Bool = false, draft: Bool = false,
                         spamContext: Bool = false, snoozed: Bool = false, trashed: Bool = false,
-                        scope: MessageActions.Scope = .message, count: Int = 1) -> MessageActions {
+                        scope: MessageActions.Scope = .message, count: Int = 1,
+                        hasSubscription: Bool = false, unsubscribed: Bool = false) -> MessageActions {
         MessageActions(isUnread: unread, isFlagged: flagged, isDraft: draft,
                        inSpamContext: spamContext, inSnoozedContext: snoozed,
-                       isTrashed: trashed, scope: scope, count: count)
+                       isTrashed: trashed, scope: scope, count: count,
+                       hasKnownSubscription: hasSubscription, isUnsubscribed: unsubscribed)
     }
 
     // MARK: - Pure decisions
@@ -114,6 +116,70 @@ final class MessageActionsTests: XCTestCase {
         XCTAssertFalse(draft.showsReplyCluster)
         XCTAssertFalse(draft.showsTriage)
         XCTAssertTrue(oracle().showsTriage)
+    }
+
+    // MARK: - Unsubscribe (0.0.49: a first-class verb, oracle-decided)
+
+    func test_unsubscribe_visibility() {
+        XCTAssertFalse(oracle().showsUnsubscribe, "no known subscription — no verb")
+        XCTAssertTrue(oracle(hasSubscription: true).showsUnsubscribe)
+        XCTAssertFalse(oracle(draft: true, hasSubscription: true).showsUnsubscribe,
+                       "drafts collapse triage")
+        XCTAssertFalse(oracle(spamContext: true, hasSubscription: true).showsUnsubscribe,
+                       "unsubscribing from spam confirms a live address — spam verbs own that surface")
+        XCTAssertTrue(oracle(trashed: true, hasSubscription: true).showsUnsubscribe,
+                      "the list outlives one trashed mail")
+        XCTAssertTrue(oracle(hasSubscription: true, unsubscribed: true).showsUnsubscribe,
+                      "already unsubscribed still SHOWS state — never a silent disappearance")
+    }
+
+    func test_unsubscribeAction_staysLiveAfterUnsubscribe() {
+        // The spamAction pattern: an actionable flip, never a dead label.
+        XCTAssertEqual(oracle(hasSubscription: true).unsubscribeAction.label, "Unsubscribe")
+        XCTAssertEqual(oracle(hasSubscription: true, unsubscribed: true).unsubscribeAction.label,
+                       "Unsubscribe Again")
+        XCTAssertEqual(oracle(hasSubscription: true).unsubscribeAction.systemImage, "bell.slash")
+    }
+
+    func test_messageVariant_resolvesSubscriptionBySenderAddress() {
+        let state = AppState()
+        state.sidebarSelection = "inbox"
+        state.subscriptions.record(Subscription(id: "a@b.c", senderName: "The List",
+                                                senderEmail: "a@b.c",
+                                                info: UnsubscribeInfo(httpURL: "https://b.c/unsub"),
+                                                lastSubject: "s", lastSeen: Date()))
+        let m = message(id: "u1", tags: ["inbox"])   // helper's sender is a@b.c
+        XCTAssertTrue(state.messageActions(for: m).showsUnsubscribe)
+        // Menu-open resolution reflects a live state flip (the drawer's manual
+        // verdict, a one-click 2xx) — never a render-time snapshot.
+        state.subscriptions.setUnsubscribed("a@b.c", true)
+        XCTAssertEqual(state.messageActions(for: m).unsubscribeAction.label, "Unsubscribe Again")
+        let stranger = ParsedMessage(id: "u2", from: EmailAddress(name: nil, address: "x@y.z"),
+                                     to: [], cc: [], subject: "s",
+                                     date: Date(timeIntervalSince1970: 1_784_200_000),
+                                     tags: ["inbox"], body: "", isHTML: false,
+                                     attachments: [], filenames: [])
+        XCTAssertFalse(state.messageActions(for: stranger).showsUnsubscribe)
+    }
+
+    func test_threadVariant_matchesAuthorName_singleSelectionOnly() {
+        let state = AppState()
+        state.sidebarSelection = "inbox"
+        state.subscriptions.record(Subscription(id: "chewy@paws.example", senderName: "Chewy.com",
+                                                senderEmail: "chewy@paws.example",
+                                                info: UnsubscribeInfo(httpURL: "https://paws.example/u"),
+                                                lastSubject: "s", lastSeen: Date()))
+        let t = ThreadSummary(threadID: "t", topMessageID: "t1", authors: "Chewy.com, Matt",
+                              subject: "s", date: Date(timeIntervalSince1970: 1_784_200_000),
+                              dateRelative: "today", tags: ["inbox"], matched: 1, total: 1)
+        XCTAssertTrue(state.messageActions(for: t).showsUnsubscribe)
+        XCTAssertNotNil(state.knownSubscription(for: t))
+        XCTAssertFalse(state.messageActions(for: t, count: 2).showsUnsubscribe,
+                       "a multi-selection spans many senders — no single list to leave")
+        let other = ThreadSummary(threadID: "t2", topMessageID: "t2m", authors: "Someone Else",
+                                  subject: "s", date: Date(timeIntervalSince1970: 1_784_200_000),
+                                  dateRelative: "today", tags: ["inbox"], matched: 1, total: 1)
+        XCTAssertFalse(state.messageActions(for: other).showsUnsubscribe)
     }
 
     // MARK: - Live-state resolution (the stale-snapshot fix)

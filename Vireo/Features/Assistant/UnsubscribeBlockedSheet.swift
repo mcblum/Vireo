@@ -1,13 +1,15 @@
 import SwiftUI
 
-/// Shown when an unsubscribe page's host is blackholed by the network's DNS
-/// filter (Pi-hole & friends): instead of a browser tab dying with a connection
-/// error, offer real ways out — fetch the page in-app through DoH (many
-/// unsubscribe links complete on a bare GET), submit a detected confirm form
-/// ("Confirm for Me" — the one click a human would have made), call the user's
-/// unblock webhook and open the browser once the host resolves, open the
-/// browser anyway, or fall back to the mailto draft. Every network path records
-/// an honest attempt on the subscription's log.
+/// Shown when an unsubscribe target — the clicked host, a redirect hop it
+/// leads to, or a one-click POST endpoint — is blackholed by the network's
+/// DNS filter (Pi-hole & friends): instead of a browser tab or POST dying
+/// with a connection error, offer real ways out — send the one-click POST or
+/// fetch the page in-app through DoH (many unsubscribe links complete on a
+/// bare GET), submit a detected confirm form ("Confirm for Me" — the one
+/// click a human would have made), call the user's unblock webhook and resume
+/// once the host resolves, open the browser anyway, or fall back to the
+/// mailto draft. Every network path records an honest attempt on the
+/// subscription's log.
 ///
 /// Root-attachment host: parks the sheet on its own clear background node
 /// (one sheet-family modifier per node), and keeps the window root's already
@@ -85,10 +87,14 @@ struct UnsubscribeBlockedSheet: View {
     @ViewBuilder private var statusArea: some View {
         switch phase {
         case .idle:
-            Text("Vireo can fetch the page for you through \(dns.label), which bypasses the filter for just this request.")
+            Text(request.info.oneClick
+                 ? "Vireo can send the one-click unsubscribe for you through \(dns.label), which bypasses the filter for just this request."
+                 : "Vireo can fetch the page for you through \(dns.label), which bypasses the filter for just this request.")
                 .font(.callout)
         case .fetching:
-            progressLine("Fetching via \(dns.label)…")
+            progressLine(request.info.oneClick
+                         ? "Sending the one-click unsubscribe via \(dns.label)…"
+                         : "Fetching via \(dns.label)…")
         case .submitting:
             progressLine("Submitting the confirmation via \(dns.label)…")
         case .fetched(let attempt, let form):
@@ -103,7 +109,9 @@ struct UnsubscribeBlockedSheet: View {
         case .submitted(let attempt):
             resultView(attempt)
         case .waitingUnblock:
-            progressLine("Webhook called — waiting for \(request.host) to become reachable, then it opens in your browser…")
+            progressLine(request.info.oneClick
+                         ? "Webhook called — waiting for \(request.host) to become reachable, then the unsubscribe sends automatically…"
+                         : "Webhook called — waiting for \(request.host) to become reachable, then it opens in your browser…")
         case .stillBlocked:
             Label("Still blocked after two minutes. If your automation allowed the domain, DNS caches may need longer — or open the filter's admin page and allow \(request.host) yourself.",
                   systemImage: "hourglass")
@@ -149,7 +157,7 @@ struct UnsubscribeBlockedSheet: View {
         switch phase {
         case .idle:
             secondaryButtons
-            prominent("Fetch Page for Me") { fetch() }
+            prominent(request.info.oneClick ? "Unsubscribe for Me" : "Fetch Page for Me") { fetch() }
         case .fetching, .submitting:
             Button("Cancel") { dismiss() }.keyboardShortcut(.cancelAction)
         case .fetched(let attempt, let form):
@@ -206,11 +214,19 @@ struct UnsubscribeBlockedSheet: View {
 
     // MARK: - Actions
 
+    /// The primary DoH action: for a one-click list the RFC 8058 POST itself
+    /// (the honest thing — the sheet exists because the system-DNS POST was
+    /// doomed); otherwise a page fetch, with confirm-form detection.
     private func fetch() {
         phase = .fetching
         Task {
-            let (attempt, form) = await engine.fetchUnsubscribePage(request, dns: dns)
-            phase = .fetched(attempt, form)
+            if request.info.oneClick {
+                let attempt = await engine.retryOneClick(request, dns: dns)
+                phase = .fetched(attempt, nil)
+            } else {
+                let (attempt, form) = await engine.fetchUnsubscribePage(request, dns: dns)
+                phase = .fetched(attempt, form)
+            }
         }
     }
 
@@ -223,8 +239,9 @@ struct UnsubscribeBlockedSheet: View {
     }
 
     /// Fire the unblock webhook (optionally), then poll system DNS until the
-    /// host stops being blackholed — at which point the page opens in the
-    /// browser exactly as the original click intended, and the sheet closes.
+    /// host stops being blackholed — at which point the ORIGINAL intent
+    /// resumes: a one-click list sends its silent POST (now resolvable), a
+    /// page hand-off opens in the browser and the sheet closes.
     private func waitForUnblock(fireWebhook: Bool) {
         phase = .waitingUnblock
         pollTask?.cancel()
@@ -237,8 +254,14 @@ struct UnsubscribeBlockedSheet: View {
                 guard !Task.isCancelled else { return }
                 if await !UnsubscribePreflight.hostBlackholed(request.host) {
                     guard !Task.isCancelled else { return }
-                    engine.openUnsubscribeInBrowserAnyway(request)
-                    dismiss()
+                    if request.info.oneClick {
+                        let attempt = await engine.retryOneClick(request, dns: .system)
+                        guard !Task.isCancelled else { return }
+                        phase = .fetched(attempt, nil)
+                    } else {
+                        engine.openUnsubscribeInBrowserAnyway(request)
+                        dismiss()
+                    }
                     return
                 }
                 try? await Task.sleep(for: Self.pollInterval)

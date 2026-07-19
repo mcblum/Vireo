@@ -1236,23 +1236,14 @@ struct MessageListView: View {
                 Label("Run Workflow", systemImage: "bolt")
             }
         }
-        // Unsubscribe — shown when this sender is a known mailing list (recorded from
-        // a List-Unsubscribe header when the mail was opened).
-        if let sub = subscription(for: thread) {
+        // Unsubscribe — the ORACLE decides (known list sender, single
+        // selection, not a spam context; `AppState.knownSubscription` is the
+        // lookup it resolved), so this menu and every other surface agree.
+        if actions.showsUnsubscribe, let sub = state.knownSubscription(for: thread) {
             Divider()
-            Button {
-                state.unsubscribe(sub.info, from: EmailAddress(name: sub.senderName, address: sub.senderEmail))
-            } label: {
-                Label("Unsubscribe", systemImage: "bell.slash")
+            Button { state.unsubscribe(sub) } label: {
+                Label(actions.unsubscribeAction.label, systemImage: actions.unsubscribeAction.systemImage)
             }
-        }
-    }
-
-    /// A recorded subscription whose sender matches this thread's authors (heuristic;
-    /// only senders the user has opened are in the store).
-    private func subscription(for thread: ThreadSummary) -> Subscription? {
-        state.subscriptions.all.first {
-            !$0.unsubscribed && thread.authors.localizedCaseInsensitiveContains($0.senderName)
         }
     }
 

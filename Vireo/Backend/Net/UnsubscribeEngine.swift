@@ -2,8 +2,8 @@ import Foundation
 import AppKit
 
 /// The unsubscribe subsystem, extracted from AppState (decomposition cut #10):
-/// subscription harvesting, reader-click matching, the RFC 8058 one-click
-/// POST, the browser hand-off with its DNS-blackhole preflight, the blocked
+/// subscription harvesting, reader-click routing, the RFC 8058 one-click
+/// POST, the browser hand-off with its DNS-blackhole preflights, the blocked
 /// sheet's DoH fetch / confirm-form / webhook flow, and the mailto draft. The
 /// HTTP client that once lived on the root store is the cautionary tale in
 /// DESIGN.md's "AppState stays spare" — it lives here now.
@@ -14,8 +14,8 @@ import AppKit
 ///
 /// Stays in AppState: the `SubscriptionStore` itself (`state.subscriptions` —
 /// the Subscriptions tab and `newsletterSenders` read it there) and the thin
-/// `unsubscribe` / `noteSubscription` / `noteUnsubscribeClick` forwarders the
-/// reader and list call.
+/// `unsubscribe` / `noteSubscription` / `handleUnsubscribeClick` forwarders
+/// the reader and list call.
 @MainActor
 final class UnsubscribeEngine: ObservableObject {
 
@@ -29,6 +29,11 @@ final class UnsubscribeEngine: ObservableObject {
         var sendingAccountAddress: @MainActor () -> String?
         /// Browser hand-off (NSWorkspace) — injected so tests never open tabs.
         var openInBrowser: @MainActor (URL) -> Void
+        /// Redirect-chain preflight (see `UnsubscribePreflight.blockedRedirectHop`)
+        /// — injected so tests never touch the network.
+        var blockedRedirectHop: (URL) async -> URL? = {
+            await UnsubscribePreflight.blockedRedirectHop(from: $0)
+        }
     }
 
     private let subscriptions: SubscriptionStore
@@ -39,7 +44,7 @@ final class UnsubscribeEngine: ObservableObject {
         self.hooks = hooks
     }
 
-    // MARK: - Harvesting & click matching
+    // MARK: - Harvesting & click routing
 
     /// Remember a list the user is on, when a message advertises List-Unsubscribe.
     /// Called as mail is opened; repeats from the same sender collapse to one entry.
@@ -58,25 +63,46 @@ final class UnsubscribeEngine: ObservableObject {
                                           lastSubject: m.subject, lastSeen: m.date))
     }
 
-    /// A link the reader just handed to the browser. If it's the sender's known
-    /// unsubscribe target, that click IS the unsubscribe hand-off — record it
-    /// exactly like the Unsubscribe button's browser path. A merely
-    /// unsubscribe-looking link still gets an attempt on the log, but doesn't
-    /// flip the flag: "manage preferences" clicks aren't proof of intent.
-    func noteUnsubscribeClick(_ url: URL, in message: ParsedMessage?) {
-        guard let message else { return }
+    /// How a reader link click routes. Pure (tests pin it): a click on the
+    /// sender's KNOWN unsubscribe target is a real hand-off the engine owns
+    /// (preflight + blocked sheet — never a dead browser tab); a merely
+    /// unsubscribe-LOOKING link is recorded on the attempt log but opens
+    /// normally ("manage preferences" clicks aren't proof of intent);
+    /// everything else isn't ours. An already-unsubscribed sender's links all
+    /// open normally — there is no live unsubscribe to protect.
+    enum ReaderClickDisposition { case handOff, recordOnly, ignore }
+    nonisolated static func readerClickDisposition(clicked: String, knownTarget: String?,
+                                                   alreadyUnsubscribed: Bool) -> ReaderClickDisposition {
+        guard !alreadyUnsubscribed else { return .ignore }
+        if let target = knownTarget, sameUnsubscribeTarget(clicked, target) { return .handOff }
+        if UnsubscribeLinkScanner.hrefMatches(clicked) { return .recordOnly }
+        return .ignore
+    }
+
+    /// A link the reader is about to hand to the browser. Returns true when
+    /// the engine CONSUMED the click — the caller must NOT open it; the engine
+    /// runs the same preflighted hand-off as the Unsubscribe button (field
+    /// incident 2026-07-19: a DNS-filtered unsubscribe page died in a browser
+    /// tab with no alternatives offered). False = open it normally.
+    @discardableResult
+    func handleUnsubscribeClick(_ url: URL, in message: ParsedMessage?) -> Bool {
+        guard let message else { return false }
         let key = message.from.address.lowercased()
-        guard let sub = subscriptions.items[key], !sub.unsubscribed else { return }
+        guard let sub = subscriptions.items[key] else { return false }
         let clicked = url.absoluteString
-        let attempt = UnsubscribeAttempt(date: Date(), method: .browser, target: clicked)
-        if let target = sub.info.httpURL, Self.sameUnsubscribeTarget(clicked, target) {
+        switch Self.readerClickDisposition(clicked: clicked, knownTarget: sub.info.httpURL,
+                                           alreadyUnsubscribed: sub.unsubscribed) {
+        case .handOff:
             DebugLog.info("unsubscribe: reader click on known target \(clicked) (\(key))")
-            // A click is a hand-off, not a completion — the flag stays down until
-            // something knowable confirms it (or the user says so via the row menu).
-            subscriptions.recordAttempt(attempt, for: key, markUnsubscribed: false)
-        } else if UnsubscribeLinkScanner.hrefMatches(clicked) {
+            browserHandOff(url, info: sub.info, sender: message.from)
+            return true
+        case .recordOnly:
             DebugLog.info("unsubscribe: reader click on unsubscribe-looking link \(clicked) (\(key))")
-            subscriptions.recordAttempt(attempt, for: key, markUnsubscribed: false)
+            subscriptions.recordAttempt(UnsubscribeAttempt(date: Date(), method: .browser, target: clicked),
+                                        for: key, markUnsubscribed: false)
+            return false
+        case .ignore:
+            return false
         }
     }
 
@@ -90,64 +116,130 @@ final class UnsubscribeEngine: ObservableObject {
 
     // MARK: - The unsubscribe verb
 
-    /// A browser unsubscribe hand-off whose host the SYSTEM DNS blackholes
-    /// (Pi-hole & friends) — the sheet at the window root offers alternatives
-    /// instead of opening a browser tab that's doomed to a connection error.
+    /// An unsubscribe hand-off whose host (or redirect target) the SYSTEM DNS
+    /// blackholes (Pi-hole & friends) — the sheet at the window root offers
+    /// alternatives instead of a browser tab that's doomed to a connection
+    /// error (or a POST that can only fail).
     struct UnsubscribeBlockedRequest: Identifiable {
         let id = UUID()
         let info: UnsubscribeInfo
         let sender: EmailAddress
+        /// The link as clicked — what "Open Anyway" opens and the DoH fetch
+        /// fetches (redirects follow through DoH end-to-end).
         let url: URL
-        var host: String { url.host ?? "" }
+        /// When the block sits on a redirect HOP (click trackers → the real
+        /// marketing domain), the hop's host — the one the webhook should
+        /// whitelist and the unblock wait should poll. Nil = the clicked host.
+        var blockedHost: String? = nil
+        var host: String { blockedHost ?? url.host ?? "" }
     }
     @Published var unsubscribeBlockedRequest: UnsubscribeBlockedRequest?
+
+    /// The most recent hand-off/one-click task — a test seam so the async
+    /// preflight can be awaited deterministically.
+    private(set) var lastFlowTask: Task<Void, Never>?
 
     /// Unsubscribe from a list: prefer RFC 8058 one-click (a silent POST), else open
     /// the https page in the browser, else open a pre-filled unsubscribe email the
     /// user sends. Every attempt is recorded on the subscription — the drawer row
     /// shows the raw result — and one-click only marks unsubscribed on a 2xx, so a
-    /// failed POST leaves the button in place to retry.
-    func unsubscribe(_ info: UnsubscribeInfo, from sender: EmailAddress) {
+    /// failed POST leaves the button in place to retry. Both network paths preflight
+    /// the system DNS and divert to the blocked sheet instead of failing dead.
+    @discardableResult
+    func unsubscribe(_ info: UnsubscribeInfo, from sender: EmailAddress) -> Task<Void, Never>? {
         let key = sender.address.lowercased()
         if info.oneClick, let s = info.httpURL, let url = URL(string: s) {
-            let dns = UnsubscribeDNS.current
-            DebugLog.info("unsubscribe: one-click POST \(s) (\(key))\(dns.attemptNote.map { " \($0)" } ?? "")")
-            Task { [weak self] in
-                let attempt = await Self.performOneClick(url, dns: dns)
-                let ok = attempt.succeeded == true
-                if ok {
-                    DebugLog.info("unsubscribe: \(key) HTTP \(attempt.httpStatus ?? 0) — marked unsubscribed")
-                } else {
-                    let why = attempt.httpStatus.map { "HTTP \($0)" } ?? (attempt.error ?? "no response")
-                    DebugLog.warn("unsubscribe FAILED: \(key) — \(why); left subscribed for retry")
-                }
-                self?.subscriptions.recordAttempt(attempt, for: key, markUnsubscribed: ok)
-            }
+            return oneClickFlow(url, info: info, sender: sender, key: key)
         } else if let s = info.httpURL, let url = URL(string: s) {
-            // Preflight the hand-off: if the system DNS blackholes the host, a
-            // browser tab dies with an inscrutable connection error — surface
-            // the block and offer real alternatives instead (the DoH fetch /
-            // browser-anyway / mailto sheet). Milliseconds when unblocked.
-            Task { [weak self] in
-                guard let self else { return }
-                if let host = url.host, await UnsubscribePreflight.hostBlackholed(host) {
-                    DebugLog.warn("unsubscribe: \(host) blackholed by system DNS — offering alternatives (\(key))")
-                    var attempt = UnsubscribeAttempt(date: Date(), method: .browser, target: s)
-                    attempt.error = "Blocked by the network's DNS filter"
-                    attempt.succeeded = false
-                    self.subscriptions.recordAttempt(attempt, for: key, markUnsubscribed: false)
-                    self.unsubscribeBlockedRequest = UnsubscribeBlockedRequest(info: info, sender: sender, url: url)
-                } else {
-                    self.hooks.openInBrowser(url)   // open the page; the user confirms there
-                    DebugLog.info("unsubscribe: opened \(s) in browser (\(key))")
-                    // Hand-off only — "opened the page" is not "unsubscribed".
-                    self.subscriptions.recordAttempt(UnsubscribeAttempt(date: Date(), method: .browser, target: s),
-                                                     for: key, markUnsubscribed: false)
-                }
-            }
+            return browserHandOff(url, info: info, sender: sender)
         } else if info.mailto != nil {
             draftUnsubscribeEmail(info, key: key)
         }
+        return nil
+    }
+
+    /// One-click only helps when the POST can actually reach the endpoint —
+    /// with a DoH resolver picked in Settings the local filter is never
+    /// consulted, so only the system-DNS path needs the blackhole preflight.
+    nonisolated static func oneClickNeedsPreflight(dns: UnsubscribeDNS) -> Bool {
+        dns.resolver == nil
+    }
+
+    /// The RFC 8058 flow: preflight (system DNS only), then the silent POST.
+    /// A blackholed endpoint skips the doomed POST and offers the blocked
+    /// sheet's alternatives instead of a silent "Could not connect" failure.
+    private func oneClickFlow(_ url: URL, info: UnsubscribeInfo, sender: EmailAddress,
+                              key: String) -> Task<Void, Never> {
+        let dns = UnsubscribeDNS.current
+        let task = Task { [weak self] in
+            guard let self else { return }
+            if Self.oneClickNeedsPreflight(dns: dns), let host = url.host,
+               await UnsubscribePreflight.hostBlackholed(host) {
+                DebugLog.warn("unsubscribe: \(host) blackholed by system DNS — skipping doomed one-click POST (\(key))")
+                self.recordBlockedAttempt(method: .oneClick, target: url.absoluteString, key: key)
+                self.unsubscribeBlockedRequest = UnsubscribeBlockedRequest(info: info, sender: sender, url: url)
+                return
+            }
+            DebugLog.info("unsubscribe: one-click POST \(url.absoluteString) (\(key))\(dns.attemptNote.map { " \($0)" } ?? "")")
+            let attempt = await Self.performOneClick(url, dns: dns)
+            let ok = attempt.succeeded == true
+            if ok {
+                DebugLog.info("unsubscribe: \(key) HTTP \(attempt.httpStatus ?? 0) — marked unsubscribed")
+            } else {
+                let why = attempt.httpStatus.map { "HTTP \($0)" } ?? (attempt.error ?? "no response")
+                DebugLog.warn("unsubscribe FAILED: \(key) — \(why); left subscribed for retry")
+            }
+            self.subscriptions.recordAttempt(attempt, for: key, markUnsubscribed: ok)
+        }
+        lastFlowTask = task
+        return task
+    }
+
+    /// The browser hand-off — shared by the Unsubscribe verb's page path and a
+    /// reader click on the known target. Two preflights before any tab opens:
+    /// 1. The clicked host itself (DNS only, milliseconds).
+    /// 2. The REDIRECT CHAIN: unsubscribe links are typically click trackers
+    ///    whose landing domain is the one the filter blocks — the tracker
+    ///    preflights clean and the browser still dies (field incident
+    ///    2026-07-19: clicks-paws.chewy.com resolved fine; its redirect
+    ///    target paws.chewy.com answered 0.0.0.0). Fail-open: the walk only
+    ///    ever cancels a doomed tab, never a viable one.
+    @discardableResult
+    func browserHandOff(_ url: URL, info: UnsubscribeInfo, sender: EmailAddress) -> Task<Void, Never> {
+        let key = sender.address.lowercased()
+        let task = Task { [weak self] in
+            guard let self else { return }
+            if let host = url.host, await UnsubscribePreflight.hostBlackholed(host) {
+                DebugLog.warn("unsubscribe: \(host) blackholed by system DNS — offering alternatives (\(key))")
+                self.recordBlockedAttempt(method: .browser, target: url.absoluteString, key: key)
+                self.unsubscribeBlockedRequest = UnsubscribeBlockedRequest(info: info, sender: sender, url: url)
+                return
+            }
+            if let hop = await self.hooks.blockedRedirectHop(url) {
+                DebugLog.warn("unsubscribe: \(url.absoluteString) redirects to DNS-blocked \(hop.host ?? "?") — offering alternatives (\(key))")
+                self.recordBlockedAttempt(method: .browser, target: url.absoluteString, key: key)
+                self.unsubscribeBlockedRequest = UnsubscribeBlockedRequest(info: info, sender: sender,
+                                                                           url: url, blockedHost: hop.host)
+                return
+            }
+            self.hooks.openInBrowser(url)   // open the page; the user confirms there
+            DebugLog.info("unsubscribe: opened \(url.absoluteString) in browser (\(key))")
+            // Hand-off only — "opened the page" is not "unsubscribed".
+            self.subscriptions.recordAttempt(UnsubscribeAttempt(date: Date(), method: .browser,
+                                                                target: url.absoluteString),
+                                             for: key, markUnsubscribed: false)
+        }
+        lastFlowTask = task
+        return task
+    }
+
+    /// The honest log entry for a preflight-diverted attempt: failed, never
+    /// unsubscribed — the sheet's actions write their own results.
+    private func recordBlockedAttempt(method: UnsubscribeAttempt.Method, target: String, key: String) {
+        var attempt = UnsubscribeAttempt(date: Date(), method: method, target: target)
+        attempt.error = "Blocked by the network's DNS filter"
+        attempt.succeeded = false
+        subscriptions.recordAttempt(attempt, for: key, markUnsubscribed: false)
     }
 
     /// The mailto path: open a pre-filled unsubscribe draft. Shared by the
@@ -221,6 +313,21 @@ final class UnsubscribeEngine: ObservableObject {
     }
 
     // MARK: - The blocked sheet's network actions
+
+    /// The blocked sheet's primary for a ONE-CLICK list: the RFC 8058 POST
+    /// itself, through the sheet's DoH resolver — exactly what the Settings ▸
+    /// Subscriptions resolver option would have done. Same honesty rule as
+    /// everywhere: only a 2xx marks the row unsubscribed.
+    func retryOneClick(_ request: UnsubscribeBlockedRequest, dns: UnsubscribeDNS) async -> UnsubscribeAttempt {
+        let key = request.sender.address.lowercased()
+        let attempt = await Self.performOneClick(request.url, dns: dns)
+        let ok = attempt.succeeded == true
+        DebugLog.info("unsubscribe: blocked-sheet one-click \(request.url.absoluteString) (\(key)) → "
+                      + (attempt.httpStatus.map { "HTTP \($0)" } ?? (attempt.error ?? "?"))
+                      + (ok ? " — marked unsubscribed" : ""))
+        subscriptions.recordAttempt(attempt, for: key, markUnsubscribed: ok)
+        return attempt
+    }
 
     /// The blocked-page sheet's "fetch it for me" action: GET the unsubscribe
     /// page through `dns`'s DoH resolver and record the honest result. Marked

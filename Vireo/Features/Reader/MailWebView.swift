@@ -39,9 +39,12 @@ struct MailWebView: NSViewRepresentable {
     /// timeline (a `pmfocus:` link). JS is disabled in the web view, so selection rides
     /// on link navigation, not a script bridge.
     var onPick: ((String) -> Void)? = nil
-    /// Called with every http(s) link the view hands to the system browser —
-    /// lets the app notice things like a click on the message's unsubscribe link.
-    var onExternalLink: ((URL) -> Void)? = nil
+    /// Called with every http(s) link BEFORE the view hands it to the system
+    /// browser. Return true to CONSUME the click — the handler owns opening it
+    /// (the unsubscribe engine preflights known unsubscribe targets and may
+    /// divert to the blocked sheet instead of a dead tab). False = the view
+    /// opens it normally.
+    var onExternalLink: ((URL) -> Bool)? = nil
     /// When set, the view reports its rendered content height (so a per-message block in
     /// the conversation can size to its message). Measured via host-initiated
     /// `evaluateJavaScript` — which works even though *content* JS is disabled.
@@ -218,7 +221,7 @@ struct MailWebView: NSViewRepresentable {
         var lastDocument: String?
         var lastAllowRemote: Bool?
         var onPick: ((String) -> Void)?
-        var onExternalLink: ((URL) -> Void)?
+        var onExternalLink: ((URL) -> Bool)?
         var onHeight: ((CGFloat) -> Void)?
         var frameObserver: NSObjectProtocol?
         private var lastHeight: CGFloat = 0
@@ -277,8 +280,10 @@ struct MailWebView: NSViewRepresentable {
                     return
                 }
                 if url.scheme == "http" || url.scheme == "https" || url.scheme == "mailto" {
-                    if url.scheme != "mailto" { onExternalLink?(url) }
-                    NSWorkspace.shared.open(url)
+                    // http(s) clicks offer the handler first; true = it
+                    // consumed the click and owns the open (see onExternalLink).
+                    let consumed = url.scheme != "mailto" && (onExternalLink?(url) ?? false)
+                    if !consumed { NSWorkspace.shared.open(url) }
                     decisionHandler(.cancel)
                     return
                 }
