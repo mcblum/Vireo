@@ -5,6 +5,12 @@ import Foundation
 /// object is the send's presence until the mail is actually on the wire — the
 /// draft stays alive inside it so Undo can reopen the composer with everything
 /// intact. Multiple can be in flight (one per draft).
+///
+/// A send can also be DRAFTLESS — a message the app assembled without a
+/// composer session (the invite bar's RSVP reply). Same hold, same toast, same
+/// Undo; there's just no draft to reopen, so Undo/failure run the `onUndone` /
+/// `onFailure` hooks instead (the RSVP path uses them to clear its recorded
+/// response, so the bar honestly returns to unanswered).
 @MainActor
 final class PendingSend: ObservableObject, Identifiable {
     enum Phase: Equatable {
@@ -13,12 +19,22 @@ final class PendingSend: ObservableObject, Identifiable {
         case sent       // delivered; the toast shows a brief confirmation then fades
     }
 
-    nonisolated let id: UUID          // == draft.id
-    let draft: ComposeDraft
+    nonisolated let id: UUID          // == draft.id when there is a draft
+    /// nil = a draftless send (see the type doc) — Undo cancels, nothing reopens.
+    let draft: ComposeDraft?
     let outgoing: Mailer.Outgoing
     let account: Account
     /// When the hold expires and SMTP fires.
     let fireDate: Date
+    /// For an RSVP send: the invite UID it answers. Lets a changed response
+    /// within the hold replace the still-counting send instead of stacking a
+    /// second reply behind it.
+    let calendarUID: String?
+    /// Draftless sends only: run when Undo cancels the hold.
+    var onUndone: (() -> Void)?
+    /// Draftless sends only: run when the send fails (the composer reopen path
+    /// doesn't exist without a draft).
+    var onFailure: ((String) -> Void)?
     @Published var phase: Phase = .counting
     /// The hold timer; cancelled by Undo and by the quit-flush.
     var countdown: Task<Void, Never>?
@@ -29,6 +45,17 @@ final class PendingSend: ObservableObject, Identifiable {
         self.outgoing = outgoing
         self.account = account
         self.fireDate = fireDate
+        self.calendarUID = nil
+    }
+
+    /// A draftless send (RSVP replies) — no composer session behind it.
+    init(outgoing: Mailer.Outgoing, account: Account, fireDate: Date, calendarUID: String? = nil) {
+        self.id = UUID()
+        self.draft = nil
+        self.outgoing = outgoing
+        self.account = account
+        self.fireDate = fireDate
+        self.calendarUID = calendarUID
     }
 
     /// Undo is only honored while the hold is still counting down.

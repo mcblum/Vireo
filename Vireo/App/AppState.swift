@@ -562,6 +562,10 @@ final class AppState: ObservableObject {
     /// Mailing lists the user is on (harvested from List-Unsubscribe headers as mail
     /// is opened) — drives the Subscriptions screen + one-click unsubscribe.
     let subscriptions = SubscriptionStore()
+    /// The user's RSVP per calendar invite (keyed by invite UID) — its own
+    /// ObservableObject so only the reader's invite bar observes the churn,
+    /// never the root store. See `rsvp(_:to:in:)`.
+    let calendarRSVPs = CalendarRSVPStore()
     /// The assistant's LLM orchestration (decomposition cut #2): busy flags,
     /// retry spinners, model list, and every model-driving pass live on the
     /// engine. Views observe it directly (`.environmentObject(state.assistant)`).
@@ -3260,12 +3264,17 @@ final class AppState: ObservableObject {
     }
 
     /// Stop a held send (toast Undo / ⌘Z) and put the composer back exactly as
-    /// it was. No-ops once SMTP is in flight.
+    /// it was — or, for a draftless send (RSVP), just cancel and let its
+    /// `onUndone` hook roll back. No-ops once SMTP is in flight.
     func undoSend(_ pending: PendingSend) {
         guard pending.canUndo else { return }
         pending.countdown?.cancel()
         pendingSends.removeAll { $0.id == pending.id }
-        reopen(pending.draft)
+        if let draft = pending.draft {
+            reopen(draft)
+        } else {
+            pending.onUndone?()
+        }
     }
 
     /// The hold expired: fire the real send. The toast disappeared when the hold
@@ -3277,12 +3286,21 @@ final class AppState: ObservableObject {
         do {
             try await sendMessage(pending.outgoing, account: pending.account)
             pending.phase = .sent
-            discard(pending.draft)              // local/server/store draft copies are obsolete
+            if let draft = pending.draft {
+                discard(draft)                  // local/server/store draft copies are obsolete
+            }
             pendingSends.removeAll { $0.id == pending.id }
         } catch {
             pendingSends.removeAll { $0.id == pending.id }
-            pending.draft.sendError = "Send failed: \(error.localizedDescription)"
-            reopen(pending.draft)
+            if let draft = pending.draft {
+                draft.sendError = "Send failed: \(error.localizedDescription)"
+                reopen(draft)
+            } else {
+                // Draftless (RSVP): no composer to reopen — the hook rolls the
+                // optimistic state back so the UI is honest about the failure.
+                DebugLog.log("draftless send failed: \(error.localizedDescription)")
+                pending.onFailure?(error.localizedDescription)
+            }
         }
     }
 
@@ -3298,10 +3316,14 @@ final class AppState: ObservableObject {
             do {
                 try await sendMessage(pending.outgoing, account: pending.account)
                 pending.phase = .sent
-                discard(pending.draft)
+                if let draft = pending.draft { discard(draft) }
             } catch {
                 DebugLog.log("quit-flush send failed: \(error.localizedDescription)")
-                draftStore.save(pending.draft)
+                if let draft = pending.draft {
+                    draftStore.save(draft)
+                } else {
+                    pending.onFailure?(error.localizedDescription)   // roll back the RSVP record
+                }
             }
         }
         let deadline = Date().addingTimeInterval(15)
@@ -3309,6 +3331,85 @@ final class AppState: ObservableObject {
             try? await Task.sleep(nanoseconds: 100_000_000)
         }
         pendingSends.removeAll()
+    }
+
+    // MARK: - Calendar invite RSVP (the reader's invite bar)
+
+    /// RSVP to a calendar invite: record the response optimistically (the bar
+    /// flips to "Accepted ✓" now), build the iMIP METHOD:REPLY message, and
+    /// hold it in the standard undo-send window — the same PendingSend toast a
+    /// composed send gets. Undo (toast / ⌘Z) or a send failure clears the
+    /// recorded response, so the bar never claims a reply that didn't go out.
+    /// Choosing a different response within the hold REPLACES the counting
+    /// send (one reply per decision, not one per click). Thin intent — the
+    /// pure assembly lives on `CalendarInvite`, state on `CalendarRSVPStore`.
+    func rsvp(_ response: CalendarInvite.Response, to invite: CalendarInvite, in message: ParsedMessage) {
+        guard let organizer = invite.organizer, !organizer.address.isEmpty,
+              !invite.uid.isEmpty else { return }
+        // Identity: the ATTENDEE-listed account, else the account that received
+        // the invite mail, else the default sender (forwarded invites — servers
+        // accept a REPLY from an unlisted attendee by adding them).
+        let resolved = CalendarInvite.rsvpAccountAddress(
+            accountAddresses: accounts.map(\.address),
+            attendees: invite.attendees,
+            messageRecipients: (message.to + message.cc).map(\.address),
+            defaultAddress: sendingAccount?.address)
+        guard let address = resolved,
+              let account = accounts.first(where: { $0.address.lowercased() == address.lowercased() })
+        else { return }
+
+        let uid = invite.uid
+        // A changed mind within the hold: cancel the still-counting reply.
+        if let prior = pendingSends.first(where: { $0.calendarUID == uid && $0.canUndo }) {
+            prior.countdown?.cancel()
+            pendingSends.removeAll { $0.id == prior.id }
+        }
+        calendarRSVPs.record(response, uid: uid, account: account.address)
+
+        let outgoing = CalendarInvite.rsvpOutgoing(
+            invite: invite, response: response,
+            from: EmailAddress(name: account.outgoingName, address: account.address),
+            organizer: EmailAddress(name: organizer.name, address: organizer.address),
+            inReplyTo: message.id)
+        let pending = PendingSend(outgoing: outgoing, account: account,
+                                  fireDate: Date().addingTimeInterval(Self.sendHoldDuration),
+                                  calendarUID: uid)
+        pending.onUndone = { [weak self] in self?.calendarRSVPs.clear(uid: uid) }
+        pending.onFailure = { [weak self] _ in self?.calendarRSVPs.clear(uid: uid) }
+        pendingSends.append(pending)
+        pending.countdown = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: UInt64(Self.sendHoldDuration * 1_000_000_000))
+            guard !Task.isCancelled else { return }
+            await self?.performSend(pending)
+        }
+    }
+
+    /// Resolve + parse a message's calendar part: the inline ICS text when
+    /// notmuch's show JSON carried it, else a part fetch. Reader-open path (a
+    /// user gesture) → the default interactive lane is correct.
+    func calendarInvite(for m: ParsedMessage) async -> CalendarInvite? {
+        guard let part = m.calendarPart else { return nil }
+        if let inline = part.inline { return CalendarInvite.parse(inline) }
+        guard let data = try? await notmuch.attachmentData(messageID: m.id, partID: part.partID) else { return nil }
+        return CalendarInvite.parse(String(decoding: data, as: UTF8.self))
+    }
+
+    /// Hand the invite's .ics to the system default calendar app (Calendar /
+    /// Fantastical) — the same temp-file path attachments use. This is the
+    /// whole "calendar integration": no calendar UI in Vireo (ROADMAP.md).
+    func openInviteInCalendar(_ invite: CalendarInvite, message: ParsedMessage) {
+        Task {
+            guard let part = message.calendarPart else { return }
+            let ics: String
+            if let inline = part.inline {
+                ics = inline
+            } else if let data = try? await notmuch.attachmentData(messageID: message.id, partID: part.partID) {
+                ics = String(decoding: data, as: UTF8.self)
+            } else { return }
+            let base = part.filename ?? "\(invite.summary.isEmpty ? "invite" : invite.summary).ics"
+            let filename = base.lowercased().hasSuffix(".ics") ? base : base + ".ics"
+            AttachmentOpener.open(data: Data(ics.utf8), filename: filename)
+        }
     }
 
     // MARK: - Server drafts (IMAP APPEND to the Drafts folder)

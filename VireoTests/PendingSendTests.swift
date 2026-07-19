@@ -21,7 +21,7 @@ final class PendingSendTests: XCTestCase {
 
     func test_idMatchesDraft_soUndoReopensTheSameDraft() {
         let pending = makePending(fireIn: 10)
-        XCTAssertEqual(pending.id, pending.draft.id)
+        XCTAssertEqual(pending.id, pending.draft?.id)
     }
 
     func test_undoOnlyWhileCounting() {

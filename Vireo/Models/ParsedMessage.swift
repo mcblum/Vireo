@@ -41,6 +41,18 @@ struct ParsedMessage: Identifiable, Hashable {
     /// unsubscribe (newsletters, marketing). Drives the reader's Unsubscribe button.
     var unsubscribe: UnsubscribeInfo? = nil
 
+    /// The message's calendar part (a `text/calendar` body part or an .ics
+    /// attachment), when it carries one — drives the reader's invite bar.
+    /// `inline` holds the ICS text when notmuch's show JSON emitted it (it does
+    /// for text/* parts); otherwise the bytes are fetched by `partID` on demand.
+    var calendarPart: CalendarPart? = nil
+
+    struct CalendarPart: Hashable {
+        let partID: Int
+        let inline: String?
+        let filename: String?
+    }
+
     var isUnread: Bool { tags.contains("unread") }
     var isFlagged: Bool { tags.contains("flagged") }
     var isInInbox: Bool { tags.contains("inbox") }

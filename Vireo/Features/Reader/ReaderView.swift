@@ -212,6 +212,7 @@ struct ReaderView: View {
                 metadataBox(active, count: messages.count)
                 summaryStrip()
                 reminderStrip()
+                calendarInviteStrip()
                 assistantBanner(active)
                 if !displayedAttachments.isEmpty { attachmentBar }
                 Divider()
@@ -955,6 +956,23 @@ struct ReaderView: View {
             .frame(height: 24)
             .padding(.horizontal, Theme.gutter).padding(.vertical, 4)
             .background(Theme.accent.opacity(0.12))
+        }
+    }
+
+    /// The invite bar's target: the acting message's calendar part, else the
+    /// newest message in the thread carrying one — an invite is often the
+    /// thread ROOT with human replies after it, and the RSVP must stay
+    /// reachable from the conversation view.
+    private var calendarInviteMessage: ParsedMessage? {
+        if let active = activeMessage, active.calendarPart != nil { return active }
+        return messages.last { $0.calendarPart != nil }
+    }
+
+    /// The calendar-invite bar (CalendarInviteBar.swift) — the same strip slot
+    /// family as the summary/reminder strips above it.
+    @ViewBuilder private func calendarInviteStrip() -> some View {
+        if let m = calendarInviteMessage {
+            CalendarInviteBar(message: m, rsvps: state.calendarRSVPs)
         }
     }
 

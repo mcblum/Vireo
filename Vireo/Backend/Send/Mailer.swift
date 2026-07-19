@@ -24,6 +24,15 @@ actor Mailer {
         /// A stable Message-ID (bare, no angle brackets). Set for server drafts so
         /// re-saving replaces the same message; nil for sends (a fresh id is generated).
         var messageID: String? = nil
+        /// An iCalendar body riding the message (iMIP — RSVP replies). Emitted
+        /// as an extra `text/calendar; method=…` part after text/html inside
+        /// the multipart/alternative — the shape Google/Outlook/Apple use.
+        var calendar: CalendarPayload? = nil
+
+        struct CalendarPayload {
+            let method: String   // "REPLY" for RSVPs
+            let ics: String
+        }
 
         struct Attachment {
             let filename: String
@@ -98,13 +107,23 @@ actor Mailer {
         headers.append("MIME-Version: 1.0")
 
         let htmlDoc = "<!DOCTYPE html><html><body>\(m.html)</body></html>"
-        // Innermost: the text body (plain + html alternatives).
+        // Innermost: the text body (plain + html alternatives, plus the
+        // iCalendar part when this message carries one — an RSVP's METHOD:REPLY.
+        // base64 keeps the ICS's required CRLF line endings intact on the wire).
         let alt = boundary("alt")
-        var entity = mimeBlock("multipart/alternative; boundary=\"\(alt)\"", body: [
+        var altParts = [
             "--\(alt)", "Content-Type: text/plain; charset=utf-8", "", m.plain,
             "--\(alt)", "Content-Type: text/html; charset=utf-8", "", htmlDoc,
-            "--\(alt)--",
-        ].joined(separator: "\r\n"))
+        ]
+        if let cal = m.calendar {
+            altParts += part(boundary: alt,
+                             contentType: "text/calendar; charset=utf-8; method=\(cal.method)",
+                             extraHeaders: [],
+                             data: Data(cal.ics.utf8))
+        }
+        altParts.append("--\(alt)--")
+        var entity = mimeBlock("multipart/alternative; boundary=\"\(alt)\"",
+                               body: altParts.joined(separator: "\r\n"))
 
         // Inline images → multipart/related wrapping the body + cid image parts.
         if !m.inlineImages.isEmpty {

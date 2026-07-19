@@ -571,7 +571,7 @@ actor NotmuchClient {
         let headers = msg["headers"] as? [String: Any] ?? [:]
         let (body, isHTML) = bestBody(msg["body"] as? [Any] ?? []) ?? ("", false)
         let ts = msg["timestamp"] as? TimeInterval ?? 0
-        return ParsedMessage(
+        var parsed = ParsedMessage(
             id: msg["id"] as? String ?? fallbackID,
             from: EmailAddress.parse(headers["From"] as? String ?? ""),
             to: EmailAddress.parseList(headers["To"] as? String),
@@ -585,6 +585,32 @@ actor NotmuchClient {
             inlineParts: inlineParts(from: msg["body"] as? [Any] ?? []),
             filenames: filenames(msg["filename"])
         )
+        parsed.calendarPart = calendarPart(from: msg["body"] as? [Any] ?? [])
+        return parsed
+    }
+
+    /// The message's calendar part (an invite): the first leaf whose
+    /// content-type is `text/calendar`/`application/ics`, or whose filename
+    /// ends in `.ics`. Inline ICS text rides along when notmuch emitted it in
+    /// the show JSON (it does for text/* leaves); binary `application/ics`
+    /// parts leave `inline` nil and are fetched by part id on demand.
+    /// Internal (not private) as a pure test pin.
+    static func calendarPart(from parts: [Any]) -> ParsedMessage.CalendarPart? {
+        for case let p as [String: Any] in parts {
+            if let sub = p["content"] as? [Any] {                    // multipart container
+                if let found = calendarPart(from: sub) { return found }
+                continue
+            }
+            let ct = (p["content-type"] as? String ?? "").lowercased()
+            let filename = p["filename"] as? String
+            let isCalendar = ct == "text/calendar" || ct == "application/ics"
+                || (filename?.lowercased().hasSuffix(".ics") ?? false)
+            guard isCalendar, let partID = p["id"] as? Int else { continue }
+            return ParsedMessage.CalendarPart(partID: partID,
+                                              inline: p["content"] as? String,
+                                              filename: filename)
+        }
+        return nil
     }
 
     /// A message's backing maildir path(s). notmuch emits a list (one per file of
