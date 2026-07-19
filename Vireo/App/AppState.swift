@@ -172,6 +172,24 @@ final class AppState: ObservableObject {
         }))
     var syncActivity: SyncActivity { syncEngine.activity }
 
+    // IMAP IDLE (instant new mail) — the "doorbell" engine. Owns its own
+    // connections and state (DESIGN.md "AppState stays spare"; nothing here is
+    // observed). Its `requestSync` hook forwards to `syncEngine.refresh()` —
+    // the SAME serialized entry point as the auto-sync timer — because
+    // ARCHITECTURE.md ("Rules for new features" #3) rules that syncs belong
+    // to the timer, the ↻ button, the queue's drain: IDLE joins that list as
+    // a peer of the timer, never as a private sync path.
+    private(set) lazy var idleEngine = IdleEngine(hooks: .init(
+        configuration: { [weak self] in
+            guard let self else { return ([], []) }
+            return (self.resolvedServers, self.accounts)
+        },
+        auth: { [weak self] account, server in
+            guard let self else { throw OutboxEngine.AuthError.noServer }
+            return try await self.smtpAuth(for: account, server: server)
+        },
+        requestSync: { [weak self] in self?.syncEngine.refresh() }))
+
     @Published var inboxVersion = 0   // bump → message list reloads (triage OR new mail)
     @Published var mailArrived = 0    // bump ONLY when sync indexes new mail — lets the list
                                       // tell "new mail" (whole re-query) from "you triaged"
@@ -819,7 +837,13 @@ final class AppState: ObservableObject {
                    mcp: mcpConfig, diagnostics: diagnostics)
     }
 
-    func saveConfig() { ConfigFile.save(currentConfig) }
+    func saveConfig() {
+        ConfigFile.save(currentConfig)
+        // Accounts/servers may have changed — the IDLE engine reconciles its
+        // live sessions (fingerprint diff; no-op when nothing connection-
+        // relevant moved, and inert until startAutoSync started it).
+        idleEngine.accountsChanged()
+    }
 
     var configJSON: String { ConfigFile.jsonString(currentConfig) }
 
@@ -1025,6 +1049,8 @@ final class AppState: ObservableObject {
         restoreDrafts()                 // bring back any drafts left from last session
         syncEngine.refresh()            // first sync as soon as the client opens
         syncEngine.startTimer()
+        idleEngine.start()              // IMAP IDLE doorbell — a peer of the timer, requesting
+                                        // syncs through the same serialized chain (see IdleEngine)
         draftSaveTimer = Timer.scheduledTimer(withTimeInterval: Self.draftSaveInterval, repeats: true) { [weak self] _ in
             Task { @MainActor in self?.saveAllDrafts() }
         }
@@ -1058,6 +1084,10 @@ final class AppState: ObservableObject {
     /// React to the user changing the sync interval in Settings (forwarded —
     /// the timer and its tests/`--smoke` no-op guard live on the engine).
     func rescheduleAutoSync() { syncEngine.rescheduleTimer() }
+
+    /// Settings ▸ Advanced flipped "Instant new mail (IMAP IDLE)" (forwarded —
+    /// the engine owns the sessions and reads the @AppStorage pref itself).
+    func idleSettingChanged() { idleEngine.settingChanged() }
 
     // MARK: - Draft persistence (local; survives quit/crash)
 

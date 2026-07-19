@@ -964,6 +964,10 @@ private struct SubscriptionsSettings: View {
 
 private struct AdvancedSettings: View {
     @EnvironmentObject var state: AppState
+    // IMAP IDLE doorbell (IdleEngine). @AppStorage per the appearance-pref
+    // pattern — settings flips never route through an AppState @Published;
+    // the onChange nudges the engine to open/close its connections live.
+    @AppStorage(IdleEngine.enabledKey) private var idleEnabled = true
     @State private var text = ""
     @State private var error: String?
     @State private var saved = false
@@ -978,6 +982,10 @@ private struct AdvancedSettings: View {
         // space and scrolls its content internally.
         GeometryReader { proxy in
             VStack(alignment: .leading, spacing: 8) {
+                Toggle("Instant new mail (IMAP IDLE)", isOn: $idleEnabled)
+                    .onChange(of: idleEnabled) { state.idleSettingChanged() }
+                Tip("With IDLE on, servers that support it push new INBOX mail the moment it arrives — the scheduled check keeps running either way.", icon: "bolt")
+                Divider()
                 Tip("Edit the configuration directly. Define a server once, then reuse it across accounts by name. Passwords live in Keychain, not here.", icon: "curlybraces")
                 TextEditor(text: $text)
                     .font(.system(.body, design: .monospaced))

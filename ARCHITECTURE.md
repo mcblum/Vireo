@@ -132,9 +132,11 @@ is per data dir, so `--smoke`/test runs with `VIREO_DATA_DIR` never collide.
    notmuch call. No "it's just one quick query" exceptions — that is how every
    prior regression started.
 3. **Never call `refreshMail`/`syncMail` from an operation.** Syncs belong to:
-   the timer, the ↻ button, the queue's drain, and (rarely) explicit awaited
-   flows like send. If you think you need a sync "so the change shows up",
-   what you actually need is a tag (L1) — the list already reflects tags.
+   the timer, the ↻ button, the queue's drain, the IDLE doorbell (IdleEngine —
+   an IMAP server push requests a sync through the same serialized chain), and
+   (rarely) explicit awaited flows like send. If you think you need a sync "so
+   the change shows up", what you actually need is a tag (L1) — the list
+   already reflects tags.
 4. **Events publish at action time, not execution time** — the undo log,
    assistant training, and any future listener record what the user *decided*,
    immediately.
