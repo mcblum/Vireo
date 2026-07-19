@@ -53,10 +53,14 @@ final class SubscriptionStore: ObservableObject {
 
     /// Append an unsubscribe attempt (the row's detail popover shows it raw) and
     /// optionally flip the unsubscribed flag. Since 0.0.49 the flag flips ONLY on
-    /// KNOWABLE success (a one-click 2xx, a DoH fetch whose page reads as done) —
-    /// hand-offs (browser, mailto) record the attempt and leave the row subscribed;
-    /// "opened the page" is not "unsubscribed" (field incident 2026-07-18: a
-    /// failed browser hand-off displayed as success and got the entry forgotten).
+    /// EVIDENCE: knowable success (a one-click 2xx, a DoH fetch whose page reads
+    /// as done) or a VERIFIED browser hand-off (the preflight probe saw the page
+    /// answer 2xx — flipped optimistically and recorded as `.browserOptimistic`,
+    /// owner's ruling 2026-07-19; `setUnsubscribed` is the correction path).
+    /// Unverified hand-offs (browser, mailto) record the attempt and leave the
+    /// row subscribed; a blind "opened the page" is not "unsubscribed" (field
+    /// incident 2026-07-18: a failed browser hand-off displayed as success and
+    /// got the entry forgotten).
     func recordAttempt(_ attempt: UnsubscribeAttempt, for key: String, markUnsubscribed: Bool) {
         guard var s = items[key.lowercased()] else { return }
         s.attempts = Array((s.attemptLog + [attempt]).suffix(Self.attemptCap))

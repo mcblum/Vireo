@@ -422,37 +422,97 @@ extension UnsubscribePreflight {
     /// preflights clean and the browser still dies (field incident 2026-07-19,
     /// the Chewy mail). Walk the redirect chain with HEAD requests over SYSTEM
     /// DNS — the same lookups the browser is about to make; the user's click
-    /// already authorized reaching these hosts — and return the first hop the
-    /// filter kills, or nil when the chain looks reachable. FAIL-OPEN by
-    /// design: 405-on-HEAD, timeouts, TLS trouble, or too many hops all return
-    /// nil and the browser proceeds; the walk only ever cancels a doomed tab.
+    /// already authorized reaching these hosts — and report what the browser
+    /// is about to experience:
+    ///
+    /// - `.blocked(hop)` — a hop the DNS filter kills → divert to the sheet.
+    /// - `.pageLoads(status)` — the terminal hop answered 2xx: the page
+    ///   VERIFIABLY loads (owner's ruling 2026-07-19: that's enough to toggle
+    ///   the row unsubscribed, optimistically and labeled as such). Servers
+    ///   that refuse HEAD (405/501 — common on unsubscribe pages) are retried
+    ///   once with a status-only GET whose body is abandoned unread.
+    /// - `.unverified` — anything else (timeouts, TLS trouble, 4xx/5xx, too
+    ///   many hops): FAIL-OPEN — hand off to the browser without claiming
+    ///   anything, exactly as before.
+    enum HandOffProbeResult: Equatable {
+        case blocked(URL)
+        case pageLoads(Int)
+        case unverified
+    }
+
     static let maxRedirectHops = 5
     private static let hopTimeout: TimeInterval = 5
 
-    static func blockedRedirectHop(from url: URL) async -> URL? {
+    static func probeHandOff(from url: URL) async -> HandOffProbeResult {
         let session = URLSession(configuration: .ephemeral,
                                  delegate: NoRedirectDelegate(), delegateQueue: nil)
         defer { session.finishTasksAndInvalidate() }
         var current = url
-        for _ in 0..<maxRedirectHops {
-            var req = URLRequest(url: current)
-            req.httpMethod = "HEAD"
-            req.timeoutInterval = hopTimeout
+        var method = "HEAD"
+        var hops = 0
+        while hops <= maxRedirectHops {
             do {
-                let (_, resp) = try await session.data(for: req)
-                guard let http = resp as? HTTPURLResponse,
-                      let next = nextHop(status: http.statusCode,
-                                         location: http.value(forHTTPHeaderField: "Location"),
-                                         base: current) else { return nil }   // chain ends reachable
-                if let host = next.host, await hostBlackholed(host) { return next }
-                current = next
+                let (status, location) = try await hopStatus(session, url: current, method: method)
+                switch hopStep(status: status, hasLocation: location != nil, isHEAD: method == "HEAD") {
+                case .verified(let code):
+                    return .pageLoads(code)
+                case .retryAsGET:
+                    method = "GET"   // same hop, once — hopStep never asks again for GET
+                case .follow:
+                    guard let next = nextHop(status: status, location: location, base: current) else {
+                        return .unverified
+                    }
+                    if let host = next.host, await hostBlackholed(host) { return .blocked(next) }
+                    current = next
+                    method = "HEAD"
+                    hops += 1
+                case .unverified:
+                    return .unverified
+                }
             } catch let e as URLError where e.code == .cannotFindHost {
-                return current   // resolver killed this hop under our feet
+                return .blocked(current)   // resolver killed this hop under our feet
             } catch {
-                return nil       // fail-open on anything else
+                return .unverified         // fail-open on anything else
             }
         }
-        return nil
+        return .unverified
+    }
+
+    /// One hop's disposition from its HTTP answer. Pure (tests pin it):
+    /// 2xx verifies the page; a genuine redirect (3xx + Location, 304 is a
+    /// cache answer not a hop) continues the walk; 405/501 on HEAD retries the
+    /// hop with a status-only GET; everything else ends the probe unverified.
+    enum HopStep: Equatable {
+        case verified(Int)
+        case follow
+        case retryAsGET
+        case unverified
+    }
+    static func hopStep(status: Int, hasLocation: Bool, isHEAD: Bool) -> HopStep {
+        if (200..<300).contains(status) { return .verified(status) }
+        if (300...399).contains(status), status != 304, hasLocation { return .follow }
+        if isHEAD, status == 405 || status == 501 { return .retryAsGET }
+        return .unverified
+    }
+
+    /// One request's status + Location. GET is STATUS-ONLY: the response body
+    /// is abandoned unread (the task cancels after the headers arrive), so the
+    /// fallback for HEAD-refusing servers sends nothing more than the browser
+    /// was about to and reads nothing at all.
+    private static func hopStatus(_ session: URLSession, url: URL,
+                                  method: String) async throws -> (status: Int, location: String?) {
+        var req = URLRequest(url: url)
+        req.httpMethod = method
+        req.timeoutInterval = hopTimeout
+        if method == "GET" {
+            let (bytes, resp) = try await session.bytes(for: req)
+            bytes.task.cancel()
+            guard let http = resp as? HTTPURLResponse else { throw URLError(.badServerResponse) }
+            return (http.statusCode, http.value(forHTTPHeaderField: "Location"))
+        }
+        let (_, resp) = try await session.data(for: req)
+        guard let http = resp as? HTTPURLResponse else { throw URLError(.badServerResponse) }
+        return (http.statusCode, http.value(forHTTPHeaderField: "Location"))
     }
 
     /// One redirect hop, resolved against the current URL. Pure (tests pin

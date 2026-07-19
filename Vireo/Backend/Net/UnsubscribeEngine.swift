@@ -29,10 +29,11 @@ final class UnsubscribeEngine: ObservableObject {
         var sendingAccountAddress: @MainActor () -> String?
         /// Browser hand-off (NSWorkspace) — injected so tests never open tabs.
         var openInBrowser: @MainActor (URL) -> Void
-        /// Redirect-chain preflight (see `UnsubscribePreflight.blockedRedirectHop`)
-        /// — injected so tests never touch the network.
-        var blockedRedirectHop: (URL) async -> URL? = {
-            await UnsubscribePreflight.blockedRedirectHop(from: $0)
+        /// Redirect-chain preflight + page-load verification (see
+        /// `UnsubscribePreflight.probeHandOff`) — injected so tests never
+        /// touch the network.
+        var probeHandOff: (URL) async -> UnsubscribePreflight.HandOffProbeResult = {
+            await UnsubscribePreflight.probeHandOff(from: $0)
         }
     }
 
@@ -196,14 +197,19 @@ final class UnsubscribeEngine: ObservableObject {
     }
 
     /// The browser hand-off — shared by the Unsubscribe verb's page path and a
-    /// reader click on the known target. Two preflights before any tab opens:
+    /// reader click on the known target. Preflights before any tab opens:
     /// 1. The clicked host itself (DNS only, milliseconds).
-    /// 2. The REDIRECT CHAIN: unsubscribe links are typically click trackers
-    ///    whose landing domain is the one the filter blocks — the tracker
-    ///    preflights clean and the browser still dies (field incident
+    /// 2. The REDIRECT CHAIN probe: unsubscribe links are typically click
+    ///    trackers whose landing domain is the one the filter blocks — the
+    ///    tracker preflights clean and the browser still dies (field incident
     ///    2026-07-19: clicks-paws.chewy.com resolved fine; its redirect
-    ///    target paws.chewy.com answered 0.0.0.0). Fail-open: the walk only
+    ///    target paws.chewy.com answered 0.0.0.0). Fail-open: the probe only
     ///    ever cancels a doomed tab, never a viable one.
+    /// The probe doubles as VERIFICATION (owner's ruling 2026-07-19): a
+    /// terminal 2xx proves the page loads, so the row toggles unsubscribed
+    /// optimistically — recorded as exactly that, with the drawer row's "Mark
+    /// as Still Subscribed" as the correction path. An unverifiable chain
+    /// hands off without claiming anything, as before.
     @discardableResult
     func browserHandOff(_ url: URL, info: UnsubscribeInfo, sender: EmailAddress) -> Task<Void, Never> {
         let key = sender.address.lowercased()
@@ -215,19 +221,32 @@ final class UnsubscribeEngine: ObservableObject {
                 self.unsubscribeBlockedRequest = UnsubscribeBlockedRequest(info: info, sender: sender, url: url)
                 return
             }
-            if let hop = await self.hooks.blockedRedirectHop(url) {
+            switch await self.hooks.probeHandOff(url) {
+            case .blocked(let hop):
                 DebugLog.warn("unsubscribe: \(url.absoluteString) redirects to DNS-blocked \(hop.host ?? "?") — offering alternatives (\(key))")
                 self.recordBlockedAttempt(method: .browser, target: url.absoluteString, key: key)
                 self.unsubscribeBlockedRequest = UnsubscribeBlockedRequest(info: info, sender: sender,
                                                                            url: url, blockedHost: hop.host)
-                return
+            case .pageLoads(let status):
+                self.hooks.openInBrowser(url)
+                DebugLog.info("unsubscribe: opened \(url.absoluteString) in browser — page verified HTTP \(status), marked unsubscribed optimistically (\(key))")
+                // The page verifiably loads — toggle the row, honestly labeled
+                // as optimistic so the attempt popover shows its provenance.
+                var attempt = UnsubscribeAttempt(date: Date(), method: .browserOptimistic,
+                                                 target: url.absoluteString)
+                attempt.httpStatus = status
+                attempt.succeeded = true
+                attempt.via = "optimistic — page verified HTTP \(status) via system DNS"
+                self.subscriptions.recordAttempt(attempt, for: key, markUnsubscribed: true)
+            case .unverified:
+                self.hooks.openInBrowser(url)   // open the page; the user confirms there
+                DebugLog.info("unsubscribe: opened \(url.absoluteString) in browser (unverified) (\(key))")
+                // Hand-off only — an unverified "opened the page" is not
+                // "unsubscribed".
+                self.subscriptions.recordAttempt(UnsubscribeAttempt(date: Date(), method: .browser,
+                                                                    target: url.absoluteString),
+                                                 for: key, markUnsubscribed: false)
             }
-            self.hooks.openInBrowser(url)   // open the page; the user confirms there
-            DebugLog.info("unsubscribe: opened \(url.absoluteString) in browser (\(key))")
-            // Hand-off only — "opened the page" is not "unsubscribed".
-            self.subscriptions.recordAttempt(UnsubscribeAttempt(date: Date(), method: .browser,
-                                                                target: url.absoluteString),
-                                             for: key, markUnsubscribed: false)
         }
         lastFlowTask = task
         return task

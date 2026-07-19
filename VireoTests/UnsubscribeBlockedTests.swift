@@ -72,6 +72,39 @@ final class UnsubscribeBlockedTests: XCTestCase {
         XCTAssertNil(UnsubscribePreflight.nextHop(status: 302, location: "ftp://weird.example.com/x", base: base))
     }
 
+    // MARK: - Hop disposition (page-load verification, owner's ruling 2026-07-19)
+
+    func test_hopStep_2xxVerifiesThePage() {
+        XCTAssertEqual(UnsubscribePreflight.hopStep(status: 200, hasLocation: false, isHEAD: true),
+                       .verified(200))
+        XCTAssertEqual(UnsubscribePreflight.hopStep(status: 204, hasLocation: false, isHEAD: false),
+                       .verified(204))
+    }
+
+    func test_hopStep_headRefusalRetriesAsStatusOnlyGET_onceOnly() {
+        // Many unsubscribe pages reject HEAD — 405/501 asks again with GET…
+        XCTAssertEqual(UnsubscribePreflight.hopStep(status: 405, hasLocation: false, isHEAD: true),
+                       .retryAsGET)
+        XCTAssertEqual(UnsubscribePreflight.hopStep(status: 501, hasLocation: false, isHEAD: true),
+                       .retryAsGET)
+        // …but a GET answering 405/501 ends the probe (no retry loop).
+        XCTAssertEqual(UnsubscribePreflight.hopStep(status: 405, hasLocation: false, isHEAD: false),
+                       .unverified)
+        XCTAssertEqual(UnsubscribePreflight.hopStep(status: 501, hasLocation: false, isHEAD: false),
+                       .unverified)
+    }
+
+    func test_hopStep_redirectsFollow_othersEndUnverified() {
+        XCTAssertEqual(UnsubscribePreflight.hopStep(status: 302, hasLocation: true, isHEAD: true), .follow)
+        XCTAssertEqual(UnsubscribePreflight.hopStep(status: 308, hasLocation: true, isHEAD: false), .follow)
+        XCTAssertEqual(UnsubscribePreflight.hopStep(status: 302, hasLocation: false, isHEAD: true),
+                       .unverified, "a redirect without a Location goes nowhere")
+        XCTAssertEqual(UnsubscribePreflight.hopStep(status: 304, hasLocation: true, isHEAD: true),
+                       .unverified, "304 is a cache answer, not a hop")
+        XCTAssertEqual(UnsubscribePreflight.hopStep(status: 404, hasLocation: false, isHEAD: true), .unverified)
+        XCTAssertEqual(UnsubscribePreflight.hopStep(status: 500, hasLocation: false, isHEAD: true), .unverified)
+    }
+
     // MARK: - "Reads as unsubscribed" honesty rule
 
     private func data(_ s: String) -> Data { Data(s.utf8) }
@@ -112,10 +145,12 @@ final class UnsubscribeBlockedTests: XCTestCase {
 
 /// The engine's hand-off flows end-to-end (network-free: "localhost" is the
 /// deterministically-blackholed host, TEST-NET addresses the clean one, and
-/// the redirect walk is injected via Hooks): a blocked hand-off shows the
-/// sheet instead of a dead tab, records an honest failed attempt, and NEVER
-/// claims success; a clean hand-off opens the browser and still doesn't claim
-/// success. This is the 2026-07-19 Chewy field incident, pinned.
+/// the redirect probe is injected via Hooks): a blocked hand-off shows the
+/// sheet instead of a dead tab and records an honest failed attempt; an
+/// UNVERIFIED hand-off opens the browser without claiming success; a VERIFIED
+/// hand-off (terminal 2xx) opens the browser and flips the row optimistically,
+/// labeled as such (owner's ruling 2026-07-19); mailto is never optimistic.
+/// This is the 2026-07-19 Chewy field incident, pinned.
 @MainActor
 final class UnsubscribeHandOffTests: XCTestCase {
     private var tempRoot: URL!
@@ -129,6 +164,7 @@ final class UnsubscribeHandOffTests: XCTestCase {
         BundledTools.supportDirectoryOverride = tempRoot
         store = SubscriptionStore()
         opened = []
+        drafted = []
     }
 
     override func tearDown() async throws {
@@ -136,13 +172,16 @@ final class UnsubscribeHandOffTests: XCTestCase {
         try? FileManager.default.removeItem(at: tempRoot)
     }
 
-    private func makeEngine(redirectHop: @escaping (URL) async -> URL? = { _ in nil }) -> UnsubscribeEngine {
+    private var drafted: [ComposeDraft] = []
+
+    private func makeEngine(probe: @escaping (URL) async -> UnsubscribePreflight.HandOffProbeResult
+                                = { _ in .unverified }) -> UnsubscribeEngine {
         UnsubscribeEngine(subscriptions: store,
                           hooks: .init(stashCurrent: {},
-                                       presentDraft: { _ in },
+                                       presentDraft: { self.drafted.append($0) },
                                        sendingAccountAddress: { nil },
                                        openInBrowser: { self.opened.append($0) },
-                                       blockedRedirectHop: redirectHop))
+                                       probeHandOff: probe))
     }
 
     private func record(url: String, oneClick: Bool = false) {
@@ -179,7 +218,7 @@ final class UnsubscribeHandOffTests: XCTestCase {
         // sheet's webhook/poll must name the HOP, while Open Anyway / the DoH
         // fetch keep the ORIGINAL clicked link.
         record(url: "https://192.0.2.1/unsub")
-        let engine = makeEngine(redirectHop: { _ in URL(string: "https://localhost/landing") })
+        let engine = makeEngine(probe: { _ in .blocked(URL(string: "https://localhost/landing")!) })
         await engine.browserHandOff(URL(string: "https://192.0.2.1/unsub")!,
                                     info: store.items["list@x.com"]!.info, sender: sender).value
         XCTAssertTrue(opened.isEmpty)
@@ -188,7 +227,7 @@ final class UnsubscribeHandOffTests: XCTestCase {
         XCTAssertEqual(store.items["list@x.com"]?.attemptLog.last?.succeeded, false)
     }
 
-    func test_cleanHandOff_opensBrowser_neverClaimsSuccess() async {
+    func test_unverifiedHandOff_opensBrowser_neverClaimsSuccess() async {
         record(url: "https://192.0.2.1/unsub")
         let engine = makeEngine()
         await engine.browserHandOff(URL(string: "https://192.0.2.1/unsub")!,
@@ -197,9 +236,60 @@ final class UnsubscribeHandOffTests: XCTestCase {
         XCTAssertNil(engine.unsubscribeBlockedRequest)
         let attempt = store.items["list@x.com"]?.attemptLog.last
         XCTAssertEqual(attempt?.method, .browser)
-        XCTAssertNil(attempt?.succeeded, "a hand-off's outcome is unknowable")
+        XCTAssertNil(attempt?.succeeded, "an unverified hand-off's outcome is unknowable")
         XCTAssertEqual(store.items["list@x.com"]?.unsubscribed, false,
-                       "hand-offs never claim success")
+                       "unverified hand-offs never claim success")
+    }
+
+    func test_verifiedHandOff_opensBrowser_andFlipsOptimistically() async {
+        // Owner's ruling 2026-07-19: a terminal 2xx proves the page loads —
+        // toggle the row, recorded EXPLICITLY as optimistic provenance.
+        record(url: "https://192.0.2.1/unsub")
+        let engine = makeEngine(probe: { _ in .pageLoads(200) })
+        await engine.browserHandOff(URL(string: "https://192.0.2.1/unsub")!,
+                                    info: store.items["list@x.com"]!.info, sender: sender).value
+        XCTAssertEqual(opened.map(\.absoluteString), ["https://192.0.2.1/unsub"],
+                       "the browser still opens — the user finishes/verifies there")
+        XCTAssertNil(engine.unsubscribeBlockedRequest)
+        XCTAssertEqual(store.items["list@x.com"]?.unsubscribed, true)
+        let attempt = store.items["list@x.com"]?.attemptLog.last
+        XCTAssertEqual(attempt?.method, .browserOptimistic)
+        XCTAssertEqual(attempt?.succeeded, true)
+        XCTAssertEqual(attempt?.httpStatus, 200)
+        XCTAssertTrue(attempt?.via?.contains("optimistic") == true,
+                      "the log entry must SAY it's optimistic")
+        // The correction path stays live: the user's word wins.
+        store.setUnsubscribed("list@x.com", false)
+        XCTAssertEqual(store.items["list@x.com"]?.unsubscribed, false)
+    }
+
+    func test_readerClick_verifiedKnownTarget_flipsOptimistically() async {
+        // Consistency with readerClickDisposition: the reader-click hand-off
+        // is the SAME flow, so a verified page load flips there too.
+        record(url: "https://192.0.2.1/unsub")
+        let engine = makeEngine(probe: { _ in .pageLoads(204) })
+        let consumed = engine.handleUnsubscribeClick(URL(string: "https://192.0.2.1/unsub?token=fresh")!,
+                                                     in: message())
+        XCTAssertTrue(consumed)
+        await engine.lastFlowTask?.value
+        XCTAssertEqual(opened.count, 1)
+        XCTAssertEqual(store.items["list@x.com"]?.unsubscribed, true)
+        XCTAssertEqual(store.items["list@x.com"]?.attemptLog.last?.method, .browserOptimistic)
+    }
+
+    func test_mailtoHandOff_isNeverOptimistic() async {
+        // Nothing verifiable about a drafted mail — state stays subscribed.
+        store.record(Subscription(id: "list@x.com", senderName: "List", senderEmail: "list@x.com",
+                                  info: UnsubscribeInfo(mailto: "leave@x.com"),
+                                  lastSubject: "s", lastSeen: Date()))
+        let engine = makeEngine(probe: { _ in .pageLoads(200) })
+        _ = engine.unsubscribe(store.items["list@x.com"]!.info, from: sender)
+        XCTAssertEqual(drafted.count, 1, "the mailto draft is presented")
+        XCTAssertTrue(opened.isEmpty)
+        XCTAssertEqual(store.items["list@x.com"]?.unsubscribed, false)
+        let attempt = store.items["list@x.com"]?.attemptLog.last
+        XCTAssertEqual(attempt?.method, .mailto)
+        XCTAssertNil(attempt?.succeeded)
     }
 
     func test_readerClick_onKnownTarget_isConsumedAndPreflighted() async {
