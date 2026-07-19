@@ -118,7 +118,7 @@ hover underlines it and shows the pointing-hand cursor; optional `help:`
 tooltip. Use where a pill/chip would read as a badge or an identity chip
 (field find 2026-07-19: an Unsubscribe pill flowed beside the reader's sender
 chip read as a second sender). *Examples: contact-card email links, the
-reader header's right-aligned Unsubscribe.*
+reader header's Unsubscribe beside the sender chip.*
 
 **`FilterChip`** — `Capsule`, icon + `.fixedSize()` label (never wraps), padding
 9×4. Off = `secondary` 0.08 (0.16 hover), secondary text. Active = `accentColor`

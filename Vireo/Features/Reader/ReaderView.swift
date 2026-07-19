@@ -476,8 +476,9 @@ struct ReaderView: View {
             }
             Spacer()
             // NARROW pane (overflowActions): the middle icon block — open-in-window,
-            // flag/unread/snooze/move/archive/trash/spam, unsubscribe — collapses
-            // into ONE triage-style "…" menu with the same operations by name.
+            // flag/unread/snooze/move/archive/trash/spam — collapses into ONE
+            // triage-style "…" menu with the same operations by name (the menu
+            // also carries Unsubscribe, a menus-only verb — no cluster icon).
             // Reply/Reply All/Forward ALWAYS stay left-justified above; Load Images
             // and the Inspector toggle ALWAYS keep their spots to the right (field
             // spec, 2026-07-15). Drafts keep their two named buttons (they fit).
@@ -499,13 +500,9 @@ struct ReaderView: View {
                 // Discard only (trash folds into Discard, which also cleans up the
                 // server copy).
                 if let m, !m.isDraft { triageBar(m) }
-                // Unsubscribe — the oracle decides (known list sender, not a
-                // spam context); its own store-observing view so it appears as
-                // the open message is harvested and re-labels on state flips.
-                if let m {
-                    ReaderUnsubscribeAffordance(style: .triageIcon, state: state,
-                                                subscriptions: state.subscriptions, message: m)
-                }
+                // No Unsubscribe icon in the cluster (owner ruling 2026-07-19:
+                // it broke the cluster's spacing) — the header link and the
+                // menus carry the verb.
             }
             if m != nil, !loadRemote {
                 loadImagesButton(iconOnly: overflowActions)
@@ -565,12 +562,12 @@ struct ReaderView: View {
             }
             HStack(alignment: .top, spacing: 12) {
                 VStack(alignment: .leading, spacing: 5) {
-                    // The quiet in-context Unsubscribe pins to the From row's
-                    // far right — spatially clear of the sender chip (a pill
-                    // beside it read as a second sender, 2026-07-19) — same
-                    // oracle + engine flow as every other entry point.
+                    // The quiet in-context Unsubscribe flows right after the
+                    // sender chip (owner's placement) — the LINK styling, not
+                    // position, is what keeps it from reading as a second
+                    // sender chip. Same oracle + engine flow as the menus.
                     RecipientRow(label: "From", people: [m.from]) {
-                        ReaderUnsubscribeAffordance(style: .headerLink, state: state,
+                        ReaderUnsubscribeAffordance(state: state,
                                                     subscriptions: state.subscriptions, message: m)
                     }
                     if !m.to.isEmpty { RecipientRow(label: "To", people: m.to) }
@@ -645,10 +642,11 @@ struct ReaderView: View {
     }
 
     /// The middle icon block by NAME behind one triage-style "…" — shown only
-    /// in the narrow reader (overflowActions). Contains exactly what it replaces:
+    /// in the narrow reader (overflowActions). Contains what it replaces —
     /// open-in-window, flag, read/unread, snooze/remind, move, archive, trash,
-    /// spam, unsubscribe. Reply verbs stay left; Load Images and the Inspector
-    /// toggle keep their own spots (field spec).
+    /// spam — plus Unsubscribe, which is a MENUS-ONLY verb (no cluster icon;
+    /// owner spacing ruling 2026-07-19). Reply verbs stay left; Load Images
+    /// and the Inspector toggle keep their own spots (field spec).
     private func overflowTriageMenu(_ m: ParsedMessage) -> some View {
         let focused = actsOnSingleMessage
         let inSpam = state.isSpamContext(state.sidebarSelection)
@@ -1049,37 +1047,27 @@ struct ReaderView: View {
 
 /// One labelled line of recipient chips (From / To / Cc). Caps at 10 with an
 /// "and N more" chip that expands the rest in place.
-/// The reader's Unsubscribe entry points — the toolbar's triage-cluster icon
-/// and the metadata header's quiet text link — as ONE store-observing view:
-/// the oracle (`MessageActions.showsUnsubscribe` / `.unsubscribeAction` /
-/// `.headerUnsubscribe`) decides visibility and label, and observing the
-/// `SubscriptionStore` directly means the affordance appears the moment the
-/// open message is harvested and re-renders when the unsubscribed flag flips
-/// (AppState publishes neither). Components per the STYLEGUIDE:
-/// `TriageButton` in the icon cluster; `HoverLinkText` in the header (a
-/// pill there read as a second sender chip — field find 2026-07-19), which
-/// shows calm tertiary "Unsubscribed" state text once done (the menus and
-/// icon keep the live "Unsubscribe Again" verb).
+/// The reader header's Unsubscribe affordance — the reader's ONLY
+/// non-menu Unsubscribe surface (the triage-cluster icon was removed by
+/// owner ruling 2026-07-19; menus keep the verb). A store-observing view:
+/// the oracle (`MessageActions.headerUnsubscribe`) decides visibility and
+/// link-vs-state, and observing the `SubscriptionStore` directly means the
+/// affordance appears the moment the open message is harvested and
+/// re-renders when the unsubscribed flag flips (AppState publishes
+/// neither). `HoverLinkText` per the STYLEGUIDE — plain text, no fill (a
+/// pill here read as a second sender chip); once done, calm tertiary
+/// "Unsubscribed" state text (the menus keep the live "Unsubscribe Again"
+/// verb). Vertical padding matches the ContactChip text line so the link
+/// sits on the chips' baseline inside the flow row.
 private struct ReaderUnsubscribeAffordance: View {
-    enum Style { case triageIcon, headerLink }
-    let style: Style
     let state: AppState
     @ObservedObject var subscriptions: SubscriptionStore
     let message: ParsedMessage
 
     var body: some View {
         let actions = state.messageActions(for: message)
-        switch style {
-        case .triageIcon:
-            if actions.showsUnsubscribe, let sub = state.knownSubscription(for: message) {
-                TriageButton(systemName: actions.unsubscribeAction.systemImage,
-                             help: actions.unsubscribeAction.help) {
-                    state.unsubscribe(sub)
-                }
-                .padding(.leading, 4)
-            }
-        case .headerLink:
-            if let header = actions.headerUnsubscribe {
+        if let header = actions.headerUnsubscribe {
+            Group {
                 if header.isActionable, let sub = state.knownSubscription(for: message) {
                     HoverLinkText(text: header.text, font: .caption, tint: .secondary,
                                   help: actions.unsubscribeAction.help) {
@@ -1089,6 +1077,7 @@ private struct ReaderUnsubscribeAffordance: View {
                     Text(header.text).font(.caption).foregroundStyle(.tertiary)
                 }
             }
+            .padding(.vertical, 3)
         }
     }
 }
@@ -1096,12 +1085,11 @@ private struct ReaderUnsubscribeAffordance: View {
 private struct RecipientRow<Trailing: View>: View {
     let label: String
     let people: [EmailAddress]
-    /// Optional affordance pinned to the row's FAR RIGHT (the From row's
-    /// Unsubscribe link) — spatially separated from the identity chips so it
-    /// can never read as another sender (field find 2026-07-19: a pill
-    /// flowed beside the sender chip read as a SECOND SENDER chip).
+    /// Optional affordance flowed IMMEDIATELY AFTER the recipients (the From
+    /// row's Unsubscribe link) — adjacent to the sender by owner's ruling;
+    /// the LINK styling (plain text, no fill) is what keeps it from reading
+    /// as a second sender chip (a filled pill there did, 2026-07-19).
     @ViewBuilder var trailing: Trailing
-    private let hasTrailing: Bool
     @State private var expanded = false
     private let cap = 10
 
@@ -1109,14 +1097,12 @@ private struct RecipientRow<Trailing: View>: View {
         self.label = label
         self.people = people
         self.trailing = EmptyView()
-        self.hasTrailing = false
     }
 
     init(label: String, people: [EmailAddress], @ViewBuilder trailing: () -> Trailing) {
         self.label = label
         self.people = people
         self.trailing = trailing()
-        self.hasTrailing = true
     }
 
     var body: some View {
@@ -1139,17 +1125,7 @@ private struct RecipientRow<Trailing: View>: View {
                     }
                     .buttonStyle(.plain).foregroundStyle(.secondary)
                 }
-            }
-            // Priority 1: the chip flow claims the leftover width first, so
-            // the spacer collapses to its minimum and the trailing affordance
-            // pins to the row's right edge (chips wrap; the link never
-            // truncates or overlaps).
-            .layoutPriority(hasTrailing ? 1 : 0)
-            if hasTrailing {
-                Spacer(minLength: 8)
                 trailing
-                    .fixedSize()
-                    .padding(.top, 3)   // align with the chips' text line
             }
         }
     }

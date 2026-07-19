@@ -136,7 +136,7 @@ final class MessageActionsTests: XCTestCase {
     func test_headerUnsubscribe_isALinkThenCalmStateText() {
         // The reader header's affordance (2026-07-19 ruling): actionable link
         // while subscribed; after unsubscribing, non-interactive state text —
-        // menus and the triage icon keep the live verb via unsubscribeAction.
+        // the menus keep the live verb via unsubscribeAction.
         XCTAssertNil(oracle().headerUnsubscribe)
         XCTAssertNil(oracle(spamContext: true, hasSubscription: true).headerUnsubscribe)
         let live = oracle(hasSubscription: true).headerUnsubscribe

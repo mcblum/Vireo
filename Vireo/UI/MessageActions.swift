@@ -75,7 +75,9 @@ struct MessageActions {
 
     // MARK: - Unsubscribe
 
-    /// Unsubscribe rides the triage surfaces for known list senders. Hidden on
+    /// Unsubscribe rides the MENU surfaces (context/sub-row/overflow menus)
+    /// and the reader header link for known list senders — deliberately no
+    /// triage-cluster icon (owner spacing ruling 2026-07-19). Hidden on
     /// drafts (the triage collapse) and in spam contexts — unsubscribing from
     /// spam confirms a live address, so the spam-family verbs own that
     /// surface. Trash still shows it: the list outlives one trashed mail.
@@ -93,9 +95,9 @@ struct MessageActions {
 
     /// The reader metadata header's quiet affordance (owner's ruling
     /// 2026-07-19): while subscribed, an actionable text LINK; once
-    /// unsubscribed, calm non-interactive state text — the menus and the
-    /// triage icon keep the live "Unsubscribe Again" verb via
-    /// `unsubscribeAction`. Nil = the header shows nothing.
+    /// unsubscribed, calm non-interactive state text — the menus keep the
+    /// live "Unsubscribe Again" verb via `unsubscribeAction`. Nil = the
+    /// header shows nothing.
     var headerUnsubscribe: (text: String, isActionable: Bool)? {
         guard showsUnsubscribe else { return nil }
         return isUnsubscribed ? ("Unsubscribed", false) : ("Unsubscribe", true)
