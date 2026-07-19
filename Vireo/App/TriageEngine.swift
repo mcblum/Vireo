@@ -84,7 +84,7 @@ final class TriageEngine {
         Task {
             let files = (try? await notmuch.files(matching: selector)) ?? []
             mailEvents.send(.outcome(.init(kind: kind,
-                                           messageIDs: files.compactMap { AppState.messageID(fromFile: $0) },
+                                           messageIDs: files.compactMap { MaildirMessage.messageID(fromFile: $0) },
                                            files: files, source: source)))
         }
     }
@@ -107,7 +107,7 @@ final class TriageEngine {
             // restore executor re-resolves the account's real Trash the same way
             // the trash executor will.
             mailEvents.send(.outcome(.init(kind: .trashed(destinations: [:]),
-                                           messageIDs: files.compactMap { AppState.messageID(fromFile: $0) },
+                                           messageIDs: files.compactMap { MaildirMessage.messageID(fromFile: $0) },
                                            files: files, source: source,
                                            unreadMessageIDs: unreadIDs)))
             await mailOps.enqueue(Self.intents(from: files, kind: .trash))
@@ -129,7 +129,7 @@ final class TriageEngine {
             do { try await notmuch.tag(add: ["inbox", "restore-pending"], remove: ["deleted"], matching: selector) }
             catch { DebugLog.log("restore tag failed (\(selector)): \(error)") }
             hooks.bumpInboxVersion()
-            let ids = files.compactMap { AppState.messageID(fromFile: $0) }
+            let ids = files.compactMap { MaildirMessage.messageID(fromFile: $0) }
             llmActivity.clearOutcome(ids)              // it's back — un-strike the assistant row
             mailEvents.send(.undone(messageIDs: ids))  // the list lifts any optimistic hide
             await mailOps.enqueue(Self.intents(from: files, kind: .restoreFromTrash(to: "INBOX")))
@@ -143,7 +143,7 @@ final class TriageEngine {
     func archiveWithMove(selector: String, source: MailEventSource = .user) {
         Task {
             let files = await capturedFiles(matching: selector)
-            let maildirs = Set(files.compactMap { AppState.folderLocation($0)?.accountMaildir })
+            let maildirs = Set(files.compactMap { MaildirMessage.folderLocation($0)?.accountMaildir })
             var taggedOnly: [String] = []   // account maildirs with no Archive folder
             for maildir in maildirs {
                 guard let account = hooks.accounts().first(where: { $0.maildir == maildir }) else { continue }
@@ -183,8 +183,8 @@ final class TriageEngine {
             // concurrent reindex can't make them disagree about which messages moved.
             let srcFiles = (try? await notmuch.files(matching: scoped)) ?? []
             let locations: [(folder: String, messageID: String)] = srcFiles.compactMap { path in
-                guard let (acct, f) = AppState.folderLocation(path), acct == folder.accountMaildir,
-                      let mid = AppState.messageID(fromFile: path),
+                guard let (acct, f) = MaildirMessage.folderLocation(path), acct == folder.accountMaildir,
+                      let mid = MaildirMessage.messageID(fromFile: path),
                       f.caseInsensitiveCompare(folder.relativePath) != .orderedSame else { return nil }
                 return (f, mid)
             }
@@ -254,7 +254,7 @@ final class TriageEngine {
                                        remove: [spam ? "llm-ham" : "llm-spam"], matching: selector)
             }
             hooks.bumpInboxVersion()
-            let ids = files.compactMap { AppState.messageID(fromFile: $0) }
+            let ids = files.compactMap { MaildirMessage.messageID(fromFile: $0) }
             mailEvents.send(.spamDecision(messageIDs: ids, files: files, isSpam: spam, reason: reason, source: source))
             // The physical move (spam → the account's Spam folder; ham → INBOX)
             // rides the op queue: spam→not-spam on the same message nets to zero
@@ -294,8 +294,8 @@ final class TriageEngine {
     /// Build queue intents from pre-move maildir paths (account + folder + id).
     static func intents(from files: [String], kind: MailIntent.Kind) -> [MailIntent] {
         files.compactMap { path in
-            guard let (acct, folder) = AppState.folderLocation(path),
-                  let mid = AppState.messageID(fromFile: path) else { return nil }
+            guard let (acct, folder) = MaildirMessage.folderLocation(path),
+                  let mid = MaildirMessage.messageID(fromFile: path) else { return nil }
             return MailIntent(accountMaildir: acct, messageID: mid, sourceFolder: folder, kind: kind)
         }
     }
@@ -400,8 +400,8 @@ final class TriageEngine {
     private func routeSpamFiles(_ files: [String], toSpam: Bool, purgeOrphans: Bool = false) async {
         var byAccount: [String: [(path: String, folder: String, messageID: String)]] = [:]
         for path in files {
-            guard let (acct, folder) = AppState.folderLocation(path),
-                  let mid = AppState.messageID(fromFile: path) else { continue }
+            guard let (acct, folder) = MaildirMessage.folderLocation(path),
+                  let mid = MaildirMessage.messageID(fromFile: path) else { continue }
             byAccount[acct, default: []].append((path, folder, mid))
         }
         var movedAny = false
@@ -475,8 +475,8 @@ final class TriageEngine {
     private func routeTrashFiles(_ files: [String], purgeOrphans: Bool = false) async {
         var byAccount: [String: [(path: String, folder: String, messageID: String)]] = [:]
         for path in files {
-            guard let (acct, folder) = AppState.folderLocation(path),
-                  let mid = AppState.messageID(fromFile: path) else { continue }
+            guard let (acct, folder) = MaildirMessage.folderLocation(path),
+                  let mid = MaildirMessage.messageID(fromFile: path) else { continue }
             byAccount[acct, default: []].append((path, folder, mid))
         }
         var movedAny = false
@@ -525,9 +525,64 @@ final class TriageEngine {
     private var spamReconcileAttempts: [String: Int] = [:]
     private static let spamReconcileMaxAttempts = 3
 
+    // MARK: Stranded-routing selectors (pure query builders, pinned by tests)
+
+    /// Selector for rescued-but-stranded messages — the not-spam mirror of the
+    /// stranded-spam query below. A rescue tags `+spam-checked -spam`,
+    /// and that pair SURVIVES every retag pass even when the move to INBOX never
+    /// lands: hygiene (step 1) only strips `inbox`, and the server mirror
+    /// (step 2) skips anything `spam-checked`. So "in a junk folder, checked,
+    /// not spam" can only mean a rescue whose move is still owed to the server.
+    /// (`deleted` needs no exclusion: files() honors notmuch's exclude_tags.)
+    static func strandedRescueSelector(junkPaths: [String]) -> String? {
+        guard !junkPaths.isEmpty else { return nil }
+        let clause = junkPaths.map { "folder:\"\($0)\"" }.joined(separator: " or ")
+        return "(\(clause)) and tag:spam-checked and not tag:spam"
+    }
+
+    /// Selector for spam filings VIREO still owes the server: tagged `spam` with
+    /// the `spam-routing` marker (set by every local filing, cleared once a
+    /// junk-folder copy is observed) and a file still in an INBOX folder. Only
+    /// these may be re-routed — a spam-tagged INBOX file WITHOUT the marker is
+    /// the opposite situation (see `externalRescueSelector`). Naming `tag:spam`
+    /// lifts notmuch's default exclusion.
+    static func strandedSpamSelector(inboxClause: String) -> String? {
+        guard !inboxClause.isEmpty else { return nil }
+        return "tag:spam and tag:spam-routing and (\(inboxClause))"
+    }
+
+    /// Selector for external rescues: a spam-tagged message whose file is back in
+    /// an INBOX folder with NO pending Vireo move can only have been put there by
+    /// the server — someone clicked "Not spam" in another client. The reconcile
+    /// honors it (clears `spam`) instead of re-filing; re-filing is the move-it-back
+    /// war where every sync re-spams a Gmail rescue forever (2026-07-14 field find).
+    static func externalRescueSelector(inboxClause: String) -> String? {
+        guard !inboxClause.isEmpty else { return nil }
+        return "tag:spam and not tag:spam-routing and (\(inboxClause))"
+    }
+
+    /// Selector for user deletes the server never heard about: tagged `deleted`
+    /// but the file still sits in an INBOX folder (the trash move failed or the
+    /// pre-queue app died first). Naming `tag:deleted` lifts notmuch's default
+    /// exclusion, same rule as the spam direction.
+    static func strandedTrashSelector(inboxClause: String) -> String? {
+        guard !inboxClause.isEmpty else { return nil }
+        return "tag:deleted and (\(inboxClause))"
+    }
+
+    /// Selector for undone-trash restores the server still owes: the undo tagged
+    /// `restore-pending`, hygiene clears it once the file leaves Trash — so
+    /// "in a trash folder AND restore-pending" is precisely an unlanded restore.
+    /// (Externally-trashed mail never carries the tag, so it is never touched.)
+    static func strandedRestoreSelector(trashPaths: [String]) -> String? {
+        guard !trashPaths.isEmpty else { return nil }
+        let clause = trashPaths.map { "folder:\"\($0)\"" }.joined(separator: " or ")
+        return "(\(clause)) and tag:restore-pending"
+    }
+
     func reconcileSpamRouting() async {
         let inbox = folders.inboxFolderClause()
-        guard let stranded = AppState.strandedSpamSelector(inboxClause: inbox) else { return }
+        guard let stranded = Self.strandedSpamSelector(inboxClause: inbox) else { return }
         // Only filings VIREO owes the server (`spam-routing` — set by every local
         // filing, cleared once the junk mirror sees the move landed) may be
         // re-routed. Spam-tagged INBOX files WITHOUT the marker are the server
@@ -555,7 +610,7 @@ final class TriageEngine {
     /// pre-marker legacy filings land here once after updating — training on
     /// those would teach bogofilter that real spam is ham.
     private func honorExternalSpamRescues(inboxClause: String) async {
-        guard let selector = AppState.externalRescueSelector(inboxClause: inboxClause) else { return }
+        guard let selector = Self.externalRescueSelector(inboxClause: inboxClause) else { return }
         let candidates = (try? await notmuch.files(matching: selector, lane: .background)) ?? []
         guard !candidates.isEmpty else { return }
         // Mid-move a message briefly has BOTH its junk copy and a stale INBOX copy
@@ -568,7 +623,7 @@ final class TriageEngine {
             junkResident = Set((try? await notmuch.messageIDs(
                 matching: "tag:spam and not tag:spam-routing and (\(jq))", lane: .background)) ?? [])
         }
-        let rescued = Array(Set(candidates.compactMap { AppState.messageID(fromFile: $0) })
+        let rescued = Array(Set(candidates.compactMap { MaildirMessage.messageID(fromFile: $0) })
             .subtracting(junkResident))
         guard !rescued.isEmpty else { return }
         DebugLog.log("spam reconcile: honoring \(rescued.count) external rescue(s) — clearing the spam tag instead of re-filing")
@@ -594,7 +649,7 @@ final class TriageEngine {
     /// server-confirmed orphans, so the loop CONVERGES. The attempt cap still bounds
     /// transient-failure retries within a run.
     func reconcileTrashRouting() async {
-        guard let selector = AppState.strandedTrashSelector(inboxClause: folders.inboxFolderClause()) else { return }
+        guard let selector = Self.strandedTrashSelector(inboxClause: folders.inboxFolderClause()) else { return }
         let stuck = (try? await notmuch.files(matching: selector, lane: .background)) ?? []
         let eligible = stuck.filter { spamReconcileAttempts[$0, default: 0] < Self.spamReconcileMaxAttempts }
         guard !eligible.isEmpty else { return }
@@ -610,9 +665,9 @@ final class TriageEngine {
     /// real location afterwards).
     func reconcileRestoreRouting() async {
         let trash = folders.trashFolderPaths()
-        guard let selector = AppState.strandedRestoreSelector(trashPaths: trash) else { return }
+        guard let selector = Self.strandedRestoreSelector(trashPaths: trash) else { return }
         let stuck = (try? await notmuch.files(matching: selector, lane: .background)) ?? []
-        let stranded = AppState.junkFolderFiles(stuck, junkPaths: trash)   // generic folder-membership filter
+        let stranded = MaildirMessage.junkFolderFiles(stuck, junkPaths: trash)   // generic folder-membership filter
         let eligible = stranded.filter { spamReconcileAttempts[$0, default: 0] < Self.spamReconcileMaxAttempts }
         guard !eligible.isEmpty else { return }
         for f in eligible { spamReconcileAttempts[f, default: 0] += 1 }
@@ -627,9 +682,9 @@ final class TriageEngine {
     /// OK sync; shares the per-file attempt cap so a local orphan can't loop.
     func reconcileNotSpamRouting() async {
         let junk = folders.junkFolderPaths()
-        guard let selector = AppState.strandedRescueSelector(junkPaths: junk) else { return }
+        guard let selector = Self.strandedRescueSelector(junkPaths: junk) else { return }
         let stuck = (try? await notmuch.files(matching: selector, lane: .background)) ?? []
-        let stranded = AppState.junkFolderFiles(stuck, junkPaths: junk)
+        let stranded = MaildirMessage.junkFolderFiles(stuck, junkPaths: junk)
         let eligible = stranded.filter { spamReconcileAttempts[$0, default: 0] < Self.spamReconcileMaxAttempts }
         guard !eligible.isEmpty else { return }
         for f in eligible { spamReconcileAttempts[f, default: 0] += 1 }
@@ -646,8 +701,8 @@ final class TriageEngine {
     /// Source locations from the maildir paths captured before a move.
     private static func locations(from files: [String]) -> [UndoableOperation.Location] {
         files.compactMap { path in
-            guard let (acct, folder) = AppState.folderLocation(path),
-                  let mid = AppState.messageID(fromFile: path) else { return nil }
+            guard let (acct, folder) = MaildirMessage.folderLocation(path),
+                  let mid = MaildirMessage.messageID(fromFile: path) else { return nil }
             return UndoableOperation.Location(accountMaildir: acct, sourceFolder: folder, messageID: mid)
         }
     }

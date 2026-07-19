@@ -761,7 +761,7 @@ extension AppState {
         if let file = (try? await notmuch.files(matching: NotmuchClient.idTerm(messageID),
                                                 limit: 1, lane: .background))?.first {
             meta.fromAddress = MailSender.address(file: file) ?? ""
-            meta.accountMaildir = Self.folderLocation(file)?.accountMaildir
+            meta.accountMaildir = MaildirMessage.folderLocation(file)?.accountMaildir
         }
         if wantSnippet || wantRecipient || wantBody,
            let parsed = try? await notmuch.show(messageID: messageID, lane: .background) {

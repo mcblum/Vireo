@@ -90,7 +90,7 @@ enum DraftOpener {
 
     /// Bare message-ids from an In-Reply-To / References header value:
     /// "<a@x> <b@y>" → ["a@x", "b@y"]. Internal whitespace is stripped the way
-    /// notmuch normalizes ids (see `AppState.messageID(fromFile:)`).
+    /// notmuch normalizes ids (see `MaildirMessage.messageID(fromFile:)`).
     static func messageIDList(_ raw: String?) -> [String] {
         guard let raw else { return [] }
         var out: [String] = []

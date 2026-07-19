@@ -169,7 +169,7 @@ struct LLMClassifier: SpamClassifier {
 
     func classify(file: String, threadContext: String?) async -> SpamVerdict? {
         guard let msg = Self.extract(file) else { return nil }
-        let mid = AppState.messageID(fromFile: file)
+        let mid = MaildirMessage.messageID(fromFile: file)
         let user = Self.userPrompt(msg, threadContext: threadContext)
         let started = Date()
         // Audit EVERY call (request + raw response) to the persistent JSONL log, and a
@@ -317,7 +317,7 @@ struct LLMClassifier: SpamClassifier {
     func reviewRuledSpam(file: String, reason: String?) async {
         guard let msg = Self.extract(file) else { return }
         await log.record(.init(date: Date(), from: msg.from, subject: msg.subject,
-                               messageID: AppState.messageID(fromFile: file),
+                               messageID: MaildirMessage.messageID(fromFile: file),
                                model: "sender-rule", verdict: "spam", confidence: 1.0,
                                category: "sender rule",
                                reason: reason ?? "you marked this sender spam",
@@ -330,7 +330,7 @@ struct LLMClassifier: SpamClassifier {
     /// degrade to a metadata-less trusted entry; trusted mail is never blocked.
     func reviewTrusted(file: String, threadContext: String? = nil) async {
         guard let msg = Self.extract(file) else { return }
-        let mid = AppState.messageID(fromFile: file)
+        let mid = MaildirMessage.messageID(fromFile: file)
         let started = Date()
         var category: String?
         var summary: String?
@@ -368,7 +368,7 @@ struct LLMClassifier: SpamClassifier {
     /// paths: "Summarize recent" and the reader's Re-summarize.
     func summary(file: String, threadContext: String? = nil) async -> String? {
         guard let msg = Self.extract(file) else { return nil }
-        return await generateSummary(msg, messageID: AppState.messageID(fromFile: file),
+        return await generateSummary(msg, messageID: MaildirMessage.messageID(fromFile: file),
                                      using: summaryClient ?? client, threadContext: threadContext)
     }
 
@@ -449,8 +449,8 @@ struct LLMClassifier: SpamClassifier {
     struct Extracted { let from: String; let subject: String; let snippet: String }   // internal: userPrompt/tests
 
     static func extract(_ path: String) -> Extracted? {
-        guard let data = FileManager.default.contents(atPath: path) else { return nil }
-        let head = data.prefix(48 * 1024)
+        // Bounded read — never pull a multi-MB message into memory for a 48 KB peek.
+        guard let head = MaildirMessage.headData(atPath: path, limit: 48 * 1024) else { return nil }
         guard let text = String(data: head, encoding: .utf8) ?? String(data: head, encoding: .isoLatin1) else { return nil }
         let unfolded = text.replacingOccurrences(of: "\r\n", with: "\n")
         let split = unfolded.range(of: "\n\n")

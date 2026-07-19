@@ -116,11 +116,11 @@ extension AppState {
     /// evidence: a draft/sent tag, a maildir `D` flag on any copy, or any copy
     /// filed in a Drafts/Sent-role folder. A received message from an own
     /// address has none of these and stays summarizable/classifiable.
-    /// (Main-actor: reuses `junkFolderFiles`/`folderLocation`; still pure.)
+    /// (Reuses `MaildirMessage.junkFolderFiles`/`folderLocation`; still pure.)
     static func isAuthoredMail(tags: [String], files: [String],
                                draftsPaths: [String], sentPaths: [String]) -> Bool {
         if tags.contains("draft") || tags.contains("sent") { return true }
         if files.contains(where: { ParsedMessage.maildirFlags(of: $0).contains("D") }) { return true }
-        return !junkFolderFiles(files, junkPaths: draftsPaths + sentPaths).isEmpty
+        return !MaildirMessage.junkFolderFiles(files, junkPaths: draftsPaths + sentPaths).isEmpty
     }
 }

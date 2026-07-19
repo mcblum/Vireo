@@ -158,7 +158,7 @@ final class AssistantEngine: ObservableObject {
         guard let addr = MailSender.address(file: file) else { return false }
         if let rule = senderRules.rule(for: addr), rule.isSpam {
             await classifier.reviewRuledSpam(file: file, reason: rule.reason)
-            if let mid = AppState.messageID(fromFile: file) {
+            if let mid = MaildirMessage.messageID(fromFile: file) {
                 await applyLLMTags(messageID: mid, spam: true)
                 // Source .automatic: replaying a rule must not re-train
                 // classifiers or write another rule (feedback loop).
@@ -170,7 +170,7 @@ final class AssistantEngine: ObservableObject {
         }
         guard senderRules.contains(addr) else { return false }
         await classifier.reviewTrusted(file: file, threadContext: threadContext)
-        if let mid = AppState.messageID(fromFile: file) { await applyLLMTags(messageID: mid, spam: false) }
+        if let mid = MaildirMessage.messageID(fromFile: file) { await applyLLMTags(messageID: mid, spam: false) }
         return true
     }
 
@@ -178,7 +178,7 @@ final class AssistantEngine: ObservableObject {
     /// messages in the file's thread, compactly rendered. nil when the message
     /// stands alone (the overwhelmingly common case — one notmuch lookup).
     private func threadContext(forFile file: String) async -> String? {
-        guard let mid = AppState.messageID(fromFile: file) else { return nil }
+        guard let mid = MaildirMessage.messageID(fromFile: file) else { return nil }
         let others = "thread:{\(NotmuchClient.idTerm(mid))} and not \(NotmuchClient.idTerm(mid))"
         guard let files = try? await notmuch.files(matching: others, limit: 3, lane: .background), !files.isEmpty else { return nil }
         return LLMClassifier.threadContext(files: files)

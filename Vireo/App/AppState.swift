@@ -2179,75 +2179,10 @@ final class AppState: ObservableObject {
     /// `files` are captured here (before any move) so a subscriber can resolve the source
     /// folders. Used for archive (tag-only); trash and move publish inline so they can
     /// capture the pre-move paths in the same awaited step.
-    /// (account maildir, IMAP folder) from a maildir file path — no UID needed.
-    /// `<root>/<acct>/<folder…>/{cur|new}/<name>`
-    static func folderLocation(_ path: String) -> (accountMaildir: String, folder: String)? {
-        let root = MbsyncConfig.maildirRoot + "/"
-        guard path.hasPrefix(root) else { return nil }
-        let comps = path.dropFirst(root.count).split(separator: "/").map(String.init)
-        guard comps.count >= 3, let box = comps.lastIndex(where: { $0 == "cur" || $0 == "new" }), box >= 2 else { return nil }
-        return (comps[0], comps[1..<box].joined(separator: "/"))
-    }
-
-    /// The bare `Message-ID` (no angle brackets) from a maildir file's headers, to
-    /// resolve the live server UID for IMAP commands. Reads only the header block.
-    /// `nonisolated` — a pure file read, also called off the main actor (LLM).
-    nonisolated static func messageID(fromFile path: String) -> String? {
-        guard let data = FileManager.default.contents(atPath: path) else { return nil }
-        let head = data.prefix(16384)
-        if let text = String(data: head, encoding: .utf8) ?? String(data: head, encoding: .isoLatin1) {
-            let headerText = text.replacingOccurrences(of: "\r\n", with: "\n")
-            let block = headerText.range(of: "\n\n").map { String(headerText[..<$0.lowerBound]) } ?? headerText
-            var value: String?
-            var capturing = false
-            for line in block.components(separatedBy: "\n") {
-                if capturing {
-                    if line.first == " " || line.first == "\t" { value? += line; continue }
-                    break
-                }
-                if line.lowercased().hasPrefix("message-id:") {
-                    value = String(line.dropFirst("message-id:".count)); capturing = true
-                }
-            }
-            if let v = value {
-                let id: String
-                if let lt = v.firstIndex(of: "<"),
-                   let gt = v[lt...].firstIndex(of: ">"), v.index(after: lt) <= gt {
-                    // notmuch normalizes bracketed ids by stripping internal whitespace —
-                    // some malformed senders emit e.g. `<a."LOCAL SERVICE"@b>`, and notmuch
-                    // indexes it as `a."LOCALSERVICE"@b`.
-                    id = String(v[v.index(after: lt)..<gt]).filter { !$0.isWhitespace }
-                } else {
-                    // NO angle brackets: notmuch does NOT fall back to the file hash —
-                    // it indexes the raw trimmed value verbatim (spaces and case kept).
-                    // Hashing here instead gave an id the DB doesn't know, so every
-                    // id:-keyed tag write silently no-opped and bogofilter re-classified
-                    // the same bracket-less-id spam every sync, forever (field find
-                    // 2026-07-16: 448 messages × 12 passes/day on Kess's machine).
-                    id = v.trimmingCharacters(in: .whitespaces)
-                }
-                if !id.isEmpty { return normalizedNotmuchID(id) }
-            }
-        }
-        // No usable Message-ID header at all. notmuch synthesizes a stable id as
-        // "notmuch-sha1-<sha1 of the whole file>", so we reproduce that EXACT scheme:
-        // our id then equals the DB's id, and tag writes, the assistant verdict store,
-        // and the inline badge all resolve instead of silently dropping the message.
-        let digest = Insecure.SHA1.hash(data: data)
-        return "notmuch-sha1-" + digest.map { String(format: "%02x", $0) }.joined()
-    }
-
-    /// notmuch caps message-id terms: an id longer than 189 bytes is stored as
-    /// "notmuch-sha1-<sha1 of the id INCLUDING its trailing NUL>" (the C
-    /// `_notmuch_sha1_of_string` hashes strlen+1 bytes). Verified against the
-    /// bundled notmuch: ≤189 kept verbatim, ≥190 compressed.
-    nonisolated static func normalizedNotmuchID(_ id: String) -> String {
-        var bytes = Array(id.utf8)
-        guard bytes.count > 189 else { return id }
-        bytes.append(0)
-        let digest = Insecure.SHA1.hash(data: Data(bytes))
-        return "notmuch-sha1-" + digest.map { String(format: "%02x", $0) }.joined()
-    }
+    //
+    // The pure maildir-file statics (`folderLocation`, `messageID(fromFile:)`,
+    // `normalizedNotmuchID`, `rawHeaders(atPath:)`) live on `MaildirMessage` —
+    // pure logic off the root store (DESIGN.md: "AppState stays spare").
 
     /// Apply a tag edit to a selector, then refresh the list (forwarded).
     private func applyTags(add: [String] = [], remove: [String] = [], to selector: String) {
@@ -2652,69 +2587,9 @@ final class AppState: ObservableObject {
     func reconcileRestoreRouting() async { await triage.reconcileRestoreRouting() }
     func reconcileNotSpamRouting() async { await triage.reconcileNotSpamRouting() }
 
-    /// Selector for rescued-but-stranded messages — the not-spam mirror of the
-    /// `tag:spam and (inbox)` query above. A rescue tags `+spam-checked -spam`,
-    /// and that pair SURVIVES every retag pass even when the move to INBOX never
-    /// lands: hygiene (step 1) only strips `inbox`, and the server mirror
-    /// (step 2) skips anything `spam-checked`. So "in a junk folder, checked,
-    /// not spam" can only mean a rescue whose move is still owed to the server.
-    /// (`deleted` needs no exclusion: files() honors notmuch's exclude_tags.)
-    static func strandedRescueSelector(junkPaths: [String]) -> String? {
-        guard !junkPaths.isEmpty else { return nil }
-        let clause = junkPaths.map { "folder:\"\($0)\"" }.joined(separator: " or ")
-        return "(\(clause)) and tag:spam-checked and not tag:spam"
-    }
-
-    /// Of a message's files, only those physically inside one of the junk
-    /// folders — a duplicate copy in INBOX / All Mail / Archive is already
-    /// where it belongs and must not be dragged into INBOX by a reconcile.
-    static func junkFolderFiles(_ files: [String], junkPaths: [String]) -> [String] {
-        let junk = Set(junkPaths)
-        return files.filter { path in
-            guard let (acct, folder) = folderLocation(path) else { return false }
-            return junk.contains("\(acct)/\(folder)")
-        }
-    }
-
-    /// Selector for spam filings VIREO still owes the server: tagged `spam` with
-    /// the `spam-routing` marker (set by every local filing, cleared once a
-    /// junk-folder copy is observed) and a file still in an INBOX folder. Only
-    /// these may be re-routed — a spam-tagged INBOX file WITHOUT the marker is
-    /// the opposite situation (see `externalRescueSelector`). Naming `tag:spam`
-    /// lifts notmuch's default exclusion.
-    static func strandedSpamSelector(inboxClause: String) -> String? {
-        guard !inboxClause.isEmpty else { return nil }
-        return "tag:spam and tag:spam-routing and (\(inboxClause))"
-    }
-
-    /// Selector for external rescues: a spam-tagged message whose file is back in
-    /// an INBOX folder with NO pending Vireo move can only have been put there by
-    /// the server — someone clicked "Not spam" in another client. The reconcile
-    /// honors it (clears `spam`) instead of re-filing; re-filing is the move-it-back
-    /// war where every sync re-spams a Gmail rescue forever (2026-07-14 field find).
-    static func externalRescueSelector(inboxClause: String) -> String? {
-        guard !inboxClause.isEmpty else { return nil }
-        return "tag:spam and not tag:spam-routing and (\(inboxClause))"
-    }
-
-    /// Selector for user deletes the server never heard about: tagged `deleted`
-    /// but the file still sits in an INBOX folder (the trash move failed or the
-    /// pre-queue app died first). Naming `tag:deleted` lifts notmuch's default
-    /// exclusion, same rule as the spam direction.
-    static func strandedTrashSelector(inboxClause: String) -> String? {
-        guard !inboxClause.isEmpty else { return nil }
-        return "tag:deleted and (\(inboxClause))"
-    }
-
-    /// Selector for undone-trash restores the server still owes: the undo tagged
-    /// `restore-pending`, hygiene clears it once the file leaves Trash — so
-    /// "in a trash folder AND restore-pending" is precisely an unlanded restore.
-    /// (Externally-trashed mail never carries the tag, so it is never touched.)
-    static func strandedRestoreSelector(trashPaths: [String]) -> String? {
-        guard !trashPaths.isEmpty else { return nil }
-        let clause = trashPaths.map { "folder:\"\($0)\"" }.joined(separator: " or ")
-        return "(\(clause)) and tag:restore-pending"
-    }
+    // The `stranded*Selector` / `externalRescueSelector` query builders live on
+    // TriageEngine (their only consumer); the junk-folder file filter lives on
+    // MaildirMessage.
 
     func retrainSpamFilter() { spamPipeline.retrain() }
 
@@ -3322,12 +3197,12 @@ final class AppState: ObservableObject {
         }
         stashCurrent()
         let file = m.filenames.first
-        let headers = file.flatMap { Self.rawHeaders(atPath: $0) } ?? [:]
+        let headers = file.flatMap { MaildirMessage.rawHeaders(atPath: $0) } ?? [:]
         let draft = DraftOpener.compose(
             from: m,
             headers: headers,
             accounts: accounts,
-            accountMaildir: file.flatMap(Self.folderLocation)?.accountMaildir,
+            accountMaildir: file.flatMap(MaildirMessage.folderLocation)?.accountMaildir,
             defaultAccount: sendingAccount)
         composeDraft = draft
         rehydrateAttachments(into: draft, from: m)
@@ -3375,12 +3250,12 @@ final class AppState: ObservableObject {
             return
         }
         let file = m.filenames.first
-        let headers = file.flatMap { Self.rawHeaders(atPath: $0) } ?? [:]
+        let headers = file.flatMap { MaildirMessage.rawHeaders(atPath: $0) } ?? [:]
         discard(DraftOpener.compose(
             from: m,
             headers: headers,
             accounts: accounts,
-            accountMaildir: file.flatMap(Self.folderLocation)?.accountMaildir,
+            accountMaildir: file.flatMap(MaildirMessage.folderLocation)?.accountMaildir,
             defaultAccount: sendingAccount))
     }
 
@@ -3400,13 +3275,6 @@ final class AppState: ObservableObject {
         func owns(_ d: ComposeDraft) -> Bool { d.id == uuid || d.origin?.messageID == mid }
         if let d = composeDraft, owns(d) { return d }
         return minimizedDrafts.first(where: owns) ?? windowedDrafts.values.first(where: owns)
-    }
-
-    /// Raw header map of a maildir file (Bcc / In-Reply-To / References — the
-    /// fields notmuch's JSON omits). Header block only, never the body.
-    nonisolated static func rawHeaders(atPath path: String) -> [String: String]? {
-        guard let data = FileManager.default.contents(atPath: path) else { return nil }
-        return NotmuchClient.headerBlock(data.prefix(65536))
     }
 
     /// Collapse the open draft to a pill (keeping it) so the user can browse.

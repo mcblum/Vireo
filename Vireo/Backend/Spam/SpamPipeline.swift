@@ -176,7 +176,7 @@ final class SpamPipeline {
         var spamIDs: [String] = []
         var hamIDs: [String] = []
         for path in files.prefix(500) {
-            guard let mid = AppState.messageID(fromFile: path) else { continue }
+            guard let mid = MaildirMessage.messageID(fromFile: path) else { continue }
             if let verdict = await spamFilter.classify(file: path), verdict.isSpam {
                 spamIDs.append(mid)
                 DebugLog.log("spam: flagged \(mid) (\(verdict.source) \(verdict.score))")
