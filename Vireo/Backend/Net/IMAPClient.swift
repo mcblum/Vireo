@@ -8,43 +8,69 @@ actor IMAPClient {
         case connectionClosed
         case auth(String)
         case connectTimeout(String)
+        case starttlsUnavailable(String)
         var errorDescription: String? {
             switch self {
             case .connectionClosed: return "The IMAP server closed the connection."
             case .auth(let s): return s.isEmpty ? "IMAP authentication failed." : "IMAP: \(s.trimmingCharacters(in: .whitespacesAndNewlines))"
             case .connectTimeout(let host): return "Couldn't reach \(host) — the connection timed out."
+            case .starttlsUnavailable(let host): return "\(host) didn't complete the STARTTLS upgrade, so no credentials were sent. Check the server's TLS mode and port."
             }
         }
     }
 
+    /// How the connection is secured. `.implicitTLS` (IMAPS, the default),
+    /// `.starttls` (RFC 2595 — plaintext greeting, in-protocol upgrade BEFORE
+    /// any credentials), or `.plaintext` — which exists solely for the
+    /// localhost integration-test fixture (scripts/integration-test.sh), whose
+    /// Dovecot listens in plaintext on 127.0.0.1. Real servers never get it.
+    enum Security { case implicitTLS, starttls, plaintext }
+
     private let host: String
     private let port: UInt16
-    /// TLS is the only mode real servers ever get. `useTLS: false` exists solely
-    /// for the localhost integration-test fixture (scripts/integration-test.sh),
-    /// whose Dovecot listens in plaintext on 127.0.0.1.
-    private let useTLS: Bool
+    private let security: Security
     private var conn: NWConnection?
     private var buffer = Data()
 
     /// `connectTimeout` is injectable for tests (unroutable-host tests would
     /// otherwise take the full production deadline).
     private let timeout: TimeInterval
+    init(host: String, port: UInt16, security: Security,
+         connectTimeout: TimeInterval = IMAPClient.connectTimeout) {
+        self.host = host; self.port = port; self.security = security; self.timeout = connectTimeout
+    }
+
+    /// Boolean convenience kept for the fixture + timeout tests.
     init(host: String, port: UInt16, useTLS: Bool = true,
          connectTimeout: TimeInterval = IMAPClient.connectTimeout) {
-        self.host = host; self.port = port; self.useTLS = useTLS; self.timeout = connectTimeout
+        self.init(host: host, port: port, security: useTLS ? .implicitTLS : .plaintext,
+                  connectTimeout: connectTimeout)
     }
 
-    /// The client every app call site should build: TLS mode derived from the
+    /// The client every app call site should build: security derived from the
     /// server's `imapTLSType`, exactly as `MbsyncConfig` renders it for mbsync.
-    /// Real servers are always IMAPS (nil); `"None"` is the plaintext localhost
-    /// fixture — without this, server-side ops (spam filing, moves, LSUB) did a
-    /// TLS handshake against the plaintext port and failed only in E2E tests.
+    /// nil → IMAPS, "STARTTLS" → the in-place upgrade, `"None"` → the plaintext
+    /// localhost fixture — without this, server-side ops (spam filing, moves,
+    /// LSUB) did a TLS handshake against the plaintext port and failed only in
+    /// E2E tests.
     init(server: MailServer) {
         self.init(host: server.imapHost, port: UInt16(server.imapPort),
-                  useTLS: server.imapTLSType?.caseInsensitiveCompare("None") != .orderedSame)
+                  security: Self.security(for: server))
     }
 
-    private var connectionParameters: NWParameters { useTLS ? .tls : .tcp }
+    /// `imapTLSType` → `Security` mapping (nonisolated so tests can pin it).
+    nonisolated static func security(for server: MailServer) -> Security {
+        if server.imapTLSType?.caseInsensitiveCompare("None") == .orderedSame { return .plaintext }
+        return server.imapTLSMode == .starttls ? .starttls : .implicitTLS
+    }
+
+    private var connectionParameters: NWParameters {
+        switch security {
+        case .implicitTLS: return .tls
+        case .starttls: return StartTLS.imapParameters()
+        case .plaintext: return .tcp
+        }
+    }
 
     func verify(username: String, auth: SMTPClient.Auth) async throws {
         guard let nwPort = NWEndpoint.Port(rawValue: port) else { throw IMAPError.connectionClosed }
@@ -53,7 +79,11 @@ actor IMAPClient {
         defer { connection.cancel() }
 
         try await start(connection)
-        _ = try await readResponse(tag: nil)            // greeting "* OK …"
+        if security != .starttls {
+            _ = try await readResponse(tag: nil)        // greeting "* OK …"
+        }
+        // (STARTTLS: the framer consumed the greeting during the upgrade —
+        // the connection is only ready once TLS is established.)
 
         switch auth {
         case .login(let password):
@@ -358,7 +388,9 @@ actor IMAPClient {
         let connection = NWConnection(host: NWEndpoint.Host(host), port: nwPort, using: connectionParameters)
         conn = connection
         try await start(connection)
-        _ = try await readLine()                              // greeting
+        if security != .starttls {
+            _ = try await readLine()                          // greeting
+        }
         switch auth {
         case .login(let password):
             try await run("LOGIN \(quote(username)) \(quote(password))")
@@ -515,7 +547,7 @@ actor IMAPClient {
     static let connectTimeout: TimeInterval = 15
 
     private func start(_ connection: NWConnection) async throws {
-        let host = self.host, timeout = self.timeout
+        let host = self.host, timeout = self.timeout, security = self.security
         try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
             // One serial queue for state callbacks AND the deadline so the
             // resume-once guard needs no lock.
@@ -531,10 +563,24 @@ actor IMAPClient {
                 queue.async {
                     switch state {
                     case .ready: finish(.success(()))
-                    case .failed(let error): finish(.failure(error))
+                    case .failed(let error):
+                        // A STARTTLS framer refusal deserves better than a
+                        // bare errno — and must say credentials never left.
+                        finish(.failure(security == .starttls && StartTLS.isNegotiationFailure(error)
+                                        ? IMAPError.starttlsUnavailable(host) : error))
                     case .cancelled: finish(.failure(IMAPError.connectionClosed))
-                    // .waiting = "can't connect right now, will keep retrying".
-                    // Give it until the deadline (transient blips recover), then fail.
+                    case .waiting(let error):
+                        // A STARTTLS negotiation refusal surfaces as .waiting
+                        // (NWConnection retries establishment) — but it is
+                        // deterministic; retrying can't fix a server that
+                        // won't do TLS. Fail now with the real cause instead
+                        // of burning the connect deadline on a generic error.
+                        if security == .starttls && StartTLS.isNegotiationFailure(error) {
+                            connection.cancel()
+                            finish(.failure(IMAPError.starttlsUnavailable(host)))
+                        }
+                        // Other .waiting causes keep retrying until the deadline
+                        // (transient blips recover).
                     default: break
                     }
                 }

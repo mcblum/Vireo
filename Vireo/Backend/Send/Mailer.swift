@@ -48,17 +48,18 @@ actor Mailer {
         }
     }
 
-    /// Submit via the account's SMTP server. The caller resolves `auth`
-    /// (password from Keychain, or an OAuth access token). Returns the exact
-    /// RFC822 that was sent, so the caller can APPEND the same bytes (one shared
+    /// Submit via the account's SMTP server (host/port/TLS mode all come from
+    /// the server definition). The caller resolves `auth` (password from
+    /// Keychain, or an OAuth access token). Returns the exact RFC822 that was
+    /// sent, so the caller can APPEND the same bytes (one shared
     /// Message-ID/Date) to the Sent folder.
     @discardableResult
-    func send(_ message: Outgoing, smtpHost: String, smtpPort: UInt16,
+    func send(_ message: Outgoing, server: MailServer,
               username: String, auth: SMTPClient.Auth) async throws -> String {
         let recipients = (message.to + message.cc + message.bcc).map(\.address).filter { !$0.isEmpty }
         guard !recipients.isEmpty else { throw MailerError.noRecipients }
         let raw = buildMIME(message)
-        let smtp = SMTPClient(host: smtpHost, port: smtpPort)
+        let smtp = SMTPClient(server: server)
         try await smtp.submit(message: raw,
                               from: message.from.address,
                               recipients: recipients,

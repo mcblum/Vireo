@@ -872,8 +872,10 @@ final class AppState: ObservableObject {
     /// written and a reason is returned so the form can offer "Save Anyway".
     func saveServer(_ server: MailServer, replacingName: String?, force: Bool) async -> SaveResult {
         if !force {
-            async let imap = Connectivity.check(host: server.imapHost, port: UInt16(server.imapPort))
-            async let smtp = Connectivity.check(host: server.smtpHost, port: UInt16(server.smtpPort))
+            async let imap = Connectivity.check(host: server.imapHost, port: UInt16(server.imapPort),
+                                                tlsMode: server.imapTLSMode)
+            async let smtp = Connectivity.check(host: server.smtpHost, port: UInt16(server.smtpPort),
+                                                tlsMode: server.smtpTLSMode)
             let (imapResult, smtpResult) = await (imap, smtp)
             let imapOK = imapResult == .reachable, smtpOK = smtpResult == .reachable
             if !(imapOK && smtpOK) {
@@ -942,7 +944,7 @@ final class AppState: ObservableObject {
     private func verifyAuth(target: (server: MailServer, username: String), auth: SMTPClient.Auth) async throws {
         try await IMAPClient(server: target.server)
             .verify(username: target.username, auth: auth)
-        try await SMTPClient(host: target.server.smtpHost, port: UInt16(target.server.smtpPort))
+        try await SMTPClient(server: target.server)
             .verify(username: target.username, auth: auth)
     }
 

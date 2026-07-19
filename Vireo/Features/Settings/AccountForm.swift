@@ -177,8 +177,14 @@ struct AccountForm: View {
             LabeledField(label: "Server name", text: $newServer.name)
             LabeledField(label: "IMAP host", text: $newServer.imapHost)
             LabeledField(label: "IMAP port", text: $newServer.imapPort.asText)
+            TLSModePicker(label: "IMAP security",
+                          help: "TLS connects encrypted from the first byte (port 993, most providers). STARTTLS connects in plain text and upgrades to TLS before signing in (port 143) — either way Vireo never sends credentials unencrypted.",
+                          mode: newServer.imapTLSMode) { newServer = newServer.changingIMAPTLSMode(to: $0) }
             LabeledField(label: "SMTP host", text: $newServer.smtpHost)
             LabeledField(label: "SMTP port", text: $newServer.smtpPort.asText)
+            TLSModePicker(label: "SMTP security",
+                          help: "TLS connects encrypted from the first byte (port 465). STARTTLS connects in plain text and upgrades to TLS before signing in (port 587) — what iCloud and Proton Mail Bridge use. Either way Vireo never sends credentials unencrypted.",
+                          mode: newServer.smtpTLSMode) { newServer = newServer.changingSMTPTLSMode(to: $0) }
         } else if let s = state.servers.first(where: { $0.name == serverChoice }) {
             HStack {
                 Spacer()

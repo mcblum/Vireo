@@ -19,7 +19,10 @@ a notarized, self-contained `Vireo.app`. Drag it into /Applications; the
 Installed copies auto-update via Sparkle.
 
 - **Requires:** macOS 14 (Sonoma) or later, Apple Silicon.
-- **Accounts:** any IMAP provider. Gmail works today via
+- **Accounts:** any IMAP provider — both implicit-TLS and STARTTLS servers
+  (so Fastmail, iCloud, Proton Mail via Bridge, and self-hosted all connect;
+  credentials are only ever sent over TLS, see [SECURITY.md](SECURITY.md)).
+  Gmail works today via
   [app passwords](https://support.google.com/accounts/answer/185833); native
   Google sign-in ships when Google's verification of the app completes.
 - Vireo is in **beta**. It's the daily driver for its author, but expect rough
