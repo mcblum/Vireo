@@ -310,7 +310,7 @@ actor NotmuchClient {
         let data = try await run(["show", "--format=json", "--include-html",
                                   "--entire-thread=false", Self.idTerm(messageID)], lane: lane)
         let parsed = try parseShow(data, fallbackID: messageID)
-        return await enrich(parsed)
+        return await enrich(parsed, lane: lane)
     }
 
     // MARK: - Header enrichment (Cc backfill + List-Unsubscribe)
@@ -318,10 +318,30 @@ actor NotmuchClient {
     /// notmuch's JSON `show` omits `Cc` and the `List-Unsubscribe` headers. One raw
     /// header fetch per message (cached) backfills Cc (for reply-all / the metadata
     /// bar) AND parses the unsubscribe headers (for the Unsubscribe button).
+    ///
+    /// The fetch is a bounded head-read of the message's own maildir file (the
+    /// parsed message carries `filenames`) — the old `show --format=raw --part=0`
+    /// subprocess PER MESSAGE made every thread open an N+1 (a 30-message thread
+    /// spawned ~31 processes). The subprocess survives only as the stale-index
+    /// fallback: when no listed file exists on disk (a flag-rename moved it),
+    /// notmuch's DB still knows the live name.
     private var headerCache: [String: [String: String]] = [:]
+    /// Insertion order for the cache cap below (oldest first).
+    private var headerCacheOrder: [String] = []
+    /// Per-session cap: header maps are tiny, but an unbounded dictionary grows
+    /// for the life of the process. On overflow the oldest ~25% are dropped.
+    private static let headerCacheLimit = 2048
+    /// The RFC822 header block virtually always fits well under this.
+    private static let headerReadLimit = 64 * 1024
 
-    private func enrich(_ m: ParsedMessage) async -> ParsedMessage {
-        guard let headers = await rawHeaders(messageID: m.id) else { return m }
+    private func enrich(_ m: ParsedMessage, lane: Lane) async -> ParsedMessage {
+        guard let headers = await rawHeaders(messageID: m.id, filenames: m.filenames, lane: lane) else { return m }
+        return Self.applying(headers: headers, to: m)
+    }
+
+    /// Backfill Cc (when `show`'s JSON gave none) and attach the unsubscribe
+    /// headers from a raw header map. Pure for tests.
+    static func applying(headers: [String: String], to m: ParsedMessage) -> ParsedMessage {
         var out = m
         if out.cc.isEmpty {
             let cc = EmailAddress.parseList(headers["cc"])
@@ -332,12 +352,33 @@ actor NotmuchClient {
         return out
     }
 
-    private func rawHeaders(messageID: String) async -> [String: String]? {
+    private func rawHeaders(messageID: String, filenames: [String], lane: Lane) async -> [String: String]? {
         if let cached = headerCache[messageID] { return cached }
-        guard let data = try? await run(["show", "--format=raw", "--part=0", Self.idTerm(messageID)]) else { return nil }
+        // Direct head-read of the first backing file that still exists — the same
+        // raw RFC822 head `show --format=raw` returned, no subprocess.
+        if let path = filenames.first(where: { FileManager.default.fileExists(atPath: $0) }),
+           let head = MaildirMessage.headData(atPath: path, limit: Self.headerReadLimit) {
+            let headers = Self.headerBlock(head)
+            cacheHeaders(headers, for: messageID)
+            return headers
+        }
+        // Stale-index fallback: no file on disk (or unreadable) — notmuch may
+        // still resolve the message's live file.
+        guard let data = try? await run(["show", "--format=raw", "--part=0", Self.idTerm(messageID)], lane: lane) else { return nil }
         let headers = Self.headerBlock(data)
-        headerCache[messageID] = headers
+        cacheHeaders(headers, for: messageID)
         return headers
+    }
+
+    /// Insert into `headerCache` under the size cap: past the limit, evict the
+    /// oldest ~25% (simplest correct eviction for a per-session cache).
+    private func cacheHeaders(_ headers: [String: String], for messageID: String) {
+        if headerCache[messageID] == nil { headerCacheOrder.append(messageID) }
+        headerCache[messageID] = headers
+        guard headerCache.count > Self.headerCacheLimit else { return }
+        let evictCount = Self.headerCacheLimit / 4
+        for key in headerCacheOrder.prefix(evictCount) { headerCache[key] = nil }
+        headerCacheOrder.removeFirst(min(evictCount, headerCacheOrder.count))
     }
 
     /// Parse a raw RFC822 header block (up to the first blank line) into a
@@ -377,7 +418,9 @@ actor NotmuchClient {
     /// Every message in the thread containing `messageID`, oldest → newest, for
     /// the conversation view. `--entire-thread=true` pulls the whole reply chain.
     /// Served from `threadCache` on a hit (no child process at all).
-    func showThread(messageID: String) async throws -> [ParsedMessage] {
+    /// `lane` threads through to the subprocess calls: the reader's own open is
+    /// `.interactive` (default); the prefetch warmer passes `.background`.
+    func showThread(messageID: String, lane: Lane = .interactive) async throws -> [ParsedMessage] {
         if let cached = threadCache[messageID] { return cached }
         do {
             // Bare id first (the common case, cheapest query). A spam/trash
@@ -386,12 +429,12 @@ actor NotmuchClient {
             // Spam/Trash folder views list (2026-07-14). An empty result
             // retries with the excluded tags named (the View Raw Source
             // trick), so the reader opens whatever the list shows.
-            var messages = try await parseThread(run(Self.showArgs(Self.idTerm(messageID))),
-                                                 fallbackID: messageID)
+            var messages = try await parseThread(run(Self.showArgs(Self.idTerm(messageID)), lane: lane),
+                                                 fallbackID: messageID, lane: lane)
             if messages.isEmpty {
                 messages = try await parseThread(
-                    run(Self.showArgs(Self.unexcludedSelector(forMessageID: messageID))),
-                    fallbackID: messageID)
+                    run(Self.showArgs(Self.unexcludedSelector(forMessageID: messageID)), lane: lane),
+                    fallbackID: messageID, lane: lane)
             }
             threadCache[messageID] = messages          // cache only COMPLETE results
             return messages
@@ -403,7 +446,7 @@ actor NotmuchClient {
             // (via the app's indexer) and retry. We deliberately do NOT run our own
             // `notmuch new` here — that consumes the sync's one-shot change detection and
             // would silently drop unrelated new mail. Not cached: a reconcile+reopen retries.
-            let partial = (try? await parseThread(Self.stdout(of: error), fallbackID: messageID)) ?? []
+            let partial = (try? await parseThread(Self.stdout(of: error), fallbackID: messageID, lane: lane)) ?? []
             throw ShowError.staleIndex(partial: partial)
         }
     }
@@ -415,7 +458,7 @@ actor NotmuchClient {
     }
 
     /// Parse a `notmuch show --format=json` forest into enriched, date-sorted messages.
-    private func parseThread(_ data: Data, fallbackID: String) async throws -> [ParsedMessage] {
+    private func parseThread(_ data: Data, fallbackID: String, lane: Lane) async throws -> [ParsedMessage] {
         let forest = try JSONSerialization.jsonObject(with: data)
         let all = Self.allMessages(forest).map { Self.parse(messageDict: $0, fallbackID: fallbackID) }
             .sorted { $0.date < $1.date }
@@ -426,7 +469,7 @@ actor NotmuchClient {
         let live = all.filter { !$0.isTrashed }
         let parsed = live.isEmpty ? all : live
         var messages: [ParsedMessage] = []
-        for m in parsed { messages.append(await enrich(m)) }   // backfill Cc + unsubscribe per message
+        for m in parsed { messages.append(await enrich(m, lane: lane)) }   // backfill Cc + unsubscribe per message
         return messages
     }
 
@@ -434,7 +477,9 @@ actor NotmuchClient {
     /// the top of the list so the first click is instant. No-op on a cache hit.
     func prefetchThread(messageID: String) async {
         guard threadCache[messageID] == nil else { return }
-        _ = try? await showThread(messageID: messageID)
+        // Background per ARCHITECTURE.md rule 2 — no user gesture: prefetch fires
+        // post-reload to warm ~20 threads and must never park a real click's read.
+        _ = try? await showThread(messageID: messageID, lane: .background)
     }
 
     /// Drop all cached threads. Called after a sync, since new mail can add

@@ -139,8 +139,11 @@ final class ReminderEngine {
             // as a snooze wake: the reminded message comes back unread, so the
             // row re-bolds and the badge ticks until the user looks at it.
             Task {
+                // Background per ARCHITECTURE.md rule 2 — no user gesture: wakes
+                // fire from the 60s sweep / the armed timer, not a click.
                 try? await notmuch.tag(add: ["unread"],
-                                       matching: NotmuchClient.idTerm(reminder.messageID))
+                                       matching: NotmuchClient.idTerm(reminder.messageID),
+                                       lane: .background)
                 await notmuch.clearThreadCache()
                 hooks.bumpInboxVersion()
                 hooks.refreshUnreadCounts()
@@ -157,9 +160,13 @@ final class ReminderEngine {
                 // MESSAGE THE USER SNOOZED comes back unread (the row still
                 // bolds, the badge ticks +1) — waking a 19-message thread
                 // all-unread read as an explosion of new mail.
-                try? await notmuch.tag(add: ["inbox"], remove: ["snoozed"], matching: wakeSelector)
+                // Background per ARCHITECTURE.md rule 2 — no user gesture: wakes
+                // fire from the 60s sweep / the armed timer, not a click.
+                try? await notmuch.tag(add: ["inbox"], remove: ["snoozed"], matching: wakeSelector,
+                                       lane: .background)
                 try? await notmuch.tag(add: ["unread"],
-                                       matching: NotmuchClient.idTerm(reminder.messageID))
+                                       matching: NotmuchClient.idTerm(reminder.messageID),
+                                       lane: .background)
                 await notmuch.clearThreadCache()
                 hooks.bumpInboxVersion()
                 hooks.refreshUnreadCounts()

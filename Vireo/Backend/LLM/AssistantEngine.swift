@@ -563,7 +563,10 @@ final class AssistantEngine: ObservableObject {
         guard !messageIDsBeingSummarized.contains(id) else { return }
         llmActivity.beginSummarizing(id)
         defer { llmActivity.endSummarizing(id) }
-        let allFiles = (try? await notmuch.files(matching: NotmuchClient.idTerm(id))) ?? []
+        // Background per ARCHITECTURE.md rule 2 — no user gesture: reached from
+        // the auto expand-backfill (and the reader button, where the model call
+        // dominates — a lane park is noise next to it).
+        let allFiles = (try? await notmuch.files(matching: NotmuchClient.idTerm(id), lane: .background)) ?? []
         guard let file = allFiles.first else { return }
         // Drafts and the user's AUTHORED mail never reach the model (ruled) —
         // this is the path that once summarized a half-written draft reply.

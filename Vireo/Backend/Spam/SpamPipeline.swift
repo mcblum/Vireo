@@ -252,6 +252,7 @@ final class SpamPipeline {
         }
         let chunk = 1000
         var total = 0
+        var chunksDone = 0
         var indicatorShown = false
         defer { hooks.backgroundWork(nil) }
         while true {
@@ -306,9 +307,34 @@ final class SpamPipeline {
                 }
             }
             total += automatedIDs.count + knownIDs.count + strangerIDs.count
-            if ids.count < chunk { break }
+            chunksDone += 1
+            guard Self.shouldContinueScreening(chunksDone: chunksDone,
+                                               lastChunkCount: ids.count, chunkSize: chunk) else {
+                // A full last chunk means work remains: the per-pass budget is
+                // spent, not the backlog — the watermark resumes it next sync.
+                if ids.count >= chunk {
+                    DebugLog.log("screen: pass budget reached (\(total) messages) — resuming next sync")
+                }
+                break
+            }
         }
         if total > 0 { DebugLog.log("screen: pass done (\(total) messages)") }
+    }
+
+    /// Per-pass chunk budget for `screenSenders`: the first-run backfill screens
+    /// at most `screenChunksPerPass × 1000` messages per sync pass — the
+    /// assistant's bounded-pass pattern (see `AppState.assistantPassLimit`) — so
+    /// screening a big archive is incremental across syncs instead of one
+    /// minutes-long IO storm. Progress persists in the `screened` watermark
+    /// tags exactly as before; the next sync tick picks up where this stopped.
+    nonisolated static let screenChunksPerPass = 5
+
+    /// Whether the screening loop should fetch another chunk this pass: more
+    /// work may exist (the last chunk came back full) AND the per-pass budget
+    /// isn't spent. Pure for tests.
+    nonisolated static func shouldContinueScreening(chunksDone: Int, lastChunkCount: Int,
+                                                    chunkSize: Int) -> Bool {
+        lastChunkCount >= chunkSize && chunksDone < screenChunksPerPass
     }
 
     /// Record the user's screening verdict for a sender ("Treat sender as

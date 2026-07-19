@@ -365,7 +365,10 @@ final class TriageEngine {
                                                   account: account.address)
                 // Roll back moveToFolder's optimistic Inbox removal — the move
                 // didn't happen, so put the mail back where the user still sees it.
-                try? await notmuch.tag(add: ["inbox"], matching: AppState.idSelector(batch.map(\.messageID)))
+                // Background per ARCHITECTURE.md rule 2 — no user gesture: this is
+                // the queue worker's failure path (parks before the write gate).
+                try? await notmuch.tag(add: ["inbox"], matching: AppState.idSelector(batch.map(\.messageID)),
+                                       lane: .background)
                 hooks.bumpInboxVersion()
             case .moveBack(_, let folder):
                 await NestNotifier.postMoveFailed(count: batch.count, folder: folder,
@@ -385,7 +388,9 @@ final class TriageEngine {
         postSyncInboxUntagIDs = []
         for start in stride(from: 0, to: ids.count, by: 200) {
             let sel = AppState.idSelector(Array(ids[start..<min(start + 200, ids.count)]))
-            try? await notmuch.tag(remove: ["inbox"], matching: sel)
+            // Background per ARCHITECTURE.md rule 2 — no user gesture: post-sync
+            // deferred completion, not the click path (parks before the write gate).
+            try? await notmuch.tag(remove: ["inbox"], matching: sel, lane: .background)
         }
         hooks.bumpInboxVersion()
     }
