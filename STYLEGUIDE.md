@@ -23,7 +23,8 @@ This is the single most-repeated mistake. **No exceptions, no excuses:**
   **pointing-hand cursor** on hover.
 - **Never** use a bare `Button { } label: { Image(...) }` or `.buttonStyle(.plain)`
   for an icon. Use **`HoverIconButton`** (icon) — it bakes in both. For text links
-  use the hover-underline + `NSCursor.pointingHand` pattern (see `ContactCardView`).
+  use **`HoverLinkText`** (`UI/HoverLinkText.swift`) — the hover-underline +
+  `NSCursor.pointingHand` treatment as a component.
 - A plain `Button`/`Text`/`Image` with an `onTapGesture` and no hover+cursor is a
   bug. If you're typing `NSCursor` by hand in a new place, you probably should have
   reached for `HoverIconButton` instead.
@@ -94,6 +95,7 @@ named token here first.
 | **`HoverIconMenu`** | `UI/HoverIconMenu.swift` | A **pull-down with the `HoverIconButton` contract** (faint box, hover deepen, hand cursor) so a menu sits flush in a toolbar cluster (search bar save/overflow menus). Gotchas baked in: `.menuStyle(.button)` + `.buttonStyle(.plain)` render the label verbatim, and an explicit `.tint(Color.secondary)` counters the app root's accent tint. |
 | **`TriageButton`** | `UI/TriageButton.swift` | **Compact icon actions in a tight cluster** (message triage; the reader's right-side icon row). |
 | **`FilterChip`** | `UI/FilterChip.swift` | A **toggleable pill** (icon + label) for filters. |
+| **`HoverLinkText`** | `UI/HoverLinkText.swift` | An **inline text link** — plain text, no fill/chip; hover = underline + hand cursor. |
 
 **`HoverIconButton`** — configurable size (default 34×32), `RoundedRectangle`
 `Theme.controlRadius` fill `secondary` 0.08 idle → 0.20 hover, full-frame hit target,
@@ -109,6 +111,14 @@ translucent-white hover (for use on an accent-filled row). Pointer cursor.
 > pointer. Use **TriageButton** when it sits in a dense row of sibling icons that
 > should read as one cluster (24px, tighter chip). Use **HoverIconButton**
 > everywhere else (sizable, slightly larger faint box). Don't introduce a third.
+
+**`HoverLinkText`** — plain `Text` (default `.callout`, tint `Theme.accent`;
+pass `tint: .secondary` for quiet metadata affordances), NO background fill —
+hover underlines it and shows the pointing-hand cursor; optional `help:`
+tooltip. Use where a pill/chip would read as a badge or an identity chip
+(field find 2026-07-19: an Unsubscribe pill flowed beside the reader's sender
+chip read as a second sender). *Examples: contact-card email links, the
+reader header's right-aligned Unsubscribe.*
 
 **`FilterChip`** — `Capsule`, icon + `.fixedSize()` label (never wraps), padding
 9×4. Off = `secondary` 0.08 (0.16 hover), secondary text. Active = `accentColor`

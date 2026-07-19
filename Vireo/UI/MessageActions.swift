@@ -91,6 +91,16 @@ struct MessageActions {
             : ("Unsubscribe", "bell.slash", "Unsubscribe from this list")
     }
 
+    /// The reader metadata header's quiet affordance (owner's ruling
+    /// 2026-07-19): while subscribed, an actionable text LINK; once
+    /// unsubscribed, calm non-interactive state text — the menus and the
+    /// triage icon keep the live "Unsubscribe Again" verb via
+    /// `unsubscribeAction`. Nil = the header shows nothing.
+    var headerUnsubscribe: (text: String, isActionable: Bool)? {
+        guard showsUnsubscribe else { return nil }
+        return isUnsubscribed ? ("Unsubscribed", false) : ("Unsubscribe", true)
+    }
+
     // MARK: - Count/scope-aware labels
 
     var archiveLabel: String { count > 1 ? "Archive \(count)" : "Archive" }

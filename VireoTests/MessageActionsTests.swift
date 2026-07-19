@@ -133,6 +133,20 @@ final class MessageActionsTests: XCTestCase {
                       "already unsubscribed still SHOWS state — never a silent disappearance")
     }
 
+    func test_headerUnsubscribe_isALinkThenCalmStateText() {
+        // The reader header's affordance (2026-07-19 ruling): actionable link
+        // while subscribed; after unsubscribing, non-interactive state text —
+        // menus and the triage icon keep the live verb via unsubscribeAction.
+        XCTAssertNil(oracle().headerUnsubscribe)
+        XCTAssertNil(oracle(spamContext: true, hasSubscription: true).headerUnsubscribe)
+        let live = oracle(hasSubscription: true).headerUnsubscribe
+        XCTAssertEqual(live?.text, "Unsubscribe")
+        XCTAssertEqual(live?.isActionable, true)
+        let done = oracle(hasSubscription: true, unsubscribed: true).headerUnsubscribe
+        XCTAssertEqual(done?.text, "Unsubscribed")
+        XCTAssertEqual(done?.isActionable, false, "state, not a dead button")
+    }
+
     func test_unsubscribeAction_staysLiveAfterUnsubscribe() {
         // The spamAction pattern: an actionable flip, never a dead label.
         XCTAssertEqual(oracle(hasSubscription: true).unsubscribeAction.label, "Unsubscribe")

@@ -156,6 +156,7 @@ shape is needed, build a component for it in `UI/` and reuse it.
 | `TriageButton` (`UI/TriageButton.swift`) | Icon-only triage actions (flag/read/archive/trash/spam) in list rows + reader toolbar — faint chip, hover deepen, hand cursor. |
 | `TriageMenu` (`UI/TriageButton.swift`) | A pull-down (e.g. Move to folder) styled identically to `TriageButton`, so menus sit flush in a triage cluster instead of reading as a bare icon. |
 | `TextPillButton` (`UI/TextPillButton.swift`) | Small text chip button (assistant chips, "Load all", "Retry") — pill fill, hover bg, hand cursor. |
+| `HoverLinkText` (`UI/HoverLinkText.swift`) | Inline text link — plain text, hover underline + hand cursor; for quiet actions where a chip would read as a badge. |
 | `VireoBirdMark` (`UI/VireoBird.swift`) | The brand bird (app-icon line art) as animated vector strokes — launch splash, long-running waits. `animated: false` for a static mark; `perch: false` drops the twig/leaf so it can sit on something else. |
 | `BirdOnWireEmptyState` (`UI/BirdOnWire.swift`) | The reader pane's empty state — the bird on a wire with a speech bubble ("No message selected"). Not for setup prompts with action buttons. |
 | `NestEmptyState` (`UI/EmptyNest.swift`) | The message list's empty state — a line-art empty nest with the message below ("No messages"). Keeps the two panes' empty art distinct. |

@@ -565,12 +565,12 @@ struct ReaderView: View {
             }
             HStack(alignment: .top, spacing: 12) {
                 VStack(alignment: .leading, spacing: 5) {
-                    // The quiet in-context Unsubscribe rides the From row as a
-                    // flow sibling of the sender chip (snug beside it, wraps
-                    // with it) — same oracle + engine flow as every other
-                    // entry point.
+                    // The quiet in-context Unsubscribe pins to the From row's
+                    // far right — spatially clear of the sender chip (a pill
+                    // beside it read as a second sender, 2026-07-19) — same
+                    // oracle + engine flow as every other entry point.
                     RecipientRow(label: "From", people: [m.from]) {
-                        ReaderUnsubscribeAffordance(style: .headerPill, state: state,
+                        ReaderUnsubscribeAffordance(style: .headerLink, state: state,
                                                     subscriptions: state.subscriptions, message: m)
                     }
                     if !m.to.isEmpty { RecipientRow(label: "To", people: m.to) }
@@ -1050,15 +1050,18 @@ struct ReaderView: View {
 /// One labelled line of recipient chips (From / To / Cc). Caps at 10 with an
 /// "and N more" chip that expands the rest in place.
 /// The reader's Unsubscribe entry points — the toolbar's triage-cluster icon
-/// and the metadata header's text pill — as ONE store-observing view: the
-/// oracle (`MessageActions.showsUnsubscribe` / `.unsubscribeAction`) decides
-/// visibility and label, and observing the `SubscriptionStore` directly means
-/// the affordance appears the moment the open message is harvested and
-/// re-labels when the unsubscribed flag flips (AppState publishes neither).
-/// Components per the STYLEGUIDE: `TriageButton` in the icon cluster,
-/// `TextPillButton` in the header (hover bg + hand cursor baked in).
+/// and the metadata header's quiet text link — as ONE store-observing view:
+/// the oracle (`MessageActions.showsUnsubscribe` / `.unsubscribeAction` /
+/// `.headerUnsubscribe`) decides visibility and label, and observing the
+/// `SubscriptionStore` directly means the affordance appears the moment the
+/// open message is harvested and re-renders when the unsubscribed flag flips
+/// (AppState publishes neither). Components per the STYLEGUIDE:
+/// `TriageButton` in the icon cluster; `HoverLinkText` in the header (a
+/// pill there read as a second sender chip — field find 2026-07-19), which
+/// shows calm tertiary "Unsubscribed" state text once done (the menus and
+/// icon keep the live "Unsubscribe Again" verb).
 private struct ReaderUnsubscribeAffordance: View {
-    enum Style { case triageIcon, headerPill }
+    enum Style { case triageIcon, headerLink }
     let style: Style
     let state: AppState
     @ObservedObject var subscriptions: SubscriptionStore
@@ -1066,19 +1069,25 @@ private struct ReaderUnsubscribeAffordance: View {
 
     var body: some View {
         let actions = state.messageActions(for: message)
-        if actions.showsUnsubscribe, let sub = state.knownSubscription(for: message) {
-            switch style {
-            case .triageIcon:
+        switch style {
+        case .triageIcon:
+            if actions.showsUnsubscribe, let sub = state.knownSubscription(for: message) {
                 TriageButton(systemName: actions.unsubscribeAction.systemImage,
                              help: actions.unsubscribeAction.help) {
                     state.unsubscribe(sub)
                 }
                 .padding(.leading, 4)
-            case .headerPill:
-                TextPillButton(title: actions.unsubscribeAction.label, filled: true) {
-                    state.unsubscribe(sub)
+            }
+        case .headerLink:
+            if let header = actions.headerUnsubscribe {
+                if header.isActionable, let sub = state.knownSubscription(for: message) {
+                    HoverLinkText(text: header.text, font: .caption, tint: .secondary,
+                                  help: actions.unsubscribeAction.help) {
+                        state.unsubscribe(sub)
+                    }
+                } else if !header.isActionable {
+                    Text(header.text).font(.caption).foregroundStyle(.tertiary)
                 }
-                .help(actions.unsubscribeAction.help)
             }
         }
     }
@@ -1087,10 +1096,12 @@ private struct ReaderUnsubscribeAffordance: View {
 private struct RecipientRow<Trailing: View>: View {
     let label: String
     let people: [EmailAddress]
-    /// Optional extra chip(s) flowed AFTER the recipients (the From row's
-    /// Unsubscribe pill) — a flow sibling, so it sits snug beside the last
-    /// chip and wraps with the row instead of floating in the header's gap.
+    /// Optional affordance pinned to the row's FAR RIGHT (the From row's
+    /// Unsubscribe link) — spatially separated from the identity chips so it
+    /// can never read as another sender (field find 2026-07-19: a pill
+    /// flowed beside the sender chip read as a SECOND SENDER chip).
     @ViewBuilder var trailing: Trailing
+    private let hasTrailing: Bool
     @State private var expanded = false
     private let cap = 10
 
@@ -1098,12 +1109,14 @@ private struct RecipientRow<Trailing: View>: View {
         self.label = label
         self.people = people
         self.trailing = EmptyView()
+        self.hasTrailing = false
     }
 
     init(label: String, people: [EmailAddress], @ViewBuilder trailing: () -> Trailing) {
         self.label = label
         self.people = people
         self.trailing = trailing()
+        self.hasTrailing = true
     }
 
     var body: some View {
@@ -1126,7 +1139,17 @@ private struct RecipientRow<Trailing: View>: View {
                     }
                     .buttonStyle(.plain).foregroundStyle(.secondary)
                 }
+            }
+            // Priority 1: the chip flow claims the leftover width first, so
+            // the spacer collapses to its minimum and the trailing affordance
+            // pins to the row's right edge (chips wrap; the link never
+            // truncates or overlaps).
+            .layoutPriority(hasTrailing ? 1 : 0)
+            if hasTrailing {
+                Spacer(minLength: 8)
                 trailing
+                    .fixedSize()
+                    .padding(.top, 3)   // align with the chips' text line
             }
         }
     }

@@ -132,7 +132,7 @@ struct ContactCardView: View {
             Image(systemName: icon).font(.caption).foregroundStyle(.secondary).frame(width: 16)
             VStack(alignment: .leading, spacing: 1) {
                 if let onPrimary {
-                    LinkText(text: primary, action: onPrimary)
+                    HoverLinkText(text: primary, help: "New message to \(primary)", action: onPrimary)
                 } else {
                     Text(primary).font(.callout).textSelection(.enabled).lineLimit(1)
                 }
@@ -227,34 +227,6 @@ struct ContactCardView: View {
         if let contacts = NSWorkspace.shared.urlForApplication(withBundleIdentifier: "com.apple.AddressBook") {
             NSWorkspace.shared.open(contacts)
         }
-    }
-}
-
-/// Accent-colored, clickable text that underlines and shows a pointer on hover.
-private struct LinkText: View {
-    let text: String
-    let action: () -> Void
-    @State private var hovering = false
-    @State private var pushedCursor = false
-
-    var body: some View {
-        Text(text)
-            .font(.callout)
-            .foregroundStyle(Theme.accent)
-            .underline(hovering)
-            .lineLimit(1)
-            .contentShape(Rectangle())
-            .onTapGesture(perform: action)
-            .help("New message to \(text)")
-            .onHover { inside in
-                hovering = inside
-                if inside {
-                    if !pushedCursor { NSCursor.pointingHand.push(); pushedCursor = true }
-                } else if pushedCursor {
-                    NSCursor.pop(); pushedCursor = false
-                }
-            }
-            .onDisappear { if pushedCursor { NSCursor.pop(); pushedCursor = false } }
     }
 }
 
