@@ -1,0 +1,68 @@
+# Vireo — Agent Guide
+
+Fast, minimalist macOS email client: a thin SwiftUI shell over `mbsync` →
+Maildir → `notmuch`/Xapian. Read this file first; it routes you to the binding
+docs for your task.
+
+## Binding docs (the rules live there, not here)
+
+| Doc | Read it when… |
+|---|---|
+| [ARCHITECTURE.md](ARCHITECTURE.md) | Touching mail ops, sync, triage, or anything that calls notmuch. The L0–L3 pipeline + interactive-lane rules are BINDING. |
+| [DESIGN.md](DESIGN.md) | Any code change. Design principles, state/data-flow contract, **"AppState stays spare"** doctrine, UI conventions. |
+| [STYLEGUIDE.md](STYLEGUIDE.md) | Building ANY UI. Component catalog — reuse or spec a new component there first. |
+| [SECURITY.md](SECURITY.md) | Anything that sends bytes off-machine or touches credentials. The egress table must stay truthful. |
+| [WORKFLOWS.md](WORKFLOWS.md) | Workflow engine, triggers, actions, templates. |
+| [TESTING.md](TESTING.md) | Writing/running tests. Isolation seams + traps (a bare `AppState()` loads the maintainer's REAL config — always use `supportDirectoryOverride`). |
+| [ROADMAP.md](ROADMAP.md) | Planning/prioritizing. The current 3-month plan. |
+| [HANDOFF.md](HANDOFF.md) | Session start. Current-release state + hard-won gotchas. |
+
+**Ground truth for what has shipped:** `Features/WhatsNew/ReleaseNotes.swift`
+(one entry per version, newest first).
+
+## Build / test
+
+```bash
+xcodegen generate                       # ALWAYS after adding/removing files
+xcodebuild -project Vireo.xcodeproj -scheme Vireo \
+  -derivedDataPath build/dd build       # real build (WKWebView needs this)
+scripts/self-smoke.sh                   # CI-safe in-app smoke, ~2s
+# unit suite (~1,000 tests, no Docker): xcodebuild … test — see TESTING.md
+scripts/integration-test.sh             # Docker Dovecot fixture (manual)
+scripts/ui-smoke.sh                     # XCUITest — NEVER auto-run (steals the desktop)
+```
+
+Never run `Packaging/make-release.sh` casually (notarization ≈ 20 min).
+Never launch a second Vireo against the real maildir (SingleInstanceLock exists
+because a dev build beside the release corrupted state once).
+
+## The ten rules agents break most often
+
+1. Code that runs without a user gesture passes `lane: .background` on every
+   notmuch call. No "it's just one quick query" exceptions (ARCHITECTURE.md).
+2. A user action touches: L0 overlay + one L1 tag write + event publish +
+   enqueue. **Nothing else** — no IMAP, no sync, no slow query on the action path.
+3. New logic goes on an **engine**, not on AppState; no new `@Published` on the
+   root without written justification (DESIGN.md → "AppState stays spare").
+4. Every clickable thing: hover background + pointing-hand cursor
+   (STYLEGUIDE Rule #0). Use the components; never a bare styled Button.
+5. Scrollable lists are NSTableView (`ThreadTableView` / `NativeList`) — never
+   SwiftUI `List`/`LazyVStack`.
+6. Message-action labels come from the `MessageActions` oracle at menu-open
+   time; extend the oracle, never branch locally.
+7. `Theme.accent`, never `Color.accentColor`; all sizes/radii/colors from
+   `Theme` tokens.
+8. Never delete without a confirmation, and only ONE `.alert(item:)` per view
+   node (stacked alerts silently drop all but the last on macOS).
+9. New code ships with tests, isolated via the seams in TESTING.md — never
+   against real config/mail. Run the unit suite before declaring done.
+10. **Matt pushes to git.** Commit locally when asked; never push. Both remotes
+    (starfish `origin` + `github`) are kept in sync by him.
+
+## Conventions
+
+- Commits: `<type>: <description>` (feat/fix/refactor/docs/test/chore/perf/ci).
+- Mail operations publish `MailEvent`s on `AppState.mailEvents`; new reacting
+  layers subscribe — never wedge calls into the operation (DESIGN.md).
+- Tripwire logs live in `~/Library/Logs/Vireo/vireo.log` — check them before
+  theorizing about performance (ARCHITECTURE.md lists the line formats).

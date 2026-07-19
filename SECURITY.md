@@ -183,10 +183,13 @@ What's inside the app you download, and how it gets there:
   (since 0.0.34), staged into `Vireo.app/Contents/Helpers/` with their
   dependency dylibs (Xapian, GMime, GLib, OpenSSL, Cyrus SASL, talloc, zlib, …)
   vendored into `Contents/libs/` and relinked `@executable_path`-relative via
-  `dylibbundler` (`Packaging/build-helpers.sh`). **Honest caveat:** these are currently
-  copied from Homebrew's arm64 builds, not reproducibly built from source in
-  this repo (Known gap #6). They are GPL; their source and these build scripts
-  are published per the license (`Packaging/README.md`).
+  `dylibbundler` (`Packaging/build-helpers.sh`). Since 0.0.47 these are **built
+  from pinned source** by `Packaging/build-tools-src.sh` (18 packages, versions
+  and tarball SHA-256s recorded, `MACOSX_DEPLOYMENT_TARGET=14.0`) — never copied
+  from Homebrew. **Honest caveats:** arm64-only, built on the release machine
+  rather than in CI, and not yet bit-for-bit reproducible (Known gap #6). They
+  are GPL; their source and these build scripts are published per the license
+  (`Packaging/README.md`).
 - **SASL XOAUTH2 plugin** — built from source vendored in
   `Packaging/sasl-xoauth2/` (not copied from anywhere), loaded by the system
   libsasl2 via `SASL_PATH` for Gmail OAuth sync.
@@ -254,10 +257,12 @@ would be worse.
    Settings ▸ Diagnostics ▸ "Check for updates automatically" (default on)
    controls both the scheduled ~30-minute checks and the post-launch check
    (`Features/Settings/DiagnosticsSettings.swift`, `App/Updater.swift`).
-6. **Bundled binaries are not reproducible builds.** `mbsync`/`notmuch` and
-   their dylibs are copied from Homebrew (arm64-only) rather than built from
-   pinned source in CI. Source and scripts are published; a from-source,
-   pinned-version pipeline is the plan of record.
+6. **Bundled binaries are not yet reproducible or CI-built.** Since 0.0.47,
+   `mbsync`/`notmuch` and their dylibs are built from **pinned source** with
+   recorded tarball checksums (`Packaging/build-tools-src.sh`; a minos preflight
+   in `make-release.sh` verifies the result) — but the build runs on the release
+   machine, is arm64-only, and is not bit-for-bit reproducible. Moving it into
+   CI is the plan of record.
 7. ~~**`bogofilter` is referenced but not currently staged by the packaging
    scripts**, so in shipped builds the Bayesian spam layer only ran if
    bogofilter happened to be installed on your system.~~ **Fixed in 0.0.34:**

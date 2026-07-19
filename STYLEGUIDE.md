@@ -7,6 +7,10 @@ buttons, pills, and rows that already exist.
 > Broader conventions (state/data flow, optimistic UI, context menus, destructive
 > confirms) live in **[DESIGN.md](./DESIGN.md)**. This file is specifically about
 > **components and their visual contracts**.
+>
+> The aesthetic north star — **modern, sparse, calm; the bird as a light touch,
+> never a theme park** — is DESIGN.md → "Design principles". Read it before
+> inventing any new visual treatment, and especially before adding any bird.
 
 ---
 
