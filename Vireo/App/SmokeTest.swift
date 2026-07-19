@@ -80,6 +80,7 @@ enum SmokeTest {
             "New Message",              // File
             "Save As…",                 // File
             "Print…",                   // File
+            "Find…",                    // Edit ▸ Find
             "Reply",                    // Message
             "Reply All",                // Message
             "Check for Updates…",       // app menu

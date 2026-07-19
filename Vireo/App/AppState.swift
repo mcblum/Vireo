@@ -209,6 +209,14 @@ final class AppState: ObservableObject {
     /// below keep pull readers (verbs, oracle inputs, export/reply) unchanged.
     let selection = SelectionModel()
 
+    /// ⌘F find-in-message state (bar visibility, query, match counts) — its
+    /// own ObservableObject on the SelectionModel pattern: the query churns
+    /// per keystroke and must invalidate only the find bar's observers, never
+    /// every AppState observer in the window. Held here (not @Published) so
+    /// the Edit ▸ Find menu commands and the reader's dismissal hooks can
+    /// reach it; the bar observes it via its own environmentObject.
+    let readerFind = ReaderFindModel()
+
     /// Forwarder — multi-selection of thread rows (⌘-click, ⇧-click, ⌘A).
     /// Drives the list highlight and bulk triage. NOT @Published here on
     /// purpose: selection churn must invalidate only the model's observers,

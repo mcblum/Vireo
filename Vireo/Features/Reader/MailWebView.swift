@@ -62,7 +62,9 @@ struct MailWebView: NSViewRepresentable {
 
     func makeNSView(context: Context) -> WKWebView {
         let view = WebViewPool.shared.acquire()
-        if printTarget { MessagePrinter.target = view }
+        // The active-message view is also what ⌘F searches (same registration
+        // semantics as ⌘P — see ReaderFindModel.target).
+        if printTarget { MessagePrinter.target = view; ReaderFindModel.target = view }
         view.navigationDelegate = context.coordinator
         view.configuration.defaultWebpagePreferences.allowsContentJavaScript = false
         // Original mode: email is designed for a white page, so force a light
@@ -96,10 +98,13 @@ struct MailWebView: NSViewRepresentable {
         context.coordinator.onPick = onPick       // keep current even when the document is unchanged
         context.coordinator.onExternalLink = onExternalLink
         context.coordinator.onHeight = onHeight
-        // Keep the ⌘P target tracking the active message (before the document
-        // guard — the flag can flip without the document changing).
-        if printTarget { MessagePrinter.target = view }
-        else if MessagePrinter.target === view { MessagePrinter.target = nil }
+        // Keep the ⌘P and ⌘F targets tracking the active message (before the
+        // document guard — the flag can flip without the document changing).
+        if printTarget { MessagePrinter.target = view; ReaderFindModel.target = view }
+        else {
+            if MessagePrinter.target === view { MessagePrinter.target = nil }
+            if ReaderFindModel.target === view { ReaderFindModel.target = nil }
+        }
         // Pooled views are reused across modes/messages — set the appearance every
         // render so a view that last showed a dark Reader message can't carry that
         // into a light Original render (or vice versa).
@@ -129,6 +134,7 @@ struct MailWebView: NSViewRepresentable {
         if let obs = coordinator.frameObserver { NotificationCenter.default.removeObserver(obs) }
         coordinator.frameObserver = nil
         if MessagePrinter.target === view { MessagePrinter.target = nil }
+        if ReaderFindModel.target === view { ReaderFindModel.target = nil }
         WebViewPool.shared.release(view)
     }
 

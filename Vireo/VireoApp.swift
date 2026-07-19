@@ -57,6 +57,7 @@ struct VireoApp: App {
                 .environmentObject(state.searchField)  // live typing, isolated the same way
                 .environmentObject(state.selection)    // per-click selection churn, isolated the same way
                 .environmentObject(state.undoModel)    // undo stack/toast churn, isolated the same way
+                .environmentObject(state.readerFind)   // ⌘F find-bar churn, isolated the same way
                 .environmentObject(state.unsubscribeEngine) // blocked-sheet request, isolated from AppState
                 .environmentObject(appUpdater)          // drives the sidebar "Relaunch to update" pill
                 // Floor only; the real min (WindowFloors) is enforced
@@ -97,6 +98,13 @@ struct VireoApp: App {
             // See UndoableOperation.
             CommandGroup(replacing: .undoRedo) {
                 UndoRedoCommands(state: state, undoModel: state.undoModel)
+            }
+            // Edit ▸ Find — find-in-message for the reader's open conversation
+            // (the main window's reader, like the Message menu's verbs). The
+            // leaf view observes the models so enable/disable stays live.
+            CommandGroup(after: .pasteboard) {
+                FindMenuCommands(state: state, selection: state.selection,
+                                 find: state.readerFind)
             }
             // Message menu — reply verbs for the current selection, Mail-style.
             // (⌘R is safe from the web view's reload: content JS/navigation are
@@ -269,6 +277,30 @@ private struct UndoRedoCommands: View {
         .keyboardShortcut("z", modifiers: [.command, .shift])
         // Mailbox ops have no redo; text editors do.
         .disabled(state.composeDraft == nil && !state.queryWorkbenchActive)
+    }
+}
+
+/// Edit ▸ Find ▸ Find… (⌘F) — opens the reader's find-in-message bar for the
+/// MAIN window's open conversation (the Message-menu convention). Enabled only
+/// with a message open and compose down (the compose panel snapshot-swaps the
+/// reader's web view — see PMWebView.setCoveredByOverlay — so there's nothing
+/// live to search underneath it). Next/Previous mirror the bar's Enter/⇧Enter.
+private struct FindMenuCommands: View {
+    @ObservedObject var state: AppState
+    @ObservedObject var selection: SelectionModel
+    @ObservedObject var find: ReaderFindModel
+    var body: some View {
+        Menu("Find") {
+            Button("Find…") { find.activate() }
+                .keyboardShortcut("f", modifiers: .command)
+                .disabled(selection.selectedMessageID == nil || state.composeDraft != nil)
+            Button("Find Next") { find.findNext() }
+                .keyboardShortcut("g", modifiers: .command)
+                .disabled(!find.isVisible || find.query.isEmpty)
+            Button("Find Previous") { find.findPrevious() }
+                .keyboardShortcut("g", modifiers: [.command, .shift])
+                .disabled(!find.isVisible || find.query.isEmpty)
+        }
     }
 }
 

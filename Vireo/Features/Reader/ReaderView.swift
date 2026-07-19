@@ -27,6 +27,12 @@ struct ReaderView: View {
     /// document with the new `--body-size`, so the OPEN message re-typesets live.
     @AppStorage(TextSize.storageKey) private var textSizeRaw = TextSize.standard.rawValue
     private var textSize: TextSize { TextSize.from(textSizeRaw) }
+    /// Settings ▸ Appearance ▸ "Summary in message view" — hides the reader's
+    /// summary strip only (the message LIST's summary preview is its own
+    /// setting, pmListPreview). UserDefaults-backed like TextSize on purpose:
+    /// views re-render off `@AppStorage` — never an AppState `@Published`.
+    @AppStorage(ReaderView.showSummaryInReaderKey) private var showSummaryInReader = true
+    static let showSummaryInReaderKey = "pmShowReaderSummary"
 
     /// When set, this reader is a standalone window showing THIS thread, instead of
     /// following the main window's selection. Such windows show the conversation
@@ -100,6 +106,12 @@ struct ReaderView: View {
         VStack(spacing: 0) {
             toolbar(activeMessage)
             Divider()
+            // ⌘F find bar — the reader-top full-width strip (the summary
+            // strip's geometry idiom). Main reader only: Edit ▸ Find drives
+            // the MAIN window's reader (the Message-menu convention), so
+            // standalone windows never mount it. Placed at the pane's true
+            // width, above the squeeze scroller, so it never pans.
+            if !isWindow { ReaderFindBarHost() }
             if sourceID == nil {
                 BirdOnWireEmptyState(
                     message: selection.selectedMessageIDs.count > 1 ? "\(selection.selectedMessageIDs.count) messages selected" : "No message selected")
@@ -161,6 +173,18 @@ struct ReaderView: View {
         .onChange(of: selectedInThread) {
             flagged = activeMessage.map(state.effectiveIsFlagged) ?? false
             unread = activeMessage?.isUnread ?? false
+            dismissFindOnDisplayChange()   // the ⌘F target just retargeted to another block
+        }
+        // The find bar's count + highlight belong to ONE rendered document —
+        // any change to what the reader displays (a different thread, a mode
+        // flip, a sub-message focus, compose covering the pane) invalidates
+        // them, so the bar closes rather than showing stale results.
+        // dismiss() equality-guards, so these are free when the bar is closed.
+        .onChange(of: loadedID) { dismissFindOnDisplayChange() }
+        .onChange(of: mode) { dismissFindOnDisplayChange() }
+        .onChange(of: selection.focusedMessageID) { dismissFindOnDisplayChange() }
+        .onChange(of: state.composeDraft != nil) { _, composeOpen in
+            if composeOpen { dismissFindOnDisplayChange() }
         }
         // One dialog for every reader discard path (toolbar / Delete key /
         // web-view body menu) — its own node, per the one-alert-per-node rule.
@@ -267,6 +291,16 @@ struct ReaderView: View {
             }
         }
         return nil   // handled — don't let it fall through to the list
+    }
+
+    /// Close the ⌘F find bar because the displayed document changed (see the
+    /// onChange cluster in `body`). Main reader only — a standalone window's
+    /// own display changes must not close the main window's bar; windows
+    /// never mount it. Reaches the model through `state` (not observed) so
+    /// find churn never re-renders this view.
+    private func dismissFindOnDisplayChange() {
+        guard !isWindow else { return }
+        state.readerFind.dismiss()
     }
 
     /// Re-fetch the currently-open thread in place — used when a sync indexes new
@@ -815,8 +849,24 @@ struct ReaderView: View {
     /// arrow keys move the selection many times per second, and a strip bound to
     /// it flickered through stale summaries while the body (debounced) held still.
     @State private var loadedID: String?
+
+    /// Whether the summary strip renders — the user's Appearance toggle gates
+    /// it on top of the assistant preconditions. Pure pin for tests
+    /// (ReaderSummaryStripTests); the view reads it via `summaryStripVisible`.
+    nonisolated static func showsSummaryStrip(userEnabled: Bool,
+                                              summariesConfigured: Bool,
+                                              hasLoadedThread: Bool) -> Bool {
+        userEnabled && summariesConfigured && hasLoadedThread
+    }
+
+    private var summaryStripVisible: Bool {
+        Self.showsSummaryStrip(userEnabled: showSummaryInReader,
+                               summariesConfigured: state.llm.isConfigured && state.llm.summaries,
+                               hasLoadedThread: loadedID != nil)
+    }
+
     @ViewBuilder private func summaryStrip() -> some View {
-        if state.llm.isConfigured, state.llm.summaries, let id = loadedID {
+        if summaryStripVisible, let id = loadedID {
             let summary = activity.byMessage[id]?.summary
             let working = activity.summarizing.contains(id)
             // CONSTANT height, whatever the content: a wrapping summary made the
