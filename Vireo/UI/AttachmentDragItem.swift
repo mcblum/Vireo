@@ -1,11 +1,19 @@
-import SwiftUI
+import AppKit
 import UniformTypeIdentifiers
 
 /// Drag-out payload for a received attachment: drop it on the Desktop, a Finder
-/// folder, or another app to save/open a copy. The bytes are fetched only when
-/// the drop lands (the destination redeems the file promise), then staged into
-/// a unique temp directory so the dropped file keeps its exact name.
-struct AttachmentDragItem: Transferable {
+/// folder, or another app to save a copy. The bytes are fetched only when the
+/// drop lands (the destination redeems the file promise).
+///
+/// Exported as a real AppKit file promise (`AttachmentFilePromiseProvider`) —
+/// NOT SwiftUI `.draggable`/`Transferable`. `FileRepresentation` exports
+/// lazily, but a promise's *filename* must be known at drop time, before the
+/// lazy export runs, and Transferable has no channel for it — so Finder fell
+/// back to naming the drop after the content type (`public.data` → a file
+/// literally named "data"). `NSFilePromiseProvider` has that channel
+/// (`fileNameForType`), and promise-aware destinations dedup name collisions
+/// themselves.
+struct AttachmentDragItem {
     let filename: String
     let mimeType: String
     let fetch: @Sendable () async throws -> Data
@@ -20,54 +28,68 @@ struct AttachmentDragItem: Transferable {
         if let t = UTType(mimeType: bareMime.trimmingCharacters(in: .whitespaces)), t.isDeclared { return t }
         return .data
     }
+}
 
-    /// Transferable content types are static, so type-aware drops (an image
-    /// well, Preview's dock icon) work via one representation per common email
-    /// attachment type; anything else falls through to generic data. Order
-    /// matters twice: first matching condition wins, so keep CSV above plain
-    /// text (CSV conforms to it).
-    static var transferRepresentation: some TransferRepresentation {
-        typed(.pdf)
-        typed(.png)
-        typed(.jpeg)
-        typed(.gif)
-        typed(.tiff)
-        typed(.heic)
-        typed(.zip)
-        typed(.commaSeparatedText)
-        typed(.plainText)
-        FileRepresentation(exportedContentType: .data) { item in
-            SentTransferredFile(try await item.staged())
-        }
-    }
+/// The pasteboard writer for an attachment drag: a file promise typed by the
+/// attachment's derived UTType, fulfilled with its exact (sanitized) filename.
+final class AttachmentFilePromiseProvider: NSFilePromiseProvider {
+    /// `NSFilePromiseProvider.delegate` is weak; the pasteboard retains the
+    /// provider for as long as the promise can be redeemed (which can outlive
+    /// the drag session), so the provider itself keeps the delegate alive.
+    private var retainedDelegate: AttachmentPromiseDelegate?
 
-    private static func typed(_ type: UTType) -> some TransferRepresentation<AttachmentDragItem> {
-        FileRepresentation(exportedContentType: type) { (item: AttachmentDragItem) in
-            SentTransferredFile(try await item.staged())
-        }
-        .exportingCondition { $0.contentType.conforms(to: type) }
-    }
-
-    private func staged() async throws -> URL {
-        try AttachmentStaging.stage(data: await fetch(), filename: filename)
+    convenience init(item: AttachmentDragItem) {
+        let promiseDelegate = AttachmentPromiseDelegate(item: item)
+        self.init(fileType: item.contentType.identifier, delegate: promiseDelegate)
+        retainedDelegate = promiseDelegate
     }
 }
 
-/// Stages attachment bytes into a per-drag temp subdirectory: repeated drags of
-/// same-named files never collide, and the visible filename is preserved.
-enum AttachmentStaging {
-    static func stage(data: Data, filename: String) throws -> URL {
-        let dir = FileManager.default.temporaryDirectory
-            .appendingPathComponent("VireoAttachments", isDirectory: true)
-            .appendingPathComponent(UUID().uuidString, isDirectory: true)
-        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        let url = dir.appendingPathComponent(safeFilename(filename))
-        try data.write(to: url)
-        return url
+/// Fulfills the promise: names the file after the attachment (the name the
+/// destination uses — Finder dedups collisions on its own), then fetches the
+/// bytes and writes them straight to the URL the destination chose.
+final class AttachmentPromiseDelegate: NSObject, NSFilePromiseProviderDelegate {
+    private let item: AttachmentDragItem
+
+    /// Promise callbacks arrive on this queue — fulfillment does notmuch/disk
+    /// work and must never run on the main thread (the AppKit default).
+    private static let workQueue: OperationQueue = {
+        let q = OperationQueue()
+        q.name = "vireo.attachment-promise"
+        return q
+    }()
+
+    init(item: AttachmentDragItem) { self.item = item }
+
+    func filePromiseProvider(_ filePromiseProvider: NSFilePromiseProvider,
+                             fileNameForType fileType: String) -> String {
+        AttachmentSanitizer.safeFilename(item.filename)
     }
 
-    /// Attachment filenames come straight from untrusted MIME headers — strip
-    /// path separators and control characters, and refuse dot-only names.
+    func filePromiseProvider(_ filePromiseProvider: NSFilePromiseProvider,
+                             writePromiseTo url: URL,
+                             completionHandler: @escaping (Error?) -> Void) {
+        let fetch = item.fetch
+        Task.detached {
+            do {
+                try (try await fetch()).write(to: url)
+                completionHandler(nil)
+            } catch {
+                DebugLog.log("Attachment drag-out failed for \(url.lastPathComponent): \(error)",
+                             level: .error)
+                completionHandler(error)
+            }
+        }
+    }
+
+    func operationQueue(for filePromiseProvider: NSFilePromiseProvider) -> OperationQueue {
+        Self.workQueue
+    }
+}
+
+/// Attachment filenames come straight from untrusted MIME headers — strip
+/// path separators and control characters, and refuse dot-only names.
+enum AttachmentSanitizer {
     static func safeFilename(_ raw: String) -> String {
         let cleaned = String(raw.unicodeScalars.filter { !CharacterSet.controlCharacters.contains($0) })
             .replacingOccurrences(of: "/", with: "-")
