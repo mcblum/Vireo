@@ -81,6 +81,7 @@ enum SmokeTest {
             "Save As…",                 // File
             "Print…",                   // File
             "Find…",                    // Edit ▸ Find
+            "Keyboard Shortcuts…",      // Edit
             "Reply",                    // Message
             "Reply All",                // Message
             "Check for Updates…",       // app menu

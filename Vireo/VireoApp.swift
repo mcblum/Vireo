@@ -105,6 +105,9 @@ struct VireoApp: App {
             CommandGroup(after: .pasteboard) {
                 FindMenuCommands(state: state, selection: state.selection,
                                  find: state.readerFind)
+                Divider()
+                // Edit ▸ Keyboard Shortcuts… — the reference sheet (ShortcutsView).
+                KeyboardShortcutsCommand()
             }
             // Message menu — reply verbs for the current selection, Mail-style.
             // (⌘R is safe from the web view's reload: content JS/navigation are
@@ -199,6 +202,15 @@ struct VireoApp: App {
         // RootView's gate) and on demand from the Help menu.
         Window("What's New in Vireo", id: "whatsnew") {
             WhatsNewView()
+        }
+        .windowResizability(.contentSize)
+        .defaultPosition(.center)
+
+        // Edit ▸ Keyboard Shortcuts… — static reference sheet rendered from
+        // ShortcutCatalog (info-only for now; editability would make the
+        // catalog user data). Needs no environment objects on purpose.
+        Window("Keyboard Shortcuts", id: "shortcuts") {
+            ShortcutsView()
         }
         .windowResizability(.contentSize)
         .defaultPosition(.center)
@@ -364,6 +376,18 @@ private struct AboutMenuCommand: View {
     @Environment(\.openWindow) private var openWindow
     var body: some View {
         Button("About Vireo") { openWindow(id: "about") }
+    }
+}
+
+/// Edit ▸ Keyboard Shortcuts… → opens the reference window (see ShortcutsView /
+/// ShortcutCatalog). ⌘/ is the de-facto shortcut-help key (Slack, Notion, and
+/// friends) and was free here; the compose editor doesn't consume ⌘/, so the
+/// menu equivalent fires everywhere.
+private struct KeyboardShortcutsCommand: View {
+    @Environment(\.openWindow) private var openWindow
+    var body: some View {
+        Button("Keyboard Shortcuts…") { openWindow(id: "shortcuts") }
+            .keyboardShortcut("/", modifiers: .command)
     }
 }
 
