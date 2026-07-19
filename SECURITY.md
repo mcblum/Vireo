@@ -23,15 +23,23 @@ exhaustively below.**
 ### What Vireo defends against
 
 - **Network observers.** All mail-protocol connections are TLS. The bundled
-  `mbsync` is configured `TLSType IMAPS` (implicit TLS) with certificate
-  verification against the system trust store — Vireo exports the macOS
-  root store (including admin-installed private CAs) to a CA bundle for the
-  bundled OpenSSL (`Backend/BundledTools.swift`, `ensureCABundle`). The app's
-  own SMTP/IMAP connections use Network.framework's default TLS with system
-  certificate validation; no code disables verification (grep
-  `Backend/Send/SMTPClient.swift`, `Backend/Net/IMAPClient.swift` — there is
-  no `sec_protocol_options_set_verify_block`). Plaintext IMAP/SMTP is not
-  supported. (STARTTLS is also not supported yet — implicit TLS only.)
+  `mbsync` is configured `TLSType IMAPS` (implicit TLS; `TLSType STARTTLS`
+  for servers set to that mode) with certificate verification against the
+  system trust store — Vireo exports the macOS root store (including
+  admin-installed private CAs) to a CA bundle for the bundled OpenSSL
+  (`Backend/BundledTools.swift`, `ensureCABundle`). The app's own SMTP/IMAP
+  connections use Network.framework's default TLS with system certificate
+  validation; no code disables verification (grep
+  `Backend/Send/SMTPClient.swift`, `Backend/Net/IMAPClient.swift`,
+  `Backend/Net/StartTLS.swift` — there is no
+  `sec_protocol_options_set_verify_block`). Servers can use implicit TLS
+  (IMAPS/SMTPS, the default) or STARTTLS (`Backend/Net/StartTLS.swift`): the
+  connection opens in plaintext and upgrades in place to the same
+  default-validated TLS **before any credentials are sent**; a server that
+  doesn't offer or refuses the upgrade — including a MITM stripping the
+  capability — fails the connection. There is no plaintext-auth fallback,
+  ever, and plaintext IMAP/SMTP is not supported
+  (`VireoTests/StartTLSProtocolTests.swift` pins the wire sequence).
 - **Tracking via HTML mail.** The message renderer (`Features/Reader/MailWebView.swift`)
   loads mail with a WebKit content rule list that **blocks every network
   request** (`[{"trigger":{"url-filter":".*"},"action":{"type":"block"}}]`)
@@ -96,7 +104,7 @@ means the state on a fresh install with one mail account configured.
 |---|-------------|---------|--------------|---------|----------------------|
 | 1 | **Your IMAP server(s)** (hosts you configure) | Auto-sync every 5 min (`AppState.autoSyncInterval`), the ↻ button, and queued mail ops (trash/move/spam routing via `UID MOVE`, sent-copy `APPEND`) | IMAP protocol: credentials (or XOAUTH2 token), full mailbox sync, flag changes, moves, appended sent messages | **On** (it's a mail client) | Remove the account (Settings ▸ Accounts) |
 | 2 | **Your SMTP server(s)** | Clicking Send; "verify" when saving an account | Credentials/token + the message you wrote, to your own submission server | On | Don't send mail |
-| 3 | **Your IMAP/SMTP host, TLS probe** | Saving/testing a server in Settings ▸ Servers | TLS handshake to host:port only — no credentials, no data (`Backend/Net/Connectivity.swift`) | On save only | — |
+| 3 | **Your IMAP/SMTP host, TLS probe** | Saving/testing a server in Settings ▸ Servers | TLS handshake to host:port only — no credentials, no data (`Backend/Net/Connectivity.swift`). For a STARTTLS-mode server the probe is a bare TCP connect (the TLS layer only exists after an in-protocol upgrade); the full upgrade is exercised by account verification | On save only | — |
 | 4 | **accounts.google.com** (in your browser) + **oauth2.googleapis.com** (in-app POST) | Clicking "Sign in with Google…" on an OAuth account; then a token refresh before each sync/send | OAuth authorization (browser); client ID/secret + PKCE verifier + refresh token → access token (`Backend/Auth/OAuthService.swift`) | Off until you choose OAuth auth | Use password auth instead (Settings ▸ Accounts) |
 | 5 | **starfish.nationalmachine.io** (Sparkle update feed) | ~4 s after launch, then roughly every 30 min (`App/Updater.swift` registers `SUScheduledCheckInterval: 1800`); DMG download when an update is found | HTTP GET of `appcast.xml`. The request exposes your IP and a User-Agent carrying the app name/version and Sparkle version. Sparkle's system-profile reporting (`SUEnableSystemProfiling`) is **not** enabled — no hardware/locale profile is sent | **On** | Settings ▸ Diagnostics ▸ "Check for updates automatically" (covers the scheduled checks AND the launch check); manual Vireo ▸ Check for Updates… always available |
 | 6 | **whoops.dearvireo.com** (self-hosted GlitchTip; no third-party service) — crash & stall reports | A crash on a previous run, or a main-thread stall ≥ 700 ms (rate-limited to one per 5 min), **only when opted in** | Stack trace, app version/build, macOS "production/development" tag, stall duration. Scrub list (`App/Telemetry.swift`): `sendDefaultPii = false`, `beforeSend` sets `event.user = nil` and `event.request = nil`; tracing and session tracking disabled. No mail content, addresses, or subjects — unless "Invasive diagnostics" is also on, which adds the last ~25 activity-log lines and current-view context that **can contain subject lines and sender names** (stated in that toggle's own caption) | **Off** (SDK never initializes) | Settings ▸ Diagnostics (main toggle); Settings ▸ Advanced ("Invasive diagnostics", separately default-off) |

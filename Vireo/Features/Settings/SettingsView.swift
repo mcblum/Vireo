@@ -861,8 +861,14 @@ private struct ServerForm: View {
                 LabeledField(label: "Name", text: $draft.name)
                 LabeledField(label: "IMAP host", text: $draft.imapHost)
                 LabeledField(label: "IMAP port", text: $draft.imapPort.asText)
+                TLSModePicker(label: "IMAP security",
+                              help: "TLS connects encrypted from the first byte (port 993, most providers). STARTTLS connects in plain text and upgrades to TLS before signing in (port 143) — either way Vireo never sends credentials unencrypted.",
+                              mode: draft.imapTLSMode) { draft = draft.changingIMAPTLSMode(to: $0) }
                 LabeledField(label: "SMTP host", text: $draft.smtpHost)
                 LabeledField(label: "SMTP port", text: $draft.smtpPort.asText)
+                TLSModePicker(label: "SMTP security",
+                              help: "TLS connects encrypted from the first byte (port 465). STARTTLS connects in plain text and upgrades to TLS before signing in (port 587) — what iCloud and Proton Mail Bridge use. Either way Vireo never sends credentials unencrypted.",
+                              mode: draft.smtpTLSMode) { draft = draft.changingSMTPTLSMode(to: $0) }
             }
             .padding(20)
             Divider()

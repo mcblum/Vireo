@@ -26,4 +26,55 @@ final class MbsyncConfigTests: XCTestCase {
         XCTAssertTrue(rc.contains("AuthMechs LOGIN"))
         XCTAssertFalse(rc.contains("XOAUTH2"))
     }
+
+    // MARK: - TLSType golden renders (mbsync speaks STARTTLS natively)
+
+    private func serverAccount(server: String) -> Account {
+        Account(displayName: "Me", address: "me@example.com", username: "me@example.com",
+                server: server, maildir: "me_example_com", keychainService: "Vireo",
+                authMethod: .password)
+    }
+
+    func test_starttlsServer_goldenIMAPAccountBlock() {
+        let server = MailServer(name: "Dovecot", imapHost: "imap.example.com", imapPort: 993,
+                                smtpHost: "smtp.example.com", smtpPort: 465)
+            .changingIMAPTLSMode(to: .starttls)   // also swaps the port default → 143
+        let account = serverAccount(server: "Dovecot")
+        let rc = MbsyncConfig.generate(servers: [server], accounts: [account])
+        let golden = """
+        IMAPAccount me_example_com
+        Host imap.example.com
+        Port 143
+        User me@example.com
+        PassCmd "cat '\(MbsyncConfig.tokenURL(for: account).path)'"
+        TLSType STARTTLS
+        AuthMechs LOGIN
+        """
+        XCTAssertTrue(rc.contains(golden), "generated:\n\(rc)")
+    }
+
+    func test_implicitServer_goldenIMAPAccountBlock_staysIMAPS() {
+        let account = serverAccount(server: "Gmail")
+        let rc = MbsyncConfig.generate(servers: [.gmail], accounts: [account])
+        let golden = """
+        IMAPAccount me_example_com
+        Host imap.gmail.com
+        Port 993
+        User me@example.com
+        PassCmd "cat '\(MbsyncConfig.tokenURL(for: account).path)'"
+        TLSType IMAPS
+        AuthMechs LOGIN
+        """
+        XCTAssertTrue(rc.contains(golden), "generated:\n\(rc)")
+    }
+
+    func test_smtpTLSMode_neverLeaksIntoMbsyncrc() {
+        // mbsync is IMAP-only — the SMTP mode must not perturb its render.
+        var server = MailServer(name: "iCloud", imapHost: "imap.mail.me.com", imapPort: 993,
+                                smtpHost: "smtp.mail.me.com", smtpPort: 465)
+        server = server.changingSMTPTLSMode(to: .starttls)
+        let rc = MbsyncConfig.generate(servers: [server], accounts: [serverAccount(server: "iCloud")])
+        XCTAssertTrue(rc.contains("TLSType IMAPS"), "IMAP side stays implicit")
+        XCTAssertFalse(rc.contains("STARTTLS"))
+    }
 }

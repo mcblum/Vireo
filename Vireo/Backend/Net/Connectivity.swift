@@ -10,10 +10,18 @@ enum Connectivity {
     /// LAN address. `.refused` means we reached it but the connection/TLS failed.
     enum Result: Equatable { case reachable, refused, blocked }
 
-    static func check(host: String, port: UInt16, timeoutSeconds: Double = 6) async -> Result {
+    /// `tlsMode` matches the server's setting: implicit-TLS servers must
+    /// complete a real TLS handshake to count as reachable; STARTTLS servers
+    /// greet in plaintext (TLS only exists after an in-protocol upgrade this
+    /// credential-free probe deliberately doesn't perform), so reachability
+    /// there = the TCP connect. The full upgrade is exercised by account
+    /// verification (`IMAPClient`/`SMTPClient.verify`).
+    static func check(host: String, port: UInt16, tlsMode: TLSMode = .implicitTLS,
+                      timeoutSeconds: Double = 6) async -> Result {
         guard !host.isEmpty, let nwPort = NWEndpoint.Port(rawValue: port) else { return .blocked }
         return await withCheckedContinuation { (cont: CheckedContinuation<Result, Never>) in
-            let conn = NWConnection(host: NWEndpoint.Host(host), port: nwPort, using: .tls)
+            let conn = NWConnection(host: NWEndpoint.Host(host), port: nwPort,
+                                    using: tlsMode == .starttls ? .tcp : .tls)
             let resumed = Locked(false)
             func finish(_ r: Result) {
                 if resumed.swap(true) == false { conn.cancel(); cont.resume(returning: r) }

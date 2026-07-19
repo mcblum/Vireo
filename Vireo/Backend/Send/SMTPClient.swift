@@ -1,30 +1,50 @@
 import Foundation
 import Network
 
-/// Minimal SMTP-over-implicit-TLS submission client (e.g. smtp.gmail.com:465).
-/// Speaks just enough of the protocol to authenticate (AUTH LOGIN) and submit a
-/// single message. Built on Network.framework so it needs only the
-/// network.client entitlement.
+/// Minimal SMTP submission client (e.g. smtp.gmail.com:465). Speaks just
+/// enough of the protocol to authenticate (AUTH LOGIN) and submit a single
+/// message. Built on Network.framework so it needs only the network.client
+/// entitlement. Two TLS modes, both certificate-validated by default:
+/// implicit TLS from byte zero (the default), or STARTTLS (RFC 3207 — connect
+/// plaintext, upgrade via `StartTLS`, and only then AUTH; a server that
+/// doesn't offer or accept STARTTLS fails hard — credentials NEVER travel the
+/// plaintext channel and there is no plaintext-auth fallback).
 actor SMTPClient {
     enum SMTPError: LocalizedError {
         case connectionClosed
         case unexpectedReply(expected: String, got: String)
         case connectTimeout(String)
+        case starttlsUnavailable(String)
         var errorDescription: String? {
             switch self {
             case .connectionClosed: return "The server closed the connection."
             case .unexpectedReply(let e, let g): return "Expected \(e), got: \(g.trimmingCharacters(in: .whitespacesAndNewlines))"
             case .connectTimeout(let host): return "Couldn't reach \(host) — the connection timed out."
+            case .starttlsUnavailable(let host): return "\(host) didn't complete the STARTTLS upgrade, so no credentials were sent. Check the server's TLS mode and port."
             }
         }
     }
 
     private let host: String
     private let port: UInt16
+    private let tlsMode: TLSMode
     private var conn: NWConnection?
     private var buffer = Data()
 
-    init(host: String, port: UInt16) { self.host = host; self.port = port }
+    /// `connectTimeout` is injectable for tests (mirrors IMAPClient — the
+    /// scripted-socket suite must not wait out the production deadline).
+    private let timeout: TimeInterval
+    init(host: String, port: UInt16, tlsMode: TLSMode = .implicitTLS,
+         connectTimeout: TimeInterval = IMAPClient.connectTimeout) {
+        self.host = host; self.port = port; self.tlsMode = tlsMode; self.timeout = connectTimeout
+    }
+
+    /// The client every app call site should build: TLS mode derived from the
+    /// server definition (mirrors `IMAPClient.init(server:)`).
+    init(server: MailServer) {
+        self.init(host: server.smtpHost, port: UInt16(server.smtpPort),
+                  tlsMode: server.smtpTLSMode)
+    }
 
     enum Auth {
         case login(password: String)
@@ -33,14 +53,8 @@ actor SMTPClient {
 
     /// Verify credentials only — EHLO + AUTH + QUIT, no message sent.
     func verify(username: String, auth: Auth) async throws {
-        let connection = NWConnection(host: NWEndpoint.Host(host),
-                                      port: NWEndpoint.Port(rawValue: port)!,
-                                      using: .tls)
-        conn = connection
+        let connection = try await open()
         defer { connection.cancel() }
-        try await start(connection)
-        try await expect("220")
-        try await send("EHLO Vireo"); try await expect("250")
         try await authenticate(username: username, auth: auth)
         try await send("QUIT")
     }
@@ -60,15 +74,9 @@ actor SMTPClient {
     /// Authenticate and submit. `recipients` is the full envelope (To + Cc + Bcc).
     func submit(message: String, from: String, recipients: [String],
                 username: String, auth: Auth) async throws {
-        let connection = NWConnection(host: NWEndpoint.Host(host),
-                                      port: NWEndpoint.Port(rawValue: port)!,
-                                      using: .tls)
-        conn = connection
+        let connection = try await open()
         defer { connection.cancel() }
 
-        try await start(connection)
-        try await expect("220")                                   // greeting
-        try await send("EHLO Vireo");        try await expect("250")
         try await authenticate(username: username, auth: auth)
         try await send("MAIL FROM:<\(from)>");  try await expect("250")
         for rcpt in recipients {
@@ -77,6 +85,33 @@ actor SMTPClient {
         try await send("DATA");                 try await expect("354")
         try await sendRaw(dataPayload(message)); try await expect("250")
         try await send("QUIT")
+    }
+
+    // MARK: - Session establishment
+
+    /// Connect and EHLO, leaving the session ready for AUTH. In STARTTLS mode
+    /// the `SMTPStartTLSFramer` conducts the plaintext prelude (greeting,
+    /// EHLO, STARTTLS) during connection establishment and the connection is
+    /// only ready once TLS is up — so this method never touches the plaintext
+    /// channel; it EHLOs again on the encrypted channel (RFC 3207 §4.2 voids
+    /// the pre-TLS EHLO state) and only then can AUTH follow.
+    private func open() async throws -> NWConnection {
+        let connection = NWConnection(host: NWEndpoint.Host(host),
+                                      port: NWEndpoint.Port(rawValue: port)!,
+                                      using: tlsMode == .starttls ? StartTLS.smtpParameters() : .tls)
+        conn = connection
+        do {
+            try await start(connection)
+            if tlsMode != .starttls {
+                try await expect("220")                           // greeting
+            }
+            try await send("EHLO Vireo")
+            try await expect("250")
+            return connection
+        } catch {
+            connection.cancel()
+            throw error
+        }
     }
 
     // MARK: - Protocol helpers
@@ -93,13 +128,16 @@ actor SMTPClient {
         }
     }
 
-    /// Read one (possibly multi-line) reply and assert its code prefix.
-    private func expect(_ code: String) async throws {
+    /// Read one (possibly multi-line) reply, assert its code prefix, and
+    /// return it.
+    @discardableResult
+    private func expect(_ code: String) async throws -> String {
         let reply = try await readReply()
         let finalLine = reply.split(separator: "\r\n").last.map(String.init) ?? reply
         guard finalLine.hasPrefix(code) else {
             throw SMTPError.unexpectedReply(expected: code, got: reply)
         }
+        return reply
     }
 
     private func readReply() async throws -> String {
@@ -136,8 +174,8 @@ actor SMTPClient {
     /// Connect timeout — same defect (and fix) as IMAPClient.start: an
     /// unreachable host parks NWConnection in `.waiting` forever, so a send
     /// attempted during a network flap hung silently instead of failing.
-    private func start(_ connection: NWConnection, timeout: TimeInterval = IMAPClient.connectTimeout) async throws {
-        let host = self.host
+    private func start(_ connection: NWConnection) async throws {
+        let host = self.host, timeout = self.timeout, mode = self.tlsMode
         try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
             let queue = DispatchQueue(label: "smtp.connect")
             var resumed = false
@@ -151,9 +189,24 @@ actor SMTPClient {
                 queue.async {
                     switch state {
                     case .ready: finish(.success(()))
-                    case .failed(let error): finish(.failure(error))
+                    case .failed(let error):
+                        // A STARTTLS framer refusal (no capability / tagged
+                        // refusal / prelude violation) deserves better than a
+                        // bare errno — and must say credentials never left.
+                        finish(.failure(mode == .starttls && StartTLS.isNegotiationFailure(error)
+                                        ? SMTPError.starttlsUnavailable(host) : error))
                     case .cancelled: finish(.failure(SMTPError.connectionClosed))
-                    // .waiting keeps retrying until the deadline below.
+                    case .waiting(let error):
+                        // A STARTTLS negotiation refusal surfaces as .waiting
+                        // (NWConnection retries establishment) — but it is
+                        // deterministic; retrying can't fix a server that
+                        // won't do TLS. Fail now with the real cause instead
+                        // of burning the connect deadline on a generic error.
+                        if mode == .starttls && StartTLS.isNegotiationFailure(error) {
+                            connection.cancel()
+                            finish(.failure(SMTPError.starttlsUnavailable(host)))
+                        }
+                        // Other .waiting causes keep retrying until the deadline.
                     default: break
                     }
                 }

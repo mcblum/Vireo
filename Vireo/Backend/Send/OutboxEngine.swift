@@ -139,7 +139,7 @@ final class OutboxEngine {
     func sendMessage(_ outgoing: Mailer.Outgoing, account: Account) async throws {
         guard let server = hooks.mailServer(account) else { throw AuthError.noServer }
         let auth = try await smtpAuth(for: account, server: server)
-        let raw = try await mailer.send(outgoing, smtpHost: server.smtpHost, smtpPort: UInt16(server.smtpPort),
+        let raw = try await mailer.send(outgoing, server: server,
                                         username: account.username, auth: auth)
         // OPTIMISTIC local copy first: the reply shows in the open conversation
         // NOW, not after the next sync round-trips the server's Sent copy.

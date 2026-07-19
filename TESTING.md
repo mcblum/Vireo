@@ -213,8 +213,8 @@ flake.
 
 - `IMAPClient(host:port:useTLS:)` — `useTLS: false` only for the plaintext
   localhost fixture.
-- `MailServer.imapTLSType` — rendered as mbsync `TLSType` (nil → `IMAPS`);
-  `"None"` only for the fixture.
+- `MailServer.imapTLSType` — rendered as mbsync `TLSType` (nil → `IMAPS`,
+  `"STARTTLS"` for STARTTLS servers); `"None"` only for the fixture.
 - `MbsyncConfig.maildirRootOverride` / `BundledTools.supportDirectoryOverride`
   — per-test temp roots for the maildir and all app-managed config (mbsyncrc,
   notmuch config/DB, token files). Process-global statics: the scheme runs
