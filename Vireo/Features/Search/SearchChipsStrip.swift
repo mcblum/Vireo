@@ -12,7 +12,9 @@ struct SearchChipsStrip: View {
     @EnvironmentObject var state: AppState
 
     var body: some View {
-        FlowLayout(spacing: 6) {
+        // fitsWidth: this band is full-width by design, so a multi-chip field
+        // group wider than the window wraps its pills instead of clipping.
+        FlowLayout(spacing: 6, fitsWidth: true) {
             ForEach(includeGroups, id: \.field) { group in
                 if group.chips.count == 1 {
                     chipView(group.chips[0], showField: true)
@@ -52,11 +54,13 @@ struct SearchChipsStrip: View {
     // MARK: - Pieces
 
     /// "from: [a] or [b]" — one bordered box per multi-chip field; the connector
-    /// pill toggles that group between or and and.
+    /// pill toggles that group between or and and. The interior wraps (pills
+    /// and connectors as whole items) when the group outgrows the band.
     private func fieldGroup(_ group: ChipGroup) -> some View {
-        HStack(spacing: 4) {
+        FlowLayout(spacing: 4, fitsWidth: true) {
             Text(group.field + ":")
                 .font(.caption.weight(.medium)).foregroundStyle(.secondary)
+                .padding(.vertical, 3)   // match the pills' height so rows align
             ForEach(Array(group.chips.enumerated()), id: \.element.id) { index, chip in
                 if index > 0 {
                     TextPillButton(title: state.groupOperator(for: group.field),

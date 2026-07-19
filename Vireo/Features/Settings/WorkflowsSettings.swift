@@ -24,6 +24,10 @@ struct WorkflowsSettings: View {
     @State private var stagedDrafts: [WorkflowActionDraft] = []
     @State private var preview: AppState.WorkflowPreview?
     @State private var previewTask: Task<Void, Never>?
+    /// The staged definition the live `previewTask` was scheduled for — the
+    /// same-request guard in `schedulePreview` (so the staged-field onChange
+    /// cascade after a selection switch can't cancel its immediate query).
+    @State private var previewRequest: Workflow?
     @State private var consentRequest: WorkflowConsentRequest?
     @State private var consentBudgetText = String(Workflow.defaultLLMBudget)
     @State private var deleting: Workflow?
@@ -577,11 +581,7 @@ struct WorkflowsSettings: View {
                         .font(.caption).foregroundStyle(.tertiary)
                 }
             } else {
-                HStack(spacing: 8) {
-                    ProgressView().controlSize(.small)
-                    Text("Evaluating against your mail…")
-                        .font(.caption).foregroundStyle(.secondary)
-                }
+                WorkflowPreviewLoadingRow()
             }
         }
     }
@@ -734,7 +734,12 @@ struct WorkflowsSettings: View {
     }
 
     private func stageSelection() {
-        guard let workflow = selected else { preview = nil; return }
+        guard let workflow = selected else {
+            previewTask?.cancel()
+            previewRequest = nil
+            preview = nil
+            return
+        }
         stagedName = workflow.name
         stagedTrigger = workflow.trigger
         if case .daily(let at) = workflow.effectiveSchedule { stagedScheduleAt = at }
@@ -749,7 +754,12 @@ struct WorkflowsSettings: View {
         stagedDrafts = workflow.actions.map(WorkflowActionDraft.init(action:))
         stagedLLMBudget = workflow.llmBudget ?? Workflow.defaultLLMBudget
         applyResult = nil
-        schedulePreview()
+        // No debounce here: staging is a discrete act (a selection click,
+        // Discard, a save landing) — the 600ms coalesce is for keystrokes.
+        // schedulePreview clears the stale pane synchronously when the
+        // definition actually changed, so the old workflow's sample messages
+        // never linger under the new one's editor.
+        schedulePreview(debounce: false)
     }
 
     private var stagedActions: [WorkflowAction] { stagedDrafts.compactMap(\.action) }
@@ -833,17 +843,36 @@ struct WorkflowsSettings: View {
     }
 
     /// The preview re-evaluates 600ms after the last edit (the search bar's
-    /// own debounce discipline; the queries are millisecond-cheap).
-    private func schedulePreview() {
-        previewTask?.cancel()
+    /// own debounce discipline; the queries are millisecond-cheap). A staging
+    /// pass (selection switch, Discard, save landing) passes `debounce: false`
+    /// — the stale pane clears synchronously and the query runs now. The
+    /// same-request guard absorbs the staged-field onChange cascade that fires
+    /// right after staging, so it can't cancel that immediate query back into
+    /// a 600ms wait; `force` bypasses the guard for a same-definition refresh
+    /// (after a retroactive apply changes what matches).
+    private func schedulePreview(debounce: Bool = true, force: Bool = false) {
         guard let workflow = selected else { return }
         let staged = Workflow(id: workflow.id, name: stagedName, trigger: stagedTrigger,
                               condition: stagedConditionCompiled, actions: stagedActions)
+        guard force || staged != previewRequest else { return }
+        previewRequest = staged
+        previewTask?.cancel()
+        if !debounce {
+            // Selection changed (or the definition reverted/landed): the
+            // shown entries belong to another definition — clear them now;
+            // the card's loading row covers the genuinely-async gap.
+            preview = nil
+        }
         previewTask = Task {
-            try? await Task.sleep(for: .milliseconds(600))
-            guard !Task.isCancelled else { return }
+            if debounce {
+                try? await Task.sleep(for: .milliseconds(600))
+                guard !Task.isCancelled else { return }
+            }
             let result = await state.workflowPreview(for: staged, displayLimit: 25)
-            guard !Task.isCancelled else { return }
+            // Cancellation covers scheduling races; the identity check covers
+            // completion order — a slow older query must never paint a newer
+            // selection's pane.
+            guard !Task.isCancelled, staged.id == selectedID else { return }
             preview = result
         }
     }
@@ -896,7 +925,9 @@ struct WorkflowsSettings: View {
             if outcome.webhooksCapped { note += " — webhook cap reached, further firings dropped" }
             if outcome.truncated { note += " — capped at \(AppState.workflowApplyCap); run again for the rest" }
             applyResult = note + "."
-            schedulePreview()
+            // Same staged definition, different store contents now — force
+            // past the same-request guard so the counts refresh.
+            schedulePreview(force: true)
         }
     }
 }
@@ -1099,6 +1130,30 @@ struct WorkflowActionDraft: Identifiable, Equatable {
     }
 }
 
+/// The Preview card's loading state. The row itself renders immediately (so
+/// the card keeps its height and the stale entries are visibly gone), but the
+/// spinner holds off ~150ms — the queries are usually millisecond-cheap, and a
+/// loader that only flashes for a frame reads as flicker (DESIGN.md: loading
+/// states are for genuinely-async gaps).
+private struct WorkflowPreviewLoadingRow: View {
+    @State private var showSpinner = false
+
+    private static let spinnerGraceMilliseconds = 150
+
+    var body: some View {
+        HStack(spacing: 8) {
+            ProgressView().controlSize(.small)
+            Text("Evaluating against your mail…")
+                .font(.caption).foregroundStyle(.secondary)
+        }
+        .opacity(showSpinner ? 1 : 0)
+        .task {
+            try? await Task.sleep(for: .milliseconds(Self.spinnerGraceMilliseconds))
+            showSpinner = true
+        }
+    }
+}
+
 /// The search bar's chip band, re-hosted on LOCAL bindings for the workflow
 /// condition editor — same grouping (include chips per field in one bordered
 /// group with a clickable and/or connector, excludes as standalone red pills),
@@ -1111,7 +1166,10 @@ struct WorkflowChipsStrip: View {
     var armedID: UUID? = nil
 
     var body: some View {
-        FlowLayout(spacing: 6) {
+        // fitsWidth: the editor is a full-width card (not the search bar's
+        // one-line field), so a field group wider than the card wraps its
+        // pills instead of bleeding off the right edge.
+        FlowLayout(spacing: 6, fitsWidth: true) {
             ForEach(includeGroups, id: \.field) { group in
                 if group.chips.count == 1 {
                     chipView(group.chips[0], showField: true)
@@ -1146,10 +1204,13 @@ struct WorkflowChipsStrip: View {
         groupOps[field] ?? SearchSuggestionEngine.defaultGroupOperator(for: field)
     }
 
+    /// The group's interior WRAPS (label, pills, and or/and connectors as
+    /// whole items) when it outgrows the card, growing the bordered box down.
     private func fieldGroup(_ group: ChipGroup) -> some View {
-        HStack(spacing: 4) {
+        FlowLayout(spacing: 4, fitsWidth: true) {
             Text(group.field + ":")
                 .font(.caption.weight(.medium)).foregroundStyle(.secondary)
+                .padding(.vertical, 3)   // match the pills' height so rows align
             ForEach(Array(group.chips.enumerated()), id: \.element.id) { index, chip in
                 if index > 0 {
                     TextPillButton(title: operatorLabel(for: group.field),
