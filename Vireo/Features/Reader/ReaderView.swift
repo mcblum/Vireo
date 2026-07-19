@@ -17,6 +17,8 @@ struct MessageWindowRequest: Codable, Hashable {
 struct ReaderView: View {
     @EnvironmentObject var assistant: AssistantEngine
     @EnvironmentObject var state: AppState
+    @EnvironmentObject var selection: SelectionModel  // the reader FOLLOWS selection — observed
+                                                      // here, not via AppState (per-click isolation)
     @EnvironmentObject var activity: LLMActivityLog   // assistant verdict banner
     /// The system appearance. Reader mode follows it (so a plain-text or restyled
     /// message goes dark with the rest of the app); Original mode stays on white.
@@ -25,6 +27,12 @@ struct ReaderView: View {
     /// document with the new `--body-size`, so the OPEN message re-typesets live.
     @AppStorage(TextSize.storageKey) private var textSizeRaw = TextSize.standard.rawValue
     private var textSize: TextSize { TextSize.from(textSizeRaw) }
+    /// Settings ▸ Appearance ▸ "Summary in message view" — hides the reader's
+    /// summary strip only (the message LIST's summary preview is its own
+    /// setting, pmListPreview). UserDefaults-backed like TextSize on purpose:
+    /// views re-render off `@AppStorage` — never an AppState `@Published`.
+    @AppStorage(ReaderView.showSummaryInReaderKey) private var showSummaryInReader = true
+    static let showSummaryInReaderKey = "pmShowReaderSummary"
 
     /// When set, this reader is a standalone window showing THIS thread, instead of
     /// following the main window's selection. Such windows show the conversation
@@ -33,7 +41,7 @@ struct ReaderView: View {
     /// Standalone window opened on ONE message (a selected conversation block's
     /// "Open Message in New Window") — the thread is scoped to just that message.
     var soloMessage: Bool = false
-    private var sourceID: Message.ID? { overrideMessageID ?? state.selectedMessageID }
+    private var sourceID: Message.ID? { overrideMessageID ?? selection.selectedMessageID }
     private var isWindow: Bool { overrideMessageID != nil }
 
     @State private var messages: [ParsedMessage] = []   // the whole thread, oldest → newest
@@ -63,7 +71,7 @@ struct ReaderView: View {
 
     /// The message the user has singled out within the thread (nil = whole thread).
     private var focusedSingle: ParsedMessage? {
-        guard !isWindow, let fid = state.focusedMessageID else { return nil }
+        guard !isWindow, let fid = selection.focusedMessageID else { return nil }
         return messages.first { $0.id == fid }
     }
     /// The in-conversation selection, if it's still part of the open thread.
@@ -98,9 +106,15 @@ struct ReaderView: View {
         VStack(spacing: 0) {
             toolbar(activeMessage)
             Divider()
+            // ⌘F find bar — the reader-top full-width strip (the summary
+            // strip's geometry idiom). Main reader only: Edit ▸ Find drives
+            // the MAIN window's reader (the Message-menu convention), so
+            // standalone windows never mount it. Placed at the pane's true
+            // width, above the squeeze scroller, so it never pans.
+            if !isWindow { ReaderFindBarHost() }
             if sourceID == nil {
                 BirdOnWireEmptyState(
-                    message: state.selectedMessageIDs.count > 1 ? "\(state.selectedMessageIDs.count) messages selected" : "No message selected")
+                    message: selection.selectedMessageIDs.count > 1 ? "\(selection.selectedMessageIDs.count) messages selected" : "No message selected")
             } else {
                 // Everything below the toolbar rides the horizontal squeeze
                 // scroller: content holds the reader's minimum width and pans
@@ -113,6 +127,7 @@ struct ReaderView: View {
                 HorizontalReaderScroller(minContentWidth: WindowFloors.readerRoom) {
                     scrolledContent
                         .environmentObject(state)
+                        .environmentObject(selection)
                         .environmentObject(assistant)
                         .environmentObject(activity)
                         .environmentObject(state.unreadCounter)
@@ -158,6 +173,18 @@ struct ReaderView: View {
         .onChange(of: selectedInThread) {
             flagged = activeMessage.map(state.effectiveIsFlagged) ?? false
             unread = activeMessage?.isUnread ?? false
+            dismissFindOnDisplayChange()   // the ⌘F target just retargeted to another block
+        }
+        // The find bar's count + highlight belong to ONE rendered document —
+        // any change to what the reader displays (a different thread, a mode
+        // flip, a sub-message focus, compose covering the pane) invalidates
+        // them, so the bar closes rather than showing stale results.
+        // dismiss() equality-guards, so these are free when the bar is closed.
+        .onChange(of: loadedID) { dismissFindOnDisplayChange() }
+        .onChange(of: mode) { dismissFindOnDisplayChange() }
+        .onChange(of: selection.focusedMessageID) { dismissFindOnDisplayChange() }
+        .onChange(of: state.composeDraft != nil) { _, composeOpen in
+            if composeOpen { dismissFindOnDisplayChange() }
         }
         // One dialog for every reader discard path (toolbar / Delete key /
         // web-view body menu) — its own node, per the one-alert-per-node rule.
@@ -266,6 +293,16 @@ struct ReaderView: View {
         return nil   // handled — don't let it fall through to the list
     }
 
+    /// Close the ⌘F find bar because the displayed document changed (see the
+    /// onChange cluster in `body`). Main reader only — a standalone window's
+    /// own display changes must not close the main window's bar; windows
+    /// never mount it. Reaches the model through `state` (not observed) so
+    /// find churn never re-renders this view.
+    private func dismissFindOnDisplayChange() {
+        guard !isWindow else { return }
+        state.readerFind.dismiss()
+    }
+
     /// Re-fetch the currently-open thread in place — used when a sync indexes new
     /// mail, so an in-progress conversation picks up replies live.
     private func refreshOpenThread() async {
@@ -300,12 +337,12 @@ struct ReaderView: View {
                 MailWebView(html: doc, readerCSS: Self.readerCSS,
                             themeVars: Theme.cssVariables(for: colorScheme, textSize: textSize),
                             prefersDark: colorScheme == .dark, allowRemote: loadRemote,
-                            onExternalLink: { state.noteUnsubscribeClick($0, in: single) },
+                            onExternalLink: { state.handleUnsubscribeClick($0, in: single) },
                             contextActions: contextActions(for: single),
                             printTarget: true)
             case .original:
                 MailWebView(html: doc, allowRemote: loadRemote,
-                            onExternalLink: { state.noteUnsubscribeClick($0, in: single) },
+                            onExternalLink: { state.handleUnsubscribeClick($0, in: single) },
                             contextActions: contextActions(for: single),
                             printTarget: true)
             }
@@ -391,8 +428,8 @@ struct ReaderView: View {
     /// A standalone message window has no list to advance, so it just clears.
     private func advancePastCurrent() {
         guard !isWindow else { return }
-        if let id = state.selectedMessageID { state.advanceSelection(pastThreadID: id) }
-        else { state.selectedMessageID = nil }
+        if let id = selection.selectedMessageID { selection.advanceSelection(pastThreadID: id) }
+        else { selection.selectedMessageID = nil }
     }
 
     static func dateString(_ d: Date) -> String { d.formatted(date: .abbreviated, time: .shortened) }
@@ -473,8 +510,9 @@ struct ReaderView: View {
             }
             Spacer()
             // NARROW pane (overflowActions): the middle icon block — open-in-window,
-            // flag/unread/snooze/move/archive/trash/spam, unsubscribe — collapses
-            // into ONE triage-style "…" menu with the same operations by name.
+            // flag/unread/snooze/move/archive/trash/spam — collapses into ONE
+            // triage-style "…" menu with the same operations by name (the menu
+            // also carries Unsubscribe, a menus-only verb — no cluster icon).
             // Reply/Reply All/Forward ALWAYS stay left-justified above; Load Images
             // and the Inspector toggle ALWAYS keep their spots to the right (field
             // spec, 2026-07-15). Drafts keep their two named buttons (they fit).
@@ -496,13 +534,9 @@ struct ReaderView: View {
                 // Discard only (trash folds into Discard, which also cleans up the
                 // server copy).
                 if let m, !m.isDraft { triageBar(m) }
-                // Unsubscribe — shown only when the message advertises a List-Unsubscribe.
-                if let m, let info = m.unsubscribe {
-                    TriageButton(systemName: "bell.slash", help: "Unsubscribe from this list") {
-                        state.unsubscribe(info, from: m.from)
-                    }
-                    .padding(.leading, 4)
-                }
+                // No Unsubscribe icon in the cluster (owner ruling 2026-07-19:
+                // it broke the cluster's spacing) — the header link and the
+                // menus carry the verb.
             }
             if m != nil, !loadRemote {
                 loadImagesButton(iconOnly: overflowActions)
@@ -539,11 +573,11 @@ struct ReaderView: View {
                 VStack(alignment: .leading, spacing: 3) {
                     Text(m.subject.isEmpty ? "(no subject)" : m.subject)
                         .font(Theme.title).lineLimit(2)
-                    if let fid = state.focusedMessageID,
+                    if let fid = selection.focusedMessageID,
                        let idx = messages.firstIndex(where: { $0.id == fid }) {
                         // Single-message view: offer a way back to the full thread.
                         HStack(spacing: 8) {
-                            Button { state.focusedMessageID = nil } label: {
+                            Button { selection.focusedMessageID = nil } label: {
                                 Label("Conversation", systemImage: "chevron.left").font(.caption)
                             }
                             .buttonStyle(.borderless).foregroundStyle(.tint)
@@ -562,7 +596,14 @@ struct ReaderView: View {
             }
             HStack(alignment: .top, spacing: 12) {
                 VStack(alignment: .leading, spacing: 5) {
-                    RecipientRow(label: "From", people: [m.from])
+                    // The quiet in-context Unsubscribe flows right after the
+                    // sender chip (owner's placement) — the LINK styling, not
+                    // position, is what keeps it from reading as a second
+                    // sender chip. Same oracle + engine flow as the menus.
+                    RecipientRow(label: "From", people: [m.from]) {
+                        ReaderUnsubscribeAffordance(state: state,
+                                                    subscriptions: state.subscriptions, message: m)
+                    }
                     if !m.to.isEmpty { RecipientRow(label: "To", people: m.to) }
                     if !m.cc.isEmpty { RecipientRow(label: "Cc", people: m.cc) }
                 }
@@ -635,10 +676,11 @@ struct ReaderView: View {
     }
 
     /// The middle icon block by NAME behind one triage-style "…" — shown only
-    /// in the narrow reader (overflowActions). Contains exactly what it replaces:
+    /// in the narrow reader (overflowActions). Contains what it replaces —
     /// open-in-window, flag, read/unread, snooze/remind, move, archive, trash,
-    /// spam, unsubscribe. Reply verbs stay left; Load Images and the Inspector
-    /// toggle keep their own spots (field spec).
+    /// spam — plus Unsubscribe, which is a MENUS-ONLY verb (no cluster icon;
+    /// owner spacing ruling 2026-07-19). Reply verbs stay left; Load Images
+    /// and the Inspector toggle keep their own spots (field spec).
     private func overflowTriageMenu(_ m: ParsedMessage) -> some View {
         let focused = actsOnSingleMessage
         let inSpam = state.isSpamContext(state.sidebarSelection)
@@ -707,9 +749,12 @@ struct ReaderView: View {
                 if inSpam { state.markNotSpam(messageID: m.id) } else { state.markSpam(messageID: m.id) }
                 advancePastCurrent()
             }
-            if let info = m.unsubscribe {
+            // Same oracle-driven Unsubscribe as the expanded triage cluster —
+            // resolved when the menu opens (menu content builds lazily).
+            let actions = state.messageActions(for: m)
+            if actions.showsUnsubscribe, let sub = state.knownSubscription(for: m) {
                 Divider()
-                Button("Unsubscribe from This List") { state.unsubscribe(info, from: m.from) }
+                Button(actions.unsubscribeAction.label) { state.unsubscribe(sub) }
             }
         }
     }
@@ -804,8 +849,24 @@ struct ReaderView: View {
     /// arrow keys move the selection many times per second, and a strip bound to
     /// it flickered through stale summaries while the body (debounced) held still.
     @State private var loadedID: String?
+
+    /// Whether the summary strip renders — the user's Appearance toggle gates
+    /// it on top of the assistant preconditions. Pure pin for tests
+    /// (ReaderSummaryStripTests); the view reads it via `summaryStripVisible`.
+    nonisolated static func showsSummaryStrip(userEnabled: Bool,
+                                              summariesConfigured: Bool,
+                                              hasLoadedThread: Bool) -> Bool {
+        userEnabled && summariesConfigured && hasLoadedThread
+    }
+
+    private var summaryStripVisible: Bool {
+        Self.showsSummaryStrip(userEnabled: showSummaryInReader,
+                               summariesConfigured: state.llm.isConfigured && state.llm.summaries,
+                               hasLoadedThread: loadedID != nil)
+    }
+
     @ViewBuilder private func summaryStrip() -> some View {
-        if state.llm.isConfigured, state.llm.summaries, let id = loadedID {
+        if summaryStripVisible, let id = loadedID {
             let summary = activity.byMessage[id]?.summary
             let working = activity.summarizing.contains(id)
             // CONSTANT height, whatever the content: a wrapping summary made the
@@ -981,8 +1042,8 @@ struct ReaderView: View {
             if let active = activeMessage { state.noteSubscription(active) }   // harvest List-Unsubscribe
             // Drop a focus that belongs to a different thread (e.g. after switching).
             // Only the main reader owns the global focus; windows leave it alone.
-            if !isWindow, let f = state.focusedMessageID, !thread.contains(where: { $0.id == f }) {
-                state.focusedMessageID = nil
+            if !isWindow, let f = selection.focusedMessageID, !thread.contains(where: { $0.id == f }) {
+                selection.focusedMessageID = nil
             }
             flagged = activeMessage.map(state.effectiveIsFlagged) ?? false
             unread = false                       // opening it marks the thread read
@@ -1036,11 +1097,63 @@ struct ReaderView: View {
 
 /// One labelled line of recipient chips (From / To / Cc). Caps at 10 with an
 /// "and N more" chip that expands the rest in place.
-private struct RecipientRow: View {
+/// The reader header's Unsubscribe affordance — the reader's ONLY
+/// non-menu Unsubscribe surface (the triage-cluster icon was removed by
+/// owner ruling 2026-07-19; menus keep the verb). A store-observing view:
+/// the oracle (`MessageActions.headerUnsubscribe`) decides visibility and
+/// link-vs-state, and observing the `SubscriptionStore` directly means the
+/// affordance appears the moment the open message is harvested and
+/// re-renders when the unsubscribed flag flips (AppState publishes
+/// neither). `HoverLinkText` per the STYLEGUIDE — plain text, no fill (a
+/// pill here read as a second sender chip); once done, calm tertiary
+/// "Unsubscribed" state text (the menus keep the live "Unsubscribe Again"
+/// verb). Vertical padding matches the ContactChip text line so the link
+/// sits on the chips' baseline inside the flow row.
+private struct ReaderUnsubscribeAffordance: View {
+    let state: AppState
+    @ObservedObject var subscriptions: SubscriptionStore
+    let message: ParsedMessage
+
+    var body: some View {
+        let actions = state.messageActions(for: message)
+        if let header = actions.headerUnsubscribe {
+            Group {
+                if header.isActionable, let sub = state.knownSubscription(for: message) {
+                    HoverLinkText(text: header.text, font: .caption, tint: .secondary,
+                                  help: actions.unsubscribeAction.help) {
+                        state.unsubscribe(sub)
+                    }
+                } else if !header.isActionable {
+                    Text(header.text).font(.caption).foregroundStyle(.tertiary)
+                }
+            }
+            .padding(.vertical, 3)
+        }
+    }
+}
+
+private struct RecipientRow<Trailing: View>: View {
     let label: String
     let people: [EmailAddress]
+    /// Optional affordance flowed IMMEDIATELY AFTER the recipients (the From
+    /// row's Unsubscribe link) — adjacent to the sender by owner's ruling;
+    /// the LINK styling (plain text, no fill) is what keeps it from reading
+    /// as a second sender chip (a filled pill there did, 2026-07-19).
+    @ViewBuilder var trailing: Trailing
     @State private var expanded = false
     private let cap = 10
+
+    init(label: String, people: [EmailAddress]) where Trailing == EmptyView {
+        self.label = label
+        self.people = people
+        self.trailing = EmptyView()
+    }
+
+    init(label: String, people: [EmailAddress], @ViewBuilder trailing: () -> Trailing) {
+        self.label = label
+        self.people = people
+        self.trailing = trailing()
+    }
 
     var body: some View {
         let shown = expanded ? people : Array(people.prefix(cap))
@@ -1062,6 +1175,7 @@ private struct RecipientRow: View {
                     }
                     .buttonStyle(.plain).foregroundStyle(.secondary)
                 }
+                trailing
             }
         }
     }

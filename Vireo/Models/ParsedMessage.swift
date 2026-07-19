@@ -175,15 +175,21 @@ struct UnsubscribeAttempt: Codable, Hashable {
     enum Method: String, Codable {
         case oneClick = "one-click"   // RFC 8058 silent POST — outcome is knowable
         case browser  = "browser"     // opened the https page; user confirms there
+        /// Opened the https page AND the preflight probe verified it loads
+        /// (terminal 2xx) — the row toggles unsubscribed OPTIMISTICALLY
+        /// (owner's ruling 2026-07-19); `via` carries the verification detail
+        /// and the drawer row menu is the correction path.
+        case browserOptimistic = "browser-optimistic"
         case mailto   = "mailto"      // opened a pre-filled unsubscribe draft
         case dohFetch = "doh-fetch"   // in-app page GET via DoH (DNS-blocked sheet)
 
         var label: String {
             switch self {
-            case .oneClick: "One-click POST"
-            case .browser:  "Opened in browser"
-            case .mailto:   "Unsubscribe email drafted"
-            case .dohFetch: "Fetched via secure DNS"
+            case .oneClick:          "One-click POST"
+            case .browser:           "Opened in browser"
+            case .browserOptimistic: "Opened in browser (optimistic)"
+            case .mailto:            "Unsubscribe email drafted"
+            case .dohFetch:          "Fetched via secure DNS"
             }
         }
     }

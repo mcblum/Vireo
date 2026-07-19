@@ -15,6 +15,7 @@ struct AppearanceSettings: View {
     @AppStorage("pmListPreview") private var listPreview = "summary"
     @AppStorage("pmListPreviewChars") private var listPreviewChars = 120
     @AppStorage("pmShowAssistantBadges") private var showAssistantBadges = true
+    @AppStorage(ReaderView.showSummaryInReaderKey) private var showSummaryInReader = true
     @AppStorage(SyncInterval.storageKey) private var syncMinutes = SyncInterval.defaultMinutes
 
     private var summariesAvailable: Bool { state.llm.isConfigured && state.llm.summaries }
@@ -79,6 +80,9 @@ struct AppearanceSettings: View {
                             .controlSize(.small)
                     }
                 }
+                // Hides the READER's summary strip only — the list's summary
+                // preview stays governed by "Preview line" above.
+                Toggle("Summary in message view", isOn: $showSummaryInReader)
                 Toggle("Assistant badges", isOn: $showAssistantBadges)
                 HStack(spacing: 12) {
                     Text("Emails to load")

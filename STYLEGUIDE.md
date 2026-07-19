@@ -7,6 +7,10 @@ buttons, pills, and rows that already exist.
 > Broader conventions (state/data flow, optimistic UI, context menus, destructive
 > confirms) live in **[DESIGN.md](./DESIGN.md)**. This file is specifically about
 > **components and their visual contracts**.
+>
+> The aesthetic north star — **modern, sparse, calm; the bird as a light touch,
+> never a theme park** — is DESIGN.md → "Design principles". Read it before
+> inventing any new visual treatment, and especially before adding any bird.
 
 ---
 
@@ -19,7 +23,8 @@ This is the single most-repeated mistake. **No exceptions, no excuses:**
   **pointing-hand cursor** on hover.
 - **Never** use a bare `Button { } label: { Image(...) }` or `.buttonStyle(.plain)`
   for an icon. Use **`HoverIconButton`** (icon) — it bakes in both. For text links
-  use the hover-underline + `NSCursor.pointingHand` pattern (see `ContactCardView`).
+  use **`HoverLinkText`** (`UI/HoverLinkText.swift`) — the hover-underline +
+  `NSCursor.pointingHand` treatment as a component.
 - A plain `Button`/`Text`/`Image` with an `onTapGesture` and no hover+cursor is a
   bug. If you're typing `NSCursor` by hand in a new place, you probably should have
   reached for `HoverIconButton` instead.
@@ -90,6 +95,7 @@ named token here first.
 | **`HoverIconMenu`** | `UI/HoverIconMenu.swift` | A **pull-down with the `HoverIconButton` contract** (faint box, hover deepen, hand cursor) so a menu sits flush in a toolbar cluster (search bar save/overflow menus). Gotchas baked in: `.menuStyle(.button)` + `.buttonStyle(.plain)` render the label verbatim, and an explicit `.tint(Color.secondary)` counters the app root's accent tint. |
 | **`TriageButton`** | `UI/TriageButton.swift` | **Compact icon actions in a tight cluster** (message triage; the reader's right-side icon row). |
 | **`FilterChip`** | `UI/FilterChip.swift` | A **toggleable pill** (icon + label) for filters. |
+| **`HoverLinkText`** | `UI/HoverLinkText.swift` | An **inline text link** — plain text, no fill/chip; hover = underline + hand cursor. |
 
 **`HoverIconButton`** — configurable size (default 34×32), `RoundedRectangle`
 `Theme.controlRadius` fill `secondary` 0.08 idle → 0.20 hover, full-frame hit target,
@@ -105,6 +111,14 @@ translucent-white hover (for use on an accent-filled row). Pointer cursor.
 > pointer. Use **TriageButton** when it sits in a dense row of sibling icons that
 > should read as one cluster (24px, tighter chip). Use **HoverIconButton**
 > everywhere else (sizable, slightly larger faint box). Don't introduce a third.
+
+**`HoverLinkText`** — plain `Text` (default `.callout`, tint `Theme.accent`;
+pass `tint: .secondary` for quiet metadata affordances), NO background fill —
+hover underlines it and shows the pointing-hand cursor; optional `help:`
+tooltip. Use where a pill/chip would read as a badge or an identity chip
+(field find 2026-07-19: an Unsubscribe pill flowed beside the reader's sender
+chip read as a second sender). *Examples: contact-card email links, the
+reader header's Unsubscribe beside the sender chip.*
 
 **`FilterChip`** — `Capsule`, icon + `.fixedSize()` label (never wraps), padding
 9×4. Off = `secondary` 0.08 (0.16 hover), secondary text. Active = `accentColor`
@@ -148,7 +162,7 @@ doubles as the label.
 | Component | File | Use it for |
 |-----------|------|-----------|
 | **`AttachmentChip`** | `UI/AttachmentChip.swift` | A file attachment (icon + filename + size). Tap opens; context menu Save As; draggable out to the Desktop/Finder/another app (lazy file promise via `AttachmentDragItem`). Hover chip + pointer. Lay out in a `FlowLayout` so they wrap. |
-| **`FlowLayout`** | `UI/FlowLayout.swift` | Pills/tokens that should **wrap as whole items** when space is tight (filter chips, recipient tokens, attachment chips). Children keep natural size; text never wraps inside. |
+| **`FlowLayout`** | `UI/FlowLayout.swift` | Pills/tokens that should **wrap as whole items** when space is tight (filter chips, recipient tokens, attachment chips). Children keep natural size; text never wraps inside. `fitsWidth: true` (the chip strips) additionally measures children against the container width — so a nested `FlowLayout` "field group" box wraps internally instead of bleeding off the edge — and hugs the used width. Leave it off where a child stretches under a width proposal (the compose header's input field). |
 | **`VireoBirdMark`** | `UI/VireoBird.swift` | The brand bird — the app icon's line art as vector strokes, traced on as one continuous looping stroke (body → wing → legs → twig → leaf; beak/eye fade in mid-trace; hold, fade, repeat). Core Animation (`strokeEnd` in the render server) on purpose — a main-thread Canvas stutters exactly when this shows (launch). Any size (keep ~458:406 aspect), any color, `weight:` <1 for lighter line work, `animated: false` = static mark. Decorative, non-interactive (Rule #0 n/a). Use for long-running waits, not instant ones. |
 | **`BirdOnWireEmptyState`** | `UI/BirdOnWire.swift` | **The reader pane's empty state** (nothing selected / multi-select). One per window — the list uses `NestEmptyState` so two panes never show the same art side by side. The perchless brand bird (`VireoBirdMark(perch: false)`, `.secondary`, 42pt) on a 1px wire (`secondary.opacity(0.35)`) that sits in the **bottom fifth** of the pane and runs in from the pane's **right border** — the bird perches near the free end, a **third of the pane** out, with a stroked `Theme.radius` speech bubble (tail over the beak) carrying a short factual `message`; optional `detail` line centered below the wire. Easter egg: hover tints the bird `Theme.accent` + a two-bounce hop (skipped under reduced motion). Decorative, non-interactive (Rule #0 n/a — no pointer cursor). NOT for setup prompts with buttons ("No mail accounts", "AI assistant is off") — those stay `ContentUnavailableView` with actions. Keep bubble copy short and plain; the cuteness is the bird, not the writing. |
 | **`NestEmptyState`** | `UI/EmptyNest.swift` | **The message list's empty state** ("No messages", "No matching messages"). A small line-art empty nest (96×60, `NestArt` on a 448×280 grid, 2.4pt round-cap `.secondary` strokes — same vocabulary as the bird), centered in the pane, `message` below it (`Theme.body`, `.secondary`), optional `detail` under that (`.callout`, `.tertiary`). Decorative, non-interactive (Rule #0 n/a). Same carve-out as the bird: setup prompts with buttons stay `ContentUnavailableView` with actions. |

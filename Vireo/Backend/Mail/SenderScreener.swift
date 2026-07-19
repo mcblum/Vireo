@@ -78,8 +78,8 @@ enum SenderScreener {
     /// check). No body read; an unreadable file defaults to human-shaped —
     /// never hide someone's mail because a file was mid-move during sync.
     static func screen(file path: String) -> (automatedReason: String?, sender: String?) {
-        guard let data = FileManager.default.contents(atPath: path) else { return (nil, nil) }
-        let headers = NotmuchClient.headerBlock(data.prefix(32 * 1024))
+        guard let data = MaildirMessage.headData(atPath: path, limit: 32 * 1024) else { return (nil, nil) }
+        let headers = NotmuchClient.headerBlock(data)
         let sender = headers["from"].flatMap(MailSender.extractAddress)
         return (automatedReason(headers: headers), sender)
     }

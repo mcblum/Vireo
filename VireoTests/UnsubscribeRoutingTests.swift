@@ -107,11 +107,57 @@ final class UnsubscribeRoutingTests: XCTestCase {
     // MARK: - Click matching
 
     func testSameUnsubscribeTargetToleratesQueryDifferences() {
-        XCTAssertTrue(AppState.sameUnsubscribeTarget("https://a.com/unsub?token=1",
+        XCTAssertTrue(UnsubscribeEngine.sameUnsubscribeTarget("https://a.com/unsub?token=1",
                                                      "https://a.com/unsub?token=2"))
-        XCTAssertTrue(AppState.sameUnsubscribeTarget("https://a.com/unsub", "https://a.com/unsub"))
-        XCTAssertFalse(AppState.sameUnsubscribeTarget("https://a.com/unsub", "https://b.com/unsub"))
-        XCTAssertFalse(AppState.sameUnsubscribeTarget("https://a.com/unsub", "https://a.com/other"))
+        XCTAssertTrue(UnsubscribeEngine.sameUnsubscribeTarget("https://a.com/unsub", "https://a.com/unsub"))
+        XCTAssertFalse(UnsubscribeEngine.sameUnsubscribeTarget("https://a.com/unsub", "https://b.com/unsub"))
+        XCTAssertFalse(UnsubscribeEngine.sameUnsubscribeTarget("https://a.com/unsub", "https://a.com/other"))
+    }
+
+    // MARK: - Reader-click routing (0.0.49: known-target clicks are hand-offs the engine owns)
+
+    func testReaderClick_knownTargetIsHandOff_evenWithFreshToken() {
+        XCTAssertEqual(UnsubscribeEngine.readerClickDisposition(
+            clicked: "https://a.com/unsub?token=live", knownTarget: "https://a.com/unsub?token=old",
+            alreadyUnsubscribed: false), .handOff)
+    }
+
+    func testReaderClick_unsubscribeLookingLinkIsRecordOnly() {
+        // "Manage preferences"-style URLs share the vocabulary but aren't the
+        // known target — recorded, never intercepted.
+        XCTAssertEqual(UnsubscribeEngine.readerClickDisposition(
+            clicked: "https://a.com/optout?u=1", knownTarget: "https://a.com/unsub",
+            alreadyUnsubscribed: false), .recordOnly)
+        XCTAssertEqual(UnsubscribeEngine.readerClickDisposition(
+            clicked: "https://x.com/list-manage/prefs", knownTarget: nil,
+            alreadyUnsubscribed: false), .recordOnly)
+    }
+
+    func testReaderClick_ordinaryLinkIsIgnored() {
+        XCTAssertEqual(UnsubscribeEngine.readerClickDisposition(
+            clicked: "https://a.com/summer-deals", knownTarget: "https://a.com/unsub",
+            alreadyUnsubscribed: false), .ignore)
+        XCTAssertEqual(UnsubscribeEngine.readerClickDisposition(
+            clicked: "https://a.com/summer-deals", knownTarget: nil,
+            alreadyUnsubscribed: false), .ignore)
+    }
+
+    func testReaderClick_unsubscribedSenderIsNeverIntercepted() {
+        // No live unsubscribe to protect — the click opens like any link.
+        XCTAssertEqual(UnsubscribeEngine.readerClickDisposition(
+            clicked: "https://a.com/unsub?token=x", knownTarget: "https://a.com/unsub",
+            alreadyUnsubscribed: true), .ignore)
+    }
+
+    // MARK: - One-click preflight decision
+
+    func testOneClickPreflightsOnlyOnSystemDNS() {
+        // A DoH resolver never consults the local filter — only the system
+        // path needs the blackhole check before the POST.
+        XCTAssertTrue(UnsubscribeEngine.oneClickNeedsPreflight(dns: .system))
+        XCTAssertFalse(UnsubscribeEngine.oneClickNeedsPreflight(dns: .cloudflare))
+        XCTAssertFalse(UnsubscribeEngine.oneClickNeedsPreflight(dns: .google))
+        XCTAssertFalse(UnsubscribeEngine.oneClickNeedsPreflight(dns: .quad9))
     }
 
     // MARK: - Filter

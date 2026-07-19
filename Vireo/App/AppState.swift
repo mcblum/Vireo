@@ -202,22 +202,44 @@ final class AppState: ObservableObject {
         }
     }
 
-    /// Multi-selection of thread rows (⌘-click, ⇧-click, ⌘A). Drives the list
-    /// highlight and bulk triage.
-    @Published var selectedMessageIDs: Set<Message.ID> = []
+    /// Message-selection state (selected rows, sub-message focus, reveal/advance
+    /// ticks) lives on its own ObservableObject — SelectionModel — because it
+    /// churns on every click and arrow-key step (see the model's doc). Views
+    /// that REACT to selection observe the model; the non-published forwarders
+    /// below keep pull readers (verbs, oracle inputs, export/reply) unchanged.
+    let selection = SelectionModel()
+
+    /// ⌘F find-in-message state (bar visibility, query, match counts) — its
+    /// own ObservableObject on the SelectionModel pattern: the query churns
+    /// per keystroke and must invalidate only the find bar's observers, never
+    /// every AppState observer in the window. Held here (not @Published) so
+    /// the Edit ▸ Find menu commands and the reader's dismissal hooks can
+    /// reach it; the bar observes it via its own environmentObject.
+    let readerFind = ReaderFindModel()
+
+    /// Forwarder — multi-selection of thread rows (⌘-click, ⇧-click, ⌘A).
+    /// Drives the list highlight and bulk triage. NOT @Published here on
+    /// purpose: selection churn must invalidate only the model's observers,
+    /// never every AppState observer in the window.
+    var selectedMessageIDs: Set<Message.ID> {
+        get { selection.selectedMessageIDs }
+        set { selection.selectedMessageIDs = newValue }
+    }
 
     /// The single open message — the reader opens one only when exactly one row
     /// is selected. Setting it replaces the whole selection (keeps existing
     /// single-selection call sites working).
     var selectedMessageID: Message.ID? {
-        get { selectedMessageIDs.count == 1 ? selectedMessageIDs.first : nil }
-        set { selectedMessageIDs = newValue.map { [$0] } ?? [] }
+        get { selection.selectedMessageID }
+        set { selection.selectedMessageID = newValue }
     }
 
-    /// A specific message *within* the open thread to view on its own (so you can
-    /// reply to a non-latest message). nil = show the whole conversation. Set by
-    /// clicking a sub-message in an expanded thread; cleared by selecting a thread.
-    @Published var focusedMessageID: Message.ID?
+    /// Forwarder — a specific message *within* the open thread to view on its
+    /// own (see SelectionModel.focusedMessageID).
+    var focusedMessageID: Message.ID? {
+        get { selection.focusedMessageID }
+        set { selection.focusedMessageID = newValue }
+    }
 
     /// Open `messageID` as a single message inside its thread `top`, keeping the
     /// parent thread row selected (pink).
@@ -255,7 +277,7 @@ final class AppState: ObservableObject {
     private static let searchDebounceInterval: TimeInterval = 0.6
 
     private func scheduleSearchDebounce(for text: String) {
-        let stable = Self.stableQueryText(text)
+        let stable = QueryBuilder.stableQueryText(text)
         guard stable != debouncedSearchText else { searchDebounce?.cancel(); return }
         searchDebounce?.cancel()
         searchDebounce = Task { [weak self] in
@@ -263,21 +285,6 @@ final class AppState: ObservableObject {
             guard !Task.isCancelled else { return }
             self?.debouncedSearchText = stable
         }
-    }
-
-    /// What the query layer may see of the typed text: a trailing IN-PROGRESS
-    /// `field:` token is dropped entirely — while composing "from:jess…" the
-    /// list holds its last stable query instead of re-querying a half-typed
-    /// regex at every pause (the visible row-count flapping: 2000 → 1072 → 0
-    /// → 2000). The token joins the query when it completes: chip accept,
-    /// Enter, or a trailing space. Bare words still live-narrow after the
-    /// pause — that's search-as-you-type. Raw syntax (parens/quotes/regex/
-    /// operators) passes through untouched: token-stripping could unbalance it.
-    nonisolated static func stableQueryText(_ text: String) -> String {
-        guard !SearchSuggestionEngine.isRawQuerySyntax(text) else { return text }
-        let token = SearchSuggestionEngine.lastToken(of: text)
-        guard token.contains(":") else { return text }
-        return SearchSuggestionEngine.head(of: text).trimmingCharacters(in: .whitespaces)
     }
 
     /// Apply the current `searchText` to the query layer immediately. Every
@@ -392,15 +399,20 @@ final class AppState: ObservableObject {
     let mailEvents = PassthroughSubject<MailEvent, Never>()
     private var eventCancellables = Set<AnyCancellable>()
 
-    /// Undo stack of reversible mailbox operations (most recent last), recorded by the
-    /// mail-event subscriber and replayed by `undo()`. In-memory / session-only and
-    /// capped — server state can drift across launches, so cross-launch undo is out.
-    @Published private(set) var undoStack: [UndoableOperation] = []
-    /// The most recent op, surfaced as the list's "· Undo" toast. Cleared when the toast
-    /// is dismissed or times out; the op stays on `undoStack` for ⌘Z regardless.
-    @Published var undoToast: UndoableOperation?
-    private let undoStackLimit = 20
-    var canUndo: Bool { !undoStack.isEmpty || canUndoSend }
+    /// Undo bookkeeping (stack + toast) lives on its own ObservableObject —
+    /// UndoModel — because it churns on every reversible op (see the model's
+    /// doc). Views that react observe the model (Edit ▸ Undo, the list toast);
+    /// these non-published forwarders keep pull readers unchanged. The undo()
+    /// INTENT stays here: it consults pendingSends and applies inverses.
+    let undoModel = UndoModel()
+    /// Forwarder — the stack of reversible ops (most recent last).
+    var undoStack: [UndoableOperation] { undoModel.stack }
+    /// Forwarder — the list's "· Undo" toast.
+    var undoToast: UndoableOperation? {
+        get { undoModel.toast }
+        set { undoModel.toast = newValue }
+    }
+    var canUndo: Bool { undoModel.canUndo || canUndoSend }
     /// A send whose hold is still counting down — ⌘Z stops it (see `undo()`).
     var canUndoSend: Bool { pendingSends.contains { $0.canUndo } }
 
@@ -838,6 +850,11 @@ final class AppState: ObservableObject {
     /// host) so the caller can open the relevant setting.
     enum SaveResult: Equatable { case saved, unverified(reason: String, localNetwork: Bool) }
 
+    /// The macOS Local Network privacy-gate hint, shared by the server + account
+    /// save paths (both open the setting and re-offer Save Anyway).
+    private static let localNetworkHint =
+        " It's on your local network — opening System Settings ▸ Privacy & Security ▸ Local Network; enable Vireo there, then Save Anyway."
+
     // Servers. `replacingName` handles edits where the name (the id) changed.
     // The name IS the identity by design (the raw-JSON config stays readable,
     // "server": "Mail in a Box" not a UUID) — which makes rename a cascade:
@@ -885,7 +902,7 @@ final class AppState: ObservableObject {
                 let blocked = imapResult == .blocked || smtpResult == .blocked
                 let localNetwork = blocked ? await LocalNetwork.anyPrivate([server.imapHost, server.smtpHost]) : false
                 let hint = localNetwork
-                    ? " It's on your local network — opening System Settings ▸ Privacy & Security ▸ Local Network; enable Vireo there, then Save Anyway."
+                    ? Self.localNetworkHint
                     : (blocked ? " If it's on your local network, enable Vireo under System Settings ▸ Privacy & Security ▸ Local Network." : "")
                 return .unverified(reason: "Couldn't reach \(which).\(hint)", localNetwork: localNetwork)
             }
@@ -949,9 +966,7 @@ final class AppState: ObservableObject {
     /// Build the `.unverified` result with the standard local-network hint.
     private func unverifiedResult(_ error: Error, target: (server: MailServer, username: String)) async -> SaveResult {
         let localNetwork = await LocalNetwork.anyPrivate([target.server.imapHost, target.server.smtpHost])
-        let hint = localNetwork
-            ? " It's on your local network — opening System Settings ▸ Privacy & Security ▸ Local Network; enable Vireo there, then Save Anyway."
-            : ""
+        let hint = localNetwork ? Self.localNetworkHint : ""
         return .unverified(reason: error.localizedDescription + hint, localNetwork: localNetwork)
     }
 
@@ -1364,40 +1379,35 @@ final class AppState: ObservableObject {
         saveConfig()
     }
 
-    /// Query a group's common folder by unioning each member's matching folder.
-    private func query(forGroup group: MailGroup, common: CommonFolder) -> NotmuchQuery {
-        // Junk/Trash views show their PHYSICAL contents — same exclusion lift as
-        // the per-account folder rows in query(forSidebarID:), or the group's
-        // Junk/Trash item shows an empty pane over full folders.
-        let liftExclusions = common == .junk || common == .trash
-        let parts = group.accounts.flatMap { address in
-            folders(forAccountID: address)
-                .filter { $0.common == common }
-                .map { liftExclusions ? NotmuchQuery.folderContents($0.notmuchPath)
-                                      : NotmuchQuery.folder($0.notmuchPath) }
-        }
-        return parts.isEmpty ? .inbox : .anyOf(parts)
+    // MARK: - Query mapping (forwarded — QueryBuilder owns the logic; cut #12a)
+
+    /// The pure query-mapping core, rebuilt per read from snapshots of the
+    /// store's current state. Folder lookups stay lazy closures so a cold
+    /// cache is probed (and its scan kicked) exactly when the pre-cut code
+    /// did — see QueryBuilder.swift.
+    private var queryBuilder: QueryBuilder {
+        QueryBuilder(
+            accounts: accounts,
+            savedSearches: savedSearches,
+            sidebarSelection: sidebarSelection,
+            activeSavedSearch: activeSavedSearch,
+            searchTerms: queryLayerSearchString,
+            listFilterTerms: listFilters.compactMap(\.queryTerm),
+            reminderMessageIDs: reminders.reminderMessageIDs,
+            resolveGroup: { [weak self] in self?.resolvedGroup(named: $0) },
+            folders: { [folderStore] in folderStore.folders(forAccountID: $0) },
+            junkPaths: { [folderStore] in folderStore.junkFolderPaths() },
+            trashPaths: { [folderStore] in folderStore.trashFolderPaths() },
+            sentPaths: { [folderStore] in folderStore.sentFolderPaths() })
     }
 
     /// Map the current sidebar selection to a notmuch query.
-    var selectedQuery: NotmuchQuery {
-        // While a saved search's definition occupies the bar, the bar IS the
-        // query — the scope must be all-mail, or edited chips would AND against
-        // the stale stored snapshot. Action paths (badges, Mark All as Read) use
-        // query(forSidebarID:) directly and keep the stored snapshot.
-        if let name = activeSavedSearch, sidebarSelection == "saved:\(name)" {
-            // A nest's terms live in the search bar; the scope is all mail —
-            // unless the nest is marked Inbox Only, which narrows the scope.
-            if let saved = savedSearches.first(where: { $0.name == name }), saved.inboxOnly {
-                return .tag("inbox")
-            }
-            return .freeText("*")
-        }
-        return query(forSidebarID: sidebarSelection)
-    }
+    var selectedQuery: NotmuchQuery { queryBuilder.selectedQuery }
 
     /// Map any sidebar item id to its notmuch query (so actions can target a
     /// right-clicked row, not just the active selection).
+    func query(forSidebarID id: String?) -> NotmuchQuery { queryBuilder.query(forSidebarID: id) }
+
     /// True when a sidebar selection shows spam mail: the smart Spam view, an
     /// account's junk-ROLE folder ([Gmail]/Spam, Junk, …), or a group's common
     /// Junk view. The list/reader spam actions key off this — "Not Spam" must be
@@ -1405,22 +1415,7 @@ final class AppState: ObservableObject {
     /// 2026-07-15: in the Gmail account's Spam FOLDER the menu offered "Mark as
     /// Spam" instead, and rescuing was impossible from there).
     func isSpamContext(_ id: String?) -> Bool {
-        Self.isSpamContext(id, junkPaths: junkFolderPaths())
-    }
-    /// Pure core (tests pin it): `junkPaths` = the accounts' junk-role folder paths.
-    nonisolated static func isSpamContext(_ id: String?, junkPaths: [String]) -> Bool {
-        guard let id else { return false }
-        if id == "spam" { return true }
-        if id.hasPrefix("folder:") {
-            return junkPaths.contains(String(id.dropFirst("folder:".count)))
-        }
-        if id.hasPrefix("gfolder:") {
-            let rest = id.dropFirst("gfolder:".count)
-            if let colon = rest.firstIndex(of: ":") {
-                return CommonFolder(rawValue: String(rest[..<colon])) == .junk
-            }
-        }
-        return false
+        QueryBuilder.isSpamContext(id, junkPaths: junkFolderPaths())
     }
 
     /// True when a sidebar selection shows trashed mail: an account's trash-ROLE
@@ -1430,77 +1425,7 @@ final class AppState: ObservableObject {
     /// and this catches EXTERNALLY-trashed mail too (moved there by another
     /// client, so it carries no local `deleted` tag for `isTrashed` to see).
     func isTrashContext(_ id: String?) -> Bool {
-        Self.isTrashContext(id, trashPaths: trashFolderPaths())
-    }
-    /// Pure core (tests pin it): `trashPaths` = the accounts' trash-role folder paths.
-    nonisolated static func isTrashContext(_ id: String?, trashPaths: [String]) -> Bool {
-        guard let id else { return false }
-        if id.hasPrefix("folder:") {
-            return trashPaths.contains(String(id.dropFirst("folder:".count)))
-        }
-        if id.hasPrefix("gfolder:") {
-            let rest = id.dropFirst("gfolder:".count)
-            if let colon = rest.firstIndex(of: ":") {
-                return CommonFolder(rawValue: String(rest[..<colon])) == .trash
-            }
-        }
-        return false
-    }
-
-    func query(forSidebarID id: String?) -> NotmuchQuery {
-        // A specific account folder: "folder:<maildir>/<relpath>". Junk/Trash
-        // folder views show their PHYSICAL contents — their mail carries the
-        // very tags (`spam`/`deleted`) the standard exclusions strip, which is
-        // why clicking Spam used to show an empty pane over thousands of
-        // messages (2026-07-14). folderContents names both tags to lift that.
-        if let sel = id, sel.hasPrefix("folder:") {
-            let path = String(sel.dropFirst("folder:".count))
-            if junkFolderPaths().contains(path) || trashFolderPaths().contains(path) {
-                return .folderContents(path)
-            }
-            return .folder(path)
-        }
-        // A saved search: its stored query IS the mailbox (narrowed to the
-        // inbox when the nest is marked Inbox Only — badges and Mark All as
-        // Read must agree with what the list shows).
-        if let sel = id, sel.hasPrefix("saved:"),
-           let saved = savedSearches.first(where: { $0.name == String(sel.dropFirst("saved:".count)) }) {
-            let base = NotmuchQuery.freeText(saved.query)
-            return saved.inboxOnly ? base.and(.tag("inbox")) : base
-        }
-        // A group's common folder, unioned across members: "gfolder:<Common>:<group>".
-        if let sel = id, sel.hasPrefix("gfolder:") {
-            let rest = sel.dropFirst("gfolder:".count)
-            if let colon = rest.firstIndex(of: ":"),
-               let common = CommonFolder(rawValue: String(rest[..<colon])),
-               let group = resolvedGroup(named: String(rest[rest.index(after: colon)...])) {
-                return query(forGroup: group, common: common)
-            }
-        }
-        switch id {
-        case "unread":  return .tag("unread")
-        case "flagged": return .tag("flagged")
-        case "spam":    return .tag("spam")
-        case "snoozed": return .tag("snoozed")
-        case "reminders":
-            // Plain reminders touch no tags (by design), so the smart mailbox is
-            // an id-list query straight from the store. Empty list → a term that
-            // can never match (an empty freeText would mean "everything").
-            let ids = reminders.reminderMessageIDs
-            guard !ids.isEmpty else { return .freeText("id:vireo-no-pending-reminders") }
-            return .freeText("(" + ids.sorted().map(NotmuchClient.idTerm).joined(separator: " or ") + ")")
-        case "all":     return .freeText("*")
-        case "inbox", .none: return .inbox
-        case .some(let id):
-            if id.hasPrefix("group:"), let group = resolvedGroup(named: String(id.dropFirst("group:".count))) {
-                let paths = group.accounts
-                    .compactMap { addr in accounts.first(where: { $0.id == addr })?.maildir }
-                    .map { NotmuchQuery.path($0) }
-                return paths.isEmpty ? .inbox : .anyOf(paths)
-            }
-            if let acct = accounts.first(where: { $0.id == id }) { return .path(acct.maildir) }
-            return .inbox
-        }
+        QueryBuilder.isTrashContext(id, trashPaths: trashFolderPaths())
     }
 
     /// Mark every unread message under a sidebar item read, in a single notmuch pass —
@@ -1543,10 +1468,6 @@ final class AppState: ObservableObject {
         }
     }
 
-    /// The effective query = selected sidebar item, narrowed by the search chips +
-    /// search field. Both go through `SearchQueryTranslator`, so bare words
-    /// prefix-match and Datadog-style wildcards/exclusions work (raw notmuch syntax
-    /// still passes through untouched).
     /// The search narrowing as the QUERY LAYER sees it — chips live, typed
     /// text debounced+stabilized (see `debouncedSearchText`). The LIVE compile
     /// (`currentSearchQueryString`) is still what save-nest and dirty checks
@@ -1557,46 +1478,17 @@ final class AppState: ObservableObject {
             newsletterSenders: newsletterSenders, groupOperators: searchGroupOps)
     }
 
-    var effectiveQuery: NotmuchQuery {
-        let terms = queryLayerSearchString
-        var q = terms.isEmpty ? selectedQuery : selectedQuery.and(.freeText(terms))
-        // Quick filters with a query term (Unread/Flagged/Attachments) narrow
-        // the QUERY, not just the loaded rows: client-side filtering inside the
-        // 2000-row window silently dropped older matches — an Unread view of 12
-        // under a truthful badge of 49. (Threads stays client-side: "multi-
-        // message conversation" isn't a notmuch term.) The list reloads on
-        // toggle automatically — these terms are part of reloadKey.
-        let filterTerms = listFilters.compactMap(\.queryTerm)
-        if !filterTerms.isEmpty {
-            q = q.and(.freeText(filterTerms.joined(separator: " and ")))
-        }
-        // All-mail nests never surface the Trash/Spam FOLDERS unless the query
-        // names a folder explicitly. Tag exclusions already hide tagged mail;
-        // this closes the tag/folder-disagreement gap (a stranded move left a
-        // Trash file untagged and it haunted a nest as phantom unread).
-        if let sel = sidebarSelection, sel.hasPrefix("saved:"),
-           let saved = savedSearches.first(where: { $0.name == String(sel.dropFirst("saved:".count)) }),
-           !saved.inboxOnly,
-           let exclusion = allMailFolderExclusion(unless: q.string) {
-            q = q.and(.freeText(exclusion))
-        }
-        return q
-    }
+    /// The effective query = selected sidebar item, narrowed by the search chips +
+    /// search field. Both go through `SearchQueryTranslator`, so bare words
+    /// prefix-match and Datadog-style wildcards/exclusions work (raw notmuch syntax
+    /// still passes through untouched). Assembly lives on QueryBuilder.
+    var effectiveQuery: NotmuchQuery { queryBuilder.effectiveQuery }
 
-    /// "not (folder:…Trash… or …Spam… or …Sent…)" over every trash/junk/sent-role
-    /// folder — nil when the query already targets folders explicitly (the user's
-    /// `folder:` beats the guard) or no such folders exist yet.
-    ///
-    /// Sent is excluded on purpose: nests are about mail you RECEIVE. Your own
-    /// sent messages match nest terms constantly (the screener tags you `known`,
-    /// your subjects match subject chips) — but a sent message still surfaces
-    /// through its THREAD whenever someone replies, because the inbound reply is
-    /// what matches the query. Standalone outbound mail stays in Sent.
+    /// The all-mail nest folder guard — see `QueryBuilder.allMailFolderExclusion`.
+    /// Forwarded for the unread counter's hook (its nest badges must narrow the
+    /// same way the list narrows rows).
     func allMailFolderExclusion(unless query: String) -> String? {
-        guard !query.contains("folder:"), !query.contains("path:") else { return nil }
-        let paths = trashFolderPaths() + junkFolderPaths() + sentFolderPaths()
-        guard !paths.isEmpty else { return nil }
-        return "not (" + paths.map { "folder:\"\($0)\"" }.joined(separator: " or ") + ")"
+        queryBuilder.allMailFolderExclusion(unless: query)
     }
 
     // MARK: - Saved searches (smart mailboxes from the search bar)
@@ -2179,75 +2071,10 @@ final class AppState: ObservableObject {
     /// `files` are captured here (before any move) so a subscriber can resolve the source
     /// folders. Used for archive (tag-only); trash and move publish inline so they can
     /// capture the pre-move paths in the same awaited step.
-    /// (account maildir, IMAP folder) from a maildir file path — no UID needed.
-    /// `<root>/<acct>/<folder…>/{cur|new}/<name>`
-    static func folderLocation(_ path: String) -> (accountMaildir: String, folder: String)? {
-        let root = MbsyncConfig.maildirRoot + "/"
-        guard path.hasPrefix(root) else { return nil }
-        let comps = path.dropFirst(root.count).split(separator: "/").map(String.init)
-        guard comps.count >= 3, let box = comps.lastIndex(where: { $0 == "cur" || $0 == "new" }), box >= 2 else { return nil }
-        return (comps[0], comps[1..<box].joined(separator: "/"))
-    }
-
-    /// The bare `Message-ID` (no angle brackets) from a maildir file's headers, to
-    /// resolve the live server UID for IMAP commands. Reads only the header block.
-    /// `nonisolated` — a pure file read, also called off the main actor (LLM).
-    nonisolated static func messageID(fromFile path: String) -> String? {
-        guard let data = FileManager.default.contents(atPath: path) else { return nil }
-        let head = data.prefix(16384)
-        if let text = String(data: head, encoding: .utf8) ?? String(data: head, encoding: .isoLatin1) {
-            let headerText = text.replacingOccurrences(of: "\r\n", with: "\n")
-            let block = headerText.range(of: "\n\n").map { String(headerText[..<$0.lowerBound]) } ?? headerText
-            var value: String?
-            var capturing = false
-            for line in block.components(separatedBy: "\n") {
-                if capturing {
-                    if line.first == " " || line.first == "\t" { value? += line; continue }
-                    break
-                }
-                if line.lowercased().hasPrefix("message-id:") {
-                    value = String(line.dropFirst("message-id:".count)); capturing = true
-                }
-            }
-            if let v = value {
-                let id: String
-                if let lt = v.firstIndex(of: "<"),
-                   let gt = v[lt...].firstIndex(of: ">"), v.index(after: lt) <= gt {
-                    // notmuch normalizes bracketed ids by stripping internal whitespace —
-                    // some malformed senders emit e.g. `<a."LOCAL SERVICE"@b>`, and notmuch
-                    // indexes it as `a."LOCALSERVICE"@b`.
-                    id = String(v[v.index(after: lt)..<gt]).filter { !$0.isWhitespace }
-                } else {
-                    // NO angle brackets: notmuch does NOT fall back to the file hash —
-                    // it indexes the raw trimmed value verbatim (spaces and case kept).
-                    // Hashing here instead gave an id the DB doesn't know, so every
-                    // id:-keyed tag write silently no-opped and bogofilter re-classified
-                    // the same bracket-less-id spam every sync, forever (field find
-                    // 2026-07-16: 448 messages × 12 passes/day on Kess's machine).
-                    id = v.trimmingCharacters(in: .whitespaces)
-                }
-                if !id.isEmpty { return normalizedNotmuchID(id) }
-            }
-        }
-        // No usable Message-ID header at all. notmuch synthesizes a stable id as
-        // "notmuch-sha1-<sha1 of the whole file>", so we reproduce that EXACT scheme:
-        // our id then equals the DB's id, and tag writes, the assistant verdict store,
-        // and the inline badge all resolve instead of silently dropping the message.
-        let digest = Insecure.SHA1.hash(data: data)
-        return "notmuch-sha1-" + digest.map { String(format: "%02x", $0) }.joined()
-    }
-
-    /// notmuch caps message-id terms: an id longer than 189 bytes is stored as
-    /// "notmuch-sha1-<sha1 of the id INCLUDING its trailing NUL>" (the C
-    /// `_notmuch_sha1_of_string` hashes strlen+1 bytes). Verified against the
-    /// bundled notmuch: ≤189 kept verbatim, ≥190 compressed.
-    nonisolated static func normalizedNotmuchID(_ id: String) -> String {
-        var bytes = Array(id.utf8)
-        guard bytes.count > 189 else { return id }
-        bytes.append(0)
-        let digest = Insecure.SHA1.hash(data: Data(bytes))
-        return "notmuch-sha1-" + digest.map { String(format: "%02x", $0) }.joined()
-    }
+    //
+    // The pure maildir-file statics (`folderLocation`, `messageID(fromFile:)`,
+    // `normalizedNotmuchID`, `rawHeaders(atPath:)`) live on `MaildirMessage` —
+    // pure logic off the root store (DESIGN.md: "AppState stays spare").
 
     /// Apply a tag edit to a selector, then refresh the list (forwarded).
     private func applyTags(add: [String] = [], remove: [String] = [], to selector: String) {
@@ -2313,14 +2140,7 @@ final class AppState: ObservableObject {
     /// "(inbox) or tag:spam" selector matched nothing — "Not Spam" from the
     /// Spam folder view silently did nothing for them.
     private func notSpamClause() -> String {
-        Self.notSpamClause(inboxClause: inboxFolderClause(), junkPaths: junkFolderPaths())
-    }
-    /// Pure core (tests pin it) — see the doc comment above.
-    nonisolated static func notSpamClause(inboxClause: String, junkPaths: [String]) -> String {
-        var clauses = ["tag:spam"]
-        if !inboxClause.isEmpty { clauses.append("(\(inboxClause))") }
-        clauses += junkPaths.map { "folder:\"\($0)\"" }
-        return "(\(clauses.joined(separator: " or ")))"
+        QueryBuilder.notSpamClause(inboxClause: inboxFolderClause(), junkPaths: junkFolderPaths())
     }
     /// Batched read/unread for a multi-selection — ONE notmuch pass over a single
     /// selector. Per-thread toggling fired N concurrent `notmuch tag` writes that
@@ -2357,12 +2177,7 @@ final class AppState: ObservableObject {
     }
     /// The clause selecting a message's trash-side copies — see `restore`.
     private func trashSideClause() -> String {
-        Self.trashSideClause(trashPaths: trashFolderPaths())
-    }
-    /// Pure core (tests pin it) — `tag:deleted` plus the trash-role folder arms.
-    nonisolated static func trashSideClause(trashPaths: [String]) -> String {
-        let arms = ["tag:deleted"] + trashPaths.map { "folder:\"\($0)\"" }
-        return "(" + arms.joined(separator: " or ") + ")"
+        QueryBuilder.trashSideClause(trashPaths: trashFolderPaths())
     }
     func move(messageID id: String, to folder: MailFolder, source: MailEventSource = .user) {
         moveToFolder(selector: selector(message: id), to: folder, source: source)
@@ -2522,24 +2337,17 @@ final class AppState: ObservableObject {
     var openRawSourceWindow: ((RawSourceRequest) -> Void)?
     var openComposeWindow: ((UUID) -> Void)?
 
-    /// Bump to ask the message list to scroll to + open the current selection.
-    @Published var revealTick = 0
-
-    /// Bump to ask the message list to advance the selection to the message AFTER the
-    /// given thread — used when triage (delete / spam / archive / move) happens from the
-    /// reader, which doesn't know the list order. Keeps triage flowing to the next
-    /// message (in both the list and the reader) instead of dumping you on empty.
-    @Published var advanceTick = 0
-    private(set) var advancePastThreadID: String?
-    func advanceSelection(pastThreadID id: String) { advancePastThreadID = id; advanceTick += 1 }
+    // The reveal/advance ticks live on SelectionModel (the message list is
+    // their one observer); `advanceSelection` forwards for reader/intent code.
+    func advanceSelection(pastThreadID id: String) { selection.advanceSelection(pastThreadID: id) }
     /// Open a message from the Assistant view: select it (the reader loads it) and
     /// scroll the list to it. Pass `in:` to first switch the sidebar to the mailbox
     /// that holds the message (e.g. "spam" for one that's already been moved), so it
     /// actually appears in the list to be highlighted — just like inbox reveals.
-    func revealMessage(_ id: String, in selection: String? = nil) {
-        if let selection, sidebarSelection != selection { sidebarSelection = selection }
+    func revealMessage(_ id: String, in sidebarID: String? = nil) {
+        if let sidebarID, sidebarSelection != sidebarID { sidebarSelection = sidebarID }
         selectThread(id)   // clears any sub-message focus + selects the thread
-        revealTick += 1
+        selection.revealTick += 1
     }
 
     // The Assistant-panel actions are just spam decisions from a different trigger —
@@ -2652,69 +2460,9 @@ final class AppState: ObservableObject {
     func reconcileRestoreRouting() async { await triage.reconcileRestoreRouting() }
     func reconcileNotSpamRouting() async { await triage.reconcileNotSpamRouting() }
 
-    /// Selector for rescued-but-stranded messages — the not-spam mirror of the
-    /// `tag:spam and (inbox)` query above. A rescue tags `+spam-checked -spam`,
-    /// and that pair SURVIVES every retag pass even when the move to INBOX never
-    /// lands: hygiene (step 1) only strips `inbox`, and the server mirror
-    /// (step 2) skips anything `spam-checked`. So "in a junk folder, checked,
-    /// not spam" can only mean a rescue whose move is still owed to the server.
-    /// (`deleted` needs no exclusion: files() honors notmuch's exclude_tags.)
-    static func strandedRescueSelector(junkPaths: [String]) -> String? {
-        guard !junkPaths.isEmpty else { return nil }
-        let clause = junkPaths.map { "folder:\"\($0)\"" }.joined(separator: " or ")
-        return "(\(clause)) and tag:spam-checked and not tag:spam"
-    }
-
-    /// Of a message's files, only those physically inside one of the junk
-    /// folders — a duplicate copy in INBOX / All Mail / Archive is already
-    /// where it belongs and must not be dragged into INBOX by a reconcile.
-    static func junkFolderFiles(_ files: [String], junkPaths: [String]) -> [String] {
-        let junk = Set(junkPaths)
-        return files.filter { path in
-            guard let (acct, folder) = folderLocation(path) else { return false }
-            return junk.contains("\(acct)/\(folder)")
-        }
-    }
-
-    /// Selector for spam filings VIREO still owes the server: tagged `spam` with
-    /// the `spam-routing` marker (set by every local filing, cleared once a
-    /// junk-folder copy is observed) and a file still in an INBOX folder. Only
-    /// these may be re-routed — a spam-tagged INBOX file WITHOUT the marker is
-    /// the opposite situation (see `externalRescueSelector`). Naming `tag:spam`
-    /// lifts notmuch's default exclusion.
-    static func strandedSpamSelector(inboxClause: String) -> String? {
-        guard !inboxClause.isEmpty else { return nil }
-        return "tag:spam and tag:spam-routing and (\(inboxClause))"
-    }
-
-    /// Selector for external rescues: a spam-tagged message whose file is back in
-    /// an INBOX folder with NO pending Vireo move can only have been put there by
-    /// the server — someone clicked "Not spam" in another client. The reconcile
-    /// honors it (clears `spam`) instead of re-filing; re-filing is the move-it-back
-    /// war where every sync re-spams a Gmail rescue forever (2026-07-14 field find).
-    static func externalRescueSelector(inboxClause: String) -> String? {
-        guard !inboxClause.isEmpty else { return nil }
-        return "tag:spam and not tag:spam-routing and (\(inboxClause))"
-    }
-
-    /// Selector for user deletes the server never heard about: tagged `deleted`
-    /// but the file still sits in an INBOX folder (the trash move failed or the
-    /// pre-queue app died first). Naming `tag:deleted` lifts notmuch's default
-    /// exclusion, same rule as the spam direction.
-    static func strandedTrashSelector(inboxClause: String) -> String? {
-        guard !inboxClause.isEmpty else { return nil }
-        return "tag:deleted and (\(inboxClause))"
-    }
-
-    /// Selector for undone-trash restores the server still owes: the undo tagged
-    /// `restore-pending`, hygiene clears it once the file leaves Trash — so
-    /// "in a trash folder AND restore-pending" is precisely an unlanded restore.
-    /// (Externally-trashed mail never carries the tag, so it is never touched.)
-    static func strandedRestoreSelector(trashPaths: [String]) -> String? {
-        guard !trashPaths.isEmpty else { return nil }
-        let clause = trashPaths.map { "folder:\"\($0)\"" }.joined(separator: " or ")
-        return "(\(clause)) and tag:restore-pending"
-    }
+    // The `stranded*Selector` / `externalRescueSelector` query builders live on
+    // TriageEngine (their only consumer); the junk-folder file filter lives on
+    // MaildirMessage.
 
     func retrainSpamFilter() { spamPipeline.retrain() }
 
@@ -2729,9 +2477,9 @@ final class AppState: ObservableObject {
 
     /// The triage machinery (decomposition cut #3): verb cores, the op queue,
     /// routing + the post-sync reconciles, and the undo inverses. The undo
-    /// STACK stays here (observed UI state — Edit menu + list toast); the
-    /// engine records via the pushUndo hook and AppState's undo() hands ops
-    /// back to applyInverse.
+    /// STACK lives on UndoModel (observed UI state — Edit menu + list toast
+    /// watch the model); the engine records via the pushUndo hook and
+    /// AppState's undo() hands popped ops back to applyInverse.
     private(set) lazy var triage = TriageEngine(
         notmuch: notmuch, llmActivity: llmActivity, senderRules: senderRules,
         folders: folderStore, mailEvents: mailEvents,
@@ -2753,7 +2501,7 @@ final class AppState: ObservableObject {
                 self.inboxVersion += 1
             },
             rebuildSpamFilter: { [weak self] in self?.rebuildSpamFilter() },
-            pushUndo: { [weak self] in self?.pushUndo($0) }))
+            pushUndo: { [weak self] in self?.undoModel.push($0) }))
 
     /// The op queue, owned by the triage engine (forwarded — the E2E harness
     /// quiesces it, and diagnostics read its pending count).
@@ -2778,27 +2526,6 @@ final class AppState: ObservableObject {
         triage.applySpamLabel(selector: selector, spam: spam, reason: reason, source: source)
     }
 
-    /// Push an op onto the (capped) stack and surface it as the list toast.
-    /// Grouped (workflow) ops MERGE into their group's existing entry of the
-    /// same kind — a 50-message firing is one stack slot, not 50 (the cap
-    /// would otherwise silently truncate the batch) — and never toast: the
-    /// user isn't mid-gesture; the activity log is their receipt.
-    private func pushUndo(_ op: UndoableOperation) {
-        guard !op.messageIDs.isEmpty else { return }
-        if let gid = op.groupID {
-            if let i = undoStack.lastIndex(where: { $0.groupID == gid && $0.kind == op.kind }) {
-                undoStack[i].merge(op)
-                return
-            }
-            undoStack.append(op)
-            if undoStack.count > undoStackLimit { undoStack.removeFirst(undoStack.count - undoStackLimit) }
-            return
-        }
-        undoStack.append(op)
-        if undoStack.count > undoStackLimit { undoStack.removeFirst(undoStack.count - undoStackLimit) }
-        undoToast = op
-    }
-
     /// Reverse the most recent reversible op (⌘Z / the list toast's Undo). LIFO.
     /// A held send outranks mailbox ops — ⌘Z right after clicking Send means
     /// "stop that email", not "un-archive something from earlier".
@@ -2809,14 +2536,8 @@ final class AppState: ObservableObject {
             undoSend(pending)
             return
         }
-        guard let op = undoStack.popLast() else { return }
-        var ops = [op]
-        if let gid = op.groupID {
-            while let i = undoStack.lastIndex(where: { $0.groupID == gid }) {
-                ops.append(undoStack.remove(at: i))
-            }
-        }
-        undoToast = nil
+        let ops = undoModel.popForUndo()
+        guard !ops.isEmpty else { return }
         Task { for o in ops { await self.triage.applyInverse(o) } }
     }
 
@@ -2849,7 +2570,8 @@ final class AppState: ObservableObject {
     /// rendered — a frozen snapshot is how the stale labels happened.
     func messageActions(for m: ParsedMessage,
                         scope: MessageActions.Scope = .message) -> MessageActions {
-        MessageActions(isUnread: effectiveIsUnread(m),
+        let sub = knownSubscription(for: m)
+        return MessageActions(isUnread: effectiveIsUnread(m),
                        isFlagged: effectiveIsFlagged(m),
                        isDraft: m.isDraft,
                        inSpamContext: isSpamContext(sidebarSelection),
@@ -2857,7 +2579,9 @@ final class AppState: ObservableObject {
                        // Message state OR view context: a Trash-folder view shows
                        // externally-trashed mail with no local `deleted` tag.
                        isTrashed: m.isTrashed || isTrashContext(sidebarSelection),
-                       scope: scope)
+                       scope: scope,
+                       hasKnownSubscription: sub != nil,
+                       isUnsubscribed: sub?.unsubscribed == true)
     }
 
     /// Thread-row variant (list surfaces). The row's `ThreadSummary` already
@@ -2865,14 +2589,34 @@ final class AppState: ObservableObject {
     /// overlay is applied again here so a caller with a stale summary still
     /// gets the live answer.
     func messageActions(for t: ThreadSummary, count: Int = 1) -> MessageActions {
-        MessageActions(isUnread: optimisticallyRead.contains(t.id) ? false : t.isUnread,
+        // A multi-selection spans many senders — there is no single list to
+        // leave, so Unsubscribe stays off the menu.
+        let sub = count == 1 ? knownSubscription(for: t) : nil
+        return MessageActions(isUnread: optimisticallyRead.contains(t.id) ? false : t.isUnread,
                        isFlagged: t.isFlagged,
                        isDraft: t.isDraftOnly,
                        inSpamContext: isSpamContext(sidebarSelection),
                        inSnoozedContext: sidebarSelection == "snoozed",
                        isTrashed: t.tags.contains("deleted") || isTrashContext(sidebarSelection),
                        scope: .thread,
-                       count: count)
+                       count: count,
+                       hasKnownSubscription: sub != nil,
+                       isUnsubscribed: sub?.unsubscribed == true)
+    }
+
+    /// The recorded subscription behind a message's sender (exact address
+    /// key) — the oracle's `hasKnownSubscription` input and the Unsubscribe
+    /// surfaces' action payload.
+    func knownSubscription(for m: ParsedMessage) -> Subscription? {
+        subscriptions.items[m.from.address.lowercased()]
+    }
+
+    /// Thread-row variant: summaries carry display AUTHORS, not addresses, so
+    /// match the recorded sender NAME against the author list (heuristic; only
+    /// senders the user has opened are in the store). Most-recently-seen wins
+    /// when several match.
+    func knownSubscription(for t: ThreadSummary) -> Subscription? {
+        subscriptions.all.first { t.authors.localizedCaseInsensitiveContains($0.senderName) }
     }
     func setUnread(_ on: Bool, messageID id: String) {
         if on { optimisticallyRead.remove(id) }   // explicit "mark unread" wins over an optimistic read
@@ -3114,327 +2858,37 @@ final class AppState: ObservableObject {
 
     // MARK: - Subscriptions / unsubscribe
 
-    /// Remember a list the user is on, when a message advertises List-Unsubscribe.
-    /// Called as mail is opened; repeats from the same sender collapse to one entry.
-    /// No header? Scavenge the body for an unsubscribe link (footer links are
-    /// common on senders that skip the header) — browser hand-off only.
-    func noteSubscription(_ m: ParsedMessage) {
-        var info = m.unsubscribe
-        if info == nil, m.isHTML, let link = UnsubscribeLinkScanner.scan(html: m.body) {
-            info = UnsubscribeInfo(httpURL: link, fromBody: true)
-        }
-        guard let info else { return }
-        let key = m.from.address.lowercased()
-        guard !key.isEmpty else { return }
-        subscriptions.record(Subscription(id: key, senderName: m.from.name ?? m.from.address,
-                                          senderEmail: m.from.address, info: info,
-                                          lastSubject: m.subject, lastSeen: m.date))
-    }
+    /// The unsubscribe subsystem (decomposition cut #10): harvesting, click
+    /// matching, the one-click POST, the DNS-blackhole preflight + blocked
+    /// sheet flow, and the blocked-page webhook all live on the engine
+    /// (`Backend/Net/UnsubscribeEngine.swift`). The blocked-sheet request is
+    /// the engine's own published state — the sheet host observes the engine
+    /// (`.environmentObject(state.unsubscribeEngine)`), not AppState.
+    private(set) lazy var unsubscribeEngine = UnsubscribeEngine(
+        subscriptions: subscriptions,
+        hooks: .init(
+            stashCurrent: { [weak self] in self?.stashCurrent() },
+            presentDraft: { [weak self] in self?.composeDraft = $0 },
+            sendingAccountAddress: { [weak self] in self?.sendingAccount?.address },
+            openInBrowser: { NSWorkspace.shared.open($0) }))
 
-    /// A link the reader just handed to the browser. If it's the sender's known
-    /// unsubscribe target, that click IS the unsubscribe hand-off — record it
-    /// exactly like the Unsubscribe button's browser path. A merely
-    /// unsubscribe-looking link still gets an attempt on the log, but doesn't
-    /// flip the flag: "manage preferences" clicks aren't proof of intent.
-    func noteUnsubscribeClick(_ url: URL, in message: ParsedMessage?) {
-        guard let message else { return }
-        let key = message.from.address.lowercased()
-        guard let sub = subscriptions.items[key], !sub.unsubscribed else { return }
-        let clicked = url.absoluteString
-        let attempt = UnsubscribeAttempt(date: Date(), method: .browser, target: clicked)
-        if let target = sub.info.httpURL, Self.sameUnsubscribeTarget(clicked, target) {
-            DebugLog.info("unsubscribe: reader click on known target \(clicked) (\(key))")
-            // A click is a hand-off, not a completion — the flag stays down until
-            // something knowable confirms it (or the user says so via the row menu).
-            subscriptions.recordAttempt(attempt, for: key, markUnsubscribed: false)
-        } else if UnsubscribeLinkScanner.hrefMatches(clicked) {
-            DebugLog.info("unsubscribe: reader click on unsubscribe-looking link \(clicked) (\(key))")
-            subscriptions.recordAttempt(attempt, for: key, markUnsubscribed: false)
-        }
+    // Verb forwarders to the engine (DESIGN.md blesses these) — the reader,
+    // list, and Subscriptions tab keep dispatching through AppState.
+    func noteSubscription(_ m: ParsedMessage) { unsubscribeEngine.noteSubscription(m) }
+    /// Reader link clicks route through the engine BEFORE opening: a click on
+    /// the sender's known unsubscribe target IS the hand-off (preflight +
+    /// blocked sheet). Returns true when the engine consumed the click and
+    /// owns opening it — the web view must not also open a (possibly dead) tab.
+    @discardableResult
+    func handleUnsubscribeClick(_ url: URL, in message: ParsedMessage?) -> Bool {
+        unsubscribeEngine.handleUnsubscribeClick(url, in: message)
     }
-
-    /// Same endpoint, tolerant of query-string differences (per-message tokens).
-    nonisolated static func sameUnsubscribeTarget(_ a: String, _ b: String) -> Bool {
-        if a == b { return true }
-        guard let ua = URL(string: a), let ub = URL(string: b),
-              let ha = ua.host?.lowercased(), let hb = ub.host?.lowercased() else { return false }
-        return ha == hb && ua.path == ub.path
-    }
-
-    /// A browser unsubscribe hand-off whose host the SYSTEM DNS blackholes
-    /// (Pi-hole & friends) — the sheet at the window root offers alternatives
-    /// instead of opening a browser tab that's doomed to a connection error.
-    struct UnsubscribeBlockedRequest: Identifiable {
-        let id = UUID()
-        let info: UnsubscribeInfo
-        let sender: EmailAddress
-        let url: URL
-        var host: String { url.host ?? "" }
-    }
-    @Published var unsubscribeBlockedRequest: UnsubscribeBlockedRequest?
-
-    /// Unsubscribe from a list: prefer RFC 8058 one-click (a silent POST — https
-    /// targets only, the RFC mandates it), else open the page in the browser
-    /// (this is where an http target lands), else open a pre-filled unsubscribe
-    /// email the user sends. Every attempt is recorded on the subscription — the
-    /// drawer row shows the raw result — and one-click only marks unsubscribed
-    /// on a 2xx, so a failed POST leaves the button in place to retry.
-    func unsubscribe(_ info: UnsubscribeInfo, from sender: EmailAddress) {
-        let key = sender.address.lowercased()
-        if let url = info.silentOneClickURL {
-            let dns = UnsubscribeDNS.current
-            DebugLog.info("unsubscribe: one-click POST \(url.absoluteString) (\(key))\(dns.attemptNote.map { " \($0)" } ?? "")")
-            Task { [weak self] in
-                let attempt = await Self.performOneClick(url, dns: dns)
-                let ok = attempt.succeeded == true
-                if ok {
-                    DebugLog.info("unsubscribe: \(key) HTTP \(attempt.httpStatus ?? 0) — marked unsubscribed")
-                } else {
-                    let why = attempt.httpStatus.map { "HTTP \($0)" } ?? (attempt.error ?? "no response")
-                    DebugLog.warn("unsubscribe FAILED: \(key) — \(why); left subscribed for retry")
-                }
-                self?.subscriptions.recordAttempt(attempt, for: key, markUnsubscribed: ok)
-            }
-        } else if let s = info.httpURL, let url = URL(string: s) {
-            // Preflight the hand-off: if the system DNS blackholes the host, a
-            // browser tab dies with an inscrutable connection error — surface
-            // the block and offer real alternatives instead (the DoH fetch /
-            // browser-anyway / mailto sheet). Milliseconds when unblocked.
-            Task { [weak self] in
-                guard let self else { return }
-                if let host = url.host, await UnsubscribePreflight.hostBlackholed(host) {
-                    DebugLog.warn("unsubscribe: \(host) blackholed by system DNS — offering alternatives (\(key))")
-                    var attempt = UnsubscribeAttempt(date: Date(), method: .browser, target: s)
-                    attempt.error = "Blocked by the network's DNS filter"
-                    attempt.succeeded = false
-                    self.subscriptions.recordAttempt(attempt, for: key, markUnsubscribed: false)
-                    self.unsubscribeBlockedRequest = UnsubscribeBlockedRequest(info: info, sender: sender, url: url)
-                } else {
-                    NSWorkspace.shared.open(url)   // open the page; the user confirms there
-                    DebugLog.info("unsubscribe: opened \(s) in browser (\(key))")
-                    // Hand-off only — "opened the page" is not "unsubscribed".
-                    self.subscriptions.recordAttempt(UnsubscribeAttempt(date: Date(), method: .browser, target: s),
-                                                     for: key, markUnsubscribed: false)
-                }
-            }
-        } else if info.mailto != nil {
-            draftUnsubscribeEmail(info, key: key)
-        }
-    }
-
-    /// The mailto path: open a pre-filled unsubscribe draft. Shared by the
-    /// normal fallback chain and the DNS-blocked sheet's "email instead".
-    private func draftUnsubscribeEmail(_ info: UnsubscribeInfo, key: String) {
-        guard let mailto = info.mailto else { return }
-        stashCurrent()
-        let draft = ComposeDraft(to: [EmailAddress(name: nil, address: mailto)],
-                                 subject: info.mailtoSubject ?? "unsubscribe",
-                                 fromAddress: sendingAccount?.address)
-        draft.allowsBlankSend = true   // unsubscribe mails are empty by convention
-        composeDraft = draft
-        DebugLog.info("unsubscribe: drafted mailto \(mailto) (\(key))")
-        // Hand-off only — the draft may never be sent.
-        subscriptions.recordAttempt(UnsubscribeAttempt(date: Date(), method: .mailto, target: mailto),
-                                    for: key, markUnsubscribed: false)
-    }
-
-    /// Blocked-sheet escape hatches: the user overrides the preflight (maybe
-    /// they're off the filtered network), or falls back to the mailto draft.
-    func openUnsubscribeInBrowserAnyway(_ request: UnsubscribeBlockedRequest) {
-        let key = request.sender.address.lowercased()
-        NSWorkspace.shared.open(request.url)
-        DebugLog.info("unsubscribe: opened \(request.url.absoluteString) in browser DESPITE DNS block (\(key))")
-        subscriptions.recordAttempt(UnsubscribeAttempt(date: Date(), method: .browser,
-                                                       target: request.url.absoluteString),
-                                    for: key, markUnsubscribed: false)   // hand-off only
-    }
-    func draftUnsubscribeEmail(for request: UnsubscribeBlockedRequest) {
-        draftUnsubscribeEmail(request.info, key: request.sender.address.lowercased())
-    }
-
-    /// The RFC 8058 silent POST itself. System DNS goes through URLSession; an
-    /// alternate resolver (Settings ▸ Subscriptions) goes through
-    /// `UnsubscribeHTTP`, whose connection resolves names via DNS-over-HTTPS —
-    /// the fix for Pi-hole-style blockers blackholing unsubscribe domains.
-    private static func performOneClick(_ url: URL, dns: UnsubscribeDNS) async -> UnsubscribeAttempt {
-        let body = Data("List-Unsubscribe=One-Click".utf8)
-        let contentType = "application/x-www-form-urlencoded"
-        var attempt = UnsubscribeAttempt(date: Date(), method: .oneClick, target: url.absoluteString)
-        attempt.via = dns.attemptNote
-        if let resolver = dns.resolver {
-            do {
-                let resp = try await UnsubscribeHTTP.post(url, body: body, contentType: contentType,
-                                                          resolver: resolver)
-                attempt.httpStatus = resp.status
-                attempt.responseSnippet = responseSnippet(resp.body)
-                attempt.succeeded = (200..<300).contains(resp.status)
-            } catch {
-                attempt.error = error.localizedDescription
-                attempt.succeeded = false
-            }
-        } else {
-            var req = URLRequest(url: url)
-            req.httpMethod = "POST"
-            req.setValue(contentType, forHTTPHeaderField: "Content-Type")
-            req.httpBody = body
-            req.timeoutInterval = 20
-            do {
-                let (data, resp) = try await URLSession.shared.data(for: req)
-                let code = (resp as? HTTPURLResponse)?.statusCode
-                attempt.httpStatus = code
-                attempt.responseSnippet = responseSnippet(data)
-                attempt.succeeded = code.map { (200..<300).contains($0) } ?? false
-            } catch {
-                attempt.error = error.localizedDescription
-                attempt.succeeded = false
-            }
-        }
-        return attempt
-    }
-
-    /// The blocked-page sheet's "fetch it for me" action: GET the unsubscribe
-    /// page through `dns`'s DoH resolver and record the honest result. Marked
-    /// unsubscribed ONLY when the response actually READS as a completed
-    /// unsubscribe — a bare 200 may just be the confirmation form, and claiming
-    /// success on it would be the dishonesty the attempt log exists to prevent.
-    /// When the page ISN'T confirmed done, the fetched HTML is scanned for a
-    /// simple confirm form (`UnsubscribeLinkScanner.confirmForm`) so the sheet
-    /// can offer "Confirm for Me". Returns both for inline display.
-    func fetchUnsubscribePage(_ request: UnsubscribeBlockedRequest,
-                              dns: UnsubscribeDNS) async -> (attempt: UnsubscribeAttempt, confirmForm: UnsubscribeForm?) {
-        let key = request.sender.address.lowercased()
-        var attempt = UnsubscribeAttempt(date: Date(), method: .dohFetch, target: request.url.absoluteString)
-        attempt.via = dns.attemptNote
-        guard let resolver = dns.resolver else {
-            attempt.error = "No DoH resolver selected"
-            attempt.succeeded = false
-            subscriptions.recordAttempt(attempt, for: key, markUnsubscribed: false)
-            return (attempt, nil)
-        }
-        var form: UnsubscribeForm?
-        do {
-            let resp = try await UnsubscribeHTTP.get(request.url, resolver: resolver)
-            attempt.httpStatus = resp.status
-            attempt.responseSnippet = Self.responseSnippet(resp.body)
-            if (200..<300).contains(resp.status) {
-                if Self.readsAsUnsubscribed(html: resp.body) {
-                    attempt.succeeded = true
-                } else {
-                    // nil = fetched but unknowable; a detected confirm form is
-                    // the sheet's next move.
-                    attempt.succeeded = nil
-                    form = UnsubscribeLinkScanner.confirmForm(
-                        inHTML: String(decoding: resp.body, as: UTF8.self), pageURL: request.url)
-                }
-            } else {
-                attempt.succeeded = false
-            }
-        } catch {
-            attempt.error = error.localizedDescription
-            attempt.succeeded = false
-        }
-        let ok = attempt.succeeded == true
-        DebugLog.info("unsubscribe: DoH fetch \(request.url.absoluteString) (\(key)) → "
-                      + (attempt.httpStatus.map { "HTTP \($0)" } ?? (attempt.error ?? "?"))
-                      + (ok ? " — confirmed unsubscribed" : form != nil ? " — confirm form found" : ""))
-        subscriptions.recordAttempt(attempt, for: key, markUnsubscribed: ok)
-        return (attempt, form)
-    }
-
-    /// "Confirm for Me": submit the detected confirm form through DoH — what a
-    /// browser would do on that one click, nothing more. Same honesty rule and
-    /// logging as the fetch.
-    func submitUnsubscribeForm(_ form: UnsubscribeForm, for request: UnsubscribeBlockedRequest,
-                               dns: UnsubscribeDNS) async -> UnsubscribeAttempt {
-        let key = request.sender.address.lowercased()
-        var attempt = UnsubscribeAttempt(date: Date(), method: .dohFetch, target: form.action.absoluteString)
-        attempt.via = dns.attemptNote
-        guard let resolver = dns.resolver else {
-            attempt.error = "No DoH resolver selected"
-            attempt.succeeded = false
-            subscriptions.recordAttempt(attempt, for: key, markUnsubscribed: false)
-            return attempt
-        }
-        do {
-            let resp = form.method == "POST"
-                ? try await UnsubscribeHTTP.post(form.action, body: Data(form.encodedFields.utf8),
-                                                 contentType: "application/x-www-form-urlencoded",
-                                                 resolver: resolver)
-                : try await UnsubscribeHTTP.get(form.getURL, resolver: resolver)
-            attempt.httpStatus = resp.status
-            attempt.responseSnippet = Self.responseSnippet(resp.body)
-            if (200..<300).contains(resp.status) {
-                attempt.succeeded = Self.readsAsUnsubscribed(html: resp.body) ? true : nil
-            } else {
-                attempt.succeeded = false
-            }
-        } catch {
-            attempt.error = error.localizedDescription
-            attempt.succeeded = false
-        }
-        let ok = attempt.succeeded == true
-        DebugLog.info("unsubscribe: confirm-form \(form.method) \(form.action.absoluteString) (\(key)) → "
-                      + (attempt.httpStatus.map { "HTTP \($0)" } ?? (attempt.error ?? "?"))
-                      + (ok ? " — confirmed unsubscribed" : ""))
-        subscriptions.recordAttempt(attempt, for: key, markUnsubscribed: ok)
-        return attempt
-    }
-
-    /// Fire the user's blocked-page webhook (Settings ▸ Subscriptions) so home
-    /// automation can whitelist the domain. Explicit-click only; plain
-    /// URLSession/system DNS — the target is typically ON the filtered LAN.
-    /// Returns whether the webhook answered 2xx.
-    func fireUnsubscribeBlockedWebhook(_ request: UnsubscribeBlockedRequest) async -> Bool {
-        guard let endpoint = UnsubscribeWebhook.url else { return false }
-        var req = URLRequest(url: endpoint)
-        req.httpMethod = "POST"
-        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        req.httpBody = Self.blockedWebhookPayload(host: request.host,
-                                                  url: request.url.absoluteString,
-                                                  sender: request.sender.address)
-        req.timeoutInterval = 10
-        do {
-            let (_, resp) = try await URLSession.shared.data(for: req)
-            let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
-            DebugLog.info("unsubscribe: blocked-page webhook → HTTP \(code) (\(request.host))")
-            return (200..<300).contains(code)
-        } catch {
-            DebugLog.warn("unsubscribe: blocked-page webhook failed — \(error.localizedDescription)")
-            return false
-        }
-    }
-
-    /// The webhook's JSON body. Pure (tests pin the shape).
-    nonisolated static func blockedWebhookPayload(host: String, url: String, sender: String) -> Data {
-        let payload: [String: String] = ["event": "unsubscribe-page-blocked",
-                                         "host": host, "url": url, "sender": sender]
-        return (try? JSONSerialization.data(withJSONObject: payload, options: [.sortedKeys])) ?? Data()
-    }
-
-    /// Does a fetched unsubscribe page SAY the unsubscribe completed? Positive
-    /// phrases only, matched on the page's visible text — conservative on
-    /// purpose: false negatives leave the row subscribed with the snippet to
-    /// judge by; a false positive silently lies.
-    nonisolated static func readsAsUnsubscribed(html body: Data) -> Bool {
-        guard !body.isEmpty else { return false }
-        let text = HTMLSanitizer.plainText(from: String(decoding: body.prefix(64 * 1024), as: UTF8.self))
-            .lowercased()
-        // Past/completed formulations only — "click here to be removed from
-        // this list" is an INSTRUCTION and must not read as done.
-        let phrases = ["unsubscribed", "been removed", "successfully removed",
-                       "no longer receive", "opt-out successful",
-                       "successfully opted out", "unsubscribe successful"]
-        return phrases.contains { text.contains($0) }
-    }
-
-    /// First ~2 KB of an unsubscribe response, printable text only — enough to see
-    /// "you have been removed" vs an error page in the attempt detail, bounded so
-    /// the subscriptions store can't bloat.
-    private static func responseSnippet(_ body: Data) -> String? {
-        guard !body.isEmpty else { return nil }
-        let text = String(decoding: body.prefix(2048), as: UTF8.self)
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-        return text.isEmpty ? nil : text
+    /// ONE unsubscribe implementation, N entry points (drawer row, message
+    /// menus, reader toolbar + header pill): one-click with preflight when the
+    /// list offers it, else the preflighted browser hand-off, else mailto.
+    func unsubscribe(_ sub: Subscription) {
+        unsubscribeEngine.unsubscribe(sub.info,
+                                      from: EmailAddress(name: sub.senderName, address: sub.senderEmail))
     }
 
     // MARK: - Contact cards
@@ -3621,12 +3075,12 @@ final class AppState: ObservableObject {
         }
         stashCurrent()
         let file = m.filenames.first
-        let headers = file.flatMap { Self.rawHeaders(atPath: $0) } ?? [:]
+        let headers = file.flatMap { MaildirMessage.rawHeaders(atPath: $0) } ?? [:]
         let draft = DraftOpener.compose(
             from: m,
             headers: headers,
             accounts: accounts,
-            accountMaildir: file.flatMap(Self.folderLocation)?.accountMaildir,
+            accountMaildir: file.flatMap(MaildirMessage.folderLocation)?.accountMaildir,
             defaultAccount: sendingAccount)
         composeDraft = draft
         rehydrateAttachments(into: draft, from: m)
@@ -3674,12 +3128,12 @@ final class AppState: ObservableObject {
             return
         }
         let file = m.filenames.first
-        let headers = file.flatMap { Self.rawHeaders(atPath: $0) } ?? [:]
+        let headers = file.flatMap { MaildirMessage.rawHeaders(atPath: $0) } ?? [:]
         discard(DraftOpener.compose(
             from: m,
             headers: headers,
             accounts: accounts,
-            accountMaildir: file.flatMap(Self.folderLocation)?.accountMaildir,
+            accountMaildir: file.flatMap(MaildirMessage.folderLocation)?.accountMaildir,
             defaultAccount: sendingAccount))
     }
 
@@ -3699,13 +3153,6 @@ final class AppState: ObservableObject {
         func owns(_ d: ComposeDraft) -> Bool { d.id == uuid || d.origin?.messageID == mid }
         if let d = composeDraft, owns(d) { return d }
         return minimizedDrafts.first(where: owns) ?? windowedDrafts.values.first(where: owns)
-    }
-
-    /// Raw header map of a maildir file (Bcc / In-Reply-To / References — the
-    /// fields notmuch's JSON omits). Header block only, never the body.
-    nonisolated static func rawHeaders(atPath path: String) -> [String: String]? {
-        guard let data = FileManager.default.contents(atPath: path) else { return nil }
-        return NotmuchClient.headerBlock(data.prefix(65536))
     }
 
     /// Collapse the open draft to a pill (keeping it) so the user can browse.
@@ -3902,84 +3349,4 @@ final class AppState: ObservableObject {
 private extension ParsedMessage {
     /// References chain — not parsed from headers yet, so empty for now.
     var references: [String] { [] }
-}
-
-/// Persisted record of mailing lists the user is on — harvested from
-/// `List-Unsubscribe` headers as mail is opened. A single JSON dict in Application
-/// Support, keyed by sender address so repeats collapse to one entry.
-@MainActor
-final class SubscriptionStore: ObservableObject {
-    @Published private(set) var items: [String: Subscription] = [:]
-    /// Bumps on every mutation so a `NativeList` knows to reload (in-place changes to
-    /// the dict aren't a scalar the table can diff).
-    @Published private(set) var revision = 0
-    private var storeURL: URL { BundledTools.supportDirectory.appendingPathComponent("subscriptions.json") }
-
-    init() { load() }
-
-    /// All subscriptions, most-recently-seen first.
-    var all: [Subscription] { items.values.sorted { $0.lastSeen > $1.lastSeen } }
-
-    func record(_ sub: Subscription) {
-        if var existing = items[sub.id] {
-            // Never downgrade real List-Unsubscribe header info to a scavenged
-            // body link — one HTML-only mail from the sender must not cost the
-            // one-click POST every other mail advertises.
-            if sub.info.fromBody != true || existing.info.fromBody == true {
-                existing.info = sub.info
-            }
-            existing.senderName = sub.senderName
-            existing.lastSubject = sub.lastSubject
-            existing.lastSeen = sub.lastSeen
-            items[sub.id] = existing
-        } else {
-            items[sub.id] = sub
-        }
-        revision += 1
-        persist()
-    }
-
-    /// The user's manual override (row context menu): they finished — or undid —
-    /// an unsubscribe in the browser, and Vireo has no way to know. Their word
-    /// is recorded as their word, in both directions.
-    func setUnsubscribed(_ key: String, _ value: Bool) {
-        guard var s = items[key.lowercased()] else { return }
-        s.unsubscribed = value
-        items[key.lowercased()] = s
-        revision += 1
-        persist()
-    }
-
-    /// Keep the last N attempts per subscription — enough history to debug a
-    /// flaky endpoint without the store growing forever.
-    static let attemptCap = 10
-
-    /// Append an unsubscribe attempt (the row's detail popover shows it raw) and
-    /// optionally flip the unsubscribed flag. Since 0.0.49 the flag flips ONLY on
-    /// KNOWABLE success (a one-click 2xx, a DoH fetch whose page reads as done) —
-    /// hand-offs (browser, mailto) record the attempt and leave the row subscribed;
-    /// "opened the page" is not "unsubscribed" (field incident 2026-07-18: a
-    /// failed browser hand-off displayed as success and got the entry forgotten).
-    func recordAttempt(_ attempt: UnsubscribeAttempt, for key: String, markUnsubscribed: Bool) {
-        guard var s = items[key.lowercased()] else { return }
-        s.attempts = Array((s.attemptLog + [attempt]).suffix(Self.attemptCap))
-        if markUnsubscribed { s.unsubscribed = true }
-        items[key.lowercased()] = s
-        revision += 1
-        persist()
-    }
-
-    func remove(_ key: String) { items[key.lowercased()] = nil; revision += 1; persist() }
-
-    private func load() {
-        guard let data = try? Data(contentsOf: storeURL) else { return }
-        let dec = JSONDecoder(); dec.dateDecodingStrategy = .iso8601
-        if let stored = try? dec.decode([String: Subscription].self, from: data) { items = stored }
-    }
-
-    private func persist() {
-        let enc = JSONEncoder(); enc.dateEncodingStrategy = .iso8601
-        guard let data = try? enc.encode(items) else { return }
-        try? data.write(to: storeURL, options: .atomic)
-    }
 }

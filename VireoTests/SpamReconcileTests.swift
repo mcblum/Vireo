@@ -1,7 +1,7 @@
 import XCTest
 @testable import Vireo
 
-/// The not-spam reconcile's two pure pieces (see AppState.reconcileNotSpamRouting):
+/// The not-spam reconcile's two pure pieces (see TriageEngine.reconcileNotSpamRouting):
 /// the stranded-rescue selector, and the junk-folder file filter that keeps a
 /// reconcile from dragging a message's INBOX/All Mail duplicates into INBOX.
 @MainActor
@@ -10,30 +10,30 @@ final class SpamReconcileTests: XCTestCase {
     // MARK: stranded-rescue selector
 
     func test_selector_isNilWithoutJunkFolders() {
-        XCTAssertNil(AppState.strandedRescueSelector(junkPaths: []))
+        XCTAssertNil(TriageEngine.strandedRescueSelector(junkPaths: []))
     }
 
     func test_selector_matchesCheckedButNotSpamInJunkFolder() {
-        let sel = AppState.strandedRescueSelector(junkPaths: ["work/Spam"])
+        let sel = TriageEngine.strandedRescueSelector(junkPaths: ["work/Spam"])
         XCTAssertEqual(sel, "(folder:\"work/Spam\") and tag:spam-checked and not tag:spam")
     }
 
     func test_selector_orJoinsMultipleAccountsAndQuotesSpaces() {
-        let sel = AppState.strandedRescueSelector(junkPaths: ["work/Spam", "gmail/[Gmail]/Spam"])
+        let sel = TriageEngine.strandedRescueSelector(junkPaths: ["work/Spam", "gmail/[Gmail]/Spam"])
         XCTAssertEqual(sel, "(folder:\"work/Spam\" or folder:\"gmail/[Gmail]/Spam\") and tag:spam-checked and not tag:spam")
     }
 
     // MARK: stranded-spam / external-rescue selectors (the move-it-back war fix)
 
     func test_strandedSpamSelector_requiresTheRoutingMarker() {
-        XCTAssertNil(AppState.strandedSpamSelector(inboxClause: ""))
-        XCTAssertEqual(AppState.strandedSpamSelector(inboxClause: "folder:\"work/INBOX\""),
+        XCTAssertNil(TriageEngine.strandedSpamSelector(inboxClause: ""))
+        XCTAssertEqual(TriageEngine.strandedSpamSelector(inboxClause: "folder:\"work/INBOX\""),
                        "tag:spam and tag:spam-routing and (folder:\"work/INBOX\")")
     }
 
     func test_externalRescueSelector_matchesSpamWithoutTheMarker() {
-        XCTAssertNil(AppState.externalRescueSelector(inboxClause: ""))
-        XCTAssertEqual(AppState.externalRescueSelector(inboxClause: "folder:\"work/INBOX\" or folder:\"gmail/INBOX\""),
+        XCTAssertNil(TriageEngine.externalRescueSelector(inboxClause: ""))
+        XCTAssertEqual(TriageEngine.externalRescueSelector(inboxClause: "folder:\"work/INBOX\" or folder:\"gmail/INBOX\""),
                        "tag:spam and not tag:spam-routing and (folder:\"work/INBOX\" or folder:\"gmail/INBOX\")")
     }
 
@@ -41,8 +41,8 @@ final class SpamReconcileTests: XCTestCase {
     /// either a filing Vireo owes the server (re-route) or an external rescue
     /// (honor) — never both, so the reconcile can't fight itself.
     func test_selectors_areMutuallyExclusiveOnTheMarker() {
-        let stranded = AppState.strandedSpamSelector(inboxClause: "folder:\"a/INBOX\"")!
-        let rescued = AppState.externalRescueSelector(inboxClause: "folder:\"a/INBOX\"")!
+        let stranded = TriageEngine.strandedSpamSelector(inboxClause: "folder:\"a/INBOX\"")!
+        let rescued = TriageEngine.externalRescueSelector(inboxClause: "folder:\"a/INBOX\"")!
         XCTAssertTrue(stranded.contains("tag:spam-routing"))
         XCTAssertTrue(rescued.contains("not tag:spam-routing"))
     }
@@ -64,31 +64,31 @@ final class SpamReconcileTests: XCTestCase {
             "/mail/gmail/[Gmail]/All Mail/cur/2:2,", // duplicate elsewhere — drop
             "/elsewhere/work/Spam/cur/3:2,S",        // outside the maildir root — drop
         ]
-        XCTAssertEqual(AppState.junkFolderFiles(files, junkPaths: junk),
+        XCTAssertEqual(MaildirMessage.junkFolderFiles(files, junkPaths: junk),
                        ["/mail/work/Spam/cur/1:2,S", "/mail/gmail/[Gmail]/Spam/new/2"])
     }
 
     func test_junkFolderFiles_emptyJunkListDropsEverything() {
         MbsyncConfig.maildirRootOverride = "/mail"
-        XCTAssertEqual(AppState.junkFolderFiles(["/mail/work/Spam/cur/1:2,S"], junkPaths: []), [])
+        XCTAssertEqual(MaildirMessage.junkFolderFiles(["/mail/work/Spam/cur/1:2,S"], junkPaths: []), [])
     }
 
     // MARK: stranded-restore selector (undone deletes still stuck in Trash)
 
     func test_restoreSelector_isNilWithoutTrashFolders() {
-        XCTAssertNil(AppState.strandedRestoreSelector(trashPaths: []))
+        XCTAssertNil(TriageEngine.strandedRestoreSelector(trashPaths: []))
     }
 
     func test_restoreSelector_matchesRestorePendingInTrash() {
-        let sel = AppState.strandedRestoreSelector(trashPaths: ["work/Trash", "gmail/[Gmail]/Trash"])
+        let sel = TriageEngine.strandedRestoreSelector(trashPaths: ["work/Trash", "gmail/[Gmail]/Trash"])
         XCTAssertEqual(sel, "(folder:\"work/Trash\" or folder:\"gmail/[Gmail]/Trash\") and tag:restore-pending")
     }
 
     // MARK: stranded-trash selector (deletes the server never heard about)
 
     func test_trashSelector_liftsDeletedExclusionAndScopesToInbox() {
-        XCTAssertNil(AppState.strandedTrashSelector(inboxClause: ""))
-        XCTAssertEqual(AppState.strandedTrashSelector(inboxClause: "folder:\"work/INBOX\""),
+        XCTAssertNil(TriageEngine.strandedTrashSelector(inboxClause: ""))
+        XCTAssertEqual(TriageEngine.strandedTrashSelector(inboxClause: "folder:\"work/INBOX\""),
                        "tag:deleted and (folder:\"work/INBOX\")")
     }
 

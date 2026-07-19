@@ -24,7 +24,8 @@ enum AttachmentOpener {
         let dir = FileManager.default.temporaryDirectory
             .appendingPathComponent("VireoAttachments", isDirectory: true)
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        return dir.appendingPathComponent(filename)
+        // MIME-header filenames are untrusted — never let one become a path.
+        return dir.appendingPathComponent(AttachmentSanitizer.safeFilename(filename))
     }
 
     /// Write to temp and open in the default app.
@@ -49,7 +50,9 @@ enum AttachmentOpener {
 
 /// A received-attachment chip (icon + filename + size). Click = open; the ⋯ menu
 /// offers Open, Open With…, and Save As…; drag the chip onto the Desktop, a
-/// folder, or another app to save/open a copy (see STYLEGUIDE.md).
+/// folder, or another app to save/open a copy (see STYLEGUIDE.md). The drag is
+/// an AppKit file promise via `AttachmentDragSource` — the dropped file keeps
+/// the attachment's exact filename, which SwiftUI's `.draggable` loses.
 struct AttachmentChip: View {
     let attachment: Attachment
     let dragItem: AttachmentDragItem
@@ -75,6 +78,10 @@ struct AttachmentChip: View {
             }
             .buttonStyle(.plain)
             .help("Open \(attachment.filename)")
+            // Takes over mouse handling for the click target: click still
+            // opens (forwarded to onOpen); press-and-move starts the
+            // file-promise drag. The ⋯ menu below stays outside the overlay.
+            .overlay(AttachmentDragSource(item: dragItem, onClick: onOpen))
 
             Menu {
                 Button("Open") { onOpen() }
@@ -88,7 +95,6 @@ struct AttachmentChip: View {
         .padding(.horizontal, 9).padding(.vertical, 6)
         .background(RoundedRectangle(cornerRadius: Theme.controlRadius)
             .fill(hovering ? Color.secondary.opacity(0.18) : Color.secondary.opacity(0.08)))
-        .draggable(dragItem)
         .onHover { inside in
             withAnimation(.easeInOut(duration: 0.12)) { hovering = inside }
             if inside {

@@ -23,7 +23,10 @@ final class NestNotifier {
         for nest in watching {
             let scope = nest.inboxOnly ? " and tag:inbox" : ""
             let query = "(\(nest.query))\(scope) and tag:unread"
-            guard let threads = try? await notmuch.search(.freeText(query), limit: 50) else { continue }
+            // Background per ARCHITECTURE.md rule 2 — no user gesture: this runs
+            // per notify-enabled nest on every changed sync tick.
+            guard let threads = try? await notmuch.search(.freeText(query), limit: 50,
+                                                          lane: .background) else { continue }
             let prior = seen[nest.name]
             seen[nest.name, default: []].formUnion(threads.map(\.topMessageID))
             guard let prior else { continue }   // first pass primes silently

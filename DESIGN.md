@@ -7,10 +7,51 @@ Conventions every contributor (human or AI) follows so the app feels consistent.
 > component, stay consistent, and if you need something new, **spec it there
 > first**. This file covers the broader conventions below.
 
+## Design principles (the north star)
+
+Vireo is **modern, sparse, and calm** — a serious tool with one light-hearted
+thread running through it (the bird). When a decision isn't covered by a concrete
+rule elsewhere in this file, these principles decide:
+
+1. **Sparse by default.** Whitespace does the layout work; chrome earns its place.
+   Every new control, divider, badge, or label starts from "no" — the default
+   answer to "should we also show…" is no. One brand accent (`Theme.accent`) plus
+   one warm pop (`Theme.flag` amber); everything else neutral. Hierarchy comes
+   from typography (weight/size), not from boxes and borders.
+2. **Modern macOS-native.** Vireo should feel like it shipped with this year's
+   macOS: system materials, native menus/alerts/spacing rhythms, dark mode
+   everywhere. Custom chrome exists only where a system control genuinely can't do
+   the job — and then it lives in `UI/` with a STYLEGUIDE entry.
+3. **Instant is a design feature.** Optimistic UI, fixed-height native tables, no
+   spinner for work that's effectively instant. A design that requires the user to
+   wait is the wrong design.
+4. **The bird is a light touch, never a theme park.** The brand bird appears at
+   rare, deliberate moments — launch, empty states, a hover easter egg — and is
+   always decorative, never functional:
+   - **At most one bird moment per surface.** (The reader's bird-on-wire and the
+     list's empty nest are deliberately different art so two panes never show the
+     same bird side by side.)
+   - **Never in the everyday path.** No bird iconography in toolbars, buttons,
+     menus, badges, or anything the user clicks. Triage and chrome stay neutral.
+   - **No cute copy.** Bird visuals pair with plain, factual text ("No message
+     selected"). The cuteness is the bird, not the writing — no puns, no
+     nest/flock/tweet wordplay in UI copy. (Release-note *headlines* are the one
+     licensed exception.)
+   - **New bird art uses the existing vocabulary** — single-stroke line art,
+     `.secondary`-weight strokes, the same grid discipline as `VireoBirdMark` /
+     `NestArt`. If a proposed delight element needs a new visual language, it's
+     probably off-brand.
+5. **Every pixel is accountable.** If a surface can't name the rule or principle
+   it follows, it gets redesigned or removed. Consistency beats novelty; the
+   STYLEGUIDE catalog beats invention.
+
 ## State & data flow (REQUIRED)
 
 `AppState` is the **single source of truth** — one `@MainActor ObservableObject`
-store. Data flows one way:
+store that views read via `@EnvironmentObject`, and the only place persisted
+state mutates. That *contract* is permanent. Its *implementation* is not a
+monolith: AppState is a thin coordinator over extracted engines, and it must stay
+that way — see **"AppState stays spare"** below. Data flows one way:
 
 1. **Views read** state via `@EnvironmentObject` and **dispatch intents** — they
    never mutate the store's arrays. `state.servers.append(…)` in a view is a bug;
@@ -29,6 +70,48 @@ store. Data flows one way:
 If a view needs to change persisted state, add/extend an `AppState` intent — do
 not reach into the published arrays.
 
+## AppState stays spare (REQUIRED)
+
+AppState is the most-observed object in the app (~40 views hold it wholesale via
+`@EnvironmentObject`), so **every `@Published` write invalidates most of the
+window**. History: the file grew toward 4,000 lines, and multiple performance
+regressions traced to hot state or heavy work living on the root store. The
+remedy is the **numbered-cuts program** — engines extracted one responsibility at
+a time on a single consistent pattern (SyncEngine #1, AssistantEngine #2,
+TriageEngine #3, FolderStore #4, SpamPipeline #5, OutboxEngine #6, ReminderEngine
+#7, ContactStore #8, UnreadCounter #9, UnsubscribeEngine #10, plus
+SearchFieldModel, SnippetStore, SelectionModel, and UndoModel — the last two
+carry the per-click message-selection churn and the undo stack/toast, so a click
+or a delete invalidates only their own observers). The rules that keep it spare:
+
+1. **New subsystems start as engines, never as AppState methods.** Build a class
+   in `Backend/` (or `App/` for UI-adjacent models) with a **hooks struct** for
+   its AppState touchpoints, let it own its state, and inject it as its own
+   `environmentObject` (see the wiring in `VireoApp.swift`). Copy the pattern
+   from an existing engine verbatim — no DI frameworks.
+2. **No new `@Published` on AppState without a written justification** — a
+   comment stating why it can't live on an engine. Hot-frequency state (anything
+   changing on a timer, per sync tick, per keystroke, or per classification) is
+   disqualified outright: it gets its own ObservableObject so its churn
+   invalidates only its own observers. This split is why sync progress, search
+   typing, unread badges, and LLM activity don't redraw the window.
+3. **No I/O on the root store.** Networking, file reads, parsing, and subprocess
+   calls are engine work. (The unsubscribe HTTP client that once lived on
+   AppState was the cautionary tale — cut #10.)
+4. **Pure logic is `nonisolated static` with test pins**, owned by the type whose
+   domain it is — not AppState-by-accident. Existing examples:
+   `stableQueryText`, `cascadeServerRename`, `notSpamClause`.
+5. **`Backend/` never extends AppState.** The Workflows `extension AppState`
+   files are legacy being unwound — do not copy that shape. Extensions can't add
+   stored properties, so engine state leaks back onto the root and the layer
+   boundary becomes a fiction.
+6. **Forwarders are good.** Thin AppState wrappers that delegate to engines ARE
+   the narrow API that keeps the L0–L3 pipeline contract (ARCHITECTURE.md) in one
+   place. Don't flatten them to save lines — line count is not the goal;
+   publish-frequency and main-thread hygiene are.
+7. **Equality-guard every publish.** A same-value publish is a free window
+   invalidation. (Already house style — keep it.)
+
 ## Mail operations are events (REQUIRED)
 
 Operations that several layers care about — **mark spam / not-spam, trash, archive,
@@ -40,7 +123,7 @@ listeners subscribe in `subscribeToMailEvents()` and each does its own thing:
   it out to every classifier, so bogofilter learns and rules/LLM no-op).
 - The assistant reconciles its activity log + inline verdicts + `llm-*` tags, and
   teaches the model when it had disagreed.
-- The undo log (`AppState.undoStack` / `UndoableOperation`) records each user op with the
+- The undo log (`UndoModel` / `UndoableOperation`) records each user op with the
   inverse needed to reverse it (⌘Z). This is the canonical example of the rule paying off:
   Undo was added as **one more `sink`**, not by touching any triage verb. The `.outcome`
   event carries the pre-move `files` (so the source folder resolves) and the destination,
@@ -73,6 +156,7 @@ shape is needed, build a component for it in `UI/` and reuse it.
 | `TriageButton` (`UI/TriageButton.swift`) | Icon-only triage actions (flag/read/archive/trash/spam) in list rows + reader toolbar — faint chip, hover deepen, hand cursor. |
 | `TriageMenu` (`UI/TriageButton.swift`) | A pull-down (e.g. Move to folder) styled identically to `TriageButton`, so menus sit flush in a triage cluster instead of reading as a bare icon. |
 | `TextPillButton` (`UI/TextPillButton.swift`) | Small text chip button (assistant chips, "Load all", "Retry") — pill fill, hover bg, hand cursor. |
+| `HoverLinkText` (`UI/HoverLinkText.swift`) | Inline text link — plain text, hover underline + hand cursor; for quiet actions where a chip would read as a badge. |
 | `VireoBirdMark` (`UI/VireoBird.swift`) | The brand bird (app-icon line art) as animated vector strokes — launch splash, long-running waits. `animated: false` for a static mark; `perch: false` drops the twig/leaf so it can sit on something else. |
 | `BirdOnWireEmptyState` (`UI/BirdOnWire.swift`) | The reader pane's empty state — the bird on a wire with a speech bubble ("No message selected"). Not for setup prompts with action buttons. |
 | `NestEmptyState` (`UI/EmptyNest.swift`) | The message list's empty state — a line-art empty nest with the message below ("No messages"). Keeps the two panes' empty art distinct. |

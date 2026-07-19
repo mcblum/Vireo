@@ -14,45 +14,45 @@ final class SpamContextTests: XCTestCase {
     // MARK: - isSpamContext
 
     func test_smartSpamViewIsSpamContext() {
-        XCTAssertTrue(AppState.isSpamContext("spam", junkPaths: junk))
+        XCTAssertTrue(QueryBuilder.isSpamContext("spam", junkPaths: junk))
     }
 
     func test_junkRoleFolderIsSpamContext() {
-        XCTAssertTrue(AppState.isSpamContext("folder:acct/[Gmail]/Spam", junkPaths: junk))
-        XCTAssertTrue(AppState.isSpamContext("folder:work/Junk", junkPaths: junk))
+        XCTAssertTrue(QueryBuilder.isSpamContext("folder:acct/[Gmail]/Spam", junkPaths: junk))
+        XCTAssertTrue(QueryBuilder.isSpamContext("folder:work/Junk", junkPaths: junk))
     }
 
     func test_ordinaryFolderIsNot() {
-        XCTAssertFalse(AppState.isSpamContext("folder:acct/INBOX", junkPaths: junk))
-        XCTAssertFalse(AppState.isSpamContext("folder:acct/Receipts", junkPaths: junk))
+        XCTAssertFalse(QueryBuilder.isSpamContext("folder:acct/INBOX", junkPaths: junk))
+        XCTAssertFalse(QueryBuilder.isSpamContext("folder:acct/Receipts", junkPaths: junk))
     }
 
     func test_groupCommonJunkIsSpamContext() {
-        XCTAssertTrue(AppState.isSpamContext("gfolder:Junk:Family", junkPaths: junk))
-        XCTAssertFalse(AppState.isSpamContext("gfolder:Trash:Family", junkPaths: junk))
+        XCTAssertTrue(QueryBuilder.isSpamContext("gfolder:Junk:Family", junkPaths: junk))
+        XCTAssertFalse(QueryBuilder.isSpamContext("gfolder:Trash:Family", junkPaths: junk))
     }
 
     func test_smartViewsAndNilAreNot() {
-        XCTAssertFalse(AppState.isSpamContext(nil, junkPaths: junk))
-        XCTAssertFalse(AppState.isSpamContext("inbox", junkPaths: junk))
-        XCTAssertFalse(AppState.isSpamContext("unread", junkPaths: junk))
-        XCTAssertFalse(AppState.isSpamContext("saved:spamish", junkPaths: junk))
+        XCTAssertFalse(QueryBuilder.isSpamContext(nil, junkPaths: junk))
+        XCTAssertFalse(QueryBuilder.isSpamContext("inbox", junkPaths: junk))
+        XCTAssertFalse(QueryBuilder.isSpamContext("unread", junkPaths: junk))
+        XCTAssertFalse(QueryBuilder.isSpamContext("saved:spamish", junkPaths: junk))
     }
 
     // MARK: - notSpamClause (the rescue selector's spam-side arm)
 
     func test_clauseNamesTagInboxAndJunkFolders() {
-        let clause = AppState.notSpamClause(inboxClause: "folder:\"acct/INBOX\"", junkPaths: junk)
+        let clause = QueryBuilder.notSpamClause(inboxClause: "folder:\"acct/INBOX\"", junkPaths: junk)
         XCTAssertEqual(clause,
             "(tag:spam or (folder:\"acct/INBOX\") or folder:\"acct/[Gmail]/Spam\" or folder:\"work/Junk\")")
     }
 
     func test_clauseWithoutInboxStillCoversJunkFolders() {
-        let clause = AppState.notSpamClause(inboxClause: "", junkPaths: ["acct/[Gmail]/Spam"])
+        let clause = QueryBuilder.notSpamClause(inboxClause: "", junkPaths: ["acct/[Gmail]/Spam"])
         XCTAssertEqual(clause, "(tag:spam or folder:\"acct/[Gmail]/Spam\")")
     }
 
     func test_clauseDegradesToTagOnlyWithNothingResolved() {
-        XCTAssertEqual(AppState.notSpamClause(inboxClause: "", junkPaths: []), "(tag:spam)")
+        XCTAssertEqual(QueryBuilder.notSpamClause(inboxClause: "", junkPaths: []), "(tag:spam)")
     }
 }

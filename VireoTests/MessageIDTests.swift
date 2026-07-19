@@ -1,7 +1,7 @@
 import XCTest
 @testable import Vireo
 
-/// Tests for `AppState.messageID(fromFile:)` — the single identity function that
+/// Tests for `MaildirMessage.messageID(fromFile:)` — the single identity function that
 /// every id:-keyed lookup (notmuch tags, the assistant verdict store, the inline
 /// badge) depends on. The regression that motivated these: an email with no
 /// `Message-ID` header silently produced `nil`, so its spam verdict never reached
@@ -34,7 +34,7 @@ final class MessageIDTests: XCTestCase {
 
         body
         """)
-        XCTAssertEqual(AppState.messageID(fromFile: path), "abc123@example.com")
+        XCTAssertEqual(MaildirMessage.messageID(fromFile: path), "abc123@example.com")
     }
 
     func test_isCaseInsensitiveOnHeaderName() throws {
@@ -44,7 +44,7 @@ final class MessageIDTests: XCTestCase {
 
         body
         """)
-        XCTAssertEqual(AppState.messageID(fromFile: path), "lower@example.com")
+        XCTAssertEqual(MaildirMessage.messageID(fromFile: path), "lower@example.com")
     }
 
     func test_stripsInternalWhitespace_toMatchNotmuchNormalization() throws {
@@ -55,7 +55,7 @@ final class MessageIDTests: XCTestCase {
 
         body
         """)
-        XCTAssertEqual(AppState.messageID(fromFile: path), #"a."LOCALSERVICE"@b"#)
+        XCTAssertEqual(MaildirMessage.messageID(fromFile: path), #"a."LOCALSERVICE"@b"#)
     }
 
     func test_fallsBackToNotmuchSyntheticID_whenNoHeader() throws {
@@ -63,7 +63,7 @@ final class MessageIDTests: XCTestCase {
         let raw = "From: spammer@example.com\nSubject: following request\n\nBuy now, act fast!\n"
         let url = dir.appendingPathComponent("nomid.eml")
         try Data(raw.utf8).write(to: url)
-        XCTAssertEqual(AppState.messageID(fromFile: url.path),
+        XCTAssertEqual(MaildirMessage.messageID(fromFile: url.path),
                        "notmuch-sha1-8d51786385016cc5ceec7a2d9eb138e6fd5a7b7d")
     }
 
@@ -79,14 +79,14 @@ final class MessageIDTests: XCTestCase {
         let path = try writeFixture(
             "From: spammer@example.com\nMessage-ID: bare-no-brackets@example.com\n\nx\n",
             name: "bare.eml")
-        XCTAssertEqual(AppState.messageID(fromFile: path), "bare-no-brackets@example.com")
+        XCTAssertEqual(MaildirMessage.messageID(fromFile: path), "bare-no-brackets@example.com")
     }
 
     func test_bareMessageID_keepsInternalSpacesAndCase() throws {
         // Contrast with the bracketed path, where notmuch strips whitespace.
         let path = try writeFixture(
             "From: a@b.c\nMessage-ID: Bare With Spaces@X.Y\n\nx\n", name: "spaces.eml")
-        XCTAssertEqual(AppState.messageID(fromFile: path), "Bare With Spaces@X.Y")
+        XCTAssertEqual(MaildirMessage.messageID(fromFile: path), "Bare With Spaces@X.Y")
     }
 
     func test_overlongID_compressedToSha1OfIDPlusNul() throws {
@@ -97,13 +97,13 @@ final class MessageIDTests: XCTestCase {
         let long = String(repeating: "u", count: 250) + "@e.x"   // 254 bytes
         let path = try writeFixture(
             "From: a@b.c\nMessage-ID: <\(long)>\n\nb\n", name: "long.eml")
-        XCTAssertEqual(AppState.messageID(fromFile: path),
+        XCTAssertEqual(MaildirMessage.messageID(fromFile: path),
                        "notmuch-sha1-074279da7d0fbb73b51431f3ac2083529962ad16")
         // Boundary: 189 bytes kept verbatim, 190 compressed.
         let keep = String(repeating: "v", count: 185) + "@e.x"   // 189 bytes
-        XCTAssertEqual(AppState.normalizedNotmuchID(keep), keep)
+        XCTAssertEqual(MaildirMessage.normalizedNotmuchID(keep), keep)
         let compress = String(repeating: "v", count: 186) + "@e.x"   // 190 bytes
-        XCTAssertEqual(AppState.normalizedNotmuchID(compress),
+        XCTAssertEqual(MaildirMessage.normalizedNotmuchID(compress),
                        "notmuch-sha1-064ee9ec98dcf39d645669a41b34fa61d1c4afc7")
     }
 
@@ -113,12 +113,12 @@ final class MessageIDTests: XCTestCase {
         let raw = "From: a@b.c\nMessage-ID: \n\nx\n"
         let url = dir.appendingPathComponent("empty.eml")
         try Data(raw.utf8).write(to: url)
-        let id = AppState.messageID(fromFile: url.path)
+        let id = MaildirMessage.messageID(fromFile: url.path)
         XCTAssertEqual(id?.hasPrefix("notmuch-sha1-"), true)
         XCTAssertEqual(id?.count, "notmuch-sha1-".count + 40)   // 40-char hex digest
     }
 
     func test_returnsNil_whenFileMissing() {
-        XCTAssertNil(AppState.messageID(fromFile: dir.appendingPathComponent("nope.eml").path))
+        XCTAssertNil(MaildirMessage.messageID(fromFile: dir.appendingPathComponent("nope.eml").path))
     }
 }

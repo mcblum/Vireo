@@ -173,8 +173,8 @@ final class SenderRuleStore: ObservableObject {
 enum MailSender {
     /// The sender address for the message at maildir path `file`, or nil.
     static func address(file: String) -> String? {
-        guard let data = FileManager.default.contents(atPath: file) else { return nil }
-        let head = data.prefix(16 * 1024)   // the From header is always near the top
+        // Bounded read — the From header is always near the top; never pull the whole file.
+        guard let head = MaildirMessage.headData(atPath: file, limit: 16 * 1024) else { return nil }
         guard let text = String(data: head, encoding: .utf8) ?? String(data: head, encoding: .isoLatin1) else { return nil }
         var headers: [String] = []
         for raw in text.split(separator: "\n", omittingEmptySubsequences: false) {

@@ -139,7 +139,7 @@ struct AssistantPanel: View {
             WorkflowActivityView(log: state.workflowActivity)
         case .subscriptions:
             SubscriptionsList(store: state.subscriptions) { sub in
-                state.unsubscribe(sub.info, from: EmailAddress(name: sub.senderName, address: sub.senderEmail))
+                state.unsubscribe(sub)
             }
         case .logs:
             AssistantLogView()

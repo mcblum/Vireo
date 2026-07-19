@@ -912,7 +912,7 @@ private struct ServerForm: View {
 /// run with the assistant off, and parking them under an "Enable AI" toggle
 /// reads as if that toggle gates them.
 private struct SubscriptionsSettings: View {
-    // Read by AppState.unsubscribe via UnsubscribeDNS.current.
+    // Read by UnsubscribeEngine.unsubscribe via UnsubscribeDNS.current.
     @AppStorage(UnsubscribeDNS.storageKey) private var unsubscribeDNSRaw = UnsubscribeDNS.system.rawValue
     // Read by the blocked-page sheet via UnsubscribeWebhook.url.
     @AppStorage(UnsubscribeWebhook.storageKey) private var blockedWebhookRaw = ""
@@ -939,7 +939,7 @@ private struct SubscriptionsSettings: View {
                     Tip("When your DNS filter blocks an unsubscribe page, Vireo can call this webhook with the blocked domain — point it at n8n, Home Assistant, or a Pi-hole script that whitelists the domain. Vireo then waits for the page to become reachable and opens it in your browser. Only called when you click “Unblock via Webhook” on the blocked-page dialog, never automatically.", icon: "bolt.horizontal")
                     // The exact request the webhook receives, so an endpoint can be
                     // built against it without reading Vireo's source. Keys mirror
-                    // AppState.blockedWebhookPayload (JSON keys are sorted).
+                    // UnsubscribeEngine.blockedWebhookPayload (JSON keys are sorted).
                     Text(UnsubscribeWebhook.payloadExample)
                         .font(.system(.caption, design: .monospaced))
                         .textSelection(.enabled)

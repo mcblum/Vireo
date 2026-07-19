@@ -31,6 +31,14 @@ struct MessageActions {
     let scope: Scope
     /// Selection size (list multi-select); 1 everywhere else.
     var count: Int = 1
+    /// The sender is a KNOWN mailing list — a SubscriptionStore entry exists.
+    /// `AppState.messageActions` resolves the lookup at menu-open time;
+    /// multi-select thread menus leave it false (many senders, no single
+    /// list to leave).
+    var hasKnownSubscription: Bool = false
+    /// That known list is already marked unsubscribed (a one-click 2xx, a DoH
+    /// confirm, or the user's word via the drawer row menu).
+    var isUnsubscribed: Bool = false
 
     // MARK: - Collapses
 
@@ -64,6 +72,36 @@ struct MessageActions {
 
     /// The snooze slot: a fresh snooze, or Wake inside the Snoozed view.
     var snoozeIsWake: Bool { inSnoozedContext }
+
+    // MARK: - Unsubscribe
+
+    /// Unsubscribe rides the MENU surfaces (context/sub-row/overflow menus)
+    /// and the reader header link for known list senders — deliberately no
+    /// triage-cluster icon (owner spacing ruling 2026-07-19). Hidden on
+    /// drafts (the triage collapse) and in spam contexts — unsubscribing from
+    /// spam confirms a live address, so the spam-family verbs own that
+    /// surface. Trash still shows it: the list outlives one trashed mail.
+    var showsUnsubscribe: Bool { hasKnownSubscription && !isDraft && !inSpamContext }
+
+    /// The verb stays LIVE after an unsubscribe (the `spamAction` pattern —
+    /// an actionable flip, never a dead disabled label): this surface is seen
+    /// again exactly when mail keeps arriving, and "Unsubscribe Again" both
+    /// names the state and re-runs the flow.
+    var unsubscribeAction: (label: String, systemImage: String, help: String) {
+        isUnsubscribed
+            ? ("Unsubscribe Again", "bell.slash", "Marked unsubscribed, but mail keeps coming — run it again")
+            : ("Unsubscribe", "bell.slash", "Unsubscribe from this list")
+    }
+
+    /// The reader metadata header's quiet affordance (owner's ruling
+    /// 2026-07-19): while subscribed, an actionable text LINK; once
+    /// unsubscribed, calm non-interactive state text — the menus keep the
+    /// live "Unsubscribe Again" verb via `unsubscribeAction`. Nil = the
+    /// header shows nothing.
+    var headerUnsubscribe: (text: String, isActionable: Bool)? {
+        guard showsUnsubscribe else { return nil }
+        return isUnsubscribed ? ("Unsubscribed", false) : ("Unsubscribe", true)
+    }
 
     // MARK: - Count/scope-aware labels
 
