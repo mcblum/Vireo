@@ -2,8 +2,9 @@ import SwiftUI
 
 /// First-run setup wizard — a full-window overlay (like `LaunchOverlay`) that
 /// supersedes the empty state until the user has a syncing account. One centered
-/// card walks Welcome → Account → Assistant → Default client → Done; the inbox
-/// renders underneath the whole time, so completion is just a fade.
+/// card walks Welcome → Account → Notifications → Assistant → Default client →
+/// Diagnostics → Done; the inbox renders underneath the whole time, so
+/// completion is just a fade.
 ///
 /// Navigation lives in the card footer (Back · progress dots · Skip/Continue);
 /// panes with a real action (verify account, enable assistant, set default)
@@ -70,6 +71,7 @@ struct OnboardingView: View {
             switch flow.step {
             case .welcome:       WelcomePane()
             case .account:       AccountPane(onAdvance: { flow.advance() })
+            case .notifications: NotificationsPane()
             case .assistant:     AssistantOptInPane(onAdvance: { flow.advance() })
             case .defaultClient: DefaultMailClientPane()
             case .diagnostics:   DiagnosticsOptInPane(onAdvance: { flow.advance() })
@@ -107,6 +109,14 @@ struct OnboardingView: View {
             } else {
                 Button("Continue") { flow.advance() }.buttonStyle(.borderedProminent)
             }
+        case .notifications:
+            // The pane's toggle live-applies; Continue just confirms — and,
+            // with the toggle on, asks macOS for banner permission NOW (the
+            // moment of expressed intent, not a surprise at the first arrival).
+            Button("Continue") {
+                state.confirmNewMailNotificationChoice()
+                flow.advance()
+            }.buttonStyle(.borderedProminent)
         case .assistant:
             Button("Skip") { flow.advance() }.buttonStyle(.bordered)
         case .defaultClient:

@@ -42,16 +42,21 @@ struct NotificationSettings: View {
             Section("Pipelines") {
                 Tip("Notification rules built on search — any query can carry a bell. **Time Sensitive** breaks through Focus, **Quiet** files into Notification Center without a banner.", icon: "bell.badge")
 
-                // One-click starters, each hidden once a pipeline covers its query.
+                // One-click starters, each hidden once a pipeline covers its
+                // query (pipelineCovers/addPipelinePreset — the same shared
+                // pair the onboarding Notifications step uses). New Mail is the
+                // first-run seed; its starter here is the one-click way back
+                // for anyone who turned it off.
                 let presets: [(NotificationPipeline, String, String)] = [
+                    (.newMail, "Any New Mail", "envelope.badge"),
                     (.humansOnly, "Notify for People Only", "person.wave.2"),
                     (.newslettersQuietly, "Newsletters, Quietly", "newspaper"),
                     (.strangersQuietly, "Strangers, Quietly", "person.crop.circle.badge.questionmark"),
                 ]
                 HStack(spacing: 8) {
                     ForEach(presets, id: \.0.name) { preset, title, icon in
-                        if !state.pipelines.contains(where: { $0.query == preset.query }) {
-                            Button { state.addPipeline(preset) } label: {
+                        if !state.pipelineCovers(preset) {
+                            Button { state.addPipelinePreset(preset) } label: {
                                 Label(title, systemImage: icon)
                             }
                         }

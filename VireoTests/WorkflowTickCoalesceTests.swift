@@ -19,6 +19,11 @@ final class WorkflowTickCoalesceTests: XCTestCase {
             .appendingPathComponent("workflow-coalesce-tests-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: tempRoot, withIntermediateDirectories: true)
         BundledTools.supportDirectoryOverride = tempRoot
+        // An EXISTING-install shape (config.json present, empty): keeps the
+        // first-run New Mail seed (FirstRunSeed) out — this suite needs a
+        // store with no active workflows so passes stay quick and flag-only.
+        try Data(#"{"servers": [], "accounts": []}"#.utf8)
+            .write(to: tempRoot.appendingPathComponent("config.json"))
     }
 
     override func tearDownWithError() throws {

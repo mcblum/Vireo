@@ -41,8 +41,8 @@ final class OnboardingFlowTests: XCTestCase {
 
     func test_backStepsToPreviousStep() {
         var flow = OnboardingFlow()
-        flow.advance(); flow.advance()          // welcome → account → assistant
-        XCTAssertEqual(flow.step, .assistant)
+        flow.advance(); flow.advance()          // welcome → account → notifications
+        XCTAssertEqual(flow.step, .notifications)
         flow.back()
         XCTAssertEqual(flow.step, .account)
     }
@@ -51,10 +51,21 @@ final class OnboardingFlowTests: XCTestCase {
         var flow = OnboardingFlow()
         XCTAssertFalse(flow.canSkip)            // welcome
         flow.advance(); XCTAssertTrue(flow.canSkip)   // account
+        flow.advance(); XCTAssertTrue(flow.canSkip)   // notifications
         flow.advance(); XCTAssertTrue(flow.canSkip)   // assistant
         flow.advance(); XCTAssertTrue(flow.canSkip)   // defaultClient
         flow.advance(); XCTAssertTrue(flow.canSkip)   // diagnostics
         flow.advance(); XCTAssertFalse(flow.canSkip)  // done
+    }
+
+    func test_notificationsStepFollowsAccount() {
+        // The ask sits right after account setup — the first "how should mail
+        // behave" question, before the assistant opt-in.
+        var flow = OnboardingFlow()
+        flow.advance(); flow.advance()          // welcome → account → notifications
+        XCTAssertEqual(flow.step, .notifications)
+        flow.advance()
+        XCTAssertEqual(flow.step, .assistant)
     }
 
     func test_shouldShowOnlyForFreshInstall() {

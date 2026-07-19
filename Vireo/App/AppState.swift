@@ -773,7 +773,14 @@ final class AppState: ObservableObject {
         // first engine tick (no retroactive storm).
         let pipelineMigration = PipelineWorkflowMigration.migrate(pipelines: cfg.pipelines,
                                                                   into: cfg.workflows)
-        workflows = pipelineMigration.workflows
+        // A TRUE first run (no config.json yet) seeds the New Mail notification
+        // pipeline — a fresh install must notify like a mail client unless the
+        // user says otherwise (the onboarding Notifications step asks, toggle
+        // pre-on). Config existence is the once-ever gate: the `!existed` save
+        // below writes config.json, so deletions are permanent and existing
+        // installs never get a surprise workflow. See FirstRunSeed.
+        workflows = FirstRunSeed.seed(workflows: pipelineMigration.workflows,
+                                      configExisted: existed).workflows
         authorizedWebhookHosts = cfg.authorizedWebhookHosts
         defaultAccount = cfg.defaultAccount
         // Legacy dev configs carried a per-account plain-text `signature`
@@ -1667,6 +1674,42 @@ final class AppState: ObservableObject {
     func addPipeline(_ pipeline: NotificationPipeline) {
         addWorkflow(Workflow(pipeline: pipeline))
         if pipeline.enabled { Task { _ = await ReminderStore.ensureAuthorized() } }
+    }
+
+    /// True when a pipeline already covers this preset's query — the Settings ▸
+    /// Notifications starters hide themselves on it, and the onboarding
+    /// Notifications toggle reads it as the current truth. One definition of
+    /// "covered", shared by both surfaces.
+    func pipelineCovers(_ preset: NotificationPipeline) -> Bool {
+        pipelines.contains { $0.query == preset.query }
+    }
+
+    /// One-click preset add (the Settings starters and onboarding both land
+    /// here): a no-op when covered, so neither surface can ever duplicate.
+    func addPipelinePreset(_ preset: NotificationPipeline) {
+        guard !pipelineCovers(preset) else { return }
+        addPipeline(preset)
+    }
+
+    /// The onboarding Notifications toggle (live-apply, like the pipelines
+    /// lens): ON ensures the New Mail rule exists, OFF deletes it — the
+    /// first-run seed (`FirstRunSeed`) is what OFF removes on a fresh install.
+    /// No macOS permission prompt here; that waits for Continue (the moment of
+    /// expressed intent) or, failing that, the first banner post.
+    func setNewMailNotifications(_ on: Bool) {
+        if on {
+            addPipelinePreset(.newMail)
+        } else if let existing = pipelines.first(where: { $0.query == NotificationPipeline.newMail.query }) {
+            removePipeline(existing.id)
+        }
+    }
+
+    /// The Notifications step's Continue with the toggle on is the natural
+    /// consent point — ask macOS for banner permission now, not as a surprise
+    /// at the first arrival. Continue with it off asks for nothing.
+    func confirmNewMailNotificationChoice() {
+        guard pipelineCovers(.newMail) else { return }
+        Task { _ = await ReminderStore.ensureAuthorized() }
     }
 
     /// Apply a lens edit to the underlying workflow — enable/disable priming,

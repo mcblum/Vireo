@@ -1,6 +1,6 @@
 import SwiftUI
 
-// The five onboarding steps' content. Navigation (Back/Skip/Continue/dots) is
+// The onboarding steps' content. Navigation (Back/Skip/Continue/dots) is
 // owned by OnboardingView's footer; a pane only renders its own primary action
 // when it has one (verify account, enable assistant, set default client).
 
@@ -74,6 +74,46 @@ struct AccountPane: View {
         Account(displayName: "", address: "", username: "",
                 server: state.servers.first?.name ?? "",
                 maildir: "", keychainService: "Vireo", authMethod: .password)
+    }
+}
+
+// MARK: - Notifications (the "silent by default" ask)
+
+/// The notifications ask. A fresh install seeds the New Mail rule at first
+/// launch (`FirstRunSeed`) so mail never lands silently — this step is where
+/// the user gets to say no. The toggle is a live lens over "does the New Mail
+/// rule exist" (pre-ON on a fresh install, honest on a Help ▸ Setup Wizard
+/// re-run), so what it shows is always what's true. Continue with it on asks
+/// macOS for banner permission — the moment of expressed intent; toggled off,
+/// the rule is deleted and nothing is asked.
+struct NotificationsPane: View {
+    @EnvironmentObject var state: AppState
+
+    private var notifying: Bool { state.pipelineCovers(.newMail) }
+
+    var body: some View {
+        VStack(spacing: 14) {
+            Image(systemName: notifying ? "bell.badge" : "bell.slash")
+                .font(.system(size: 40))
+                .foregroundStyle(notifying ? Theme.accent : .secondary)
+            Text("Get a notification when new mail arrives").font(Theme.title)
+            Text("A system banner for each new message that lands in your inbox. Turn it off if you'd rather check mail on your own time.")
+                .font(.caption).foregroundStyle(.secondary)
+                .multilineTextAlignment(.center)
+                .fixedSize(horizontal: false, vertical: true)
+            Toggle("Notify me about new mail", isOn: Binding(
+                get: { state.pipelineCovers(.newMail) },
+                set: { state.setNewMailNotifications($0) }))
+                .toggleStyle(.switch)
+            // Honest about the mechanics: this is an ordinary notification
+            // rule, already saved, and fully theirs to change or remove.
+            Text("This is saved as a notification rule — see it, tune it, or delete it anytime in Settings › Notifications. Continuing with it on will ask macOS for permission to show banners.")
+                .font(.caption2).foregroundStyle(.tertiary)
+                .multilineTextAlignment(.center)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .frame(maxWidth: .infinity)
+        .padding(.vertical, 20)
     }
 }
 

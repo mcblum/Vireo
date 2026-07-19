@@ -43,4 +43,14 @@ final class NotificationPipelineTests: XCTestCase {
         XCTAssertEqual(p.priority, .timeSensitive)
         XCTAssertTrue(p.query.contains("is:human"))
     }
+
+    func test_newMailPreset_isStandardInboxRule() {
+        // The first-run seed: a normal banner (not time-sensitive, not quiet)
+        // for unread INBOX arrivals only — server-filed mail stays quiet.
+        let p = NotificationPipeline.newMail
+        XCTAssertEqual(p.priority, .standard)
+        XCTAssertTrue(p.enabled)
+        XCTAssertTrue(p.sound)
+        XCTAssertEqual(p.query, "is:inbox is:unread")
+    }
 }

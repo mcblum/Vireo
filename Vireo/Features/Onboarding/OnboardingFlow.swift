@@ -3,7 +3,7 @@ import Foundation
 /// The onboarding wizard's step sequence. Raw values give a cheap ordered
 /// walk (advance/back) and drive the progress dots.
 enum OnboardingStep: Int, CaseIterable {
-    case welcome, account, assistant, defaultClient, diagnostics, done
+    case welcome, account, notifications, assistant, defaultClient, diagnostics, done
 }
 
 /// Pure step machine for the first-run wizard — a value type with no SwiftUI
@@ -26,7 +26,8 @@ struct OnboardingFlow: Equatable {
     /// Every step between Welcome and Done is optional. Skip == advance
     /// without performing the step's action.
     var canSkip: Bool {
-        step == .account || step == .assistant || step == .defaultClient || step == .diagnostics
+        step == .account || step == .notifications || step == .assistant
+            || step == .defaultClient || step == .diagnostics
     }
 
     /// First-run gate: show the wizard only for a fresh install that has never

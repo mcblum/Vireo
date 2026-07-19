@@ -61,6 +61,15 @@ struct NotificationPipeline: Identifiable, Codable, Hashable {
         sound = try c.decodeIfPresent(Bool.self, forKey: .sound) ?? true
     }
 
+    /// A banner for every new message that lands in the inbox — what "a mail
+    /// app that notifies" means before any tuning. This is the first-run seed
+    /// (`FirstRunSeed`) and the onboarding Notifications step's subject; it
+    /// scopes to `is:inbox` so server-filed mail (Lists, Archive) stays quiet,
+    /// matching what every stock mail client calls "new mail".
+    static var newMail: NotificationPipeline {
+        NotificationPipeline(name: "New Mail", query: "is:inbox is:unread")
+    }
+
     /// The one-click default: banners for real people, quiet for everything
     /// else (which, since only pipelines and Nests notify, means silence).
     static var humansOnly: NotificationPipeline {
