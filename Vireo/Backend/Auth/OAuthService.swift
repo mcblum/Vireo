@@ -19,9 +19,9 @@ actor OAuthService {
         }
     }
 
-    private let authEndpoint = "https://accounts.google.com/o/oauth2/v2/auth"
+    private static let authEndpoint = "https://accounts.google.com/o/oauth2/v2/auth"
     private let tokenEndpoint = "https://oauth2.googleapis.com/token"
-    private let scope = "https://mail.google.com/"
+    private static let scope = "https://mail.google.com/"
 
     /// Refresh-token Keychain service.
     static let refreshService = "Vireo-oauth-refresh"
@@ -38,23 +38,18 @@ actor OAuthService {
     func signIn(email: String, clientID: String, clientSecret: String) async throws -> String {
         let verifier = Self.randomURLSafe(64)
         let challenge = Self.codeChallenge(verifier)
+        // CSRF `state` nonce (RFC 6749 §10.12): the redirect that comes back to
+        // the loopback listener must echo it, or its code is refused — a forged
+        // redirect (login CSRF: attacker plants THEIR code so mail gets synced
+        // into an account they read) can't know the nonce.
+        let state = Self.randomURLSafe(32)
 
-        let (port, codeTask) = try await startLoopback()
+        let (port, codeTask) = try await startLoopback(expectedState: state)
         let redirect = "http://127.0.0.1:\(port)"
 
-        var comps = URLComponents(string: authEndpoint)!
-        comps.queryItems = [
-            .init(name: "client_id", value: clientID),
-            .init(name: "redirect_uri", value: redirect),
-            .init(name: "response_type", value: "code"),
-            .init(name: "scope", value: scope),
-            .init(name: "code_challenge", value: challenge),
-            .init(name: "code_challenge_method", value: "S256"),
-            .init(name: "access_type", value: "offline"),
-            .init(name: "prompt", value: "consent"),
-            .init(name: "login_hint", value: email),
-        ]
-        guard let url = comps.url, NSWorkspace.shared.open(url) else { throw OAuthError.browser }
+        guard let url = Self.authRequestURL(clientID: clientID, redirect: redirect,
+                                            challenge: challenge, email: email, state: state),
+              NSWorkspace.shared.open(url) else { throw OAuthError.browser }
 
         let code = try await codeTask.value
         let tokens = try await exchange(grant: [
@@ -154,16 +149,27 @@ actor OAuthService {
 
     // MARK: - Loopback listener
 
+    /// Listener parameters pinned to 127.0.0.1 with an OS-assigned ephemeral
+    /// port — the redirect listener must never accept connections from other
+    /// hosts on the network (same pinning as `MCPServer`). Internal (not
+    /// private) so OAuthServiceTests can assert the pin and live-bind it.
+    static func loopbackListenerParameters() -> NWParameters {
+        let params = NWParameters.tcp
+        params.requiredLocalEndpoint = NWEndpoint.hostPort(host: .ipv4(.loopback), port: .any)
+        return params
+    }
+
     /// Start an HTTP listener on an ephemeral loopback port. Returns the port and
-    /// a task that resolves to the `code` query param once the redirect arrives.
-    private func startLoopback() async throws -> (UInt16, Task<String, Error>) {
-        let listener = try NWListener(using: .tcp, on: .any)
+    /// a task that resolves to the `code` query param once a redirect carrying
+    /// the expected `state` nonce arrives.
+    private func startLoopback(expectedState: String) async throws -> (UInt16, Task<String, Error>) {
+        let listener = try NWListener(using: Self.loopbackListenerParameters())
         let box = CodeBox()
         listener.newConnectionHandler = { conn in
             conn.start(queue: .global())
             conn.receive(minimumIncompleteLength: 1, maximumLength: 8192) { data, _, _, _ in
                 let request = data.flatMap { String(data: $0, encoding: .utf8) } ?? ""
-                let code = Self.parseCode(request)
+                let code = Self.code(fromRedirect: request, expectedState: expectedState)
                 let body = "<html><body style='font:15px -apple-system'>You can close this window and return to Vireo.</body></html>"
                 let response = "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: \(body.utf8.count)\r\nConnection: close\r\n\r\n\(body)"
                 conn.send(content: response.data(using: .utf8), completion: .contentProcessed { _ in conn.cancel() })
@@ -188,11 +194,37 @@ actor OAuthService {
         throw OAuthError.listener("no port assigned")
     }
 
-    private static func parseCode(_ request: String) -> String? {
+    /// The consent-page URL. Internal so tests can pin that PKCE and the CSRF
+    /// `state` nonce ride every authorization request.
+    static func authRequestURL(clientID: String, redirect: String, challenge: String,
+                               email: String, state: String) -> URL? {
+        var comps = URLComponents(string: authEndpoint)!
+        comps.queryItems = [
+            .init(name: "client_id", value: clientID),
+            .init(name: "redirect_uri", value: redirect),
+            .init(name: "response_type", value: "code"),
+            .init(name: "scope", value: scope),
+            .init(name: "code_challenge", value: challenge),
+            .init(name: "code_challenge_method", value: "S256"),
+            .init(name: "access_type", value: "offline"),
+            .init(name: "prompt", value: "consent"),
+            .init(name: "login_hint", value: email),
+            .init(name: "state", value: state),
+        ]
+        return comps.url
+    }
+
+    /// The `code` from a loopback redirect request — but ONLY when the request
+    /// echoes the `state` nonce this sign-in generated. A redirect without the
+    /// nonce (login CSRF, or any other local page poking the listener) yields
+    /// nil, exactly like a redirect with no code at all. Internal for tests.
+    static func code(fromRedirect request: String, expectedState: String) -> String? {
         guard let line = request.split(separator: "\r\n").first,
               let pathPart = line.split(separator: " ").dropFirst().first,
               let comps = URLComponents(string: "http://x\(pathPart)") else { return nil }
-        return comps.queryItems?.first(where: { $0.name == "code" })?.value
+        let items = comps.queryItems ?? []
+        guard items.first(where: { $0.name == "state" })?.value == expectedState else { return nil }
+        return items.first(where: { $0.name == "code" })?.value
     }
 
     // MARK: - PKCE helpers

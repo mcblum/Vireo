@@ -69,6 +69,44 @@ final class MCPServerTests: XCTestCase {
         XCTAssertFalse(MCPServer.authorized(header: "Bearer abc", token: "abc123"))
     }
 
+    func test_constantTimeEquals_matchesEqualityExactly() {
+        XCTAssertTrue(MCPServer.constantTimeEquals("abc123", "abc123"))
+        XCTAssertTrue(MCPServer.constantTimeEquals("", ""))
+        XCTAssertFalse(MCPServer.constantTimeEquals("abc123", "abc124"))
+        XCTAssertFalse(MCPServer.constantTimeEquals("abc", "abc123"), "prefix must not pass")
+        XCTAssertFalse(MCPServer.constantTimeEquals("abc123", "abc"))
+        XCTAssertFalse(MCPServer.constantTimeEquals("", "x"))
+        // Full UTF-8, not just ASCII — tokens are opaque strings.
+        XCTAssertTrue(MCPServer.constantTimeEquals("töken-🙂", "töken-🙂"))
+        XCTAssertFalse(MCPServer.constantTimeEquals("töken", "token"))
+    }
+
+    // MARK: Origin rejection (the MCP spec's Origin check — DNS-rebinding
+    // defense: browser-issued requests always carry Origin, native MCP
+    // clients never do)
+
+    func test_allowsOrigin_absentHeader_passes() {
+        // The real clients (Claude Desktop / `claude mcp`) send no Origin.
+        XCTAssertTrue(MCPServer.allowsOrigin(nil))
+    }
+
+    func test_allowsOrigin_anyOriginValue_refused() {
+        XCTAssertFalse(MCPServer.allowsOrigin("http://evil.example"))
+        XCTAssertFalse(MCPServer.allowsOrigin("https://localhost"))
+        // Even a local-looking origin is a browser page — refuse it.
+        XCTAssertFalse(MCPServer.allowsOrigin("http://127.0.0.1:8765"))
+        // Opaque/sandboxed browser contexts send the literal string "null".
+        XCTAssertFalse(MCPServer.allowsOrigin("null"))
+        XCTAssertFalse(MCPServer.allowsOrigin(""))
+    }
+
+    func test_originHeader_survivesFramingLowercased() {
+        // The gate reads headers["origin"] — framing must deliver it whatever
+        // case the browser used on the wire.
+        let parsed = HTTPRequest.parse(request("{}", extraHeaders: "Origin: http://evil.example\r\n"))
+        XCTAssertEqual(parsed?.headers["origin"], "http://evil.example")
+    }
+
     func test_mcpConfig_decodesPreAuthConfigs_requireAuthDefaultsOff() throws {
         // config.json written before the field existed must keep decoding —
         // a decode failure silently resets the user's MCP settings.

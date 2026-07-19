@@ -140,16 +140,19 @@ final class UnsubscribeEngine: ObservableObject {
     /// preflight can be awaited deterministically.
     private(set) var lastFlowTask: Task<Void, Never>?
 
-    /// Unsubscribe from a list: prefer RFC 8058 one-click (a silent POST), else open
-    /// the https page in the browser, else open a pre-filled unsubscribe email the
-    /// user sends. Every attempt is recorded on the subscription — the drawer row
-    /// shows the raw result — and one-click only marks unsubscribed on a 2xx, so a
-    /// failed POST leaves the button in place to retry. Both network paths preflight
-    /// the system DNS and divert to the blocked sheet instead of failing dead.
+    /// Unsubscribe from a list: prefer RFC 8058 one-click (a silent POST — https
+    /// targets only, the RFC mandates it; `info.silentOneClickURL` re-checks the
+    /// scheme so a legacy store's http one-click entry is demoted too), else open
+    /// the page in the browser (where an http target lands), else open a
+    /// pre-filled unsubscribe email the user sends. Every attempt is recorded on
+    /// the subscription — the drawer row shows the raw result — and one-click
+    /// only marks unsubscribed on a 2xx, so a failed POST leaves the button in
+    /// place to retry. Both network paths preflight the system DNS and divert to
+    /// the blocked sheet instead of failing dead.
     @discardableResult
     func unsubscribe(_ info: UnsubscribeInfo, from sender: EmailAddress) -> Task<Void, Never>? {
         let key = sender.address.lowercased()
-        if info.oneClick, let s = info.httpURL, let url = URL(string: s) {
+        if let url = info.silentOneClickURL {
             return oneClickFlow(url, info: info, sender: sender, key: key)
         } else if let s = info.httpURL, let url = URL(string: s) {
             return browserHandOff(url, info: info, sender: sender)

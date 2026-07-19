@@ -271,30 +271,60 @@ struct MailWebView: NSViewRepresentable {
             }
         }
 
+        /// What a user-activated link click does. Pure so the scheme allowlist
+        /// is unit-testable (ReaderLinkPolicyTests) — the coordinator below
+        /// only executes the decision.
+        enum LinkClickAction: Equatable {
+            case focus(String)   // pmfocus: → select that thread message
+            case openExternal    // http/https/mailto → hand to macOS
+            case block           // everything else (file:, javascript:, data:, …)
+        }
+
+        /// Allowlist policy for a clicked link: `pmfocus:` selects, http(s) and
+        /// mailto exit to the OS, and ANY other scheme is blocked — never
+        /// allowed to navigate the mail web view (file: could read local files
+        /// into a WebKit context rendering attacker HTML).
+        static func clickAction(for url: URL) -> LinkClickAction {
+            switch url.scheme?.lowercased() {
+            case "pmfocus":
+                let raw = String(url.absoluteString.dropFirst("pmfocus:".count))
+                guard let id = raw.removingPercentEncoding, !id.isEmpty else { return .block }
+                return .focus(id)
+            case "http", "https", "mailto":
+                return .openExternal
+            default:
+                return .block
+            }
+        }
+
         /// Intercept `pmfocus:` links (a thread-message header click → select it); let our
-        /// own `loadHTMLString` through; send every other user-clicked link to the default
-        /// browser instead of navigating inside the message view.
+        /// own `loadHTMLString` through (navigationType .other); send http(s)/mailto clicks
+        /// to the default browser — unless the consuming handler owns the click (the
+        /// unsubscribe engine's preflighted hand-off); cancel every other clicked
+        /// scheme outright.
         func webView(_ webView: WKWebView,
                      decidePolicyFor navigationAction: WKNavigationAction,
                      decisionHandler: @escaping (WKNavigationActionPolicy) -> Void) {
-            if navigationAction.navigationType == .linkActivated,
-               let url = navigationAction.request.url {
-                if url.scheme == "pmfocus" {
-                    let raw = String(url.absoluteString.dropFirst("pmfocus:".count))
-                    if let id = raw.removingPercentEncoding, !id.isEmpty { onPick?(id) }
-                    decisionHandler(.cancel)
-                    return
-                }
-                if url.scheme == "http" || url.scheme == "https" || url.scheme == "mailto" {
-                    // http(s) clicks offer the handler first; true = it
-                    // consumed the click and owns the open (see onExternalLink).
-                    let consumed = url.scheme != "mailto" && (onExternalLink?(url) ?? false)
-                    if !consumed { NSWorkspace.shared.open(url) }
-                    decisionHandler(.cancel)
-                    return
-                }
+            guard navigationAction.navigationType == .linkActivated else {
+                decisionHandler(.allow)
+                return
             }
-            decisionHandler(.allow)
+            guard let url = navigationAction.request.url else {
+                decisionHandler(.cancel)
+                return
+            }
+            switch Self.clickAction(for: url) {
+            case .focus(let id):
+                onPick?(id)
+            case .openExternal:
+                // http(s) clicks offer the handler first; true = it consumed
+                // the click and owns the open (see onExternalLink).
+                let consumed = url.scheme?.lowercased() != "mailto" && (onExternalLink?(url) ?? false)
+                if !consumed { NSWorkspace.shared.open(url) }
+            case .block:
+                break
+            }
+            decisionHandler(.cancel)
         }
     }
 }

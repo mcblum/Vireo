@@ -58,6 +58,12 @@ struct UnsubscribeBlockedSheet: View {
         UnsubscribeDNS.current == .system ? .cloudflare : UnsubscribeDNS.current
     }
 
+    /// One-click affordances key on the engine's https-only rule (RFC 8058),
+    /// not the raw stored flag — a legacy store's http "one-click" entry gets
+    /// the page-fetch flow here, matching the browser hand-off that brought
+    /// it to this sheet.
+    private var isOneClick: Bool { request.info.silentOneClickURL != nil }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             HStack(spacing: 10) {
@@ -87,12 +93,12 @@ struct UnsubscribeBlockedSheet: View {
     @ViewBuilder private var statusArea: some View {
         switch phase {
         case .idle:
-            Text(request.info.oneClick
+            Text(isOneClick
                  ? "Vireo can send the one-click unsubscribe for you through \(dns.label), which bypasses the filter for just this request."
                  : "Vireo can fetch the page for you through \(dns.label), which bypasses the filter for just this request.")
                 .font(.callout)
         case .fetching:
-            progressLine(request.info.oneClick
+            progressLine(isOneClick
                          ? "Sending the one-click unsubscribe via \(dns.label)…"
                          : "Fetching via \(dns.label)…")
         case .submitting:
@@ -109,7 +115,7 @@ struct UnsubscribeBlockedSheet: View {
         case .submitted(let attempt):
             resultView(attempt)
         case .waitingUnblock:
-            progressLine(request.info.oneClick
+            progressLine(isOneClick
                          ? "Webhook called — waiting for \(request.host) to become reachable, then the unsubscribe sends automatically…"
                          : "Webhook called — waiting for \(request.host) to become reachable, then it opens in your browser…")
         case .stillBlocked:
@@ -157,7 +163,7 @@ struct UnsubscribeBlockedSheet: View {
         switch phase {
         case .idle:
             secondaryButtons
-            prominent(request.info.oneClick ? "Unsubscribe for Me" : "Fetch Page for Me") { fetch() }
+            prominent(isOneClick ? "Unsubscribe for Me" : "Fetch Page for Me") { fetch() }
         case .fetching, .submitting:
             Button("Cancel") { dismiss() }.keyboardShortcut(.cancelAction)
         case .fetched(let attempt, let form):
@@ -220,7 +226,7 @@ struct UnsubscribeBlockedSheet: View {
     private func fetch() {
         phase = .fetching
         Task {
-            if request.info.oneClick {
+            if isOneClick {
                 let attempt = await engine.retryOneClick(request, dns: dns)
                 phase = .fetched(attempt, nil)
             } else {
@@ -254,7 +260,7 @@ struct UnsubscribeBlockedSheet: View {
                 guard !Task.isCancelled else { return }
                 if await !UnsubscribePreflight.hostBlackholed(request.host) {
                     guard !Task.isCancelled else { return }
-                    if request.info.oneClick {
+                    if isOneClick {
                         let attempt = await engine.retryOneClick(request, dns: .system)
                         guard !Task.isCancelled else { return }
                         phase = .fetched(attempt, nil)
