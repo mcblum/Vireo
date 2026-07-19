@@ -82,12 +82,12 @@ final class MessageActionsTests: XCTestCase {
 
     func test_trashContext_matchesTrashRoleFoldersAndGroupTrash() {
         let paths = ["work/Trash", "gmail/[Gmail]/Trash"]
-        XCTAssertTrue(AppState.isTrashContext("folder:gmail/[Gmail]/Trash", trashPaths: paths))
-        XCTAssertTrue(AppState.isTrashContext("gfolder:Trash:Personal", trashPaths: paths))
-        XCTAssertFalse(AppState.isTrashContext("folder:work/Receipts", trashPaths: paths))
-        XCTAssertFalse(AppState.isTrashContext("gfolder:Junk:Personal", trashPaths: paths))
-        XCTAssertFalse(AppState.isTrashContext("inbox", trashPaths: paths))
-        XCTAssertFalse(AppState.isTrashContext(nil, trashPaths: paths))
+        XCTAssertTrue(QueryBuilder.isTrashContext("folder:gmail/[Gmail]/Trash", trashPaths: paths))
+        XCTAssertTrue(QueryBuilder.isTrashContext("gfolder:Trash:Personal", trashPaths: paths))
+        XCTAssertFalse(QueryBuilder.isTrashContext("folder:work/Receipts", trashPaths: paths))
+        XCTAssertFalse(QueryBuilder.isTrashContext("gfolder:Junk:Personal", trashPaths: paths))
+        XCTAssertFalse(QueryBuilder.isTrashContext("inbox", trashPaths: paths))
+        XCTAssertFalse(QueryBuilder.isTrashContext(nil, trashPaths: paths))
     }
 
     func test_trashContext_flagsTheOracleEvenWithoutTheDeletedTag() {
@@ -103,9 +103,9 @@ final class MessageActionsTests: XCTestCase {
     }
 
     func test_trashSideClause_namesDeletedAndTrashFolders() {
-        let clause = AppState.trashSideClause(trashPaths: ["work/Trash"])
+        let clause = QueryBuilder.trashSideClause(trashPaths: ["work/Trash"])
         XCTAssertEqual(clause, "(tag:deleted or folder:\"work/Trash\")")
-        XCTAssertEqual(AppState.trashSideClause(trashPaths: []), "(tag:deleted)")
+        XCTAssertEqual(QueryBuilder.trashSideClause(trashPaths: []), "(tag:deleted)")
     }
 
     func test_draftCollapse() {

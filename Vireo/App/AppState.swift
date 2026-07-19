@@ -255,7 +255,7 @@ final class AppState: ObservableObject {
     private static let searchDebounceInterval: TimeInterval = 0.6
 
     private func scheduleSearchDebounce(for text: String) {
-        let stable = Self.stableQueryText(text)
+        let stable = QueryBuilder.stableQueryText(text)
         guard stable != debouncedSearchText else { searchDebounce?.cancel(); return }
         searchDebounce?.cancel()
         searchDebounce = Task { [weak self] in
@@ -263,21 +263,6 @@ final class AppState: ObservableObject {
             guard !Task.isCancelled else { return }
             self?.debouncedSearchText = stable
         }
-    }
-
-    /// What the query layer may see of the typed text: a trailing IN-PROGRESS
-    /// `field:` token is dropped entirely — while composing "from:jess…" the
-    /// list holds its last stable query instead of re-querying a half-typed
-    /// regex at every pause (the visible row-count flapping: 2000 → 1072 → 0
-    /// → 2000). The token joins the query when it completes: chip accept,
-    /// Enter, or a trailing space. Bare words still live-narrow after the
-    /// pause — that's search-as-you-type. Raw syntax (parens/quotes/regex/
-    /// operators) passes through untouched: token-stripping could unbalance it.
-    nonisolated static func stableQueryText(_ text: String) -> String {
-        guard !SearchSuggestionEngine.isRawQuerySyntax(text) else { return text }
-        let token = SearchSuggestionEngine.lastToken(of: text)
-        guard token.contains(":") else { return text }
-        return SearchSuggestionEngine.head(of: text).trimmingCharacters(in: .whitespaces)
     }
 
     /// Apply the current `searchText` to the query layer immediately. Every
@@ -838,6 +823,11 @@ final class AppState: ObservableObject {
     /// host) so the caller can open the relevant setting.
     enum SaveResult: Equatable { case saved, unverified(reason: String, localNetwork: Bool) }
 
+    /// The macOS Local Network privacy-gate hint, shared by the server + account
+    /// save paths (both open the setting and re-offer Save Anyway).
+    private static let localNetworkHint =
+        " It's on your local network — opening System Settings ▸ Privacy & Security ▸ Local Network; enable Vireo there, then Save Anyway."
+
     // Servers. `replacingName` handles edits where the name (the id) changed.
     // The name IS the identity by design (the raw-JSON config stays readable,
     // "server": "Mail in a Box" not a UUID) — which makes rename a cascade:
@@ -885,7 +875,7 @@ final class AppState: ObservableObject {
                 let blocked = imapResult == .blocked || smtpResult == .blocked
                 let localNetwork = blocked ? await LocalNetwork.anyPrivate([server.imapHost, server.smtpHost]) : false
                 let hint = localNetwork
-                    ? " It's on your local network — opening System Settings ▸ Privacy & Security ▸ Local Network; enable Vireo there, then Save Anyway."
+                    ? Self.localNetworkHint
                     : (blocked ? " If it's on your local network, enable Vireo under System Settings ▸ Privacy & Security ▸ Local Network." : "")
                 return .unverified(reason: "Couldn't reach \(which).\(hint)", localNetwork: localNetwork)
             }
@@ -949,9 +939,7 @@ final class AppState: ObservableObject {
     /// Build the `.unverified` result with the standard local-network hint.
     private func unverifiedResult(_ error: Error, target: (server: MailServer, username: String)) async -> SaveResult {
         let localNetwork = await LocalNetwork.anyPrivate([target.server.imapHost, target.server.smtpHost])
-        let hint = localNetwork
-            ? " It's on your local network — opening System Settings ▸ Privacy & Security ▸ Local Network; enable Vireo there, then Save Anyway."
-            : ""
+        let hint = localNetwork ? Self.localNetworkHint : ""
         return .unverified(reason: error.localizedDescription + hint, localNetwork: localNetwork)
     }
 
@@ -1364,40 +1352,35 @@ final class AppState: ObservableObject {
         saveConfig()
     }
 
-    /// Query a group's common folder by unioning each member's matching folder.
-    private func query(forGroup group: MailGroup, common: CommonFolder) -> NotmuchQuery {
-        // Junk/Trash views show their PHYSICAL contents — same exclusion lift as
-        // the per-account folder rows in query(forSidebarID:), or the group's
-        // Junk/Trash item shows an empty pane over full folders.
-        let liftExclusions = common == .junk || common == .trash
-        let parts = group.accounts.flatMap { address in
-            folders(forAccountID: address)
-                .filter { $0.common == common }
-                .map { liftExclusions ? NotmuchQuery.folderContents($0.notmuchPath)
-                                      : NotmuchQuery.folder($0.notmuchPath) }
-        }
-        return parts.isEmpty ? .inbox : .anyOf(parts)
+    // MARK: - Query mapping (forwarded — QueryBuilder owns the logic; cut #12a)
+
+    /// The pure query-mapping core, rebuilt per read from snapshots of the
+    /// store's current state. Folder lookups stay lazy closures so a cold
+    /// cache is probed (and its scan kicked) exactly when the pre-cut code
+    /// did — see QueryBuilder.swift.
+    private var queryBuilder: QueryBuilder {
+        QueryBuilder(
+            accounts: accounts,
+            savedSearches: savedSearches,
+            sidebarSelection: sidebarSelection,
+            activeSavedSearch: activeSavedSearch,
+            searchTerms: queryLayerSearchString,
+            listFilterTerms: listFilters.compactMap(\.queryTerm),
+            reminderMessageIDs: reminders.reminderMessageIDs,
+            resolveGroup: { [weak self] in self?.resolvedGroup(named: $0) },
+            folders: { [folderStore] in folderStore.folders(forAccountID: $0) },
+            junkPaths: { [folderStore] in folderStore.junkFolderPaths() },
+            trashPaths: { [folderStore] in folderStore.trashFolderPaths() },
+            sentPaths: { [folderStore] in folderStore.sentFolderPaths() })
     }
 
     /// Map the current sidebar selection to a notmuch query.
-    var selectedQuery: NotmuchQuery {
-        // While a saved search's definition occupies the bar, the bar IS the
-        // query — the scope must be all-mail, or edited chips would AND against
-        // the stale stored snapshot. Action paths (badges, Mark All as Read) use
-        // query(forSidebarID:) directly and keep the stored snapshot.
-        if let name = activeSavedSearch, sidebarSelection == "saved:\(name)" {
-            // A nest's terms live in the search bar; the scope is all mail —
-            // unless the nest is marked Inbox Only, which narrows the scope.
-            if let saved = savedSearches.first(where: { $0.name == name }), saved.inboxOnly {
-                return .tag("inbox")
-            }
-            return .freeText("*")
-        }
-        return query(forSidebarID: sidebarSelection)
-    }
+    var selectedQuery: NotmuchQuery { queryBuilder.selectedQuery }
 
     /// Map any sidebar item id to its notmuch query (so actions can target a
     /// right-clicked row, not just the active selection).
+    func query(forSidebarID id: String?) -> NotmuchQuery { queryBuilder.query(forSidebarID: id) }
+
     /// True when a sidebar selection shows spam mail: the smart Spam view, an
     /// account's junk-ROLE folder ([Gmail]/Spam, Junk, …), or a group's common
     /// Junk view. The list/reader spam actions key off this — "Not Spam" must be
@@ -1405,22 +1388,7 @@ final class AppState: ObservableObject {
     /// 2026-07-15: in the Gmail account's Spam FOLDER the menu offered "Mark as
     /// Spam" instead, and rescuing was impossible from there).
     func isSpamContext(_ id: String?) -> Bool {
-        Self.isSpamContext(id, junkPaths: junkFolderPaths())
-    }
-    /// Pure core (tests pin it): `junkPaths` = the accounts' junk-role folder paths.
-    nonisolated static func isSpamContext(_ id: String?, junkPaths: [String]) -> Bool {
-        guard let id else { return false }
-        if id == "spam" { return true }
-        if id.hasPrefix("folder:") {
-            return junkPaths.contains(String(id.dropFirst("folder:".count)))
-        }
-        if id.hasPrefix("gfolder:") {
-            let rest = id.dropFirst("gfolder:".count)
-            if let colon = rest.firstIndex(of: ":") {
-                return CommonFolder(rawValue: String(rest[..<colon])) == .junk
-            }
-        }
-        return false
+        QueryBuilder.isSpamContext(id, junkPaths: junkFolderPaths())
     }
 
     /// True when a sidebar selection shows trashed mail: an account's trash-ROLE
@@ -1430,77 +1398,7 @@ final class AppState: ObservableObject {
     /// and this catches EXTERNALLY-trashed mail too (moved there by another
     /// client, so it carries no local `deleted` tag for `isTrashed` to see).
     func isTrashContext(_ id: String?) -> Bool {
-        Self.isTrashContext(id, trashPaths: trashFolderPaths())
-    }
-    /// Pure core (tests pin it): `trashPaths` = the accounts' trash-role folder paths.
-    nonisolated static func isTrashContext(_ id: String?, trashPaths: [String]) -> Bool {
-        guard let id else { return false }
-        if id.hasPrefix("folder:") {
-            return trashPaths.contains(String(id.dropFirst("folder:".count)))
-        }
-        if id.hasPrefix("gfolder:") {
-            let rest = id.dropFirst("gfolder:".count)
-            if let colon = rest.firstIndex(of: ":") {
-                return CommonFolder(rawValue: String(rest[..<colon])) == .trash
-            }
-        }
-        return false
-    }
-
-    func query(forSidebarID id: String?) -> NotmuchQuery {
-        // A specific account folder: "folder:<maildir>/<relpath>". Junk/Trash
-        // folder views show their PHYSICAL contents — their mail carries the
-        // very tags (`spam`/`deleted`) the standard exclusions strip, which is
-        // why clicking Spam used to show an empty pane over thousands of
-        // messages (2026-07-14). folderContents names both tags to lift that.
-        if let sel = id, sel.hasPrefix("folder:") {
-            let path = String(sel.dropFirst("folder:".count))
-            if junkFolderPaths().contains(path) || trashFolderPaths().contains(path) {
-                return .folderContents(path)
-            }
-            return .folder(path)
-        }
-        // A saved search: its stored query IS the mailbox (narrowed to the
-        // inbox when the nest is marked Inbox Only — badges and Mark All as
-        // Read must agree with what the list shows).
-        if let sel = id, sel.hasPrefix("saved:"),
-           let saved = savedSearches.first(where: { $0.name == String(sel.dropFirst("saved:".count)) }) {
-            let base = NotmuchQuery.freeText(saved.query)
-            return saved.inboxOnly ? base.and(.tag("inbox")) : base
-        }
-        // A group's common folder, unioned across members: "gfolder:<Common>:<group>".
-        if let sel = id, sel.hasPrefix("gfolder:") {
-            let rest = sel.dropFirst("gfolder:".count)
-            if let colon = rest.firstIndex(of: ":"),
-               let common = CommonFolder(rawValue: String(rest[..<colon])),
-               let group = resolvedGroup(named: String(rest[rest.index(after: colon)...])) {
-                return query(forGroup: group, common: common)
-            }
-        }
-        switch id {
-        case "unread":  return .tag("unread")
-        case "flagged": return .tag("flagged")
-        case "spam":    return .tag("spam")
-        case "snoozed": return .tag("snoozed")
-        case "reminders":
-            // Plain reminders touch no tags (by design), so the smart mailbox is
-            // an id-list query straight from the store. Empty list → a term that
-            // can never match (an empty freeText would mean "everything").
-            let ids = reminders.reminderMessageIDs
-            guard !ids.isEmpty else { return .freeText("id:vireo-no-pending-reminders") }
-            return .freeText("(" + ids.sorted().map(NotmuchClient.idTerm).joined(separator: " or ") + ")")
-        case "all":     return .freeText("*")
-        case "inbox", .none: return .inbox
-        case .some(let id):
-            if id.hasPrefix("group:"), let group = resolvedGroup(named: String(id.dropFirst("group:".count))) {
-                let paths = group.accounts
-                    .compactMap { addr in accounts.first(where: { $0.id == addr })?.maildir }
-                    .map { NotmuchQuery.path($0) }
-                return paths.isEmpty ? .inbox : .anyOf(paths)
-            }
-            if let acct = accounts.first(where: { $0.id == id }) { return .path(acct.maildir) }
-            return .inbox
-        }
+        QueryBuilder.isTrashContext(id, trashPaths: trashFolderPaths())
     }
 
     /// Mark every unread message under a sidebar item read, in a single notmuch pass —
@@ -1543,10 +1441,6 @@ final class AppState: ObservableObject {
         }
     }
 
-    /// The effective query = selected sidebar item, narrowed by the search chips +
-    /// search field. Both go through `SearchQueryTranslator`, so bare words
-    /// prefix-match and Datadog-style wildcards/exclusions work (raw notmuch syntax
-    /// still passes through untouched).
     /// The search narrowing as the QUERY LAYER sees it — chips live, typed
     /// text debounced+stabilized (see `debouncedSearchText`). The LIVE compile
     /// (`currentSearchQueryString`) is still what save-nest and dirty checks
@@ -1557,46 +1451,17 @@ final class AppState: ObservableObject {
             newsletterSenders: newsletterSenders, groupOperators: searchGroupOps)
     }
 
-    var effectiveQuery: NotmuchQuery {
-        let terms = queryLayerSearchString
-        var q = terms.isEmpty ? selectedQuery : selectedQuery.and(.freeText(terms))
-        // Quick filters with a query term (Unread/Flagged/Attachments) narrow
-        // the QUERY, not just the loaded rows: client-side filtering inside the
-        // 2000-row window silently dropped older matches — an Unread view of 12
-        // under a truthful badge of 49. (Threads stays client-side: "multi-
-        // message conversation" isn't a notmuch term.) The list reloads on
-        // toggle automatically — these terms are part of reloadKey.
-        let filterTerms = listFilters.compactMap(\.queryTerm)
-        if !filterTerms.isEmpty {
-            q = q.and(.freeText(filterTerms.joined(separator: " and ")))
-        }
-        // All-mail nests never surface the Trash/Spam FOLDERS unless the query
-        // names a folder explicitly. Tag exclusions already hide tagged mail;
-        // this closes the tag/folder-disagreement gap (a stranded move left a
-        // Trash file untagged and it haunted a nest as phantom unread).
-        if let sel = sidebarSelection, sel.hasPrefix("saved:"),
-           let saved = savedSearches.first(where: { $0.name == String(sel.dropFirst("saved:".count)) }),
-           !saved.inboxOnly,
-           let exclusion = allMailFolderExclusion(unless: q.string) {
-            q = q.and(.freeText(exclusion))
-        }
-        return q
-    }
+    /// The effective query = selected sidebar item, narrowed by the search chips +
+    /// search field. Both go through `SearchQueryTranslator`, so bare words
+    /// prefix-match and Datadog-style wildcards/exclusions work (raw notmuch syntax
+    /// still passes through untouched). Assembly lives on QueryBuilder.
+    var effectiveQuery: NotmuchQuery { queryBuilder.effectiveQuery }
 
-    /// "not (folder:…Trash… or …Spam… or …Sent…)" over every trash/junk/sent-role
-    /// folder — nil when the query already targets folders explicitly (the user's
-    /// `folder:` beats the guard) or no such folders exist yet.
-    ///
-    /// Sent is excluded on purpose: nests are about mail you RECEIVE. Your own
-    /// sent messages match nest terms constantly (the screener tags you `known`,
-    /// your subjects match subject chips) — but a sent message still surfaces
-    /// through its THREAD whenever someone replies, because the inbound reply is
-    /// what matches the query. Standalone outbound mail stays in Sent.
+    /// The all-mail nest folder guard — see `QueryBuilder.allMailFolderExclusion`.
+    /// Forwarded for the unread counter's hook (its nest badges must narrow the
+    /// same way the list narrows rows).
     func allMailFolderExclusion(unless query: String) -> String? {
-        guard !query.contains("folder:"), !query.contains("path:") else { return nil }
-        let paths = trashFolderPaths() + junkFolderPaths() + sentFolderPaths()
-        guard !paths.isEmpty else { return nil }
-        return "not (" + paths.map { "folder:\"\($0)\"" }.joined(separator: " or ") + ")"
+        queryBuilder.allMailFolderExclusion(unless: query)
     }
 
     // MARK: - Saved searches (smart mailboxes from the search bar)
@@ -2248,14 +2113,7 @@ final class AppState: ObservableObject {
     /// "(inbox) or tag:spam" selector matched nothing — "Not Spam" from the
     /// Spam folder view silently did nothing for them.
     private func notSpamClause() -> String {
-        Self.notSpamClause(inboxClause: inboxFolderClause(), junkPaths: junkFolderPaths())
-    }
-    /// Pure core (tests pin it) — see the doc comment above.
-    nonisolated static func notSpamClause(inboxClause: String, junkPaths: [String]) -> String {
-        var clauses = ["tag:spam"]
-        if !inboxClause.isEmpty { clauses.append("(\(inboxClause))") }
-        clauses += junkPaths.map { "folder:\"\($0)\"" }
-        return "(\(clauses.joined(separator: " or ")))"
+        QueryBuilder.notSpamClause(inboxClause: inboxFolderClause(), junkPaths: junkFolderPaths())
     }
     /// Batched read/unread for a multi-selection — ONE notmuch pass over a single
     /// selector. Per-thread toggling fired N concurrent `notmuch tag` writes that
@@ -2292,12 +2150,7 @@ final class AppState: ObservableObject {
     }
     /// The clause selecting a message's trash-side copies — see `restore`.
     private func trashSideClause() -> String {
-        Self.trashSideClause(trashPaths: trashFolderPaths())
-    }
-    /// Pure core (tests pin it) — `tag:deleted` plus the trash-role folder arms.
-    nonisolated static func trashSideClause(trashPaths: [String]) -> String {
-        let arms = ["tag:deleted"] + trashPaths.map { "folder:\"\($0)\"" }
-        return "(" + arms.joined(separator: " or ") + ")"
+        QueryBuilder.trashSideClause(trashPaths: trashFolderPaths())
     }
     func move(messageID id: String, to folder: MailFolder, source: MailEventSource = .user) {
         moveToFolder(selector: selector(message: id), to: folder, source: source)
