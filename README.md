@@ -20,8 +20,10 @@ Installed copies auto-update via Sparkle.
 
 - **Requires:** macOS 14 (Sonoma) or later, Apple Silicon.
 - **Accounts:** any IMAP provider — both implicit-TLS and STARTTLS servers
-  (so Fastmail, iCloud, Proton Mail via Bridge, and self-hosted all connect;
+  (so Fastmail, Proton Mail via Bridge, and self-hosted all connect;
   credentials are only ever sent over TLS, see [SECURITY.md](SECURITY.md)).
+  iCloud works out of the box: pick “iCloud” when adding the account and sign
+  in with an [app-specific password](https://support.apple.com/102654).
   Gmail works today via
   [app passwords](https://support.google.com/accounts/answer/185833); native
   Google sign-in ships when Google's verification of the app completes.

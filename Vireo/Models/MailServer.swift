@@ -98,4 +98,31 @@ struct MailServer: Identifiable, Codable, Hashable {
         name: "Gmail",
         imapHost: "imap.gmail.com", imapPort: 993,
         smtpHost: "smtp.gmail.com", smtpPort: 465)
+
+    /// Apple's mail servers for iCloud (covers @icloud.com/@me.com/@mac.com and
+    /// iCloud+ custom domains). IMAP is implicit TLS on 993; SMTP is the 587
+    /// submission port with STARTTLS — Apple offers no implicit-TLS (465)
+    /// submission endpoint, so this preset is the real-world shape the
+    /// STARTTLS plumbing exists for.
+    static let icloud = MailServer(
+        name: "iCloud",
+        imapHost: "imap.mail.me.com", imapPort: 993,
+        smtpHost: "smtp.mail.me.com", smtpPort: 587,
+        smtpTLSType: "STARTTLS")
+
+    /// The implicit built-in presets. Accounts cite them by name; they are
+    /// never stored in config.json (any stray stored copy is dropped on load),
+    /// and they never appear in the Servers pane or the account form's IMAP
+    /// server picker — both render the user-managed `servers` list, which the
+    /// load filter keeps builtin-free. `AppState.resolvedServers` folds a
+    /// preset back in only while an account references it.
+    static let builtins: [MailServer] = [.gmail, .icloud]
+
+    /// The built-in preset for `name`, if it is one ("Gmail" / "iCloud").
+    static func builtin(named name: String) -> MailServer? {
+        builtins.first { $0.name == name }
+    }
+
+    /// True when `name` is reserved for a built-in preset.
+    static func isBuiltinName(_ name: String) -> Bool { builtin(named: name) != nil }
 }

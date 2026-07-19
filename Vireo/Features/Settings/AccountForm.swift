@@ -18,6 +18,7 @@ struct AccountForm: View {
 
     @EnvironmentObject var state: AppState
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.openURL) private var openURL
     let original: Account
     let isNew: Bool
     let presentation: Presentation
@@ -25,7 +26,7 @@ struct AccountForm: View {
     /// wizard advances here; sheet callers rely on the dismiss instead.
     let onSaved: (Account) -> Void
 
-    enum AccountType: String, CaseIterable { case gmail = "Gmail", imap = "IMAP" }
+    enum AccountType: String, CaseIterable { case gmail = "Gmail", icloud = "iCloud", imap = "IMAP" }
     private static let newServerTag = "__new__"
 
     @State private var draft: Account
@@ -46,12 +47,22 @@ struct AccountForm: View {
         self.original = original; self.isNew = isNew
         self.presentation = presentation; self.onSaved = onSaved
         _draft = State(initialValue: original)
-        let gmail = isNew ? true : (original.server == "Gmail")
-        _accountType = State(initialValue: gmail ? .gmail : .imap)
+        // Type-first: a new form starts on Gmail; editing derives the segment
+        // from the server the account cites (the built-in names are reserved —
+        // "Gmail"/"iCloud" ARE those account types, anything else is IMAP).
+        let type: AccountType
+        switch (isNew, original.server) {
+        case (true, _):        type = .gmail
+        case (_, "Gmail"):     type = .gmail
+        case (_, "iCloud"):    type = .icloud
+        default:               type = .imap
+        }
+        _accountType = State(initialValue: type)
         // Gmail defaults to OAuth ("Sign in with Google") — the bundled SASL
         // xoauth2 plugin lets mbsync sync with it (see Packaging/sasl-xoauth2).
-        // Editing an existing account keeps whatever it already uses.
-        _authMethod = State(initialValue: isNew ? (gmail ? .oauth : .password) : original.auth)
+        // iCloud and IMAP are password-only (finalize/resolveAuth ignore this
+        // state for them). Editing an existing account keeps whatever it uses.
+        _authMethod = State(initialValue: isNew ? .oauth : original.auth)
         _serverChoice = State(initialValue: original.server.isEmpty ? Self.newServerTag : original.server)
     }
 
@@ -284,6 +295,11 @@ struct AccountForm: View {
                 LabeledField(label: "App password", text: $password, secure: true)
                 gmailAppPasswordHelper
             }
+        } else if accountType == .icloud {
+            // Password-only on purpose — Apple offers no OAuth for third-party
+            // IMAP/SMTP clients; an app-specific password is the only auth.
+            LabeledField(label: "App-specific password", text: $password, secure: true)
+            icloudAppPasswordHelper
         } else {
             LabeledField(label: "Password", text: $password, secure: true)
         }
@@ -334,7 +350,37 @@ struct AccountForm: View {
         }
         .padding(10)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(RoundedRectangle(cornerRadius: 8).fill(Color.secondary.opacity(0.08)))
+        .background(RoundedRectangle(cornerRadius: Theme.radius).fill(Color.secondary.opacity(0.08)))
+    }
+
+    /// Where app-specific passwords live: the Apple Account page (Sign-In and
+    /// Security ▸ App-Specific Passwords). account.apple.com is the canonical
+    /// host (the appleid.apple.com paths redirect there).
+    private static let appleAccountURL = URL(string: "https://account.apple.com/account/manage")!
+
+    /// In-app guidance for the iCloud pane — Apple requires an app-specific
+    /// password for third-party mail apps (there is no OAuth for IMAP/SMTP).
+    /// Mirrors `gmailAppPasswordHelper`; the link is a `HoverLinkText` per the
+    /// STYLEGUIDE's text-link treatment.
+    private var icloudAppPasswordHelper: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Label("Apple requires an app-specific password for mail apps like Vireo — your Apple Account password won't work here.", systemImage: "info.circle")
+                .font(.caption.weight(.medium))
+            Text("""
+            1.  Sign in at account.apple.com and open Sign-In and Security.
+            2.  Choose App-Specific Passwords and create one named “Vireo”.
+            3.  Paste it into the field above — keep the hyphens (xxxx-xxxx-xxxx-xxxx).
+            """)
+                .font(.caption).foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+            HoverLinkText(text: "Generate an app-specific password", font: .caption,
+                          help: "Opens account.apple.com in your browser") {
+                openURL(Self.appleAccountURL)
+            }
+        }
+        .padding(10)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(RoundedRectangle(cornerRadius: Theme.radius).fill(Color.secondary.opacity(0.08)))
     }
 
     private var canSave: Bool {
@@ -356,8 +402,9 @@ struct AccountForm: View {
             catch { checking = .failure(error.localizedDescription); return }
 
             let (account, inlineServer) = finalize()
-            let pw = account.authMethod == .password ? password : nil
-            let auth = try? await resolveAuth(server: target.server)
+            let credential = Self.normalizedCredential(password, type: accountType)
+            let pw = account.authMethod == .password ? credential : nil
+            let auth = try? await resolveAuth(server: target.server, password: credential)
 
             switch await state.saveAccount(account, newServer: inlineServer, password: pw,
                                            verifyVia: (target.server, target.username),
@@ -385,6 +432,10 @@ struct AccountForm: View {
         case .gmail:
             a.server = "Gmail"          // implicit built-in server; not stored
             a.authMethod = authMethod
+        case .icloud:
+            a.server = "iCloud"         // implicit built-in server; not stored
+            // Password-only: Apple offers no OAuth for third-party IMAP/SMTP.
+            a.authMethod = .password
         case .imap:
             if serverChoice == Self.newServerTag {
                 inlineServer = newServer
@@ -410,6 +461,13 @@ struct AccountForm: View {
         switch accountType {
         case .gmail:
             return Target(server: .gmail, username: username)
+        case .icloud:
+            // iCloud signs in with the FULL email address as the username —
+            // that holds for @icloud.com/@me.com/@mac.com and for iCloud+
+            // custom-domain addresses alike (the app-specific password is tied
+            // to the Apple Account; the address routes to it). The pane shows
+            // no Username field, so `username` is the address here.
+            return Target(server: .icloud, username: username)
         case .imap:
             if serverChoice == Self.newServerTag { return Target(server: newServer, username: username) }
             guard let s = state.servers.first(where: { $0.name == serverChoice }) else {
@@ -419,7 +477,18 @@ struct AccountForm: View {
         }
     }
 
-    private func resolveAuth(server: MailServer) async throws -> SMTPClient.Auth {
+    /// Save-time credential hygiene, pure (pinned in ICloudAccountFormTests).
+    /// iCloud app-specific passwords ride the clipboard with stray SURROUNDING
+    /// whitespace, so the iCloud pane trims the edges — the xxxx-xxxx-xxxx-xxxx
+    /// hyphens are part of the password and are never touched, and interior
+    /// whitespace is left to `saveAccount`'s shared strip-and-retry (which
+    /// exists for Google's space-grouped app passwords). Other account types
+    /// pass through untouched.
+    nonisolated static func normalizedCredential(_ raw: String, type: AccountType) -> String {
+        type == .icloud ? raw.trimmingCharacters(in: .whitespacesAndNewlines) : raw
+    }
+
+    private func resolveAuth(server: MailServer, password: String) async throws -> SMTPClient.Auth {
         if accountType == .gmail && authMethod == .oauth {
             guard let creds = state.oauthClient(for: server) else {
                 throw NSError(domain: "Vireo", code: 2, userInfo: [NSLocalizedDescriptionKey: "No OAuth client. Sign in first."])

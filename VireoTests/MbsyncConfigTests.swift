@@ -68,6 +68,25 @@ final class MbsyncConfigTests: XCTestCase {
         XCTAssertTrue(rc.contains(golden), "generated:\n\(rc)")
     }
 
+    func test_icloudBuiltin_goldenIMAPAccountBlock() {
+        // The iCloud preset renders like any password IMAP account — IMAPS on
+        // the IMAP side — and its SMTP-side STARTTLS must not leak into the
+        // (IMAP-only) mbsyncrc.
+        let account = serverAccount(server: "iCloud")
+        let rc = MbsyncConfig.generate(servers: [.icloud], accounts: [account])
+        let golden = """
+        IMAPAccount me_example_com
+        Host imap.mail.me.com
+        Port 993
+        User me@example.com
+        PassCmd "cat '\(MbsyncConfig.tokenURL(for: account).path)'"
+        TLSType IMAPS
+        AuthMechs LOGIN
+        """
+        XCTAssertTrue(rc.contains(golden), "generated:\n\(rc)")
+        XCTAssertFalse(rc.contains("STARTTLS"))
+    }
+
     func test_smtpTLSMode_neverLeaksIntoMbsyncrc() {
         // mbsync is IMAP-only — the SMTP mode must not perturb its render.
         var server = MailServer(name: "iCloud", imapHost: "imap.mail.me.com", imapPort: 993,

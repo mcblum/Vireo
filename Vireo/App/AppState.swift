@@ -779,8 +779,8 @@ final class AppState: ObservableObject {
     func loadConfig() {
         let existed = FileManager.default.fileExists(atPath: ConfigFile.url.path)
         let cfg = ConfigFile.load()
-        let hadGmailServer = cfg.servers.contains { $0.name == "Gmail" }
-        servers = cfg.servers.filter { $0.name != "Gmail" }   // Gmail is an implicit built-in
+        let hadBuiltinServer = cfg.servers.contains { MailServer.isBuiltinName($0.name) }
+        servers = cfg.servers.filter { !MailServer.isBuiltinName($0.name) }   // Gmail/iCloud are implicit built-ins
         accounts = cfg.accounts
         groups = cfg.groups
         savedSearches = cfg.savedSearches
@@ -810,7 +810,7 @@ final class AppState: ObservableObject {
             accounts = migration.accounts
             signatures = migration.signatures
         }
-        if !existed || hadGmailServer || migration.changed || pipelineMigration.changed { saveConfig() }   // materialize seed / drop stored Gmail / drop legacy signatures / fold pipelines into workflows
+        if !existed || hadBuiltinServer || migration.changed || pipelineMigration.changed { saveConfig() }   // materialize seed / drop stored built-ins / drop legacy signatures / fold pipelines into workflows
         // A restored nest selection must re-activate: the property initializer
         // (UserDefaults) doesn't fire didSet, and the nests weren't loaded yet
         // anyway. A nest that no longer exists falls back to the inbox.
@@ -1200,14 +1200,19 @@ final class AppState: ObservableObject {
         try await outbox.prepareCredentialFiles(accounts: accounts, servers: servers)
     }
 
-    /// The persisted servers PLUS any built-in presets an account references (Gmail's
-    /// server is implicit and never stored). The sync + credential-file paths look up
-    /// servers by name in this list, so without folding the preset back in, a Gmail
-    /// account is silently skipped — no channel, no token, no mail.
+    /// The persisted servers PLUS any built-in presets an account references (the
+    /// Gmail/iCloud servers are implicit and never stored). The sync + credential-file
+    /// paths look up servers by name in this list, so without folding the presets back
+    /// in, a built-in account is silently skipped — no channel, no token, no mail.
+    /// A user-defined server that shares a preset's name (only reachable via the JSON
+    /// editor; the load filter clears it next launch) suppresses the fold — never a
+    /// duplicate name in the list.
     var resolvedServers: [MailServer] {
-        guard accounts.contains(where: { $0.server == "Gmail" }),
-              !servers.contains(where: { $0.name == "Gmail" }) else { return servers }
-        return servers + [.gmail]
+        let missing = MailServer.builtins.filter { builtin in
+            accounts.contains { $0.server == builtin.name }
+                && !servers.contains { $0.name == builtin.name }
+        }
+        return missing.isEmpty ? servers : servers + missing
     }
 
     /// The default sending account: the configured default, else the first.
@@ -1221,9 +1226,9 @@ final class AppState: ObservableObject {
         saveConfig()
     }
 
-    /// The server an account cites (Gmail is the implicit built-in preset).
+    /// The server an account cites (Gmail/iCloud are the implicit built-in presets).
     func mailServer(for account: Account) -> MailServer? {
-        if account.server == "Gmail" { return .gmail }   // implicit, not a user-managed server
+        if let builtin = MailServer.builtin(named: account.server) { return builtin }   // implicit, not user-managed
         return servers.first { $0.name == account.server }
     }
 
