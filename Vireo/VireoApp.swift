@@ -212,7 +212,7 @@ struct VireoApp: App {
         Window("Keyboard Shortcuts", id: "shortcuts") {
             ShortcutsView()
         }
-        .windowResizability(.contentSize)
+        .defaultSize(width: 490, height: 700)
         .defaultPosition(.center)
 
         // Help ▸ Report an Issue… — in-app form that posts to the GlitchTip

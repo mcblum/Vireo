@@ -19,11 +19,18 @@ struct ShortcutsView: View {
                     }
                 }
                 .padding(.horizontal, 30)
-                .padding(.vertical, 24)
+                .padding(.top, 24)
+                // Extra bottom room so the last row never sits sliced on the
+                // window edge when the content folds under the scroll.
+                .padding(.bottom, 32)
                 .frame(maxWidth: .infinity, alignment: .leading)
             }
         }
-        .frame(width: 460, height: 560)
+        // Resizable, not a rigid card: a fixed height clipped mid-row at the
+        // window edge and read as text overflow. Default tall enough for most
+        // of the catalog; the user can stretch it to see everything at once.
+        .frame(minWidth: 440, idealWidth: 490, maxWidth: 640,
+               minHeight: 480, idealHeight: 700, maxHeight: .infinity)
         .background(Color(nsColor: .windowBackgroundColor))
     }
 
