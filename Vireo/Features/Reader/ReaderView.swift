@@ -94,9 +94,27 @@ struct ReaderView: View {
 
     /// Attachments to surface: the focused message's, else every attachment in the
     /// thread (paired with its owning message id, needed to fetch the bytes).
+    /// The event card's own .ics is suppressed — the card IS its presentation.
     private var displayedAttachments: [(att: Attachment, messageID: String)] {
-        if let f = focusedSingle { return f.attachments.map { (att: $0, messageID: f.id) } }
-        return messages.flatMap { m in m.attachments.map { (att: $0, messageID: m.id) } }
+        let all: [(att: Attachment, messageID: String)]
+        if let f = focusedSingle { all = f.attachments.map { (att: $0, messageID: f.id) } }
+        else { all = messages.flatMap { m in m.attachments.map { (att: $0, messageID: m.id) } } }
+        return Self.suppressingCardAttachment(all,
+                                              cardMessageID: resolvedInvite?.messageID,
+                                              cardPartID: resolvedInvite?.partID)
+    }
+
+    /// Attachment chips minus the calendar part the event card presents — its
+    /// chip would be a duplicate (owner ruling 2026-07-19; Open in Calendar
+    /// covers opening it). Keyed to the exact message+part: other attachments
+    /// on the message keep their chips, and an .ics that DIDN'T parse (no
+    /// card) falls back to a normal chip. Pure pin for tests.
+    nonisolated static func suppressingCardAttachment(
+        _ items: [(att: Attachment, messageID: String)],
+        cardMessageID: String?, cardPartID: Int?
+    ) -> [(att: Attachment, messageID: String)] {
+        guard let cardMessageID, let cardPartID else { return items }
+        return items.filter { !($0.messageID == cardMessageID && $0.att.partID == cardPartID) }
     }
 
     var body: some View {
@@ -160,6 +178,16 @@ struct ReaderView: View {
             try? await Task.sleep(for: .seconds(2))
             guard !Task.isCancelled else { return }
             resummarize(id)
+        }
+        // Resolve the open thread's invite (if any) — keyed to the invite-bearing
+        // message so thread switches and in-thread focus changes retarget it.
+        // nil when the part is absent or unparseable, which both hides the card
+        // and returns the .ics attachment chip (the fallback presentation).
+        .task(id: calendarInviteMessage?.id) {
+            guard let m = calendarInviteMessage, let part = m.calendarPart,
+                  let invite = await state.calendarInvite(for: m),
+                  calendarInviteMessage?.id == m.id else { resolvedInvite = nil; return }
+            resolvedInvite = ResolvedCalendarInvite(messageID: m.id, partID: part.partID, invite: invite)
         }
         // When new mail is indexed, silently refresh the open thread so a reply
         // that just arrived shows up without re-opening it (no veil, no re-mark).
@@ -973,7 +1001,7 @@ struct ReaderView: View {
         }
     }
 
-    /// The invite bar's target: the acting message's calendar part, else the
+    /// The invite card's target: the acting message's calendar part, else the
     /// newest message in the thread carrying one — an invite is often the
     /// thread ROOT with human replies after it, and the RSVP must stay
     /// reachable from the conversation view.
@@ -982,11 +1010,16 @@ struct ReaderView: View {
         return messages.last { $0.calendarPart != nil }
     }
 
+    /// The parsed invite for `calendarInviteMessage` (resolved by the `.task`
+    /// in `body`). Held HERE, not in the card, so `displayedAttachments` can
+    /// suppress the exact .ics chip the card presents.
+    @State private var resolvedInvite: ResolvedCalendarInvite?
+
     /// The calendar event card (CalendarInviteCard, in CalendarInviteBar.swift)
     /// — mounts in the strip slot under the summary/reminder strips.
     @ViewBuilder private func calendarInviteStrip() -> some View {
-        if let m = calendarInviteMessage {
-            CalendarInviteCard(message: m, rsvps: state.calendarRSVPs)
+        if let r = resolvedInvite, let m = messages.first(where: { $0.id == r.messageID }) {
+            CalendarInviteCard(invite: r.invite, message: m, rsvps: state.calendarRSVPs)
         }
     }
 

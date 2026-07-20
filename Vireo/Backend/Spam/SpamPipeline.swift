@@ -136,6 +136,12 @@ final class SpamPipeline {
         //     filter work. `multipart/mixed` is the standard attachment container; notmuch's
         //     mimetype index makes this one fast DB op (no per-message parsing / backfill).
         try? await notmuch.tag(add: ["attachment"], matching: "mimetype:multipart/mixed and not tag:attachment", lane: .background)
+        // 2.6 Tag mail carrying a calendar part so the list's event glyph works off
+        //     the tag data-bus (row summaries only see tags, never content). Same
+        //     shape as the attachment clause: the mimetype index makes it one fast,
+        //     idempotent DB op over ALL history — the clause IS its own backfill,
+        //     no budgeted screening-style pass needed.
+        try? await notmuch.tag(add: ["event"], matching: Self.eventTagClause, lane: .background)
         // 3. Learned classifier on new inbox arrivals.
         guard hooks.spamFilteringEnabled() else { return }
         if !spamBootstrapped { await bootstrap(inboxClause: inboxClause) }
@@ -320,6 +326,13 @@ final class SpamPipeline {
         }
         if total > 0 { DebugLog.log("screen: pass done (\(total) messages)") }
     }
+
+    /// The event-tag selector (pure pin — CalendarInviteTests): any message with
+    /// an iCalendar part — an inline text/calendar body part or an
+    /// application/ics attachment — that isn't tagged yet. Matches the same
+    /// part shapes `NotmuchClient.calendarPart(from:)` detects for the reader.
+    nonisolated static let eventTagClause =
+        "(mimetype:text/calendar or mimetype:application/ics) and not tag:event"
 
     /// Per-pass chunk budget for `screenSenders`: the first-run backfill screens
     /// at most `screenChunksPerPass × 1000` messages per sync pass — the

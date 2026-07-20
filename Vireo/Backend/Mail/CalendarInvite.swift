@@ -365,10 +365,14 @@ struct CalendarInvite: Hashable {
 
     // MARK: - Display
 
-    /// The bar's when-phrase: "Thu Jul 23, 6:00–7:00 PM" · "Thu Jul 23 (all
-    /// day)" · "Jul 23 – Jul 25 (all day)" (all-day DTEND is exclusive) ·
-    /// "Thu Jul 23, 6:00 PM – Fri Jul 24, 1:00 AM". Years appear only when not
-    /// the current one. `timeZone`/`now` injectable for deterministic tests.
+    /// The event card's when-phrase, in FULL day/month names (owner ruling
+    /// 2026-07-19; no ordinal suffixes — "July 2" reads fine and DateFormatter
+    /// has no clean ordinals): "Thursday, July 23, 6:00–7:00 PM" ·
+    /// "Thursday, July 23 (all day)" · "Thursday, July 23 – Saturday, July 25
+    /// (all day)" (all-day DTEND is exclusive) · "Thursday, July 23, 6:00 PM –
+    /// Friday, July 24, 1:00 AM". Years appear only when not the current one.
+    /// CARD-ONLY phrasing — other date renderings in the app keep their own
+    /// formats. `timeZone`/`now` injectable for deterministic tests.
     static func whenText(start: EventTime?, end: EventTime?,
                          timeZone: TimeZone = .current, now: Date = Date()) -> String {
         guard let start else { return "" }
@@ -382,19 +386,19 @@ struct CalendarInvite: Hashable {
             f.dateFormat = format
             return f.string(from: date)
         }
-        func dayText(_ date: Date, weekday: Bool) -> String {
-            let base = weekday ? "EEE MMM d" : "MMM d"
+        func dayText(_ date: Date) -> String {
+            let base = "EEEE, MMMM d"
             let withYear = cal.component(.year, from: date) == currentYear ? base : base + ", yyyy"
             return fmt(withYear, date)
         }
         if start.isAllDay {
             let lastDay = end.flatMap { cal.date(byAdding: .day, value: -1, to: $0.date) }   // DTEND exclusive
             if let lastDay, lastDay > start.date, !cal.isDate(lastDay, inSameDayAs: start.date) {
-                return "\(dayText(start.date, weekday: false)) – \(dayText(lastDay, weekday: false)) (all day)"
+                return "\(dayText(start.date)) – \(dayText(lastDay)) (all day)"
             }
-            return "\(dayText(start.date, weekday: true)) (all day)"
+            return "\(dayText(start.date)) (all day)"
         }
-        let startDay = dayText(start.date, weekday: true)
+        let startDay = dayText(start.date)
         let startTime = fmt("h:mm a", start.date)
         guard let end, end.date > start.date else { return "\(startDay), \(startTime)" }
         let endTime = fmt("h:mm a", end.date)
@@ -405,7 +409,7 @@ struct CalendarInvite: Hashable {
             }
             return "\(startDay), \(startTime) – \(endTime)"
         }
-        return "\(startDay), \(startTime) – \(dayText(end.date, weekday: true)), \(endTime)"
+        return "\(startDay), \(startTime) – \(dayText(end.date)), \(endTime)"
     }
 
     // MARK: - RSVP identity

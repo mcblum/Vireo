@@ -323,51 +323,71 @@ final class CalendarInviteTests: XCTestCase {
     }
     private var now2026: Date { expectedDate(2026, 7, 19, 12, 0, tz: nyc) }
 
+    // Full day/month names with commas (owner ruling; no ordinal suffixes) —
+    // the CARD's phrasing only. All pins pass an injected `now`/zone (the
+    // ReminderPhrase clock-seam rule: no live Date() inside the pure logic).
+
     func test_whenText_sameDay_sameMeridiem() {
         XCTAssertEqual(CalendarInvite.whenText(start: time(2026, 7, 23, 18, 0),
                                                end: time(2026, 7, 23, 19, 0),
                                                timeZone: nyc, now: now2026),
-                       "Thu Jul 23, 6:00–7:00 PM")
+                       "Thursday, July 23, 6:00–7:00 PM")
     }
 
     func test_whenText_sameDay_crossingNoon() {
         XCTAssertEqual(CalendarInvite.whenText(start: time(2026, 7, 23, 11, 30),
                                                end: time(2026, 7, 23, 13, 0),
                                                timeZone: nyc, now: now2026),
-                       "Thu Jul 23, 11:30 AM – 1:00 PM")
+                       "Thursday, July 23, 11:30 AM – 1:00 PM")
     }
 
     func test_whenText_noEnd() {
         XCTAssertEqual(CalendarInvite.whenText(start: time(2026, 7, 23, 18, 0), end: nil,
                                                timeZone: nyc, now: now2026),
-                       "Thu Jul 23, 6:00 PM")
+                       "Thursday, July 23, 6:00 PM")
     }
 
     func test_whenText_crossDayTimed() {
         XCTAssertEqual(CalendarInvite.whenText(start: time(2026, 7, 23, 18, 0),
                                                end: time(2026, 7, 24, 1, 0),
                                                timeZone: nyc, now: now2026),
-                       "Thu Jul 23, 6:00 PM – Fri Jul 24, 1:00 AM")
+                       "Thursday, July 23, 6:00 PM – Friday, July 24, 1:00 AM")
     }
 
     func test_whenText_allDaySingle_dtendExclusive() {
         XCTAssertEqual(CalendarInvite.whenText(start: time(2026, 7, 23, 0, 0, allDay: true),
                                                end: time(2026, 7, 24, 0, 0, allDay: true),
                                                timeZone: nyc, now: now2026),
-                       "Thu Jul 23 (all day)")
+                       "Thursday, July 23 (all day)")
     }
 
     func test_whenText_allDayMultiDay() {
         XCTAssertEqual(CalendarInvite.whenText(start: time(2026, 7, 23, 0, 0, allDay: true),
                                                end: time(2026, 7, 26, 0, 0, allDay: true),
                                                timeZone: nyc, now: now2026),
-                       "Jul 23 – Jul 25 (all day)")
+                       "Thursday, July 23 – Saturday, July 25 (all day)")
+    }
+
+    func test_whenText_currentYear_neverShowsYear() {
+        // Same-year events: no year in any form (the injected clock pins "current").
+        for rendered in [
+            CalendarInvite.whenText(start: time(2026, 7, 23, 18, 0),
+                                    end: time(2026, 7, 23, 19, 0), timeZone: nyc, now: now2026),
+            CalendarInvite.whenText(start: time(2026, 12, 30, 0, 0, allDay: true),
+                                    end: nil, timeZone: nyc, now: now2026),
+        ] {
+            XCTAssertFalse(rendered.contains("2026"), "unexpected year in: \(rendered)")
+        }
     }
 
     func test_whenText_otherYear_showsYear() {
         XCTAssertEqual(CalendarInvite.whenText(start: time(2027, 7, 23, 18, 0), end: nil,
                                                timeZone: nyc, now: now2026),
-                       "Fri Jul 23, 2027, 6:00 PM")
+                       "Friday, July 23, 2027, 6:00 PM")
+        // All-day off-year carries the year too.
+        XCTAssertEqual(CalendarInvite.whenText(start: time(2027, 7, 23, 0, 0, allDay: true),
+                                               end: nil, timeZone: nyc, now: now2026),
+                       "Friday, July 23, 2027 (all day)")
     }
 
     // MARK: - Card text pins (CalendarInviteCard)
@@ -405,5 +425,39 @@ final class CalendarInviteTests: XCTestCase {
         XCTAssertEqual(tile?.month, "JUL")
         XCTAssertEqual(tile?.day, "23")
         XCTAssertNil(CalendarInviteCard.dateTileParts(for: nil, timeZone: nyc))
+    }
+
+    // MARK: - The list's event indicator (tag data-bus)
+
+    func test_eventTagClause_andRowMapping() {
+        // The exact retag clause: both calendar part shapes, idempotent (its own
+        // backfill), matching what NotmuchClient.calendarPart detects.
+        XCTAssertEqual(SpamPipeline.eventTagClause,
+                       "(mimetype:text/calendar or mimetype:application/ics) and not tag:event")
+        // tag → row indicator mapping.
+        func summary(tags: [String]) -> ThreadSummary {
+            ThreadSummary(threadID: "t1", topMessageID: "m1", authors: "Jane",
+                          subject: "Team Dinner", date: Date(), dateRelative: "Today 12:00",
+                          tags: tags, matched: 1, total: 1)
+        }
+        XCTAssertTrue(summary(tags: ["inbox", "event"]).hasEvent)
+        XCTAssertFalse(summary(tags: ["inbox", "attachment"]).hasEvent)
+    }
+
+    // MARK: - Attachment-chip suppression (the card IS the .ics's presentation)
+
+    func test_attachmentChipSuppression_keyedToExactPart() {
+        let items: [(att: Attachment, messageID: String)] = [
+            (Attachment(partID: 3, filename: "invite.ics", mimeType: "text/calendar", byteSize: 900), "m1"),
+            (Attachment(partID: 4, filename: "deck.pdf", mimeType: "application/pdf", byteSize: 1000), "m1"),
+            (Attachment(partID: 3, filename: "other.ics", mimeType: "text/calendar", byteSize: 700), "m2"),
+        ]
+        // The card's exact (message, part) is suppressed; the sibling PDF and the
+        // same part number on ANOTHER message keep their chips.
+        let filtered = ReaderView.suppressingCardAttachment(items, cardMessageID: "m1", cardPartID: 3)
+        XCTAssertEqual(filtered.map { "\($0.messageID)/\($0.att.partID)" }, ["m1/4", "m2/3"])
+        // No card showing (nil keys — absent part or unparseable .ics) → nothing hidden.
+        XCTAssertEqual(ReaderView.suppressingCardAttachment(items, cardMessageID: nil, cardPartID: nil).count, 3)
+        XCTAssertEqual(ReaderView.suppressingCardAttachment(items, cardMessageID: "m1", cardPartID: nil).count, 3)
     }
 }

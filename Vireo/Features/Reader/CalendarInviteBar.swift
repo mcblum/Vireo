@@ -1,13 +1,13 @@
 import SwiftUI
 
 /// The reader's calendar EVENT CARD — shown when the open message carries a
-/// `text/calendar` part. Unlike the summary/reminder strips above it, this is
-/// a proper card (spec in STYLEGUIDE.md): a `Theme.radius` container on an
-/// accent wash with a hairline border, a leading mini date tile, and the event
-/// split into title / when / where / notes-preview lines. Owner ruling
-/// 2026-07-19: the original one-line strip "just blends right in" — the invite
-/// is the message's whole point, so it earns the reader's one accent-washed
-/// surface.
+/// `text/calendar` part. A full-width accent-washed BAND in the strip stack
+/// (spec in STYLEGUIDE.md): flat edges like the summary strip — no border, no
+/// radius, no inset (owner rulings 2026-07-19, rounds 1–2) — with a leading
+/// mini date tile at the summary strip's exact left gutter, and the event
+/// split into title / when / where / notes-preview lines. The wash stays on
+/// the accent side, stronger than the summary strip's, so the invite — the
+/// message's whole point — reads as its own surface without floating.
 ///
 /// METHOD:REQUEST (not self-organized) carries the RSVP: Accept (accent) /
 /// Tentative / Decline `TextPillButton`s + a quiet Open in Calendar. After
@@ -16,24 +16,25 @@ import SwiftUI
 /// minus RSVP, with a caption header ("Your event" / "Bob accepted" /
 /// "Cancelled") — no second-class variant. Still one card, and the ROADMAP
 /// fence holds: no calendar UI beyond it.
+/// A parsed invite pinned to the exact (message, part) it came from — held by
+/// ReaderView, which owns the resolve task, so the card and the attachment
+/// bar's .ics-chip suppression agree on which part the card is presenting.
+struct ResolvedCalendarInvite: Equatable {
+    let messageID: String
+    let partID: Int
+    let invite: CalendarInvite
+}
+
 struct CalendarInviteCard: View {
     @EnvironmentObject var state: AppState
+    /// Resolved by ReaderView (see ResolvedCalendarInvite) — the card renders
+    /// only for an invite that actually parsed.
+    let invite: CalendarInvite
     let message: ParsedMessage
     /// Observed HERE (not on AppState) so an RSVP flip re-renders only this card.
     @ObservedObject var rsvps: CalendarRSVPStore
 
-    @State private var invite: CalendarInvite?
-
-    var body: some View {
-        // A VStack (never EmptyView) so `.task` runs even before the part is
-        // parsed — the resolve itself decides whether anything renders.
-        VStack(spacing: 0) {
-            if let invite { card(invite) }
-        }
-        .task(id: message.id) {
-            invite = await state.calendarInvite(for: message)
-        }
-    }
+    var body: some View { card(invite) }
 
     /// The user organized this event themselves (their own invite echoed back,
     /// e.g. from Sent) — offering them an RSVP to their own event is nonsense.
@@ -88,13 +89,15 @@ struct CalendarInviteCard: View {
             }
             .frame(maxWidth: .infinity, alignment: .leading)
         }
-        .padding(12)
-        .background(RoundedRectangle(cornerRadius: Theme.radius)
-            .fill(Theme.accent.opacity(0.08)))
-        .overlay(RoundedRectangle(cornerRadius: Theme.radius)
-            .strokeBorder(Theme.accent.opacity(0.22), lineWidth: 1))
+        // A full-width BAND, not a floating card (owner ruling, round 2): flat
+        // edges like the summary strip, no border, no radius. Gutter padding
+        // puts the date tile's left edge exactly under the summary strip's ✳
+        // icon. The accent wash is deliberately stronger than the summary
+        // strip's 0.05 so the two read as different surfaces in both modes.
         .padding(.horizontal, Theme.gutter)
-        .padding(.vertical, 8)
+        .padding(.vertical, 10)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Theme.accent.opacity(0.10))
     }
 
     /// The leading mini-calendar block: month in accent caps over the day
@@ -157,15 +160,18 @@ struct CalendarInviteCard: View {
                     TextPillButton(title: "Decline", tint: .secondary, filled: true) {
                         state.rsvp(.declined, to: invite, in: message)
                     }
-                    TextPillButton(title: "Open in Calendar", tint: .secondary) {
+                    // Filled like its siblings — an unfilled pill here read as
+                    // floating, misaligned text (owner addendum 2026-07-19).
+                    TextPillButton(title: "Open in Calendar", tint: .secondary, filled: true) {
                         state.openInviteInCalendar(invite, message: message)
                     }
                 }
             }
         } else {
             // Informational variants keep only the calendar hand-off (opening a
-            // REPLY/CANCEL .ics lets the calendar app apply it too).
-            TextPillButton(title: "Open in Calendar", tint: .secondary) {
+            // REPLY/CANCEL .ics lets the calendar app apply it too). Filled —
+            // as the lone action, an unfilled pill read as floating text.
+            TextPillButton(title: "Open in Calendar", tint: .secondary, filled: true) {
                 state.openInviteInCalendar(invite, message: message)
             }
         }

@@ -20,6 +20,10 @@ struct ThreadSummary: Identifiable, Hashable {
     var isUnread: Bool { tags.contains("unread") }
     var isFlagged: Bool { tags.contains("flagged") }
     var hasAttachment: Bool { tags.contains("attachment") }
+    /// The thread carries a calendar part (invite/reply/cancel) — the list
+    /// row's calendar glyph. Content isn't available at row level; the `event`
+    /// tag is written by the post-index retag pass (SpamPipeline.eventTagClause).
+    var hasEvent: Bool { tags.contains("event") }
     var isInInbox: Bool { tags.contains("inbox") }
     /// The thread contains an unsent draft (notmuch mirrors the maildir `D`
     /// flag as `draft`) — the row/menu should offer "Edit Draft", not reply verbs.

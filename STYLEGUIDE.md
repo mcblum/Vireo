@@ -175,10 +175,13 @@ doubles as the label.
 | Thread-count pill | `Features/MessageList/MessageListView.swift` | The "› N" expand control on a thread row (feature-local one-off). |
 
 **`CalendarInviteCard`** — the reader's event card for a calendar-invite mail
-(owner ruling 2026-07-19: an invite is the message's whole point, so it gets a
-CARD, not another blend-in strip — the reader's ONE accent-washed container).
-`Theme.radius` box on `Theme.accent` 0.08 fill + 1px `Theme.accent` 0.22
-hairline, inset `Theme.gutter` from the pane edges, 12pt inner padding.
+(owner rulings 2026-07-19: an invite is the message's whole point, so it gets
+a rich card layout — but as a **full-width flat band** in the strip stack, NOT
+a floating inset box: no border, no corner radius, edge-to-edge like the
+summary strip). Background `Theme.accent` 0.10 — deliberately stronger than
+the summary strip's 0.05 accent wash so the two read as different surfaces in
+both light and dark. Content padding `Theme.gutter` horizontal / 10 vertical,
+which lands the date tile's left edge exactly under the summary strip's ✳.
 Leading **date tile** (44×46): `MMM` month in `.caption2` accent caps over the
 `Theme.title` day number, on a `.background` fill (`Theme.controlRadius`,
 accent 0.35 hairline) so it reads as a calendar page in both appearances.
@@ -190,8 +193,13 @@ the title ("Invitation from Jane Doe" / "Your event" / "Bob accepted" /
 in a `FlowLayout` — Accept accent-filled, Tentative/Decline grey-filled, Open
 in Calendar unfilled; after responding, quiet "Accepted ✓" text + a
 `TriageMenu` (ellipsis, 22) to change it. Informational variants keep only the
-Open in Calendar pill. No bird, no icons in the text column — hierarchy is
-weight/color only.
+Open in Calendar pill (grey-FILLED everywhere — unfilled read as floating
+text). No bird, no icons in the text column — hierarchy is weight/color only.
+While the card shows, the invite's own .ics chip is suppressed from the
+attachment bar (the card IS that attachment's presentation; an unparseable
+.ics keeps its chip as the fallback). The message LIST marks event-bearing
+rows with a small `.caption2` `.secondary` `calendar` glyph beside the
+paperclip, driven by the `event` tag (post-index retag pass).
 
 ---
 

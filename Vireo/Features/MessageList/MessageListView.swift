@@ -2399,6 +2399,12 @@ struct ThreadRow: View, Equatable {
                     }
                     Text(thread.subject.isEmpty ? "(no subject)" : thread.subject)
                         .font(Theme.listBody(textSize)).foregroundStyle(selected ? primary : .primary).lineLimit(1)
+                    if thread.hasEvent {
+                        // Calendar-part indicator (the `event` tag, written by the
+                        // post-index retag pass) — same treatment as the paperclip.
+                        Image(systemName: "calendar").font(.caption2).foregroundStyle(secondary)
+                            .help("Calendar event")
+                    }
                     if thread.hasAttachment {
                         Image(systemName: "paperclip").font(.caption2).foregroundStyle(secondary)
                     }
