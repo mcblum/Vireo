@@ -83,6 +83,17 @@ final class ReaderFindModel: ObservableObject {
         registrations.removeAll { $0.id == id || $0.view == nil }
     }
 
+    /// TESTING seam (ReaderFindTests): `xcodebuild test` hosts the bundle
+    /// inside the REAL running app, whose reader may have registered live
+    /// web views here. A deterministic test parks them, registers its own
+    /// recording views, and restores the parked set on teardown by
+    /// re-`register`ing each pair.
+    static func parkRegistrationsForTesting() -> [(view: WKWebView, index: Int)] {
+        let parked = registrations.compactMap { r in r.view.map { (view: $0, index: r.index) } }
+        registrations = []
+        return parked
+    }
+
     /// The live targets in visual order (top block first).
     private static var orderedTargets: [WKWebView] {
         registrations
@@ -98,8 +109,24 @@ final class ReaderFindModel: ObservableObject {
 
     /// The live query. Every edit rescans and jumps to the first match
     /// (find-as-you-type); clearing it clears the counts and every paint.
+    ///
+    /// The engine only runs while the bar is visible. The bar's TextField
+    /// can COMMIT ITS TEXT BACK through this binding while tearing down
+    /// after a dismissal (the unmounting field's AppKit end-editing races
+    /// the programmatic clear) — that late write used to re-run the scan
+    /// and repaint every wash with the bar already closed (owner field
+    /// report 2026-07-20: "highlights are NOT clearing"). A closed bar
+    /// ignores the write and pins the query empty, so the next ⌘F opens
+    /// clean. Pinned in ReaderFindTests.
     @Published var query = "" {
-        didSet { if query != oldValue { search() } }
+        didSet {
+            guard query != oldValue else { return }
+            guard isVisible else {
+                if !query.isEmpty { query = "" }   // re-entrant set terminates: "" == ""
+                return
+            }
+            search()
+        }
     }
 
     /// Total matches across every rendered block. nil = nothing to count yet
@@ -153,18 +180,41 @@ final class ReaderFindModel: ObservableObject {
         focusToken += 1
     }
 
-    /// Esc / ✕ / any display change (new thread, mode flip, focus collapse,
-    /// compose covering the reader): hide the bar, drop the query, and clear
-    /// every match paint. Equality-guarded — a dismiss while already closed
-    /// publishes nothing.
+    /// THE one close routine — every path that hides the bar funnels here:
+    /// Esc (the field's `.onExitCommand`), the bar's ✕ Done button, and the
+    /// reader's display-change hooks (new thread, mode flip, focus collapse,
+    /// compose covering the reader) all invoke exactly this. Hides the bar,
+    /// then wipes the match state and every paint in every registered
+    /// target via `clearAllFindState` — directly, NOT via the query didSet
+    /// (which is deliberately inert once the bar is closed; see `query`).
+    /// Equality-guarded — a dismiss while already closed publishes nothing.
     func dismiss() {
         guard isVisible else { return }
         isVisible = false
-        query = ""   // didSet → search() clears the counts + the paints
+        clearAllFindState()
     }
 
     func findNext() { step(forward: true) }
     func findPrevious() { step(forward: false) }
+
+    /// The single clearing routine behind BOTH close shapes — the bar
+    /// dismissed (`dismiss`) and the query emptied while the bar is open
+    /// (`search`'s empty branch) — so no path can hide the bar or drop the
+    /// counter with washes still painted: cancel any in-flight scan, pin
+    /// the query empty, reset the match state, and issue the clear scripts
+    /// to EVERY registered block target.
+    private func clearAllFindState() {
+        searchTask?.cancel()
+        if !query.isEmpty { query = "" }   // didSet is inert here (bar closed) or
+                                           // re-enters search()'s empty branch (bar
+                                           // open), which lands back in this routine
+                                           // with query already empty — terminates.
+        totalMatches = nil
+        currentMatch = 0
+        blockCounts = []
+        position = nil
+        clearHighlights()
+    }
 
     // MARK: - Engine
 
@@ -178,11 +228,9 @@ final class ReaderFindModel: ObservableObject {
         searchTask?.cancel()
         let q = query
         guard !q.isEmpty else {
-            totalMatches = nil
-            currentMatch = 0
-            blockCounts = []
-            position = nil
-            clearHighlights()
+            // The user emptied the field with the bar still open — same full
+            // clear as a dismissal (the ONE routine; see clearAllFindState).
+            clearAllFindState()
             return
         }
         let targets = Self.orderedTargets

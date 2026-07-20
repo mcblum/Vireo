@@ -1,5 +1,6 @@
 import XCTest
 import SwiftUI
+import WebKit
 @testable import Vireo
 
 /// Pure pins for the ⌘F find-in-thread state machine (ReaderFindModel): the
@@ -255,6 +256,99 @@ final class ReaderFindTests: XCTestCase {
         XCTAssertTrue(script.contains("CSS.highlights.delete('\(ReaderFindModel.highlightName)')"))
         XCTAssertTrue(script.contains("CSS.highlights.delete('\(ReaderFindModel.activeHighlightName)')"))
         XCTAssertTrue(script.contains("window.__vireoFind = null"))
+    }
+
+    // MARK: - Dismissal clears everything (owner field report 2026-07-20:
+    // washes survived closing the bar)
+
+    /// Records every script a find routine issues to it, in order, without
+    /// touching a real web process. Registered in place of live targets
+    /// (the registry is parked first — the test host runs the real app).
+    private final class RecordingWebView: WKWebView {
+        var scripts: [String] = []
+        override func evaluateJavaScript(_ javaScriptString: String,
+                                         completionHandler: (@MainActor @Sendable (Any?, (any Error)?) -> Void)? = nil) {
+            scripts.append(javaScriptString)
+            // "Supported, zero matches" — resumes any awaiting continuation
+            // synchronously so cancelled scan tasks can never leak one.
+            if let completionHandler {
+                MainActor.assumeIsolated { completionHandler(NSNumber(value: 0), nil) }
+            }
+        }
+    }
+
+    /// Park any live app-host registrations for the duration of the test
+    /// and restore them on teardown, so the model's targets are exactly
+    /// what the test registers.
+    @MainActor
+    private func withParkedRegistry() {
+        let parked = ReaderFindModel.parkRegistrationsForTesting()
+        addTeardownBlock { @MainActor in
+            for (view, index) in parked { ReaderFindModel.register(view, at: index) }
+        }
+    }
+
+    /// Both close affordances — Esc (`.onExitCommand`) and the ✕ Done
+    /// button — invoke exactly `ReaderFindModel.dismiss` (ReaderFindBar
+    /// wires them to the same method), so pinning dismiss's landed state
+    /// pins both: bar hidden, query dropped, counter gone, index zeroed.
+    @MainActor
+    func testDismissLandsTheFullyClearedState() {
+        withParkedRegistry()
+        let model = ReaderFindModel()
+        model.activate()
+        model.query = "needle"                    // engine runs (no targets → honest zero)
+        XCTAssertEqual(model.totalMatches, 0)
+        model.dismiss()
+        XCTAssertFalse(model.isVisible)
+        XCTAssertEqual(model.query, "")
+        XCTAssertNil(model.totalMatches, "counter must clear with the bar")
+        XCTAssertEqual(model.currentMatch, 0)
+    }
+
+    /// THE leak (owner field report): after a dismissal, the unmounting
+    /// bar's TextField committed its stale text back through the binding —
+    /// the query didSet re-ran the scan and repainted every wash with the
+    /// bar closed. A closed bar must ignore the write and pin the query
+    /// empty so the next ⌘F opens clean.
+    @MainActor
+    func testLateFieldWritebackAfterDismissalCannotRescan() {
+        withParkedRegistry()
+        let model = ReaderFindModel()
+        model.activate()
+        model.query = "needle"
+        model.dismiss()
+        model.query = "needle"                    // the stale end-editing writeback
+        XCTAssertEqual(model.query, "", "a closed bar pins the query empty")
+        XCTAssertNil(model.totalMatches, "no rescan may run while the bar is closed")
+        XCTAssertEqual(model.currentMatch, 0)
+        XCTAssertFalse(model.isVisible)
+    }
+
+    /// Dismissal must issue the clear scripts to EVERY registered block
+    /// target — the washes live thread-wide, so clearing only the active
+    /// block would leave every other block painted.
+    @MainActor
+    func testDismissIssuesClearScriptsToEveryRegisteredTarget() {
+        withParkedRegistry()
+        let blockA = RecordingWebView()
+        let blockB = RecordingWebView()
+        ReaderFindModel.register(blockA, at: 0)
+        ReaderFindModel.register(blockB, at: 1)
+        addTeardownBlock { @MainActor in
+            ReaderFindModel.unregister(blockA)
+            ReaderFindModel.unregister(blockB)
+        }
+        let model = ReaderFindModel()
+        model.activate()
+        model.query = "needle"
+        model.dismiss()
+        for (name, view) in [("top block", blockA), ("bottom block", blockB)] {
+            XCTAssertTrue(view.scripts.contains(ReaderFindModel.clearScript),
+                          "\(name) never received the highlight clear script")
+            XCTAssertTrue(view.scripts.contains { $0.contains("removeAllRanges") },
+                          "\(name) never received the selection clear")
+        }
     }
 
     func testHighlightCSSStylesExactlyTheRegisteredNames() {
