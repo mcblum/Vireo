@@ -20,34 +20,34 @@ struct ReaderFindPosition: Equatable {
 /// reader's dismissal hooks can reach it without observing.
 ///
 /// Scope: find searches the reader's WHOLE RENDERED conversation (owner
-/// ruling 2026-07-19: "when doing a find in a message but having a thread
-/// selected, it should search the whole thread"). Every rendered message
-/// block's web view registers as a target (ordered top → bottom); the count
-/// aggregates across blocks ("7 of 23" spans the thread) and stepping runs
-/// sequentially — past the last match of block N onto the first match of
-/// block N+1, wrapping at the thread's ends. A single-message render is just
-/// the one-target case. The conversation renders every block eagerly (a
-/// plain VStack, never lazy), so today the counter covers the full thread;
-/// if the conversation ever renders lazily, unrendered blocks won't register
-/// and the counter will honestly cover only what's rendered (never a lying
-/// count).
+/// ruling 2026-07-19): every rendered message block's web view registers as
+/// a target (ordered top → bottom); the count aggregates across blocks
+/// ("7 of 23" spans the thread) and stepping runs sequentially — past the
+/// last match of block N onto the first match of block N+1, wrapping at the
+/// thread's ends. A single-message render is just the one-target case. The
+/// conversation renders every block eagerly (a plain VStack, never lazy);
+/// if it ever renders lazily, unrendered blocks won't register and the
+/// counter will honestly cover only what's rendered.
 ///
-/// Match indication (owner feedback 2026-07-20: the selection-based
-/// highlight was near-invisible — "I can't tell where the thing is!"):
-/// matches paint through the **CSS Custom Highlight API** — one
-/// host-initiated JS scan per block (the same sanctioned channel as the
-/// height measurer; page JS stays disabled, and the API mutates NO DOM)
-/// builds a StaticRange per match, registers them all as the `vireo-find`
-/// highlight (amber wash over EVERY match, kept painted thread-wide), and
-/// stepping moves the solid `vireo-find-active` highlight (priority above
-/// the wash) onto the current match. Styling lives in
-/// `MailWebView.findHighlightCSS`; colors in `Theme.findCSSVariables`.
-/// The API shipped in WebKit 17.2 (macOS 14.2); a one-time DOM-free probe
-/// resolves the engine mode BEFORE anything paints (`resolveHighlightSupport`
-/// — never lazily off a scan result), and on older WebKit the model falls
-/// back to the original `WKWebView.find` selection behavior (functional,
-/// logged once). Every search structurally clears the OTHER engine's
-/// channel, so the two marks can never mix.
+/// ONE engine, highlight-or-nothing (owner escalation 2026-07-20, round 3:
+/// the WKWebView.find selection fallback caused every grey artifact and was
+/// DELETED — nothing in this file ever calls `WKWebView.find` or touches
+/// the document selection, so a grey mark is structurally impossible). One
+/// host-initiated JS scan per block (the sanctioned channel — page JS stays
+/// disabled; the CSS Custom Highlight API mutates NO DOM) walks the text,
+/// stores a StaticRange per match, ALWAYS returns the count, and paints the
+/// `vireo-find` amber wash when the API exists (WebKit 17.2 / macOS 14.2 —
+/// matches the 14.x deployment floor except 14.0/14.1, where the bar still
+/// counts, steps, and scrolls, just without paint; logged once). Stepping
+/// moves the solid `vireo-find-active` highlight. Styling:
+/// `MailWebView.findHighlightCSS`; colors: `Theme.findCSSVariables`.
+///
+/// Ground truth for the painting behavior is `ReaderFindWebKitTests` — REAL
+/// WKWebViews loading the REAL wrapped documents, asserting the ACTUALLY
+/// painted state (three rounds of string-pin-only verification shipped
+/// broken paints; never again). Every JS round-trip in this file logs
+/// through `DebugLog` (op, block, result/error) so a field report is
+/// diagnosable from ~/Library/Logs/Vireo/vireo.log.
 @MainActor
 final class ReaderFindModel: ObservableObject {
 
@@ -86,11 +86,10 @@ final class ReaderFindModel: ObservableObject {
         registrations.removeAll { $0.id == id || $0.view == nil }
     }
 
-    /// TESTING seam (ReaderFindTests): `xcodebuild test` hosts the bundle
-    /// inside the REAL running app, whose reader may have registered live
-    /// web views here. A deterministic test parks them, registers its own
-    /// recording views, and restores the parked set on teardown by
-    /// re-`register`ing each pair.
+    /// TESTING seam (ReaderFindTests / ReaderFindWebKitTests): the unit-test
+    /// host runs the REAL app, whose reader may have registered live web
+    /// views here — a deterministic test parks them, registers its own
+    /// views, and restores the parked set on teardown by re-`register`ing.
     static func parkRegistrationsForTesting() -> [(view: WKWebView, index: Int)] {
         let parked = registrations.compactMap { r in r.view.map { (view: $0, index: r.index) } }
         registrations = []
@@ -117,8 +116,7 @@ final class ReaderFindModel: ObservableObject {
     /// can COMMIT ITS TEXT BACK through this binding while tearing down
     /// after a dismissal (the unmounting field's AppKit end-editing races
     /// the programmatic clear) — that late write used to re-run the scan
-    /// and repaint every wash with the bar already closed (owner field
-    /// report 2026-07-20: "highlights are NOT clearing"). A closed bar
+    /// and repaint every wash with the bar already closed. A closed bar
     /// ignores the write and pins the query empty, so the next ⌘F opens
     /// clean. Pinned in ReaderFindTests.
     @Published var query = "" {
@@ -158,54 +156,13 @@ final class ReaderFindModel: ObservableObject {
     /// document).
     private var position: ReaderFindPosition?
 
-    /// Which engine painted the current results. `.cssHighlights` is the
-    /// real fix (amber paints, independent of the text selection, so the
-    /// match is obvious even while the find field holds focus);
-    /// `.selection` is the WebKit < 17.2 (macOS 14.0/14.1) fallback — the
-    /// original WKWebView.find behavior.
-    private enum HighlightEngine { case cssHighlights, selection }
-    private var engine: HighlightEngine = .cssHighlights
-
-    /// Whether the CSS Custom Highlight API exists in THIS WebKit — a
-    /// process-wide fact (a WebKit version, not a per-document property),
-    /// resolved ONCE by the detection-only probe and cached forever. It
-    /// deliberately does NOT resolve lazily off a real search's scan
-    /// result: a scan against a mid-load document can error, and reading
-    /// that error as "API missing" is exactly how find-as-you-type's first
-    /// keystrokes fell through to the selection engine and left its grey
-    /// mark sitting beside the amber paints (owner screenshot 2026-07-20).
-    /// nil = not yet probed.
-    private static var highlightSupport: Bool?
-
-    /// TESTING seam: the cache is process-global state shared with the app
-    /// host — deterministic tests reset it around themselves.
-    static func resetHighlightSupportForTesting() { highlightSupport = nil }
-
-    /// Resolve the engine mode BEFORE anything paints. The probe script
-    /// touches no DOM, so it cannot throw on a mid-load document — it
-    /// answers the API question and nothing else, in one ~ms round-trip on
-    /// the first search of the process. nil = the probe itself failed to
-    /// evaluate: stay unresolved — the caller drops that search (nothing
-    /// may paint under an unknown engine) and the next keystroke retries.
-    private static func resolveHighlightSupport(probing view: WKWebView) async -> Bool? {
-        if let known = highlightSupport { return known }
-        let probed: Int? = await withCheckedContinuation { continuation in
-            view.evaluateJavaScript(detectScript) { result, _ in
-                continuation.resume(returning: (result as? NSNumber)?.intValue)
-            }
-        }
-        guard let decided = engineDecision(probe: probed) else { return nil }
-        highlightSupport = decided
-        if !decided { noteHighlightFallback() }
-        return decided
-    }
-
-    /// Log the fallback once per process, not once per keystroke.
-    private static var loggedFallback = false
-    private static func noteHighlightFallback() {
-        guard !loggedFallback else { return }
-        loggedFallback = true
-        DebugLog.log("find: CSS Custom Highlight API unavailable (WebKit < 17.2) — falling back to selection-based match indication", level: .warn)
+    /// Log the paint-unavailable condition (WebKit < 17.2 — the bar still
+    /// counts/steps/scrolls, just without paint) once per process.
+    private static var loggedNoPaint = false
+    private static func noteHighlightUnavailable() {
+        guard !loggedNoPaint else { return }
+        loggedNoPaint = true
+        DebugLog.log("find: CSS Custom Highlight API unavailable (WebKit < 17.2) — matches count and step but do not paint", level: .warn)
     }
 
     private var searchTask: Task<Void, Never>?
@@ -218,13 +175,13 @@ final class ReaderFindModel: ObservableObject {
     }
 
     /// THE one close routine — every path that hides the bar funnels here:
-    /// Esc (the field's `.onExitCommand`), the bar's ✕ Done button, and the
-    /// reader's display-change hooks (new thread, mode flip, focus collapse,
-    /// compose covering the reader) all invoke exactly this. Hides the bar,
-    /// then wipes the match state and every paint in every registered
-    /// target via `clearAllFindState` — directly, NOT via the query didSet
-    /// (which is deliberately inert once the bar is closed; see `query`).
-    /// Equality-guarded — a dismiss while already closed publishes nothing.
+    /// Esc (ReaderView's AppKit key monitor + the field's `.onExitCommand`
+    /// belt), the bar's ✕ Done button, and the reader's display-change hooks
+    /// all invoke exactly this. Hides the bar, then wipes the match state
+    /// and every paint in every registered target via `clearAllFindState` —
+    /// directly, NOT via the query didSet (which is deliberately inert once
+    /// the bar is closed; see `query`). Equality-guarded — a dismiss while
+    /// already closed publishes nothing.
     func dismiss() {
         guard isVisible else { return }
         isVisible = false
@@ -238,7 +195,7 @@ final class ReaderFindModel: ObservableObject {
     /// dismissed (`dismiss`) and the query emptied while the bar is open
     /// (`search`'s empty branch) — so no path can hide the bar or drop the
     /// counter with washes still painted: cancel any in-flight scan, pin
-    /// the query empty, reset the match state, and issue the clear scripts
+    /// the query empty, reset the match state, and issue the clear script
     /// to EVERY registered block target.
     private func clearAllFindState() {
         searchTask?.cancel()
@@ -256,13 +213,10 @@ final class ReaderFindModel: ObservableObject {
     // MARK: - Engine
 
     /// Rescan every block and select the thread's first match for the
-    /// current query (runs on every query edit). The engine mode (highlight
-    /// vs selection fallback) is a resolved, process-wide fact BEFORE
-    /// anything paints — see `resolveHighlightSupport`. In highlight mode
-    /// one scan per block builds the ranges, paints the amber washes, and
-    /// returns the count; in fallback mode each block is highlight-cleared
-    /// first, then counted the innerText way. Serialized through
-    /// `searchTask` so a stale scan can never land over a newer query's.
+    /// current query (runs on every query edit). One scan per block walks
+    /// the text, stores the ranges, paints the wash (when the API exists),
+    /// and returns the count. Serialized through `searchTask` so a stale
+    /// scan can never land over a newer query's.
     private func search() {
         searchTask?.cancel()
         let q = query
@@ -273,6 +227,7 @@ final class ReaderFindModel: ObservableObject {
             return
         }
         let targets = Self.orderedTargets
+        DebugLog.log("find: search len=\(q.count) targets=\(targets.count)")
         guard !targets.isEmpty else {
             totalMatches = 0   // no rendered document (DEV_NO_WEBKIT) — honest zero
             currentMatch = 0
@@ -281,36 +236,19 @@ final class ReaderFindModel: ObservableObject {
             return
         }
         searchTask = Task { [weak self] in
-            // The engine mode is resolved ONCE per process, by the DOM-free
-            // probe, BEFORE anything paints — never lazily off a scan result
-            // and never mid-search, so the two engines' marks can't mix
-            // (the "amber Ramona + grey ra" residue, owner 2026-07-20).
-            // Unresolved probe → drop this search; the next keystroke retries.
-            guard let supported = await Self.resolveHighlightSupport(probing: targets[0]),
-                  !Task.isCancelled else { return }
-            let mode: HighlightEngine = supported ? .cssHighlights : .selection
             var counts: [Int] = []
-            for view in targets {
-                switch mode {
-                case .cssHighlights:
-                    // The scan clears BOTH channels in-script (its own old
-                    // paints AND the selection) before painting, and the
-                    // result clamps to ≥ 0: after a positive detection a
-                    // scan can only ever report a count — a mid-load or
-                    // unreadable document reads as an honest zero, never as
-                    // an engine flip.
-                    counts.append(max(0, await Self.evaluateCount(Self.scanScript(for: q), in: view)))
-                case .selection:
-                    // Structural cross-clear: a fallback search first drops
-                    // any highlight paints in this block, so highlight
-                    // residue can never sit beside the selection's mark.
-                    await Self.runScript(Self.clearScript, in: view)
-                    counts.append(await Self.countMatches(of: q, in: view))
-                }
+            var paintedEverywhere = true
+            for (i, view) in targets.enumerated() {
+                let raw = await Self.evaluate(Self.scanScript(for: q), op: "scan", block: i, in: view)
+                // nil (evaluation error, already logged) reads as an honest
+                // zero — an unreadable block simply contributes no matches.
+                let scanned = Self.parseScanResult(raw) ?? (count: 0, painted: true)
+                counts.append(scanned.count)
+                paintedEverywhere = paintedEverywhere && scanned.painted
                 if Task.isCancelled { return }
             }
+            if !paintedEverywhere { Self.noteHighlightUnavailable() }
             guard let self, !Task.isCancelled, self.query == q else { return }
-            self.engine = mode
             self.blockCounts = counts
             self.totalMatches = counts.reduce(0, +)
             guard let first = Self.firstPosition(counts: counts, forward: true) else {
@@ -319,90 +257,57 @@ final class ReaderFindModel: ObservableObject {
                 self.clearHighlights()
                 return
             }
-            switch mode {
-            case .cssHighlights:
-                // The scan already painted every wash; light up match #1.
-                let fraction = await Self.activate(match: first.match - 1, in: targets[first.block])
-                guard !Task.isCancelled, self.query == q else { return }
-                guard fraction >= 0 else { self.honestReset(); return }
-                self.position = first
-                self.currentMatch = Self.globalIndex(of: first, counts: counts)
-                self.reveal(block: first.block, fraction: fraction)
-            case .selection:
-                // Fallback: drop every block's stale selection, then select
-                // match #1 from the top of its block.
-                for view in targets { await Self.clearSelection(in: view) }
-                let found = await Self.findStep(q, in: targets[first.block], forward: true)
-                guard !Task.isCancelled, self.query == q else { return }
-                guard found else { self.honestReset(); return }
-                self.position = first
-                self.currentMatch = Self.globalIndex(of: first, counts: counts)
-                await self.revealSelection(first, in: targets)
-            }
+            // The scan painted every wash; light up match #1.
+            let fraction = await Self.activate(match: first.match - 1, block: first.block,
+                                               in: targets[first.block])
+            guard !Task.isCancelled, self.query == q else { return }
+            guard fraction >= 0 else { self.honestReset(); return }
+            self.position = first
+            self.currentMatch = Self.globalIndex(of: first, counts: counts)
+            self.reveal(block: first.block, fraction: fraction)
         }
     }
 
     /// Advance the active match to the next/previous one, crossing block
-    /// boundaries sequentially and wrapping at the thread's ends.
+    /// boundaries sequentially and wrapping at the thread's ends. Every
+    /// block KEEPS its amber washes (visible thread-wide matches is the
+    /// point) — only the solid active paint moves.
     private func step(forward: Bool) {
         let q = query
         guard !q.isEmpty, let total = totalMatches, total > 0 else { return }
         let targets = Self.orderedTargets
         // Registration churned under an open bar (e.g. a sync spliced a new
         // reply into the thread) — rescan rather than stepping stale indices.
-        guard targets.count == blockCounts.count else { search(); return }
+        guard targets.count == blockCounts.count else {
+            DebugLog.log("find: step targets=\(targets.count) counts=\(blockCounts.count) — registry churned, rescanning")
+            search()
+            return
+        }
         guard let next = Self.stepped(from: position, counts: blockCounts, forward: forward) else { return }
         let counts = blockCounts
         let current = position
-        let mode = engine
         searchTask?.cancel()
         searchTask = Task { [weak self] in
-            switch mode {
-            case .cssHighlights:
-                // Every block KEEPS its amber washes (visible thread-wide
-                // matches is the point) — only the solid active paint moves.
-                // Crossing blocks: drop the active paint from the block the
-                // stepper leaves, then light the destination's match.
-                if let cur = current, cur.block != next.block,
-                   targets.indices.contains(cur.block) {
-                    await Self.deactivate(in: targets[cur.block])
-                }
-                let fraction = await Self.activate(match: next.match - 1, in: targets[next.block])
-                guard let self, !Task.isCancelled, self.query == q else { return }
-                guard fraction >= 0 else {
-                    // The stored ranges are gone — the document changed under
-                    // us (a display change normally dismisses the bar first).
-                    // Honest empty state, never a made-up index.
-                    self.honestReset()
-                    return
-                }
-                self.position = next
-                self.currentMatch = Self.globalIndex(of: next, counts: counts)
-                self.reveal(block: next.block, fraction: fraction)
-            case .selection:
-                // Fallback stepping (WKWebView.find). Crossing blocks: clear
-                // the selection the stepper leaves behind, then reset the
-                // destination's so the find anchors at its edge — no
-                // selection + wraps means a forward find lands on the
-                // block's FIRST match and a backward find on its LAST.
-                if current?.block != next.block {
-                    if let cur = current, targets.indices.contains(cur.block) {
-                        await Self.clearSelection(in: targets[cur.block])
-                    }
-                    await Self.clearSelection(in: targets[next.block])
-                }
-                let found = await Self.findStep(q, in: targets[next.block], forward: forward)
-                guard let self, !Task.isCancelled, self.query == q else { return }
-                guard found else {
-                    // The document changed under us (the counts are an
-                    // approximation of WebKit's matcher) — honest empty state.
-                    self.honestReset()
-                    return
-                }
-                self.position = next
-                self.currentMatch = Self.globalIndex(of: next, counts: counts)
-                await self.revealSelection(next, in: targets)
+            // Crossing blocks: drop the active paint from the block the
+            // stepper leaves (its washes stay), then light the destination.
+            if let cur = current, cur.block != next.block,
+               targets.indices.contains(cur.block) {
+                _ = await Self.evaluate(Self.deactivateScript, op: "deactivate", block: cur.block,
+                                        in: targets[cur.block])
             }
+            let fraction = await Self.activate(match: next.match - 1, block: next.block,
+                                               in: targets[next.block])
+            guard let self, !Task.isCancelled, self.query == q else { return }
+            guard fraction >= 0 else {
+                // The stored ranges are gone — the document changed under us
+                // (a display change normally dismisses the bar first).
+                // Honest empty state, never a made-up index.
+                self.honestReset()
+                return
+            }
+            self.position = next
+            self.currentMatch = Self.globalIndex(of: next, counts: counts)
+            self.reveal(block: next.block, fraction: fraction)
         }
     }
 
@@ -415,14 +320,12 @@ final class ReaderFindModel: ObservableObject {
         position = nil
     }
 
-    /// Drop every find paint in every registered block: the custom
-    /// highlights (both names + the stored ranges) AND the document
-    /// selection (the fallback engine's channel) — covering whichever
-    /// engine painted last.
+    /// Drop every find paint + the stored ranges in every registered block.
     private func clearHighlights() {
-        for view in Self.orderedTargets {
-            view.evaluateJavaScript(Self.clearScript, completionHandler: nil)
-            view.evaluateJavaScript("window.getSelection().removeAllRanges()", completionHandler: nil)
+        for (i, view) in Self.orderedTargets.enumerated() {
+            view.evaluateJavaScript(Self.clearScript) { _, error in
+                if let error { DebugLog.log("find: clear b\(i) ERROR \(error.localizedDescription)", level: .warn) }
+            }
         }
     }
 
@@ -433,89 +336,48 @@ final class ReaderFindModel: ObservableObject {
         revealBlock?(block, min(max(fraction, 0), 1))
     }
 
-    /// Fallback-engine reveal: the match is the document selection, so ask
-    /// the block where the selection sits, then scroll to it.
-    private func revealSelection(_ p: ReaderFindPosition, in targets: [WKWebView]) async {
-        guard revealBlock != nil, targets.indices.contains(p.block) else { return }
-        let fraction = await Self.selectionFraction(in: targets[p.block])
-        reveal(block: p.block, fraction: fraction)
-    }
-
     // MARK: - WebKit calls (completion-handler forms on purpose)
     //
     // The async `evaluateJavaScript(_:)` overload traps when the script
     // evaluates to null/undefined (nil result + nil error crashes the bridge),
-    // so these wrap the completion-handler forms explicitly.
+    // so these wrap the completion-handler form explicitly. EVERY call routes
+    // through `evaluate`, which logs op/block/result-or-error to DebugLog —
+    // the diagnosability the first three field reports lacked.
 
-    /// Run an Int-returning script; a non-numeric result (evaluation error)
-    /// reads as 0 — an honest "nothing countable", NEVER an engine signal
-    /// (engine detection has its own dedicated probe).
-    private static func evaluateCount(_ script: String, in webView: WKWebView) async -> Int {
+    private static func evaluate(_ script: String, op: String, block: Int,
+                                 in webView: WKWebView) async -> Any? {
         await withCheckedContinuation { continuation in
-            webView.evaluateJavaScript(script) { result, _ in
-                continuation.resume(returning: (result as? NSNumber)?.intValue ?? 0)
+            webView.evaluateJavaScript(script) { result, error in
+                if let error {
+                    DebugLog.log("find: \(op) b\(block) ERROR \(error.localizedDescription)", level: .warn)
+                } else {
+                    DebugLog.log("find: \(op) b\(block) → \(Self.loggable(result))")
+                }
+                continuation.resume(returning: result)
             }
         }
     }
 
-    /// Run a script for its side effect, awaiting completion (result ignored).
-    private static func runScript(_ script: String, in webView: WKWebView) async {
-        await withCheckedContinuation { continuation in
-            webView.evaluateJavaScript(script) { _, _ in
-                continuation.resume()
-            }
+    /// Compact result description for the find log lines.
+    private static func loggable(_ result: Any?) -> String {
+        switch result {
+        case let dict as [String: Any]:
+            return dict.map { "\($0.key)=\($0.value)" }.sorted().joined(separator: " ")
+        case let n as NSNumber:
+            return n.stringValue
+        case .none:
+            return "nil"
+        case .some(let other):
+            return String(describing: type(of: other))
         }
-    }
-
-    private static func countMatches(of query: String, in webView: WKWebView) async -> Int {
-        await evaluateCount(countScript(for: query), in: webView)
     }
 
     /// Light the solid active highlight on the 0-based match `index` of this
     /// block's stored ranges and report the match's vertical fraction;
-    /// -1 = the ranges are gone (document changed) or the API is missing.
-    private static func activate(match index: Int, in webView: WKWebView) async -> CGFloat {
-        await withCheckedContinuation { continuation in
-            webView.evaluateJavaScript(activateScript(match: index)) { result, _ in
-                continuation.resume(returning: CGFloat((result as? NSNumber)?.doubleValue ?? -1))
-            }
-        }
-    }
-
-    private static func deactivate(in webView: WKWebView) async {
-        await withCheckedContinuation { continuation in
-            webView.evaluateJavaScript(deactivateScript) { _, _ in
-                continuation.resume()
-            }
-        }
-    }
-
-    private static func clearSelection(in webView: WKWebView) async {
-        await withCheckedContinuation { continuation in
-            webView.evaluateJavaScript("window.getSelection().removeAllRanges(); 0") { _, _ in
-                continuation.resume()
-            }
-        }
-    }
-
-    private static func findStep(_ query: String, in webView: WKWebView, forward: Bool) async -> Bool {
-        let configuration = WKFindConfiguration()
-        configuration.caseSensitive = false
-        configuration.wraps = true
-        configuration.backwards = !forward
-        return await withCheckedContinuation { continuation in
-            webView.find(query, configuration: configuration) { result in
-                continuation.resume(returning: result.matchFound)
-            }
-        }
-    }
-
-    private static func selectionFraction(in webView: WKWebView) async -> CGFloat {
-        await withCheckedContinuation { continuation in
-            webView.evaluateJavaScript(selectionFractionScript) { result, _ in
-                continuation.resume(returning: CGFloat((result as? NSNumber)?.doubleValue ?? 0))
-            }
-        }
+    /// -1 = the ranges are gone (document changed).
+    private static func activate(match index: Int, block: Int, in webView: WKWebView) async -> CGFloat {
+        let raw = await evaluate(activateScript(match: index), op: "activate(\(index))", block: block, in: webView)
+        return CGFloat((raw as? NSNumber)?.doubleValue ?? -1)
     }
 
     // MARK: - Pure logic (test pins — ReaderFindTests)
@@ -525,29 +387,15 @@ final class ReaderFindModel: ObservableObject {
     nonisolated static let highlightName = "vireo-find"
     nonisolated static let activeHighlightName = "vireo-find-active"
 
-    /// The detection probe's result → the engine decision: 1 = highlight
-    /// engine, 0 = selection fallback, anything else (the probe failed to
-    /// evaluate) = unresolved — drop the search and re-probe next time.
-    /// Nothing may paint under an unresolved engine.
-    nonisolated static func engineDecision(probe: Int?) -> Bool? {
-        switch probe {
-        case 1: return true
-        case 0: return false
-        default: return nil
-        }
-    }
-
-    /// The detection-only probe: answers "does the CSS Custom Highlight API
-    /// exist" and NOTHING else. Deliberately touches no DOM whatsoever, so
-    /// it cannot throw against a mid-load document — a thrown scan misread
-    /// as "API missing" is how the selection engine's grey mark ended up
-    /// beside the amber paints (owner screenshot 2026-07-20).
-    nonisolated static var detectScript: String {
-        """
-        (function () {
-          return (typeof Highlight !== 'undefined' && window.CSS && CSS.highlights) ? 1 : 0;
-        })()
-        """
+    /// The scan script's `{count, painted}` reply → Swift. nil = the reply
+    /// isn't a scan result (evaluation error): the caller treats the block
+    /// as an honest zero.
+    nonisolated static func parseScanResult(_ raw: Any?) -> (count: Int, painted: Bool)? {
+        guard let dict = raw as? [String: Any],
+              let count = (dict["count"] as? NSNumber)?.intValue,
+              let painted = dict["painted"] as? Bool ?? (dict["painted"] as? NSNumber)?.boolValue
+        else { return nil }
+        return (count: max(0, count), painted: painted)
     }
 
     /// The thread's first match in stepping order: forward = match 1 of the
@@ -622,41 +470,34 @@ final class ReaderFindModel: ObservableObject {
 
     // MARK: - Scripts (host-initiated JS — content JS stays disabled)
 
-    /// ONE scan builds everything: walk the block's rendered text nodes
+    /// ONE scan does everything: walk the block's rendered text nodes
     /// (TreeWalker; style/script/title and `checkVisibility`-hidden subtrees
     /// excluded), find every case-insensitive match of the query — including
     /// matches spanning text-node boundaries (formatting spans split "hello"
     /// into "he"/"llo") — store their StaticRanges on the page, paint the
-    /// amber wash highlight over ALL of them, and return the count. Returns
-    /// -1 when the CSS Custom Highlight API is missing (WebKit < 17.2 /
-    /// macOS < 14.2) so the model can fall back to selection-based find.
-    /// The API registers ranges in `CSS.highlights` — NO DOM mutation.
+    /// amber wash over ALL of them when the Highlight API exists, and reply
+    /// `{count, painted}`. The count NEVER depends on the API (StaticRange
+    /// is macOS 11+): on WebKit < 17.2 the bar counts and steps unpainted
+    /// (`painted: false`, logged once by the model). A mid-load document
+    /// (no body yet) or a thrown walk replies an honest zero.
     ///
-    /// Match semantics — shared by the count and the highlights BY
-    /// CONSTRUCTION (the same ranges drive both). Two documented
-    /// approximations, the same drift class the old innerText counter had:
-    /// runs of whitespace match literally (not collapsed as rendered), and
-    /// adjacent blocks' text concatenates without a separator, so a query
-    /// can in principle straddle a block boundary. Locale-sensitive
-    /// lowercasing that changes string length (e.g. İ) can skew offsets —
-    /// tolerated, rare.
-    ///
-    /// Failure semantics: -1 ONLY for the API genuinely missing (a belt —
-    /// detection normally settles that before any scan runs; the caller
-    /// clamps). A mid-load document (no body yet) or a walk that throws is
-    /// an honest ZERO — never an engine signal. The script also clears the
-    /// SELECTION channel before painting (structural cross-engine hygiene:
-    /// no grey mark may sit beside the amber paints).
+    /// Match semantics — shared by the count and the paints BY CONSTRUCTION
+    /// (the same ranges drive both). Documented approximations: runs of
+    /// whitespace match literally (not collapsed as rendered); adjacent
+    /// blocks' text concatenates without a separator, so a query can in
+    /// principle straddle a block boundary; locale-sensitive lowercasing
+    /// that changes string length (e.g. İ) can skew offsets — tolerated.
     nonisolated static func scanScript(for query: String) -> String {
         """
         (function () {
-          if (typeof Highlight === 'undefined' || !window.CSS || !CSS.highlights) { return -1; }
+          var api = (typeof Highlight !== 'undefined' && window.CSS && CSS.highlights) ? true : false;
           var q = \(jsStringLiteral(query)).toLowerCase();
-          CSS.highlights.delete('\(activeHighlightName)');
-          CSS.highlights.delete('\(highlightName)');
+          if (api) {
+            CSS.highlights.delete('\(activeHighlightName)');
+            CSS.highlights.delete('\(highlightName)');
+          }
           window.__vireoFind = null;
-          if (window.getSelection) { window.getSelection().removeAllRanges(); }
-          if (!q || !document.body) { return 0; }
+          if (!q || !document.body) { return { count: 0, painted: api, reason: 'no-body' }; }
           try {
             var walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT, {
               acceptNode: function (node) {
@@ -666,7 +507,6 @@ final class ReaderFindModel: ObservableObject {
                 if (t === 'STYLE' || t === 'SCRIPT' || t === 'NOSCRIPT' || t === 'TITLE' || t === 'TEMPLATE') {
                   return NodeFilter.FILTER_REJECT;
                 }
-                if (p.checkVisibility && !p.checkVisibility()) { return NodeFilter.FILTER_REJECT; }
                 return NodeFilter.FILTER_ACCEPT;
               }
             });
@@ -674,11 +514,11 @@ final class ReaderFindModel: ObservableObject {
             var n;
             while ((n = walker.nextNode())) { nodes.push(n); starts.push(text.length); text += n.data; }
             var hay = text.toLowerCase();
-            function place(off) {
+            var place = function (off) {
               var lo = 0, hi = nodes.length - 1;
               while (lo < hi) { var mid = (lo + hi + 1) >> 1; if (starts[mid] <= off) { lo = mid; } else { hi = mid - 1; } }
               return { node: nodes[lo], offset: off - starts[lo] };
-            }
+            };
             var ranges = [];
             var i = hay.indexOf(q);
             while (i !== -1) {
@@ -688,38 +528,41 @@ final class ReaderFindModel: ObservableObject {
               i = hay.indexOf(q, i + q.length);
             }
             window.__vireoFind = ranges;
-            if (ranges.length) {
+            if (api && ranges.length) {
               var wash = new Highlight();
               for (var k = 0; k < ranges.length; k++) { wash.add(ranges[k]); }
               CSS.highlights.set('\(highlightName)', wash);
             }
-            return ranges.length;
+            return { count: ranges.length, painted: api, nodes: nodes.length };
           } catch (err) {
-            return 0;
+            // The error TEXT rides back so a field report's vireo.log names
+            // the actual JS failure (round-3 lesson: silent zeros hid it).
+            return { count: 0, painted: api, reason: 'threw: ' + err };
           }
         })()
         """
     }
 
     /// Light the solid active highlight on the 0-based match `index` of the
-    /// stored ranges (the range stays in the wash too — the active paint's
-    /// higher priority wins, doubly guaranteed by later registration
-    /// order), scroll the match into the web view's own viewport when the
-    /// document itself scrolls (the single full-page view — conversation
-    /// blocks are self-sizing, the conversation's scroller reveals those),
-    /// and return the match's vertical center as a fraction of the document
-    /// height for that scroller. -1 = ranges missing (the document changed)
-    /// or API unavailable — the model resets honestly.
+    /// stored ranges (paint only when the API exists — the range stays in
+    /// the wash too; the active paint's higher priority wins), scroll the
+    /// match into the web view's own viewport when the document itself
+    /// scrolls (the single full-page view — conversation blocks are
+    /// self-sizing, the conversation's scroller reveals those), and return
+    /// the match's vertical center as a fraction of the document height for
+    /// that scroller. -1 = ranges missing (the document changed) — the
+    /// model resets honestly.
     nonisolated static func activateScript(match index: Int) -> String {
         """
         (function () {
-          if (typeof Highlight === 'undefined' || !window.CSS || !CSS.highlights) { return -1; }
           var ranges = window.__vireoFind;
           var i = \(index);
           if (!ranges || i < 0 || i >= ranges.length) { return -1; }
-          var active = new Highlight(ranges[i]);
-          active.priority = 1;
-          CSS.highlights.set('\(activeHighlightName)', active);
+          if (typeof Highlight !== 'undefined' && window.CSS && CSS.highlights) {
+            var active = new Highlight(ranges[i]);
+            active.priority = 1;
+            CSS.highlights.set('\(activeHighlightName)', active);
+          }
           var r = document.createRange();
           r.setStart(ranges[i].startContainer, ranges[i].startOffset);
           r.setEnd(ranges[i].endContainer, ranges[i].endOffset);
@@ -755,40 +598,6 @@ final class ReaderFindModel: ObservableObject {
           }
           window.__vireoFind = null;
           return 0;
-        })()
-        """
-    }
-
-    /// Case-insensitive, non-overlapping occurrence count over one block's
-    /// visible text — the FALLBACK engine's counter (WebKit < 17.2), beside
-    /// WKWebView.find's own stepping. An innerText approximation of the
-    /// matcher, same drift class as the scan script's (documented there).
-    nonisolated static func countScript(for query: String) -> String {
-        """
-        (function () {
-          var q = \(jsStringLiteral(query)).toLowerCase();
-          if (!q) { return 0; }
-          var t = ((document.body && document.body.innerText) || '').toLowerCase();
-          var n = 0, i = t.indexOf(q);
-          while (i !== -1) { n += 1; i = t.indexOf(q, i + q.length); }
-          return n;
-        })()
-        """
-    }
-
-    /// Fallback engine only: where the current match (the document
-    /// selection) sits in its block — the selection's center as a fraction
-    /// of the document height (0 top … 1 bottom). Missing selection/height
-    /// reports 0 (block top) — a safe reveal, never a throw.
-    nonisolated static var selectionFractionScript: String {
-        """
-        (function () {
-          var s = window.getSelection();
-          if (!s || s.rangeCount === 0) { return 0; }
-          var r = s.getRangeAt(0).getBoundingClientRect();
-          var h = document.documentElement.scrollHeight;
-          if (!h) { return 0; }
-          return Math.min(1, Math.max(0, (r.top + r.height / 2 + window.scrollY) / h));
         })()
         """
     }

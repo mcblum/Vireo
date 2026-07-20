@@ -156,7 +156,9 @@ struct MailWebView: NSViewRepresentable {
         compact ? "html,body{overflow-x:hidden;} body{padding:2px 2px 8px !important; max-width:none !important; margin:0 !important;}" : ""
     }
 
-    private func wrap(_ body: String) -> String {
+    /// Internal (not private) so ReaderFindWebKitTests can load the REAL
+    /// wrapped document — CSS, vars, and all — into a real WKWebView.
+    func wrap(_ body: String) -> String {
         // Original mode (no CSS, no theme vars): show the sender's own markup, but
         // on a white, light-scheme page so dark email text stays readable. ⌘F works
         // here too, so the find-highlight variables ride in with the LIGHT values
