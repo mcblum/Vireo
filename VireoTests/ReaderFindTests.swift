@@ -1,4 +1,5 @@
 import XCTest
+import SwiftUI
 @testable import Vireo
 
 /// Pure pins for the ⌘F find-in-thread state machine (ReaderFindModel): the
@@ -194,5 +195,91 @@ final class ReaderFindTests: XCTestCase {
         let script = ReaderFindModel.selectionFractionScript
         XCTAssertTrue(script.hasPrefix("(function ()"))
         XCTAssertTrue(script.hasSuffix("})()"))
+    }
+
+    // MARK: - CSS Custom Highlight scripts (the visible-match paints)
+
+    func testHighlightsSupportedReadsTheScanSentinel() {
+        // -1 is the scan script's "CSS.highlights missing" sentinel (WebKit
+        // < 17.2) → selection fallback; any real count means highlights work.
+        XCTAssertFalse(ReaderFindModel.highlightsSupported(scanResult: -1))
+        XCTAssertTrue(ReaderFindModel.highlightsSupported(scanResult: 0))
+        XCTAssertTrue(ReaderFindModel.highlightsSupported(scanResult: 23))
+    }
+
+    func testScanScriptEmbedsTheEscapedQuery() {
+        let script = ReaderFindModel.scanScript(for: "needle \"q\"")
+        XCTAssertTrue(script.contains("\"needle \\\"q\\\"\""))
+        // A hostile query must not be able to close the literal and inject.
+        XCTAssertFalse(script.contains("\"needle \"q\""))
+    }
+
+    func testScanScriptIsASelfInvokingExpression() {
+        let script = ReaderFindModel.scanScript(for: "x")
+        XCTAssertTrue(script.hasPrefix("(function ()"))
+        XCTAssertTrue(script.hasSuffix("})()"))
+    }
+
+    func testScanScriptFeatureDetectsAndRegistersBothHighlights() {
+        let script = ReaderFindModel.scanScript(for: "x")
+        // Feature-detect BEFORE any use — the -1 sentinel path.
+        XCTAssertTrue(script.contains("typeof Highlight === 'undefined'"))
+        XCTAssertTrue(script.contains("CSS.highlights"))
+        XCTAssertTrue(script.contains("return -1"))
+        // Fresh scan resets both paints, then registers the wash.
+        XCTAssertTrue(script.contains("CSS.highlights.delete('\(ReaderFindModel.highlightName)')"))
+        XCTAssertTrue(script.contains("CSS.highlights.delete('\(ReaderFindModel.activeHighlightName)')"))
+        XCTAssertTrue(script.contains("CSS.highlights.set('\(ReaderFindModel.highlightName)'"))
+    }
+
+    func testActivateScriptEmbedsTheMatchIndexAndActiveName() {
+        let script = ReaderFindModel.activateScript(match: 7)
+        XCTAssertTrue(script.contains("var i = 7;"))
+        XCTAssertTrue(script.contains("CSS.highlights.set('\(ReaderFindModel.activeHighlightName)'"))
+        // Missing ranges (document changed) must report the honest sentinel.
+        XCTAssertTrue(script.contains("return -1"))
+        XCTAssertTrue(script.hasPrefix("(function ()"))
+        XCTAssertTrue(script.hasSuffix("})()"))
+    }
+
+    func testDeactivateScriptDropsOnlyTheActivePaint() {
+        // Blocks the stepper leaves KEEP their washes (thread-wide visible
+        // matches) — only the active paint may be deleted here.
+        let script = ReaderFindModel.deactivateScript
+        XCTAssertTrue(script.contains("CSS.highlights.delete('\(ReaderFindModel.activeHighlightName)')"))
+        XCTAssertFalse(script.contains("CSS.highlights.delete('\(ReaderFindModel.highlightName)')"))
+    }
+
+    func testClearScriptDropsBothPaintsAndTheStoredRanges() {
+        let script = ReaderFindModel.clearScript
+        XCTAssertTrue(script.contains("CSS.highlights.delete('\(ReaderFindModel.highlightName)')"))
+        XCTAssertTrue(script.contains("CSS.highlights.delete('\(ReaderFindModel.activeHighlightName)')"))
+        XCTAssertTrue(script.contains("window.__vireoFind = null"))
+    }
+
+    func testHighlightCSSStylesExactlyTheRegisteredNames() {
+        // The ::highlight rules (MailWebView) and the JS registrations
+        // (ReaderFindModel) must never drift apart — a renamed highlight
+        // would silently paint nothing.
+        XCTAssertTrue(MailWebView.findHighlightCSS
+            .contains("::highlight(\(ReaderFindModel.highlightName))"))
+        XCTAssertTrue(MailWebView.findHighlightCSS
+            .contains("::highlight(\(ReaderFindModel.activeHighlightName))"))
+    }
+
+    func testFindColorVariablesCoverBothSchemesAndAllKeys() {
+        // The CSS rules reference --find-wash / --find-active /
+        // --find-active-ink; Theme must supply all three in both schemes
+        // (Original mode injects the light set explicitly).
+        for dark in [false, true] {
+            let vars = Theme.findCSSVariables(dark: dark)
+            XCTAssertNotNil(vars["--find-wash"])
+            XCTAssertNotNil(vars["--find-active"])
+            XCTAssertNotNil(vars["--find-active-ink"])
+        }
+        // And the reader's injected variable set carries them too.
+        let readerVars = Theme.cssVariables(for: .light)
+        XCTAssertNotNil(readerVars["--find-wash"])
+        XCTAssertNotNil(readerVars["--find-active"])
     }
 }

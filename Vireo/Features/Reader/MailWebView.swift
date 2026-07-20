@@ -158,13 +158,17 @@ struct MailWebView: NSViewRepresentable {
 
     private func wrap(_ body: String) -> String {
         // Original mode (no CSS, no theme vars): show the sender's own markup, but
-        // on a white, light-scheme page so dark email text stays readable.
+        // on a white, light-scheme page so dark email text stays readable. ⌘F works
+        // here too, so the find-highlight variables ride in with the LIGHT values
+        // (Original is pinned to a light scheme).
         guard readerCSS != nil || !themeVars.isEmpty else {
+            let findVars = Theme.findCSSVariables(dark: false)
+                .map { "\($0.key): \($0.value);" }.sorted().joined(separator: " ")
             return """
             <!DOCTYPE html><html><head><meta charset="utf-8">
             <meta name="viewport" content="width=device-width, initial-scale=1">
             <meta name="color-scheme" content="light">
-            <style>:root { color-scheme: light; } html, body { background: #ffffff; margin: 0; } body { padding: 24px 30px; overflow-wrap: break-word; word-break: break-word; } img { max-width: 100%; height: auto; }\(compactCSS)\(Self.scrollbarCSS)</style>
+            <style>:root { color-scheme: light; \(findVars) } html, body { background: #ffffff; margin: 0; } body { padding: 24px 30px; overflow-wrap: break-word; word-break: break-word; } img { max-width: 100%; height: auto; }\(compactCSS)\(Self.scrollbarCSS)\(Self.findHighlightCSS)</style>
             </head><body>\(body)</body></html>
             """
         }
@@ -177,7 +181,7 @@ struct MailWebView: NSViewRepresentable {
         <!DOCTYPE html><html><head><meta charset="utf-8">
         <meta name="viewport" content="width=device-width, initial-scale=1">
         <meta name="color-scheme" content="\(colorScheme)">
-        <style>\(root)\n\(readerCSS ?? "")\n\(compactCSS)\n\(Self.scrollbarCSS)</style></head><body>\(body)</body></html>
+        <style>\(root)\n\(readerCSS ?? "")\n\(compactCSS)\n\(Self.scrollbarCSS)\n\(Self.findHighlightCSS)</style></head><body>\(body)</body></html>
         """
     }
 
@@ -195,6 +199,17 @@ struct MailWebView: NSViewRepresentable {
     }
     ::-webkit-scrollbar-thumb:hover { background: rgba(140,140,148,0.7); }
     ::-webkit-scrollbar-corner { background: transparent; }
+    """
+
+    /// ⌘F highlight styling (CSS Custom Highlight API, WebKit 17.2+). The
+    /// highlight NAMES must match what `ReaderFindModel`'s scripts register
+    /// (pinned together in ReaderFindTests). Colors ride the `--find-*`
+    /// variables (`Theme.findCSSVariables`, injected in both wrap branches)
+    /// with literal light-value fallbacks so a match stays visible even if
+    /// the vars ever fail to inject. Internal (not private) for the test pin.
+    static let findHighlightCSS = """
+    ::highlight(\(ReaderFindModel.highlightName)) { background-color: var(--find-wash, rgba(217, 145, 47, 0.28)); }
+    ::highlight(\(ReaderFindModel.activeHighlightName)) { background-color: var(--find-active, #d9912f); color: var(--find-active-ink, #1c1c1e); }
     """
 
     // MARK: - Remote-content blocking

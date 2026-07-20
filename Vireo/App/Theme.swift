@@ -59,7 +59,27 @@ enum Theme {
             : ["--ink": "#1c1c1e", "--muted": "#6b6b70", "--surface": "#ffffff",
                "--surface2": "#f4f4f5", "--line": "#d4d4da", "--accent": "#7c4585"]
         vars["--body-size"] = "\(textSize.readerBodyPx)px"
+        vars.merge(findCSSVariables(dark: scheme == .dark)) { current, _ in current }
         return vars
+    }
+
+    /// ⌘F highlight colors (CSS Custom Highlight API — see ReaderFindModel):
+    /// every match gets an amber wash, the ACTIVE match a solid flag-amber
+    /// fill with dark ink — unmistakable on mail backgrounds, unlike the
+    /// gray inactive text selection it replaced. Derived from `Theme.flag`
+    /// (deep amber `#D9912F` on light, brand amber `#F8B55F` on dark — keep
+    /// in step with `flag` above). Split out of `cssVariables` so ORIGINAL
+    /// mode — which injects no reader theme — can still inject these (find
+    /// works in both modes; Original is pinned light, so it takes the light
+    /// values). Consumed by `MailWebView.findHighlightCSS`.
+    static func findCSSVariables(dark: Bool) -> [String: String] {
+        dark
+            ? ["--find-wash": "rgba(248, 181, 95, 0.32)",
+               "--find-active": "#f8b55f",
+               "--find-active-ink": "#1c1c1e"]
+            : ["--find-wash": "rgba(217, 145, 47, 0.28)",
+               "--find-active": "#d9912f",
+               "--find-active-ink": "#1c1c1e"]
     }
 
     /// The Reader's page surface as a native SwiftUI color, so the conversation's
