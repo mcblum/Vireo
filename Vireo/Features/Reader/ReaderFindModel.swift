@@ -514,6 +514,34 @@ final class ReaderFindModel: ObservableObject {
         """
     }
 
+    /// Persistent-highlight accessors: ONE `Highlight` object per name per
+    /// document, created and registered once, MUTATED forever after
+    /// (`clear()` / `add()`) — `CSS.highlights.delete()` is never called by
+    /// any find script. Owner repro 2026-07-20 17:33 (macOS 26 Tahoe /
+    /// WebKit 26): the registry and every scan were proven correct, yet
+    /// deleted highlights left their PIXELS on screen — WebKit fails to
+    /// invalidate the previously-highlighted regions on registry removal,
+    /// while mutations of a live registered Highlight invalidate correctly
+    /// (new paints always rendered right, in every round). Workaround rung
+    /// 1 of the agreed ladder (mutate → collapsed-range nudge → forced
+    /// style invalidation); escalate only on pixel evidence.
+    nonisolated static var persistentHighlightsJS: String {
+        """
+        var washH = function () {
+            var h = window.__vireoFindWashH;
+            if (!h) { h = new Highlight(); window.__vireoFindWashH = h; }
+            if (CSS.highlights.get('\(highlightName)') !== h) { CSS.highlights.set('\(highlightName)', h); }
+            return h;
+          };
+          var activeH = function () {
+            var h = window.__vireoFindActiveH;
+            if (!h) { h = new Highlight(); h.priority = 1; window.__vireoFindActiveH = h; }
+            if (CSS.highlights.get('\(activeHighlightName)') !== h) { CSS.highlights.set('\(activeHighlightName)', h); }
+            return h;
+          };
+        """
+    }
+
     /// The thread's first match in stepping order: forward = match 1 of the
     /// first block with matches, backward = the last match of the last block
     /// with matches. nil when no block has any.
@@ -609,9 +637,10 @@ final class ReaderFindModel: ObservableObject {
           \(generationGuardJS(generation, staleReturn: "{ stale: true, gen: gen }"))
           var api = (typeof Highlight !== 'undefined' && window.CSS && CSS.highlights) ? true : false;
           var q = \(jsStringLiteral(query)).toLowerCase();
+          \(persistentHighlightsJS)
           if (api) {
-            CSS.highlights.delete('\(activeHighlightName)');
-            CSS.highlights.delete('\(highlightName)');
+            washH().clear();
+            activeH().clear();
           }
           window.__vireoFind = null;
           if (!q || !document.body) { return { count: 0, painted: api, reason: 'no-body' }; }
@@ -646,9 +675,8 @@ final class ReaderFindModel: ObservableObject {
             }
             window.__vireoFind = ranges;
             if (api && ranges.length) {
-              var wash = new Highlight();
+              var wash = washH();
               for (var k = 0; k < ranges.length; k++) { wash.add(ranges[k]); }
-              CSS.highlights.set('\(highlightName)', wash);
             }
             return { count: ranges.length, painted: api, nodes: nodes.length };
           } catch (err) {
@@ -677,9 +705,10 @@ final class ReaderFindModel: ObservableObject {
           var i = \(index);
           if (!ranges || i < 0 || i >= ranges.length) { return -1; }
           if (typeof Highlight !== 'undefined' && window.CSS && CSS.highlights) {
-            var active = new Highlight(ranges[i]);
-            active.priority = 1;
-            CSS.highlights.set('\(activeHighlightName)', active);
+            \(persistentHighlightsJS)
+            var active = activeH();
+            active.clear();
+            active.add(ranges[i]);
           }
           var r = document.createRange();
           r.setStart(ranges[i].startContainer, ranges[i].startOffset);
@@ -698,11 +727,13 @@ final class ReaderFindModel: ObservableObject {
     /// Drop only the ACTIVE paint — the block the stepper leaves keeps its
     /// amber washes (visible thread-wide matches is the point). Gen-gated:
     /// a stale deactivate must not erase a newer operation's active paint.
+    /// Mutates the persistent object (never `CSS.highlights.delete` — the
+    /// WebKit no-repaint path; see `persistentHighlightsJS`).
     nonisolated static func deactivateScript(generation: Int) -> String {
         """
         (function () {
           \(generationGuardJS(generation, staleReturn: "-2"))
-          if (window.CSS && CSS.highlights) { CSS.highlights.delete('\(activeHighlightName)'); }
+          if (window.__vireoFindActiveH) { window.__vireoFindActiveH.clear(); }
           return 0;
         })()
         """
@@ -711,14 +742,14 @@ final class ReaderFindModel: ObservableObject {
     /// Drop every find paint + the stored ranges (dismissal / query cleared).
     /// Gen-gated like everything else — the caller bumps the generation
     /// first, so a live clear always executes AND outranks in-flight scans.
+    /// Mutates the persistent objects (never `CSS.highlights.delete` — the
+    /// WebKit no-repaint path; see `persistentHighlightsJS`).
     nonisolated static func clearScript(generation: Int) -> String {
         """
         (function () {
           \(generationGuardJS(generation, staleReturn: "-2"))
-          if (window.CSS && CSS.highlights) {
-            CSS.highlights.delete('\(highlightName)');
-            CSS.highlights.delete('\(activeHighlightName)');
-          }
+          if (window.__vireoFindWashH) { window.__vireoFindWashH.clear(); }
+          if (window.__vireoFindActiveH) { window.__vireoFindActiveH.clear(); }
           window.__vireoFind = null;
           return 0;
         })()

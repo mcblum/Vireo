@@ -260,10 +260,27 @@ final class ReaderFindTests: XCTestCase {
         // A mid-load document or a thrown walk is an honest zero.
         XCTAssertTrue(script.contains("!document.body"))
         XCTAssertTrue(script.contains("catch"))
-        // Fresh scan resets both paints, then registers the wash.
-        XCTAssertTrue(script.contains("CSS.highlights.delete('\(ReaderFindModel.highlightName)')"))
-        XCTAssertTrue(script.contains("CSS.highlights.delete('\(ReaderFindModel.activeHighlightName)')"))
+        // Fresh scan CLEARS both persistent paints by MUTATION, then adds
+        // the wash ranges — never delete/recreate (WebKit leaves a deleted
+        // highlight's pixels on screen; owner repro 2026-07-20 17:33).
+        XCTAssertTrue(script.contains("washH().clear()"))
+        XCTAssertTrue(script.contains("activeH().clear()"))
+        XCTAssertTrue(script.contains("wash.add(ranges[k])"))
         XCTAssertTrue(script.contains("CSS.highlights.set('\(ReaderFindModel.highlightName)'"))
+    }
+
+    func testNoFindScriptEverDeletesAHighlightRegistration() {
+        // CSS.highlights.delete() is the WebKit no-repaint path — deleted
+        // highlights leave orphaned pixels on screen (17:33 repro). Every
+        // paint change must be a MUTATION of the persistent registered
+        // objects, never a registry removal.
+        for script in [ReaderFindModel.scanScript(for: "x", generation: 1),
+                       ReaderFindModel.activateScript(match: 0, generation: 1),
+                       ReaderFindModel.deactivateScript(generation: 1),
+                       ReaderFindModel.clearScript(generation: 1)] {
+            XCTAssertFalse(script.contains("CSS.highlights.delete"),
+                           "registry removal found in: \(script.prefix(60))…")
+        }
     }
 
     func testNothingInTheFindScriptsEverTouchesTheSelection() {
@@ -294,14 +311,14 @@ final class ReaderFindTests: XCTestCase {
         // Blocks the stepper leaves KEEP their washes (thread-wide visible
         // matches) — only the active paint may be deleted here.
         let script = ReaderFindModel.deactivateScript(generation: 1)
-        XCTAssertTrue(script.contains("CSS.highlights.delete('\(ReaderFindModel.activeHighlightName)')"))
-        XCTAssertFalse(script.contains("CSS.highlights.delete('\(ReaderFindModel.highlightName)')"))
+        XCTAssertTrue(script.contains("__vireoFindActiveH.clear()"))
+        XCTAssertFalse(script.contains("__vireoFindWashH"), "the wash must survive a deactivate")
     }
 
     func testClearScriptDropsBothPaintsAndTheStoredRanges() {
         let script = ReaderFindModel.clearScript(generation: 1)
-        XCTAssertTrue(script.contains("CSS.highlights.delete('\(ReaderFindModel.highlightName)')"))
-        XCTAssertTrue(script.contains("CSS.highlights.delete('\(ReaderFindModel.activeHighlightName)')"))
+        XCTAssertTrue(script.contains("__vireoFindWashH.clear()"))
+        XCTAssertTrue(script.contains("__vireoFindActiveH.clear()"))
         XCTAssertTrue(script.contains("window.__vireoFind = null"))
     }
 
@@ -421,7 +438,7 @@ final class ReaderFindTests: XCTestCase {
         model.query = "needle"
         model.dismiss()
         for (name, view) in [("top block", blockA), ("bottom block", blockB)] {
-            XCTAssertTrue(view.scripts.contains { $0.contains("CSS.highlights.delete('\(ReaderFindModel.highlightName)')") && $0.contains("__vireoFind = null") },
+            XCTAssertTrue(view.scripts.contains { $0.contains("__vireoFindWashH") && $0.contains("__vireoFind = null") },
                           "\(name) never received the highlight clear script")
         }
     }

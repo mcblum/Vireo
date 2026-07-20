@@ -321,6 +321,131 @@ final class ReaderFindWebKitTests: XCTestCase {
         XCTAssertEqual(state.texts, [], "and must not restore stored ranges")
     }
 
+    // MARK: - PIXEL-truth gates (owner repro 2026-07-20 17:33: the registry
+    // was proven clean and every scan swept every on-screen document — yet
+    // stale amber boxes persisted on screen. Registry-state readbacks can't
+    // see that; only pixels can. These gates snapshot the REAL rendered
+    // output and sample it.)
+
+    /// The match's on-page rect (CSS px, viewport coords), read from the
+    /// stored range BEFORE any clear nulls it.
+    private func matchRect(ofMatch index: Int, in view: WKWebView) async -> CGRect? {
+        let script = """
+        (function () {
+          var rs = window.__vireoFind;
+          if (!rs || rs.length <= \(index)) { return "none"; }
+          var r = document.createRange();
+          r.setStart(rs[\(index)].startContainer, rs[\(index)].startOffset);
+          r.setEnd(rs[\(index)].endContainer, rs[\(index)].endOffset);
+          var b = r.getBoundingClientRect();
+          return JSON.stringify({ x: b.left, y: b.top, w: b.width, h: b.height });
+        })()
+        """
+        let raw: String? = await withCheckedContinuation { c in
+            view.evaluateJavaScript(script) { r, _ in c.resume(returning: r as? String) }
+        }
+        guard let raw, raw != "none", let data = raw.data(using: .utf8),
+              let json = try? JSONSerialization.jsonObject(with: data) as? [String: Double],
+              let x = json["x"], let y = json["y"], let w = json["w"], let h = json["h"]
+        else { return nil }
+        return CGRect(x: x, y: y, width: w, height: h)
+    }
+
+    private func snapshot(_ view: WKWebView) async -> NSImage? {
+        await withCheckedContinuation { c in
+            view.takeSnapshot(with: nil) { image, _ in c.resume(returning: image) }
+        }
+    }
+
+    /// Count "amber-ish" pixels (warm: red well above blue) on a 2px grid
+    /// inside the CSS rect. The wash over white blends to ≈(244,224,197) and
+    /// the solid active is ≈(217,145,47) — both clear the r−b > 0.12
+    /// threshold; white background and black glyphs are neutral (r≈b).
+    private func amberCount(in image: NSImage, cssRect: CGRect, viewSize: CGSize) -> Int {
+        guard let tiff = image.tiffRepresentation,
+              let rep = NSBitmapImageRep(data: tiff) else { return -1 }
+        let scaleX = CGFloat(rep.pixelsWide) / viewSize.width
+        let scaleY = CGFloat(rep.pixelsHigh) / viewSize.height
+        var count = 0
+        var y = cssRect.minY
+        while y < cssRect.maxY {
+            var x = cssRect.minX
+            while x < cssRect.maxX {
+                let px = Int(x * scaleX), py = Int(y * scaleY)
+                if px >= 0, px < rep.pixelsWide, py >= 0, py < rep.pixelsHigh,
+                   let color = rep.colorAt(x: px, y: py),
+                   color.numberOfComponents >= 3 {
+                    let r = color.redComponent, b = color.blueComponent
+                    if (r - b) > 0.12, r > 0.55 { count += 1 }
+                }
+                x += 2
+            }
+            y += 2
+        }
+        return count
+    }
+
+    /// Snapshot → amber count in the rect, retried briefly: compositing is
+    /// asynchronous, so give WebKit a few frames to (in)validate before
+    /// judging. Returns the LAST sampled count.
+    private func settledAmberCount(in view: WKWebView, cssRect: CGRect,
+                                   until predicate: (Int) -> Bool) async -> Int {
+        var last = -1
+        for _ in 0..<20 {
+            if let image = await snapshot(view) {
+                last = amberCount(in: image, cssRect: cssRect, viewSize: view.bounds.size)
+                if predicate(last) { return last }
+            }
+            try? await Task.sleep(nanoseconds: 50_000_000)
+        }
+        return last
+    }
+
+    /// THE bug (17:33 repro): removing a highlight left its pixels on
+    /// screen. After a clear, the previously painted match rect must hold
+    /// zero amber — sampled from a real snapshot, not registry state.
+    func testClearedHighlightLeavesNoPixelsBehind() async throws {
+        let view = try await makeLoadedView(body: "<p>very berry marks the spot</p>")
+        _ = await withCheckedContinuation { (c: CheckedContinuation<Any?, Never>) in
+            view.evaluateJavaScript(ReaderFindModel.scanScript(for: "very", generation: 1)) { r, _ in c.resume(returning: r) }
+        }
+        guard let rect = await matchRect(ofMatch: 0, in: view) else {
+            XCTFail("no stored range to measure"); return
+        }
+        let painted = await settledAmberCount(in: view, cssRect: rect) { $0 > 3 }
+        XCTAssertGreaterThan(painted, 3, "the wash must actually reach the screen (rect \(rect))")
+        _ = await withCheckedContinuation { (c: CheckedContinuation<Any?, Never>) in
+            view.evaluateJavaScript(ReaderFindModel.clearScript(generation: 2)) { r, _ in c.resume(returning: r) }
+        }
+        let residue = await settledAmberCount(in: view, cssRect: rect) { $0 <= 1 }
+        XCTAssertLessThanOrEqual(residue, 1,
+            "ORPHANED PIXELS: \(residue) amber samples remain in the cleared match rect — WebKit did not repaint the un-highlighted region")
+    }
+
+    /// The new-query shape of the same bug: after searching "berry", the
+    /// old "very" rect must hold no amber while the "berry" rect does.
+    func testNewQueryLeavesNoOldPixelsBehind() async throws {
+        let view = try await makeLoadedView(body: "<p>very sweet</p><p>berry sweet</p>")
+        _ = await withCheckedContinuation { (c: CheckedContinuation<Any?, Never>) in
+            view.evaluateJavaScript(ReaderFindModel.scanScript(for: "very", generation: 1)) { r, _ in c.resume(returning: r) }
+        }
+        guard let oldRect = await matchRect(ofMatch: 0, in: view) else {
+            XCTFail("no stored range to measure"); return
+        }
+        _ = await settledAmberCount(in: view, cssRect: oldRect) { $0 > 3 }   // painted
+        _ = await withCheckedContinuation { (c: CheckedContinuation<Any?, Never>) in
+            view.evaluateJavaScript(ReaderFindModel.scanScript(for: "berry", generation: 2)) { r, _ in c.resume(returning: r) }
+        }
+        guard let newRect = await matchRect(ofMatch: 0, in: view) else {
+            XCTFail("no stored range for the new query"); return
+        }
+        let newPainted = await settledAmberCount(in: view, cssRect: newRect) { $0 > 3 }
+        XCTAssertGreaterThan(newPainted, 3, "the new query's wash must paint")
+        let residue = await settledAmberCount(in: view, cssRect: oldRect) { $0 <= 1 }
+        XCTAssertLessThanOrEqual(residue, 1,
+            "ORPHANED PIXELS: \(residue) amber samples remain in the OLD query's rect after the new scan")
+    }
+
     // MARK: - Registry/screen coherence gates (owner repro 2026-07-20 16:24:
     // scans hit a hidden twin instance while the displayed view kept its
     // stale paints — the registry had diverged from the screen)
