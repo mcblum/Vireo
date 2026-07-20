@@ -20,6 +20,23 @@ struct ReleaseNote: Identifiable {
 enum ReleaseNotes {
     static let all: [ReleaseNote] = [
         ReleaseNote(
+            version: "0.0.49",
+            date: "July 2026",
+            headline: "Mail the instant it lands \u{2014} and find that finally finds",
+            changes: [
+                "New mail arrives in seconds, not minutes. Vireo now keeps a quiet listening connection to each account (IMAP IDLE), and the moment the server has something new it syncs just that inbox \u{2014} fast and targeted. The regular full sync still runs on your schedule as the safety net, and there\u{2019}s an off switch in Settings \u{25B8} Advanced if you want the old rhythm back.",
+                "iCloud is now a first-class account type: pick iCloud, enter your address and an app-specific password (the add screen walks you through generating one), and Vireo fills in everything else. Under the hood this rode in on STARTTLS support \u{2014} so providers like iCloud and Proton Bridge that could only receive before can now send, too.",
+                "Find in message \u{2014} \u{2318}F at last. A find bar searches the whole conversation you\u{2019}re reading: every match glows amber across all messages at once, the current match is unmistakable, Enter and Shift-Enter walk you match to match with the reader scrolling each one into view, and Esc clears it from anywhere. (\u{2318}G and \u{21E7}\u{2318}G step matches from the menu, too.)",
+                "Calendar invitations get a real event card: date tile, event name, time in plain English, location, and a preview of the notes \u{2014} with Accept, Tentative, and Decline buttons that answer the organizer through a normal reply (undo window included). No calendar added, none planned: \u{201C}Open in Calendar\u{201D} hands the event to the app you already use. Messages carrying an event also show a small calendar icon in the message list.",
+                "Send as any address you own. Accounts can now hold extra sender identities \u{2014} Gmail send-as aliases, plus-addresses, your custom domain \u{2014} and the composer offers a From picker whenever you have more than one. Replies automatically come from the address the mail was actually sent to.",
+                "Unsubscribe grew up: it now lives where you\u{2019}d expect \u{2014} beside the sender\u{2019}s name in the reader and in every right-click menu \u{2014} not just in the assistant panel. Vireo also verifies the unsubscribe page actually loads (following redirects, where ad-blockers love to hide) before claiming success, and after a webhook unblock it finishes the job instead of leaving you at a dead tab.",
+                "Vireo now asks about new-mail notifications during setup \u{2014} with the answer pre-set to yes \u{2014} and fresh installs notify out of the box. The rule it creates is a normal notification rule you can tune or delete in Settings \u{25B8} Notifications.",
+                "Press \u{2318}/ (or Edit \u{25B8} Keyboard Shortcuts\u{2026}) for a reference card of everything the keyboard can do \u{2014} navigation, one-key triage, compose shortcuts, and the global commands.",
+                "Smaller fixes with real teeth: dragged-out attachments keep their real filename (no more \u{201C}data\u{201D}); the reader toolbar folds gracefully instead of wrapping at narrow widths; the Workflows editor clears its preview when you switch workflows and wraps long condition chips; typing an alias and hitting Save now asks instead of silently dropping it; and a summary-in-reader toggle landed in Settings \u{25B8} App \u{25B8} Appearance.",
+                "When Apple Intelligence declines to read a message (unsupported language, guardrails), Vireo now says so honestly \u{2014} a quiet \u{201C}Skipped\u{201D} in the activity log \u{2014} instead of recording a confident-looking verdict. Skipped mail still gets the regular spam filters.",
+                "Under the hood: security hardening ahead of the open-source release (the OAuth sign-in listener now binds only to your Mac and validates a state token; the local assistant port refuses browser-origin requests; one-click unsubscribe requires HTTPS), plus a broad performance pass \u{2014} clicking and arrow-key navigation no longer redraw the whole window, long threads open with one process call instead of thirty, and first-run screening paces itself.",
+            ]),
+        ReleaseNote(
             version: "0.0.48",
             date: "July 2026",
             headline: "Restore from Trash \u{2014} and unsubscribes that fight back",
