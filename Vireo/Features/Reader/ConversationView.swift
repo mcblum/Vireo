@@ -14,6 +14,11 @@ struct ConversationView: View {
     let mode: ReaderView.Mode
     let loadRemote: Bool
     let readerCSS: String?
+    /// True when this conversation is the MAIN reader's — its blocks register
+    /// as ⌘F find targets and it wires the find model's scroll-to-reveal.
+    /// False in standalone message windows (⌘F drives the main window's
+    /// reader; a window registering would clobber the main reader's search).
+    let findHost: Bool
     /// Body HTML for one message (ReaderView owns quote-stripping / mode).
     let htmlFor: (ParsedMessage) -> String
     /// Right-click reply/triage actions for one message.
@@ -22,37 +27,69 @@ struct ConversationView: View {
     private var ordered: [ParsedMessage] { messages.reversed() }   // newest first
 
     var body: some View {
-        ScrollView {
-            VStack(spacing: 0) {
-                ForEach(Array(ordered.enumerated()), id: \.element.id) { i, m in
-                    MessageBlock(
-                        message: m,
-                        selected: selected == m.id,
-                        isFirst: i == 0,
-                        isLast: i == ordered.count - 1,
-                        mode: mode,
-                        loadRemote: loadRemote,
-                        readerCSS: readerCSS,
-                        html: htmlFor(m),
-                        recipients: recipientLine(for: m),
-                        contextActions: actionsFor(m),
-                        // ⌘P prints the active message: the in-thread selection,
-                        // else the newest (the same message the toolbar acts on).
-                        isPrintTarget: m.id == (selected ?? ordered.first?.id),
-                        onSelect: { selected = (selected == m.id) ? nil : m.id }
-                    )
-                    .environmentObject(state)
+        ScrollViewReader { proxy in
+            ScrollView {
+                VStack(spacing: 0) {
+                    ForEach(Array(ordered.enumerated()), id: \.element.id) { i, m in
+                        MessageBlock(
+                            message: m,
+                            selected: selected == m.id,
+                            isFirst: i == 0,
+                            isLast: i == ordered.count - 1,
+                            mode: mode,
+                            loadRemote: loadRemote,
+                            readerCSS: readerCSS,
+                            html: htmlFor(m),
+                            recipients: recipientLine(for: m),
+                            contextActions: actionsFor(m),
+                            // ⌘P prints the active message: the in-thread selection,
+                            // else the newest (the same message the toolbar acts on).
+                            isPrintTarget: m.id == (selected ?? ordered.first?.id),
+                            // ⌘F searches EVERY rendered block (owner ruling
+                            // 2026-07-19: find spans the whole thread), ordered
+                            // by position. This VStack renders eagerly, so the
+                            // count covers the full thread; if it ever goes
+                            // lazy, only rendered blocks would register (and
+                            // the counter would honestly shrink to match).
+                            findIndex: findHost ? i : nil,
+                            onSelect: { selected = (selected == m.id) ? nil : m.id }
+                        )
+                        .environmentObject(state)
+                    }
                 }
+                .padding(.vertical, 10)
+                .padding(.trailing, 16)
             }
-            .padding(.vertical, 10)
-            .padding(.trailing, 16)
+            // Reader mode follows the app appearance, so the native chrome (headers, rail)
+            // and the web-rendered bodies share one surface — the whole thread reads as a
+            // single cohesive sheet, light or dark. Original mode shows sender markup
+            // (designed for white), so it stays pinned to a light scheme on white.
+            .background(mode == .reader ? Theme.readerSurfaceColor(for: colorScheme) : Color.white)
+            .environment(\.colorScheme, mode == .reader ? colorScheme : .light)
+            .onAppear { installFindRevealHook(proxy) }
+            .onChange(of: ordered.map(\.id)) { installFindRevealHook(proxy) }
+            .onDisappear { if findHost { state.readerFind.revealBlock = nil } }
         }
-        // Reader mode follows the app appearance, so the native chrome (headers, rail)
-        // and the web-rendered bodies share one surface — the whole thread reads as a
-        // single cohesive sheet, light or dark. Original mode shows sender markup
-        // (designed for white), so it stays pinned to a light scheme on white.
-        .background(mode == .reader ? Theme.readerSurfaceColor(for: colorScheme) : Color.white)
-        .environment(\.colorScheme, mode == .reader ? colorScheme : .light)
+    }
+
+    /// Wires ⌘F's scroll-to-reveal: stepping lands on a match in block N and
+    /// the find model calls back with N plus the match's vertical fraction
+    /// within that block; anchoring the SAME UnitPoint on both sides puts
+    /// that fraction of the block at that fraction of the viewport — so the
+    /// active match itself (not just its block's top edge) lands on-screen,
+    /// even inside a block taller than the pane. Setting the closure doesn't
+    /// publish (it's not `@Published`), so find churn never re-renders the
+    /// conversation. Reinstalled whenever the thread's membership changes
+    /// (a sync splice) so the captured id order never goes stale.
+    private func installFindRevealHook(_ proxy: ScrollViewProxy) {
+        guard findHost else { return }
+        let ids = ordered.map(\.id)
+        state.readerFind.revealBlock = { block, fraction in
+            guard ids.indices.contains(block) else { return }
+            withAnimation(.easeInOut(duration: 0.2)) {
+                proxy.scrollTo(ids[block], anchor: UnitPoint(x: 0.5, y: fraction))
+            }
+        }
     }
 
     /// "to you", "to you, Katy", "to Katy + 3" — helps tell apart who each message went to.
@@ -91,6 +128,9 @@ private struct MessageBlock: View {
     let recipients: String
     let contextActions: MailContextActions
     let isPrintTarget: Bool
+    /// This block's ⌘F registration position (0 = top); nil in windows that
+    /// never host find. See ConversationView.findHost / ReaderFindModel.
+    let findIndex: Int?
     let onSelect: () -> Void
 
     @State private var bodyHeight: CGFloat = 24
@@ -145,7 +185,8 @@ private struct MessageBlock: View {
                         onHeight: { bodyHeight = max($0, 16) },
                         compact: true,
                         contextActions: contextActions,
-                        printTarget: isPrintTarget)
+                        printTarget: isPrintTarget,
+                        findIndex: findIndex)
                 .frame(height: bodyHeight)
         }
         .padding(.vertical, 8)

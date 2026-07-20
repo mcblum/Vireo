@@ -37,9 +37,12 @@ final class SyncEngine: ObservableObject {
         /// The app's single indexer (`notmuch new` + refresh cascade). Called
         /// every few seconds DURING a pull (progressive fill) and once after.
         var indexNewMail: @MainActor () async -> Void
-        /// The post-success cascade: contacts top-up, subscription reconcile,
-        /// spam/not-spam/restore/trash routing retries.
-        var afterSync: @MainActor () async -> Void
+        /// The post-success cascade. `scopedPass` = this was an IDLE-doorbell
+        /// INBOX pass, not a full sync — AppState uses it to skip the
+        /// periodic-maintenance pieces (contacts top-up, LSUB subscription
+        /// reconcile) that belong on the timer's cadence, while the routing
+        /// reconciles (spam/not-spam/restore/trash) run after EVERY pass.
+        var afterSync: @MainActor (_ scopedPass: Bool) async -> Void
     }
 
     private let runner: MbsyncRunner
@@ -63,10 +66,77 @@ final class SyncEngine: ObservableObject {
     /// waiting for the local maildir to relocate — can `await` it.
     @discardableResult
     func sync() -> Task<Void, Never> {
+        fullPassesPending += 1
         let prior = chain
         let task = Task { @MainActor in
             if let prior { _ = await prior.value }
-            await self.runOnce()
+            await self.runOnce(scope: .all)
+            self.fullPassesPending -= 1
+        }
+        chain = task
+        return task
+    }
+
+    // MARK: - Scoped syncs (the IDLE doorbell)
+
+    /// Full passes currently running or queued on the chain. A scoped request
+    /// arriving while this is non-zero coalesces into that full pass (which
+    /// covers every INBOX anyway). `private(set)` so tests can pin the
+    /// bookkeeping returning to zero.
+    private(set) var fullPassesPending = 0
+    /// Account ids with a scoped pass queued or running — a second ring for
+    /// the same account is absorbed instead of stacking.
+    private(set) var scopedPending: Set<String> = []
+    /// A full timer sync due within this window makes a scoped pass pointless:
+    /// the full pass covers the INBOX seconds later, so the full sync wins.
+    nonisolated static let fullSyncImminentWindow: TimeInterval = 30
+
+    enum ScopedOutcome: Equatable { case run, coalesceIntoFull, alreadyQueued }
+
+    /// The decision for an incoming scoped-sync request — pure, pinned in
+    /// tests. The FULL sync always wins: a running/queued full pass absorbs
+    /// the request, and so does an imminent timer fire (`nextFullSyncIn` =
+    /// seconds until the auto-sync timer's next full pass; nil = no timer,
+    /// e.g. before startAutoSync). A same-account scoped pass already on the
+    /// chain absorbs a duplicate ring.
+    nonisolated static func scopedOutcome(fullPassesPending: Int,
+                                          nextFullSyncIn: TimeInterval?,
+                                          alreadyQueued: Bool) -> ScopedOutcome {
+        if fullPassesPending > 0 { return .coalesceIntoFull }
+        if let nextFullSyncIn, nextFullSyncIn <= fullSyncImminentWindow { return .coalesceIntoFull }
+        if alreadyQueued { return .alreadyQueued }
+        return .run
+    }
+
+    /// Scoped sync — ONE account's INBOX (`mbsync <channel>:INBOX`), the IDLE
+    /// doorbell's pass. Joins the SAME serialized chain as every full sync
+    /// (ARCHITECTURE.md "Rules for new features" #3: one sync at a time, one
+    /// trigger family), so a scoped pass can never overlap a full pass or
+    /// another scoped one — requests that can't add value coalesce (see
+    /// `scopedOutcome`) instead of stacking, the same shape as the workflow
+    /// tick's overlap handling.
+    @discardableResult
+    func syncScoped(account: Account) -> Task<Void, Never> {
+        let outcome = Self.scopedOutcome(
+            fullPassesPending: fullPassesPending,
+            nextFullSyncIn: timer?.fireDate.timeIntervalSinceNow,
+            alreadyQueued: scopedPending.contains(account.id))
+        guard outcome == .run else {
+            DebugLog.log("sync: scoped \(account.address) request "
+                         + (outcome == .coalesceIntoFull ? "coalesced into the pending/imminent full sync"
+                                                         : "absorbed — already queued"))
+            return chain ?? Task {}
+        }
+        scopedPending.insert(account.id)
+        let prior = chain
+        let task = Task { @MainActor in
+            if let prior { _ = await prior.value }
+            // Re-check at run time: a full pass queued while we waited on the
+            // chain covers this INBOX — the full sync wins, skip the connect.
+            if self.fullPassesPending == 0 {
+                await self.runOnce(scope: .inbox(account))
+            }
+            self.scopedPending.remove(account.id)
         }
         chain = task
         return task
@@ -97,15 +167,35 @@ final class SyncEngine: ObservableObject {
 
     // MARK: - One pass
 
-    private func runOnce() async {
+    /// What one pass covers: everything (the timer / ↻ / drain sync), or a
+    /// single account's INBOX (the IDLE doorbell). One body for both — the
+    /// scoped pass is the SAME pipeline (credentials → mbsync → indexNewMail →
+    /// forensics → afterSync) with a narrower mbsync invocation, never a
+    /// parallel one.
+    private enum Scope { case all, inbox(Account) }
+
+    private func runOnce(scope: Scope) async {
         let (servers, accounts) = hooks.configuration()
         guard !accounts.isEmpty else { return }
+        // Scoped: re-resolve the ringing account from CURRENT config — it may
+        // have been edited or removed while this pass sat on the chain.
+        let pulling: [Account]
+        let box: String?
+        switch scope {
+        case .all:
+            pulling = accounts; box = nil
+        case .inbox(let stale):
+            guard let current = accounts.first(where: { $0.id == stale.id }) else { return }
+            pulling = [current]; box = "INBOX"
+        }
         status = .syncing
         activity.progress = nil
         // Resync forensics (the 2026-07-10 tag wipe): snapshot the sync-state
         // journals and back up the notmuch tags BEFORE mbsync runs, so a
-        // full re-download is (a) attributable and (b) recoverable.
-        let journals = SyncForensics.journalSnapshot(accounts: accounts)
+        // full re-download is (a) attributable and (b) recoverable. Scoped
+        // passes only snapshot the channel they touch; backUpTags is
+        // internally throttled, so doorbell-frequency passes stay cheap.
+        let journals = SyncForensics.journalSnapshot(accounts: pulling)
         await SyncForensics.backUpTags()
         // Index + surface mail every few seconds *while* mbsync downloads, so a
         // big initial sync fills the list progressively instead of staying
@@ -118,11 +208,12 @@ final class SyncEngine: ObservableObject {
             }
         }
         do {
-            let report = try await attempt(servers: servers, accounts: accounts)
+            let report = try await attempt(servers: servers, accounts: accounts,
+                                           pulling: pulling, box: box)
             indexer.cancel()
             _ = await indexer.value      // ensure no periodic reindex is mid-flight
             await hooks.indexNewMail()   // final pass catches the tail
-            let anomalies = SyncForensics.compareJournals(before: journals, accounts: accounts)
+            let anomalies = SyncForensics.compareJournals(before: journals, accounts: pulling)
             if !anomalies.isEmpty {
                 tagWipeSuspectedAt = Date()
                 await SyncForensics.postWipeSuspicionBanner(journalCount: anomalies.count)
@@ -137,10 +228,11 @@ final class SyncEngine: ObservableObject {
                 DebugLog.warn("sync: partial — \(report.succeeded.count) channel(s) OK, \(report.failures.count) failed")
             } else {
                 status = .idle
-                DebugLog.log("sync: completed OK")
+                DebugLog.log(box == nil ? "sync: completed OK"
+                             : "sync: scoped INBOX pass (\(pulling.first?.address ?? "?")) completed OK")
             }
             activity.progress = nil
-            await hooks.afterSync()
+            await hooks.afterSync(box != nil)
         } catch {
             indexer.cancel()
             let message = (error as? MbsyncRunner.SyncError).map { e -> String in
@@ -159,14 +251,25 @@ final class SyncEngine: ObservableObject {
     /// (the timer kicks before Wi-Fi associates), so a connection-level failure is
     /// retried a few times with backoff before it's reported. Real failures (auth,
     /// bad config) carry different errors and surface immediately.
-    private func attempt(servers: [MailServer], accounts: [Account]) async throws -> MbsyncRunner.SyncReport {
+    /// `pulling`/`box` narrow the pass (see `Scope`): credentials refresh only
+    /// for the channels being pulled, and a non-nil `box` routes through the
+    /// runner's scoped `channel:box` invocation.
+    private func attempt(servers: [MailServer], accounts: [Account],
+                         pulling: [Account], box: String?) async throws -> MbsyncRunner.SyncReport {
         let maxAttempts = 3
         for attemptNumber in 1...maxAttempts {
             do {
-                try await hooks.prepareCredentials(servers, accounts)
-                return try await runner.syncAll(servers: servers, accounts: accounts, onProgress: { done, total in
+                try await hooks.prepareCredentials(servers, pulling)
+                let onProgress: @Sendable (Int, Int) -> Void = { done, total in
                     Task { @MainActor in self.activity.progress = .init(done: done, total: total) }
-                })
+                }
+                if let box {
+                    return try await runner.syncScoped(servers: servers, accounts: accounts,
+                                                       pulling: pulling, box: box,
+                                                       onProgress: onProgress)
+                }
+                return try await runner.syncAll(servers: servers, accounts: accounts,
+                                                onProgress: onProgress)
             } catch {
                 guard attemptNumber < maxAttempts, Self.isTransientNetworkError(error) else { throw error }
                 DebugLog.warn("sync: network not ready (attempt \(attemptNumber)/\(maxAttempts)), retrying — \(error.localizedDescription)")

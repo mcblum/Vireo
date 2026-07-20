@@ -9,12 +9,19 @@ import XCTest
 final class IdleEngineTests: XCTestCase {
 
     private static func engine(debounce: TimeInterval = 3,
-                               requestSync: @escaping @MainActor () -> Void = {}) -> IdleEngine {
+                               requestScoped: @escaping @MainActor (Account) -> Void = { _ in },
+                               requestFull: @escaping @MainActor () -> Void = {}) -> IdleEngine {
         IdleEngine(hooks: .init(
             configuration: { ([], []) },
             auth: { _, _ in .login(password: "unused") },
-            requestSync: requestSync),
+            requestScopedSync: requestScoped,
+            requestFullSync: requestFull),
             debounce: debounce)
+    }
+
+    private static func account(_ address: String) -> Account {
+        Account(displayName: address, address: address, username: address,
+                server: "S", maildir: "m-\(address)", keychainService: "k")
     }
 
     // MARK: - Backoff
@@ -102,23 +109,50 @@ final class IdleEngineTests: XCTestCase {
         XCTAssertNotEqual(IdleEngine.fingerprint(account: oauth, server: server), base)
     }
 
-    // MARK: - Coalescing
+    // MARK: - Coalescing → scoped requests
 
-    func test_pushBurst_coalescesIntoOneSyncRequest() async throws {
-        var syncs = 0
-        let engine = Self.engine(debounce: 0.05, requestSync: { syncs += 1 })
+    func test_pushBurst_coalescesIntoScopedRequests_perRingingAccount() async throws {
+        var scoped: [String] = []
+        var full = 0
+        let engine = Self.engine(debounce: 0.05,
+                                 requestScoped: { scoped.append($0.id) },
+                                 requestFull: { full += 1 })
 
-        // A burst — several pushes across accounts inside the window…
-        engine.noteMailboxChanged("a@b.c")
-        engine.noteMailboxChanged("a@b.c")
-        engine.noteMailboxChanged("d@e.f")
+        // One account ringing repeatedly inside the window = ONE scoped pass.
+        engine.noteMailboxChanged(Self.account("a@b.c"))
+        engine.noteMailboxChanged(Self.account("a@b.c"))
         try await Task.sleep(for: .seconds(0.4))
-        XCTAssertEqual(syncs, 1, "a burst = ONE sync request")
+        XCTAssertEqual(scoped, ["a@b.c"], "a same-account burst = one scoped INBOX sync")
+        XCTAssertEqual(full, 0)
 
-        // …and a later, separate push gets its own request.
-        engine.noteMailboxChanged("a@b.c")
+        // Two accounts (below the promotion threshold) = two scoped passes,
+        // deterministic order; still no full sync.
+        engine.noteMailboxChanged(Self.account("d@e.f"))
+        engine.noteMailboxChanged(Self.account("a@b.c"))
         try await Task.sleep(for: .seconds(0.4))
-        XCTAssertEqual(syncs, 2)
+        XCTAssertEqual(scoped, ["a@b.c", "a@b.c", "d@e.f"])
+        XCTAssertEqual(full, 0)
+    }
+
+    func test_multiAccountBurst_promotesToOneFullSync() async throws {
+        var scoped = 0
+        var full = 0
+        let engine = Self.engine(debounce: 0.05,
+                                 requestScoped: { _ in scoped += 1 },
+                                 requestFull: { full += 1 })
+        engine.noteMailboxChanged(Self.account("a@x.y"))
+        engine.noteMailboxChanged(Self.account("b@x.y"))
+        engine.noteMailboxChanged(Self.account("c@x.y"))
+        try await Task.sleep(for: .seconds(0.4))
+        XCTAssertEqual(full, 1, "3+ distinct accounts in one window = ONE promoted full sync")
+        XCTAssertEqual(scoped, 0, "no scoped passes when promoted")
+    }
+
+    func test_promotionThreshold() {
+        XCTAssertFalse(IdleEngine.promoteToFullSync(ringingAccounts: 1))
+        XCTAssertFalse(IdleEngine.promoteToFullSync(ringingAccounts: 2))
+        XCTAssertTrue(IdleEngine.promoteToFullSync(ringingAccounts: 3))
+        XCTAssertTrue(IdleEngine.promoteToFullSync(ringingAccounts: 12))
     }
 
     // MARK: - Test-host inertness

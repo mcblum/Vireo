@@ -36,6 +36,10 @@ struct CalendarInvite: Hashable {
     var sequence: Int = 0
     var summary: String = ""
     var location: String?
+    /// DESCRIPTION — the event's notes body, unescaped per the TEXT rules and
+    /// capped at `maxNotesLength` (the card only ever shows a short preview;
+    /// a megabyte of pasted agenda must not ride every render).
+    var notes: String?
     var organizer: Attendee?
     var attendees: [Attendee] = []
     var start: EventTime?
@@ -88,6 +92,8 @@ struct CalendarInvite: Hashable {
     /// something the bar needs to understand.
     static let maxBytes = 512 * 1024
     static let maxLines = 4_000
+    /// DESCRIPTION storage cap (the card previews ~2 lines of it).
+    static let maxNotesLength = 500
 
     /// Parse ICS text into an invite. Returns nil when there's no usable VEVENT
     /// (or the input exceeds the caps). `defaultTimeZone` interprets floating
@@ -143,6 +149,10 @@ struct CalendarInvite: Hashable {
         case "LOCATION": if invite.location == nil {
             let loc = unescape(prop.value)
             invite.location = loc.isEmpty ? nil : loc
+        }
+        case "DESCRIPTION": if invite.notes == nil {
+            let text = String(unescape(prop.value).prefix(maxNotesLength))
+            invite.notes = text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : text
         }
         case "UID":      if invite.uid.isEmpty { invite.uid = prop.value }
         case "SEQUENCE": invite.sequence = Int(prop.value) ?? 0

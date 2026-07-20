@@ -101,7 +101,7 @@ actor SMTPClient {
                                       using: tlsMode == .starttls ? StartTLS.smtpParameters() : .tls)
         conn = connection
         do {
-            try await start(connection)
+            try await establish(connection)
             if tlsMode != .starttls {
                 try await expect("220")                           // greeting
             }
@@ -171,6 +171,21 @@ actor SMTPClient {
         }
     }
 
+    /// Run `start` inside the STARTTLS establishment slot when applicable —
+    /// the framer reads the server name to validate from there (see
+    /// `StartTLS.beginEstablishment`); balanced on every exit path.
+    private func establish(_ connection: NWConnection) async throws {
+        guard tlsMode == .starttls else { return try await start(connection) }
+        await StartTLS.beginEstablishment(serverName: host)
+        do {
+            try await start(connection)
+            await StartTLS.endEstablishment()
+        } catch {
+            await StartTLS.endEstablishment()
+            throw error
+        }
+    }
+
     /// Connect timeout — same defect (and fix) as IMAPClient.start: an
     /// unreachable host parks NWConnection in `.waiting` forever, so a send
     /// attempted during a network flap hung silently instead of failing.
@@ -205,6 +220,12 @@ actor SMTPClient {
                         if mode == .starttls && StartTLS.isNegotiationFailure(error) {
                             connection.cancel()
                             finish(.failure(SMTPError.starttlsUnavailable(host)))
+                        } else if mode == .starttls && StartTLS.isTLSFailure(error) {
+                            // A rejected certificate is deterministic too —
+                            // surface the TLS error, never a generic timeout
+                            // (the 2026-07 iCloud field failure).
+                            connection.cancel()
+                            finish(.failure(error))
                         }
                         // Other .waiting causes keep retrying until the deadline.
                     default: break

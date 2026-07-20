@@ -78,7 +78,7 @@ actor IMAPClient {
         conn = connection
         defer { connection.cancel() }
 
-        try await start(connection)
+        try await establish(connection)
         if security != .starttls {
             _ = try await readResponse(tag: nil)        // greeting "* OK …"
         }
@@ -387,7 +387,7 @@ actor IMAPClient {
         guard let nwPort = NWEndpoint.Port(rawValue: port) else { throw IMAPError.connectionClosed }
         let connection = NWConnection(host: NWEndpoint.Host(host), port: nwPort, using: connectionParameters)
         conn = connection
-        try await start(connection)
+        try await establish(connection)
         if security != .starttls {
             _ = try await readLine()                          // greeting
         }
@@ -546,6 +546,21 @@ actor IMAPClient {
     /// thrown error the caller can log and the reconcile pass can retry.
     static let connectTimeout: TimeInterval = 15
 
+    /// Run `start` inside the STARTTLS establishment slot when applicable —
+    /// the framer reads the server name to validate from there (see
+    /// `StartTLS.beginEstablishment`); balanced on every exit path.
+    private func establish(_ connection: NWConnection) async throws {
+        guard security == .starttls else { return try await start(connection) }
+        await StartTLS.beginEstablishment(serverName: host)
+        do {
+            try await start(connection)
+            await StartTLS.endEstablishment()
+        } catch {
+            await StartTLS.endEstablishment()
+            throw error
+        }
+    }
+
     private func start(_ connection: NWConnection) async throws {
         let host = self.host, timeout = self.timeout, security = self.security
         try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
@@ -578,6 +593,12 @@ actor IMAPClient {
                         if security == .starttls && StartTLS.isNegotiationFailure(error) {
                             connection.cancel()
                             finish(.failure(IMAPError.starttlsUnavailable(host)))
+                        } else if security == .starttls && StartTLS.isTLSFailure(error) {
+                            // A rejected certificate is deterministic too —
+                            // surface the TLS error, never a generic timeout
+                            // (the 2026-07 iCloud field failure).
+                            connection.cancel()
+                            finish(.failure(error))
                         }
                         // Other .waiting causes keep retrying until the deadline
                         // (transient blips recover).

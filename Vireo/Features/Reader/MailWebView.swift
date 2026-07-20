@@ -57,14 +57,23 @@ struct MailWebView: NSViewRepresentable {
     /// True when this view renders the reader's ACTIVE message — it registers
     /// itself as what File ▸ Print… (⌘P) prints. See `MessagePrinter`.
     var printTarget: Bool = false
+    /// When set, this view is a ⌘F find target: the rendered block at this
+    /// position (0 = top) of the MAIN reader — every conversation block
+    /// registers (so find spans the whole thread), a single full-page render
+    /// registers at 0. nil = never searchable (standalone message windows:
+    /// ⌘F drives the main window's reader, the Message-menu convention — a
+    /// window's views registering would clobber the main reader's search).
+    /// See `ReaderFindModel.register`.
+    var findIndex: Int? = nil
 
     func makeCoordinator() -> Coordinator { Coordinator() }
 
     func makeNSView(context: Context) -> WKWebView {
         let view = WebViewPool.shared.acquire()
-        // The active-message view is also what ⌘F searches (same registration
-        // semantics as ⌘P — see ReaderFindModel.target).
-        if printTarget { MessagePrinter.target = view; ReaderFindModel.target = view }
+        if printTarget { MessagePrinter.target = view }
+        // ⌘F searches every registered block, keyed by position (multi-target,
+        // unlike ⌘P's single active-render-wins slot — see ReaderFindModel).
+        if let findIndex { ReaderFindModel.register(view, at: findIndex) }
         view.navigationDelegate = context.coordinator
         view.configuration.defaultWebpagePreferences.allowsContentJavaScript = false
         // Original mode: email is designed for a white page, so force a light
@@ -98,13 +107,13 @@ struct MailWebView: NSViewRepresentable {
         context.coordinator.onPick = onPick       // keep current even when the document is unchanged
         context.coordinator.onExternalLink = onExternalLink
         context.coordinator.onHeight = onHeight
-        // Keep the ⌘P and ⌘F targets tracking the active message (before the
-        // document guard — the flag can flip without the document changing).
-        if printTarget { MessagePrinter.target = view; ReaderFindModel.target = view }
-        else {
-            if MessagePrinter.target === view { MessagePrinter.target = nil }
-            if ReaderFindModel.target === view { ReaderFindModel.target = nil }
-        }
+        // Keep the ⌘P and ⌘F registrations tracking the current render (before
+        // the document guard — the flags can flip without the document changing,
+        // and a block's position can shift when the thread splices).
+        if printTarget { MessagePrinter.target = view }
+        else if MessagePrinter.target === view { MessagePrinter.target = nil }
+        if let findIndex { ReaderFindModel.register(view, at: findIndex) }
+        else { ReaderFindModel.unregister(view) }
         // Pooled views are reused across modes/messages — set the appearance every
         // render so a view that last showed a dark Reader message can't carry that
         // into a light Original render (or vice versa).
@@ -134,7 +143,7 @@ struct MailWebView: NSViewRepresentable {
         if let obs = coordinator.frameObserver { NotificationCenter.default.removeObserver(obs) }
         coordinator.frameObserver = nil
         if MessagePrinter.target === view { MessagePrinter.target = nil }
-        if ReaderFindModel.target === view { ReaderFindModel.target = nil }
+        ReaderFindModel.unregister(view)
         WebViewPool.shared.release(view)
     }
 

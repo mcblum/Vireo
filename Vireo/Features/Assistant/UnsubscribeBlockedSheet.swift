@@ -247,7 +247,8 @@ struct UnsubscribeBlockedSheet: View {
     /// Fire the unblock webhook (optionally), then poll system DNS until the
     /// host stops being blackholed — at which point the ORIGINAL intent
     /// resumes: a one-click list sends its silent POST (now resolvable), a
-    /// page hand-off opens in the browser and the sheet closes.
+    /// page hand-off re-runs the full preflighted/verified hand-off (probe →
+    /// optimistic flip on a 2xx) and the sheet closes.
     private func waitForUnblock(fireWebhook: Bool) {
         phase = .waitingUnblock
         pollTask?.cancel()
@@ -265,7 +266,15 @@ struct UnsubscribeBlockedSheet: View {
                         guard !Task.isCancelled else { return }
                         phase = .fetched(attempt, nil)
                     } else {
-                        engine.openUnsubscribeInBrowserAnyway(request)
+                        // Resume the FULL hand-off, not the blind override:
+                        // the host resolves now, so the probe can walk the
+                        // redirect chain, verify the page loads, and flip
+                        // the row optimistically (field find 2026-07-19: the
+                        // post-unblock open skipped verification, so the
+                        // Chewy row never flipped and the header gave no
+                        // feedback). A still-blocked deeper hop re-presents
+                        // this sheet with the new host.
+                        engine.browserHandOff(request.url, info: request.info, sender: request.sender)
                         dismiss()
                     }
                     return

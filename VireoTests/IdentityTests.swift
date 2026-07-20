@@ -116,6 +116,38 @@ final class IdentityTests: XCTestCase {
                        [ops, plus])
     }
 
+    // MARK: - Save with text in the add row (owner ruling 2026-07-19)
+
+    func test_pendingIdentityDecision_matrix() {
+        typealias D = AccountForm.PendingIdentityDecision
+        let existing = [ops]
+        // Nothing typed (or whitespace) → save proceeds untouched.
+        XCTAssertEqual(AccountForm.pendingIdentityDecision(
+            pendingAddress: "", ownAddress: "matt@mattblum.com", existing: existing), D.proceed)
+        XCTAssertEqual(AccountForm.pendingIdentityDecision(
+            pendingAddress: "   ", ownAddress: "matt@mattblum.com", existing: existing), D.proceed)
+        // Valid pending text → prompt (add-and-save / save-without-adding),
+        // trimmed.
+        XCTAssertEqual(AccountForm.pendingIdentityDecision(
+            pendingAddress: "  new@mattblum.com ", ownAddress: "matt@mattblum.com",
+            existing: existing), D.prompt(address: "new@mattblum.com"))
+        // Invalid pending text → the save blocks with the inline error.
+        for bad in ["not-an-address",        // shape
+                    "MATT@mattblum.com",     // the account's own address
+                    "OPS@mattblum.com"] {    // already listed
+            guard case .block = AccountForm.pendingIdentityDecision(
+                pendingAddress: bad, ownAddress: "matt@mattblum.com", existing: existing) else {
+                return XCTFail("expected .block for \(bad)")
+            }
+        }
+        // The block reason is the same message the inline row renders.
+        XCTAssertEqual(AccountForm.pendingIdentityDecision(
+            pendingAddress: "junk", ownAddress: "matt@mattblum.com", existing: []),
+            D.block(error: Account.Identity.addError(address: "junk",
+                                                     ownAddress: "matt@mattblum.com",
+                                                     existing: []) ?? ""))
+    }
+
     // MARK: - From-header golden through the outgoing assembly
 
     func test_mailerFromHeader_carriesIdentityNameAndAddress() async {

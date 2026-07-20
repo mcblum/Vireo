@@ -162,6 +162,7 @@ doubles as the label.
 | Component | File | Use it for |
 |-----------|------|-----------|
 | **`AttachmentChip`** | `UI/AttachmentChip.swift` | A file attachment (icon + filename + size). Tap opens; context menu Save As; draggable out to the Desktop/Finder/another app (lazy file promise via `AttachmentDragItem`). Hover chip + pointer. Lay out in a `FlowLayout` so they wrap. |
+| **`CalendarInviteCard`** | `Features/Reader/CalendarInviteBar.swift` | The reader's calendar EVENT CARD for a message's `text/calendar`/.ics part: date tile + title/when/where/notes + RSVP. Feature-local (one mount, the reader). |
 | **`FlowLayout`** | `UI/FlowLayout.swift` | Pills/tokens that should **wrap as whole items** when space is tight (filter chips, recipient tokens, attachment chips). Children keep natural size; text never wraps inside. `fitsWidth: true` (the chip strips) additionally measures children against the container width — so a nested `FlowLayout` "field group" box wraps internally instead of bleeding off the edge — and hugs the used width. Leave it off where a child stretches under a width proposal (the compose header's input field). |
 | **`VireoBirdMark`** | `UI/VireoBird.swift` | The brand bird — the app icon's line art as vector strokes, traced on as one continuous looping stroke (body → wing → legs → twig → leaf; beak/eye fade in mid-trace; hold, fade, repeat). Core Animation (`strokeEnd` in the render server) on purpose — a main-thread Canvas stutters exactly when this shows (launch). Any size (keep ~458:406 aspect), any color, `weight:` <1 for lighter line work, `animated: false` = static mark. Decorative, non-interactive (Rule #0 n/a). Use for long-running waits, not instant ones. |
 | **`BirdOnWireEmptyState`** | `UI/BirdOnWire.swift` | **The reader pane's empty state** (nothing selected / multi-select). One per window — the list uses `NestEmptyState` so two panes never show the same art side by side. The perchless brand bird (`VireoBirdMark(perch: false)`, `.secondary`, 42pt) on a 1px wire (`secondary.opacity(0.35)`) that sits in the **bottom fifth** of the pane and runs in from the pane's **right border** — the bird perches near the free end, a **third of the pane** out, with a stroked `Theme.radius` speech bubble (tail over the beak) carrying a short factual `message`; optional `detail` line centered below the wire. Easter egg: hover tints the bird `Theme.accent` + a two-bounce hop (skipped under reduced motion). Decorative, non-interactive (Rule #0 n/a — no pointer cursor). NOT for setup prompts with buttons ("No mail accounts", "AI assistant is off") — those stay `ContentUnavailableView` with actions. Keep bubble copy short and plain; the cuteness is the bird, not the writing. |
@@ -172,6 +173,25 @@ doubles as the label.
 | `ShortcutsView` | `Features/Shortcuts/ShortcutsView.swift` | The **Keyboard Shortcuts reference** (Edit ▸ Keyboard Shortcuts…, ⌘/): a fixed-size window rendering `ShortcutCatalog` as quiet-headed sections of two-column rows — action label left (`Theme.body`), key combo right as **plain styled text** (`Theme.body` medium, `.secondary`; no keycap chrome, DESIGN.md sparse rule). Static reference content, so a sectioned VStack in a ScrollView — NOT a data table (the NSTableView rule is for scrollable data lists). Non-interactive rows (Rule #0 n/a). The catalog cites, per entry, the code that implements the binding — keep both in step. |
 | `DraftPill` | `Features/Compose/ComposeView.swift` | A minimized compose draft. |
 | Thread-count pill | `Features/MessageList/MessageListView.swift` | The "› N" expand control on a thread row (feature-local one-off). |
+
+**`CalendarInviteCard`** — the reader's event card for a calendar-invite mail
+(owner ruling 2026-07-19: an invite is the message's whole point, so it gets a
+CARD, not another blend-in strip — the reader's ONE accent-washed container).
+`Theme.radius` box on `Theme.accent` 0.08 fill + 1px `Theme.accent` 0.22
+hairline, inset `Theme.gutter` from the pane edges, 12pt inner padding.
+Leading **date tile** (44×46): `MMM` month in `.caption2` accent caps over the
+`Theme.title` day number, on a `.background` fill (`Theme.controlRadius`,
+accent 0.35 hairline) so it reads as a calendar page in both appearances.
+Text column: `Theme.subject` title (struck through on a CANCEL), `.callout`
+`.secondary` when + where lines (location middle-truncated), 2-line `.callout`
+`.tertiary` notes preview, optional `.caption` `.secondary` header line above
+the title ("Invitation from Jane Doe" / "Your event" / "Bob accepted" /
+"Cancelled"). RSVP row (METHOD:REQUEST, not self-organized): `TextPillButton`s
+in a `FlowLayout` — Accept accent-filled, Tentative/Decline grey-filled, Open
+in Calendar unfilled; after responding, quiet "Accepted ✓" text + a
+`TriageMenu` (ellipsis, 22) to change it. Informational variants keep only the
+Open in Calendar pill. No bird, no icons in the text column — hierarchy is
+weight/color only.
 
 ---
 
@@ -210,6 +230,16 @@ don't wrap them in hover components. The hover-chip components are only for
   field compresses with the column but never below
   `ListColumnLayout.searchFieldMinWidth` (140pt). Nothing in the header may ever
   render wider than the column — an overflowing HStack clips under the sidebar.
+- **Narrow reader column (toolbar folding):** the same pattern for the reader's
+  action toolbar, through `ReaderColumnLayout` (measured on the reader column —
+  never the window). Below `compactWidth` (740pt) the labeled Reply / Reply All /
+  Forward buttons and the Load Images pill go icon-only with `.help` carrying
+  the label (the reply group keeps its documented borderless treatment — same
+  buttons, just icon-only); below `overflowWidth` (560pt) the triage cluster
+  folds into one named "…" `TriageMenu`. Every label-bearing toolbar control is
+  `.fixedSize()` — **nothing in the toolbar may ever wrap onto two lines or
+  truncate a label**; fold earlier instead. Thresholds and the no-dead-zone
+  arithmetic are pinned in `ReaderColumnLayoutTests`.
 - **Drag & drop (reorder):** show an **insertion line** (2px accent capsule) at the
   exact drop slot, plus a **drop-into ring** for whole-container targets. See
   `Features/Sidebar/SidebarDnD.swift` (`AccountReorderDelegate`,

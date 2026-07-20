@@ -109,11 +109,33 @@ final class ScriptedServer: @unchecked Sendable {
     }
 
     func writeLine(_ line: String) async throws {
+        try await writeRaw(line + "\r\n")
+    }
+
+    /// Send exact bytes with no CRLF added — for pinning single-segment
+    /// multiline replies and mid-line fragmentation (real servers deliver
+    /// both; iCloud sends its whole EHLO block in one segment).
+    func writeRaw(_ raw: String) async throws {
         guard let connection = currentConnection() else { throw ServerError.notConnected }
         try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
-            connection.send(content: Data((line + "\r\n").utf8), completion: .contentProcessed { error in
+            connection.send(content: Data(raw.utf8), completion: .contentProcessed { error in
                 if let error { cont.resume(throwing: error) } else { cont.resume() }
             })
+        }
+    }
+
+    /// Read exactly `count` bytes, accumulating across TCP segments.
+    func read(count: Int) async throws -> Data {
+        while true {
+            lock.lock()
+            if pending.count >= count {
+                let chunk = Data(pending.prefix(count))
+                pending.removeFirst(count)
+                lock.unlock()
+                return chunk
+            }
+            lock.unlock()
+            try await receiveMore()
         }
     }
 

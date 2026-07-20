@@ -5,18 +5,22 @@ import Network
 /// IMAP IDLE (RFC 2177) — instant new mail. A doorbell, not a delivery truck:
 /// one long-lived read-only IMAP session per enabled account listens on INBOX,
 /// and a server push (untagged EXISTS/EXPUNGE/FETCH) only *requests a sync*
-/// through the same serialized entry point the auto-sync timer uses. IDLE
+/// through the same serialized entry points the auto-sync timer uses. IDLE
 /// never touches notmuch, never moves mail, and never carries message data —
 /// mbsync remains the sole delivery mechanism.
 ///
 /// Sync-trigger contract (ARCHITECTURE.md → "Rules for new features" #3:
 /// "Syncs belong to: the timer, the ↻ button, the queue's drain"): this engine
-/// is wired as a PEER of the timer — `hooks.requestSync` forwards to
-/// `SyncEngine.refresh()`, so an IDLE-triggered sync rides the engine's
-/// serialized chain exactly like a timer tick. The auto-sync timer stays
-/// exactly as configured: it remains the reconciliation net for non-INBOX
-/// changes. (Future stretch, deliberately not built: IDLE additional folders,
-/// or NOTIFY — RFC 5465 — for multi-mailbox push.)
+/// is wired as a PEER of the timer — its hooks forward to SyncEngine, so an
+/// IDLE-triggered sync rides the engine's serialized chain exactly like a
+/// timer tick. The doorbell's normal payload is a SCOPED pass —
+/// `SyncEngine.syncScoped` runs `mbsync <channel>:INBOX` for just the ringing
+/// account (the push identifies exactly that mailbox; a full every-channel ×
+/// every-folder walk was the slow part) — with promotion to ONE full refresh
+/// when several accounts ring inside a single coalesce window. The auto-sync
+/// timer stays exactly as configured: it remains the reconciliation net for
+/// non-INBOX changes. (Future stretch, deliberately not built: IDLE
+/// additional folders, or NOTIFY — RFC 5465 — for multi-mailbox push.)
 ///
 /// Engine per DESIGN.md "AppState stays spare": hooks struct for the AppState
 /// touchpoints, owns all of its state, no `@Published` anywhere — nothing
@@ -38,11 +42,16 @@ final class IdleEngine {
         /// (re)connect, so a reconnect never presents an expired (~hourly)
         /// OAuth token.
         var auth: @MainActor (Account, MailServer) async throws -> SMTPClient.Auth
-        /// Request one sync. Wired to `SyncEngine.refresh()` — the SAME
-        /// serialized entry point the auto-sync timer uses (see the
+        /// Request a sync scoped to ONE account's INBOX — the doorbell's
+        /// normal payload. Wired to `SyncEngine.syncScoped(account:)`, which
+        /// joins the SAME serialized chain the auto-sync timer uses (see the
         /// sync-trigger contract in the type doc above). Never a private
         /// mbsync/notmuch run.
-        var requestSync: @MainActor () -> Void
+        var requestScopedSync: @MainActor (Account) -> Void
+        /// Request a full sync (every account, every folder) — the promotion
+        /// path when many accounts ring inside one coalesce window. Wired to
+        /// `SyncEngine.refresh()`, the timer's own entry point.
+        var requestFullSync: @MainActor () -> Void
     }
 
     // MARK: - Preference (Settings ▸ Advanced)
@@ -162,14 +171,13 @@ final class IdleEngine {
             do {
                 // Fresh credentials on every (re)connect — see Hooks.auth.
                 let auth = try await hooks.auth(account, server)
-                let address = account.address
                 let session = IMAPIdleSession(
                     host: server.imapHost, port: UInt16(server.imapPort),
                     security: IMAPClient.security(for: server),
                     username: account.username, auth: auth,
-                    label: address, reIdleInterval: reIdleInterval)
+                    label: account.address, reIdleInterval: reIdleInterval)
                 try await session.run(onMailboxChange: { [weak self] in
-                    Task { @MainActor [weak self] in self?.noteMailboxChanged(address) }
+                    Task { @MainActor [weak self] in self?.noteMailboxChanged(account) }
                 })
                 return   // run() only exits by throwing; belt-and-braces
             } catch is CancellationError {
@@ -198,27 +206,64 @@ final class IdleEngine {
         return min(300, 5 * pow(2, Double(step - 1)))
     }
 
-    // MARK: - Coalescing (a burst of pushes = ONE sync request)
+    // MARK: - Coalescing (a burst of pushes = one batch of sync requests)
 
     private var coalesceTask: Task<Void, Never>?
+    /// Accounts that rang during the current coalesce window (id → account —
+    /// a second ring from the same account is naturally absorbed).
+    private var pendingRings: [String: Account] = [:]
 
-    /// An untagged EXISTS/EXPUNGE/FETCH arrived mid-IDLE. The first push arms
-    /// a short window; everything else inside it is absorbed; then ONE sync
-    /// request goes through the serialized chain. Internal (not private) so
-    /// the debounce tests can drive it without a socket.
-    func noteMailboxChanged(_ address: String) {
+    /// Promote the window's rings to ONE full sync when at least this many
+    /// DISTINCT accounts rang together. Rationale: each scoped pass costs an
+    /// mbsync connect for its channel, run serially on the sync chain — at 3+
+    /// ringing accounts (a cross-account blast: one list delivering to every
+    /// address, or a post-wake catch-up burst) a single full pass that walks
+    /// all channels once is both cheaper and simpler than N scoped connects
+    /// trickling through the chain.
+    nonisolated static let fullSyncPromotionThreshold = 3
+
+    /// Pure decision — pinned in tests.
+    nonisolated static func promoteToFullSync(ringingAccounts: Int) -> Bool {
+        ringingAccounts >= fullSyncPromotionThreshold
+    }
+
+    /// An untagged EXISTS/EXPUNGE/FETCH arrived mid-IDLE on `account`'s
+    /// session. The first push arms a short window; everything else inside it
+    /// is collected; then the window flushes into scoped sync requests (or
+    /// one promoted full sync) on the serialized chain. Internal (not
+    /// private) so the debounce tests can drive it without a socket.
+    func noteMailboxChanged(_ account: Account) {
+        pendingRings[account.id] = account
         guard coalesceTask == nil else { return }
-        DebugLog.log("idle: \(address) server push — sync in \(Int(debounce))s")
+        DebugLog.log("idle: \(account.address) server push — sync in \(Int(debounce))s")
         coalesceTask = Task { @MainActor [weak self] in
             guard let self else { return }
             try? await Task.sleep(for: .seconds(self.debounce))
             self.coalesceTask = nil
             guard !Task.isCancelled else { return }
-            // ARCHITECTURE.md "Rules for new features" #3: syncs belong to the
-            // timer, the ↻ button, the queue's drain — and this doorbell, a
-            // peer of the timer: `requestSync` forwards to SyncEngine.refresh()
-            // so the sync serializes on the same chain as every other trigger.
-            self.hooks.requestSync()
+            self.flushRings()
+        }
+    }
+
+    /// The coalesce window closed — turn the collected rings into sync work.
+    /// ARCHITECTURE.md "Rules for new features" #3: syncs belong to the timer,
+    /// the ↻ button, the queue's drain — and this doorbell, a peer of the
+    /// timer. Both branches below go through SyncEngine's ONE serialized
+    /// chain: scoped passes queue on it serially, and the promotion path is
+    /// the timer's own `refresh()`.
+    private func flushRings() {
+        let ringing = pendingRings
+        pendingRings = [:]
+        guard !ringing.isEmpty else { return }
+        if Self.promoteToFullSync(ringingAccounts: ringing.count) {
+            DebugLog.log("idle: \(ringing.count) accounts rang together — promoting to one full sync")
+            hooks.requestFullSync()
+            return
+        }
+        // Sorted for deterministic order (and deterministic tests).
+        for account in ringing.values.sorted(by: { $0.id < $1.id }) {
+            DebugLog.log("idle: \(account.address) new-mail push — scoped INBOX sync requested")
+            hooks.requestScopedSync(account)
         }
     }
 
@@ -466,10 +511,31 @@ actor IMAPIdleSession {
         }
     }
 
+    /// Run `start` inside the STARTTLS establishment slot when applicable —
+    /// the framer reads the server name to validate from there and FAILS
+    /// CLOSED on an empty slot (see `StartTLS.beginEstablishment`; the framer
+    /// must never pin SNI/validation to `framer.remote`, the resolved IP).
+    /// Balanced on every exit path — success, error, and cancellation (a
+    /// cancelled connection resolves `start` through its `.cancelled` state,
+    /// which lands in the catch): the gate is a FIFO; an unbalanced path
+    /// would wedge every later STARTTLS establishment. Same shape as
+    /// IMAPClient.establish / SMTPClient.establish.
+    private func establish(_ connection: NWConnection) async throws {
+        guard security == .starttls else { return try await start(connection) }
+        await StartTLS.beginEstablishment(serverName: host)
+        do {
+            try await start(connection)
+            await StartTLS.endEstablishment()
+        } catch {
+            await StartTLS.endEstablishment()
+            throw error
+        }
+    }
+
     /// Same establishment contract as IMAPClient.start: a hard deadline (an
     /// unreachable host parks NWConnection in `.waiting` forever), and a
     /// STARTTLS negotiation refusal fails immediately with the honest cause.
-    private func establish(_ connection: NWConnection) async throws {
+    private func start(_ connection: NWConnection) async throws {
         let host = self.host, timeout = self.connectTimeout, security = self.security
         try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
             let queue = DispatchQueue(label: "imap.idle.connect")
@@ -492,6 +558,13 @@ actor IMAPIdleSession {
                         if security == .starttls && StartTLS.isNegotiationFailure(error) {
                             connection.cancel()
                             finish(.failure(IMAPClient.IMAPError.starttlsUnavailable(host)))
+                        } else if security == .starttls && StartTLS.isTLSFailure(error) {
+                            // A rejected certificate is deterministic —
+                            // surface the TLS error, never a generic timeout
+                            // (the 2026-07 iCloud field failure; mirrors
+                            // IMAPClient.start).
+                            connection.cancel()
+                            finish(.failure(error))
                         }
                         // Other .waiting causes retry until the deadline.
                     default: break

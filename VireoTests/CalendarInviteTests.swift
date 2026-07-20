@@ -32,6 +32,7 @@ final class CalendarInviteTests: XCTestCase {
             "SEQUENCE:2",
             "SUMMARY:Team Dinner",
             "LOCATION:Frank's Pizza\\, 100 Main St",
+            "DESCRIPTION:Bring appetites.\\nAgenda: Q3 toasts\\, then pie.",
             "END:VEVENT",
             "END:VCALENDAR",
         ].joined(separator: "\r\n")
@@ -53,6 +54,7 @@ final class CalendarInviteTests: XCTestCase {
         XCTAssertEqual(invite.sequence, 2)
         XCTAssertEqual(invite.summary, "Team Dinner")
         XCTAssertEqual(invite.location, "Frank's Pizza, 100 Main St")   // \, unescaped
+        XCTAssertEqual(invite.notes, "Bring appetites.\nAgenda: Q3 toasts, then pie.")
         XCTAssertEqual(invite.organizer?.address, "jane@example.com")
         XCTAssertEqual(invite.organizer?.name, "Jane Doe")
         // The folded ATTENDEE lines unfold: two attendees, CN + PARTSTAT intact.
@@ -160,12 +162,39 @@ final class CalendarInviteTests: XCTestCase {
 
     func test_valarmInsideEvent_doesNotOverrideEventFields() throws {
         let ics = "BEGIN:VCALENDAR\nMETHOD:REQUEST\nBEGIN:VEVENT\nUID:real-uid\nSUMMARY:Real title\n" +
-            "BEGIN:VALARM\nACTION:DISPLAY\nSUMMARY:Alarm title\nUID:alarm-uid\nTRIGGER:-PT10M\nEND:VALARM\n" +
+            "BEGIN:VALARM\nACTION:DISPLAY\nSUMMARY:Alarm title\nDESCRIPTION:Alarm body\n" +
+            "UID:alarm-uid\nTRIGGER:-PT10M\nEND:VALARM\n" +
             "LOCATION:After the alarm\nEND:VEVENT\nEND:VCALENDAR"
         let invite = try XCTUnwrap(CalendarInvite.parse(ics))
         XCTAssertEqual(invite.summary, "Real title")
         XCTAssertEqual(invite.uid, "real-uid")
         XCTAssertEqual(invite.location, "After the alarm")   // resumes after END:VALARM
+        XCTAssertNil(invite.notes)                           // the alarm's DESCRIPTION never leaks
+    }
+
+    // MARK: - DESCRIPTION (notes)
+
+    func test_notes_unfoldUnescapeAndCap() throws {
+        // Folded mid-word + escapes, per the same TEXT rules as SUMMARY.
+        let folded = "BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nUID:u\r\n" +
+            "DESCRIPTION:Line one\\nLine tw\r\n o\\, with a comma\r\nEND:VEVENT\r\nEND:VCALENDAR"
+        XCTAssertEqual(CalendarInvite.parse(folded)?.notes, "Line one\nLine two, with a comma")
+
+        // Storage caps at maxNotesLength — a pasted-agenda monster never rides renders.
+        let long = "BEGIN:VCALENDAR\nBEGIN:VEVENT\nUID:u\n" +
+            "DESCRIPTION:\(String(repeating: "a", count: 2_000))\nEND:VEVENT\nEND:VCALENDAR"
+        XCTAssertEqual(CalendarInvite.parse(long)?.notes?.count, CalendarInvite.maxNotesLength)
+
+        // Whitespace-only notes → nil (no empty preview line on the card).
+        let blank = "BEGIN:VCALENDAR\nBEGIN:VEVENT\nUID:u\nDESCRIPTION: \\n \nEND:VEVENT\nEND:VCALENDAR"
+        XCTAssertNil(CalendarInvite.parse(blank)?.notes)
+    }
+
+    func test_notesPreview_collapsesWhitespaceForTheCard() {
+        XCTAssertEqual(CalendarInviteCard.notesPreview("Line one\nLine  two\n\n\ttabbed"),
+                       "Line one Line two tabbed")
+        XCTAssertNil(CalendarInviteCard.notesPreview(nil))
+        XCTAssertNil(CalendarInviteCard.notesPreview("  \n\t "))
     }
 
     func test_secondVevent_isIgnored() throws {
@@ -341,29 +370,40 @@ final class CalendarInviteTests: XCTestCase {
                        "Fri Jul 23, 2027, 6:00 PM")
     }
 
-    // MARK: - Bar text assembly (CalendarInviteBar pins)
+    // MARK: - Card text pins (CalendarInviteCard)
 
-    func test_barText_joinsPresentPieces() {
-        XCTAssertEqual(CalendarInviteBar.barText(summary: "Team Dinner",
-                                                 when: "Thu Jul 23, 6:00–7:00 PM",
-                                                 organizer: "Jane Doe",
-                                                 location: "Frank's Pizza"),
-                       "Team Dinner · Thu Jul 23, 6:00–7:00 PM · from Jane Doe · Frank's Pizza")
-        XCTAssertEqual(CalendarInviteBar.barText(summary: "", when: "", organizer: nil, location: nil),
-                       "Event")
+    func test_headerText_perVariant() {
+        var invite = CalendarInvite()
+        invite.method = .request
+        invite.organizer = CalendarInvite.Attendee(name: "Jane Doe", address: "jane@example.com",
+                                                   partstat: nil)
+        XCTAssertEqual(CalendarInviteCard.headerText(for: invite, isOwnInvite: false),
+                       "Invitation from Jane Doe")
+        XCTAssertEqual(CalendarInviteCard.headerText(for: invite, isOwnInvite: true), "Your event")
+
+        invite.organizer = nil
+        XCTAssertEqual(CalendarInviteCard.headerText(for: invite, isOwnInvite: false), "Invitation")
+
+        invite.method = .cancel
+        XCTAssertEqual(CalendarInviteCard.headerText(for: invite, isOwnInvite: false), "Cancelled")
+
+        invite.method = .reply
+        invite.attendees = [CalendarInvite.Attendee(name: "Bob", address: "bob@example.com",
+                                                    partstat: "ACCEPTED")]
+        XCTAssertEqual(CalendarInviteCard.headerText(for: invite, isOwnInvite: false), "Bob accepted")
+        invite.attendees = []
+        XCTAssertEqual(CalendarInviteCard.headerText(for: invite, isOwnInvite: false),
+                       "Invitation reply")
+
+        invite.method = .publish
+        XCTAssertNil(CalendarInviteCard.headerText(for: invite, isOwnInvite: false))
+        XCTAssertEqual(CalendarInviteCard.headerText(for: invite, isOwnInvite: true), "Your event")
     }
 
-    func test_infoText_cancelAndReply() {
-        var cancel = CalendarInvite()
-        cancel.method = .cancel
-        cancel.summary = "Team Dinner"
-        XCTAssertEqual(CalendarInviteBar.infoText(for: cancel), "Cancelled: Team Dinner")
-
-        var reply = CalendarInvite()
-        reply.method = .reply
-        reply.summary = "Team Dinner"
-        reply.attendees = [CalendarInvite.Attendee(name: "Bob", address: "bob@example.com",
-                                                   partstat: "ACCEPTED")]
-        XCTAssertEqual(CalendarInviteBar.infoText(for: reply), "Bob accepted: Team Dinner")
+    func test_dateTileParts() {
+        let tile = CalendarInviteCard.dateTileParts(for: time(2026, 7, 23, 18, 0), timeZone: nyc)
+        XCTAssertEqual(tile?.month, "JUL")
+        XCTAssertEqual(tile?.day, "23")
+        XCTAssertNil(CalendarInviteCard.dateTileParts(for: nil, timeZone: nyc))
     }
 }

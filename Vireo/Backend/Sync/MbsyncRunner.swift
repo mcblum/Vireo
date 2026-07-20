@@ -38,7 +38,43 @@ actor MbsyncRunner {
     @discardableResult
     func syncAll(servers: [MailServer], accounts: [Account],
                  onProgress: (@Sendable (Int, Int) -> Void)? = nil) async throws -> SyncReport {
-        guard !accounts.isEmpty else { return SyncReport() }
+        try await run(servers: servers, accounts: accounts, pulling: accounts, box: nil,
+                      onProgress: onProgress)
+    }
+
+    /// Scoped pass (the IDLE doorbell): sync ONLY `pulling`'s channels, and only
+    /// `box` on each — mbsync's `channel:box` syntax (`mbsync gmail:INBOX`).
+    /// `accounts` stays the FULL account list: the generated mbsyncrc always
+    /// describes every channel, so a scoped pass can never clobber the shared
+    /// config file with a subset. Everything else — per-channel isolation,
+    /// case-collision learning, the report shape — is the same code path as
+    /// the full pass.
+    ///
+    /// Why channel:box scoping and not time scoping ("only the last 10
+    /// minutes"): mbsync already syncs pure state diffs — it never
+    /// re-downloads mail it has. The cost of a full pass is WALKING every
+    /// channel × folder: one IMAP connection per channel, then a per-box UID
+    /// compare across every folder. Narrowing to the one ringing channel's
+    /// INBOX eliminates that walk; a date filter couldn't (mbsync has no such
+    /// concept, and the walk — not the data — is what "takes quite some time").
+    @discardableResult
+    func syncScoped(servers: [MailServer], accounts: [Account], pulling: [Account],
+                    box: String, onProgress: (@Sendable (Int, Int) -> Void)? = nil) async throws -> SyncReport {
+        try await run(servers: servers, accounts: accounts, pulling: pulling, box: box,
+                      onProgress: onProgress)
+    }
+
+    /// The mbsync command-line target for a channel, optionally narrowed to one
+    /// box — mbsync's `channel[:box]` syntax. Pure — golden-pinned in tests.
+    static func invocationTarget(channel: String, box: String?) -> String {
+        guard let box, !box.isEmpty else { return channel }
+        return "\(channel):\(box)"
+    }
+
+    private func run(servers: [MailServer], accounts: [Account], pulling: [Account],
+                     box: String?,
+                     onProgress: (@Sendable (Int, Int) -> Void)? = nil) async throws -> SyncReport {
+        guard !pulling.isEmpty else { return SyncReport() }
 
         // Make sure the bundled OpenSSL (mbsync) has a CA bundle to verify server certs.
         BundledTools.ensureCABundle()
@@ -64,7 +100,7 @@ actor MbsyncRunner {
         let saslMissing = BundledTools.saslPluginDirectory == nil
 
         var report = SyncReport()
-        for account in accounts {
+        for account in pulling {
             if account.auth == .oauth, saslMissing {
                 report.failures.append(ChannelFailure(
                     channel: account.maildir, address: account.address,
@@ -76,7 +112,9 @@ actor MbsyncRunner {
             var attempts = 0
             while true {
                 do {
-                    try await runPull(rcURL: rcURL, channel: account.maildir, onProgress: onProgress)
+                    try await runPull(rcURL: rcURL,
+                                      target: Self.invocationTarget(channel: account.maildir, box: box),
+                                      onProgress: onProgress)
                     report.succeeded.append(account.maildir)
                     break
                 } catch let SyncError.mbsync(stderr) {
@@ -162,14 +200,15 @@ actor MbsyncRunner {
         try rc.write(to: rcURL, atomically: true, encoding: .utf8)
     }
 
-    /// `mbsync <channel>` for ONE channel (isolation: a broken account fails
-    /// alone), parsing near-side progress counters as they stream (throttled
+    /// `mbsync <target>` for ONE channel (isolation: a broken account fails
+    /// alone) — `target` is `channel` or `channel:box` (see `invocationTarget`)
+    /// — parsing near-side progress counters as they stream (throttled
     /// to ~1%/total). Throws `SyncError.mbsync(stderr)` on failure.
-    private func runPull(rcURL: URL, channel: String, onProgress: (@Sendable (Int, Int) -> Void)?) async throws {
+    private func runPull(rcURL: URL, target: String, onProgress: (@Sendable (Int, Int) -> Void)?) async throws {
         let mbsync = BundledTools.path(for: "mbsync")
         let last = Reported()
         let pull = try await Subprocess.runWithProgress(
-            mbsync, ["-c", rcURL.path, channel], env: BundledTools.childEnvironment
+            mbsync, ["-c", rcURL.path, target], env: BundledTools.childEnvironment
         ) { line in
             // Resync forensics: UIDVALIDITY complaints and sync-state notices are
             // the breadcrumbs for the tag-wiping full-re-download class of event

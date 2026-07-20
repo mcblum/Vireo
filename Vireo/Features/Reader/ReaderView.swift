@@ -169,11 +169,12 @@ struct ReaderView: View {
         // the strip reads `remindersTick` to register the dependency).
         .onReceive(state.reminders.objectWillChange) { Task { @MainActor in remindersTick &+= 1 } }
         // Selecting a message in the conversation retargets the toolbar — keep the flag /
-        // unread button state in sync with the now-active message.
+        // unread button state in sync with the now-active message. (⌘F is deliberately
+        // NOT dismissed here: find spans every rendered block of the thread — owner
+        // ruling 2026-07-19 — so an in-thread selection doesn't change what's searched.)
         .onChange(of: selectedInThread) {
             flagged = activeMessage.map(state.effectiveIsFlagged) ?? false
             unread = activeMessage?.isUnread ?? false
-            dismissFindOnDisplayChange()   // the ⌘F target just retargeted to another block
         }
         // The find bar's count + highlight belong to ONE rendered document —
         // any change to what the reader displays (a different thread, a mode
@@ -340,18 +341,21 @@ struct ReaderView: View {
                             prefersDark: colorScheme == .dark, allowRemote: loadRemote,
                             onExternalLink: { state.handleUnsubscribeClick($0, in: single) },
                             contextActions: contextActions(for: single),
-                            printTarget: true)
+                            printTarget: true,
+                            findIndex: isWindow ? nil : 0)
             case .original:
                 MailWebView(html: doc, allowRemote: loadRemote,
                             onExternalLink: { state.handleUnsubscribeClick($0, in: single) },
                             contextActions: contextActions(for: single),
-                            printTarget: true)
+                            printTarget: true,
+                            findIndex: isWindow ? nil : 0)
             }
         } else {
             // A multi-message thread → per-message blocks on a shared timeline, each
             // selectable in place (highlight + toolbar target, no web-view reload).
             ConversationView(messages: messages, selected: $selectedInThread,
                              mode: mode, loadRemote: loadRemote, readerCSS: Self.readerCSS,
+                             findHost: !isWindow,
                              htmlFor: { body(of: $0, stripQuotes: true) },
                              actionsFor: { contextActions(for: $0) })
                 .environmentObject(state)
@@ -439,22 +443,24 @@ struct ReaderView: View {
     /// the right. Stays mounted across message switches (it sits above the veil),
     /// so its layout never re-flows — only the button state updates. Takes an
     /// optional message so it can render (disabled) before the first load lands.
-    /// Below this reader-column width the Reply / Reply All / Forward labels
-    /// wrapped onto a second toolbar line (field report: a smaller display).
-    /// The buttons drop to icon-only (with .help tooltips, per the hover
-    /// standard) instead of ever wrapping.
-    private static let compactActionThreshold: CGFloat = 640
-    /// Below THIS width even icon-only buttons overflow the reader's 380pt
-    /// floor and shoved content past the pane's right edge (field report) —
-    /// every action collapses into one named "…" menu; only Load Images stays
-    /// out (icon-only), it's the action a narrow reader still needs one-click.
-    private static let overflowActionThreshold: CGFloat = 560
+    /// Toolbar folding rides the READER COLUMN's measured width (the toolbar
+    /// lays out at the true pane width, above the squeeze scroller — never
+    /// the window), through the pure thresholds in `ReaderColumnLayout`
+    /// (ListColumnLayout's pattern; tests pin the stages + no-dead-zone
+    /// arithmetic). Stage 1 (compact): the labeled Reply / Reply All /
+    /// Forward buttons and the Load Images pill go icon-only with .help.
+    /// Stage 2 (overflow): the triage cluster folds into one "…" menu.
+    /// Everything label-bearing is `.fixedSize()` — the toolbar folds
+    /// earlier rather than EVER wrapping a button onto two lines or
+    /// truncating a label (field screenshot, 2026-07-19).
     @State private var toolbarWidth: CGFloat = .infinity
-    private var compactActions: Bool { toolbarWidth < Self.compactActionThreshold }
-    private var overflowActions: Bool { toolbarWidth < Self.overflowActionThreshold }
+    private var compactActions: Bool { ReaderColumnLayout.isCompact(width: toolbarWidth) }
+    private var overflowActions: Bool { ReaderColumnLayout.isOverflow(width: toolbarWidth) }
 
     /// One reader action: full label when there's room, icon-only when the
-    /// column is narrow. The tooltip always names the action.
+    /// column is narrow. The tooltip always names the action. `.fixedSize()`
+    /// so a mis-fitting label clips at the pane edge instead of wrapping —
+    /// the thresholds are sized so that never actually renders.
     private func actionButton(_ title: String, systemImage: String,
                               action: @escaping () -> Void) -> some View {
         Button(action: action) {
@@ -464,6 +470,7 @@ struct ReaderView: View {
                 Label(title, systemImage: systemImage)
             }
         }
+        .fixedSize()
         .help(title)
     }
 
@@ -480,6 +487,7 @@ struct ReaderView: View {
                 .controlSize(.small)
                 .tint(Theme.accent)
                 .font(.callout)
+                .fixedSize()   // labels never wrap/truncate (toolbar rule)
                 // Discard = the composer's discard semantics (server copy +
                 // local files + any live compose session), always behind the
                 // reader's shared confirmation (see the DraftDiscardConfirm
@@ -490,6 +498,7 @@ struct ReaderView: View {
                 .buttonStyle(.borderless)
                 .font(.callout)
                 .tint(.red)
+                .fixedSize()   // labels never wrap/truncate (toolbar rule)
             } else {
                 Group {
                     actionButton("Reply", systemImage: "arrowshape.turn.up.left") {
@@ -540,7 +549,9 @@ struct ReaderView: View {
                 // menus carry the verb.
             }
             if m != nil, !loadRemote {
-                loadImagesButton(iconOnly: overflowActions)
+                // Icon-only from the compact stage down — at stage-1 widths the
+                // labeled pill was the first thing to truncate (field screenshot).
+                loadImagesButton(iconOnly: compactActions)
                     .padding(.leading, overflowActions ? 4 : 10)   // separation from the triage icons
             }
             // Assistant/inspector toggle — pops the right-side drawer. Shown regardless of
@@ -603,7 +614,8 @@ struct ReaderView: View {
                     // sender chip. Same oracle + engine flow as the menus.
                     RecipientRow(label: "From", people: [m.from]) {
                         ReaderUnsubscribeAffordance(state: state,
-                                                    subscriptions: state.subscriptions, message: m)
+                                                    subscriptions: state.subscriptions,
+                                                    engine: state.unsubscribeEngine, message: m)
                     }
                     if !m.to.isEmpty { RecipientRow(label: "To", people: m.to) }
                     if !m.cc.isEmpty { RecipientRow(label: "Cc", people: m.cc) }
@@ -659,8 +671,9 @@ struct ReaderView: View {
 
     /// Triage actions for the open message, mirroring the list-row cluster.
     /// Archive/trash clear the selection (the message leaves the current view).
-    /// The prominent (brand-pink) remote-images action. Icon-only in the narrow
-    /// reader (the "…" overflow mode), full label otherwise.
+    /// The prominent (brand-pink) remote-images action. Icon-only in the
+    /// compact reader (stage 1 and below), full label otherwise; `.fixedSize()`
+    /// so the label can never truncate mid-word — it folds instead.
     private func loadImagesButton(iconOnly: Bool) -> some View {
         Button { loadRemote = true } label: {
             if iconOnly {
@@ -673,6 +686,7 @@ struct ReaderView: View {
         .controlSize(.small)
         .tint(Theme.accent)
         .font(.callout)
+        .fixedSize()
         .help("Load Images")
     }
 
@@ -968,11 +982,11 @@ struct ReaderView: View {
         return messages.last { $0.calendarPart != nil }
     }
 
-    /// The calendar-invite bar (CalendarInviteBar.swift) — the same strip slot
-    /// family as the summary/reminder strips above it.
+    /// The calendar event card (CalendarInviteCard, in CalendarInviteBar.swift)
+    /// — mounts in the strip slot under the summary/reminder strips.
     @ViewBuilder private func calendarInviteStrip() -> some View {
         if let m = calendarInviteMessage {
-            CalendarInviteBar(message: m, rsvps: state.calendarRSVPs)
+            CalendarInviteCard(message: m, rsvps: state.calendarRSVPs)
         }
     }
 
@@ -1117,19 +1131,23 @@ struct ReaderView: View {
 /// "and N more" chip that expands the rest in place.
 /// The reader header's Unsubscribe affordance — the reader's ONLY
 /// non-menu Unsubscribe surface (the triage-cluster icon was removed by
-/// owner ruling 2026-07-19; menus keep the verb). A store-observing view:
-/// the oracle (`MessageActions.headerUnsubscribe`) decides visibility and
-/// link-vs-state, and observing the `SubscriptionStore` directly means the
-/// affordance appears the moment the open message is harvested and
-/// re-renders when the unsubscribed flag flips (AppState publishes
-/// neither). `HoverLinkText` per the STYLEGUIDE — plain text, no fill (a
-/// pill here read as a second sender chip); once done, calm tertiary
-/// "Unsubscribed" state text (the menus keep the live "Unsubscribe Again"
-/// verb). Vertical padding matches the ContactChip text line so the link
-/// sits on the chips' baseline inside the flow row.
+/// owner ruling 2026-07-19; menus keep the verb). Observes BOTH live
+/// sources the oracle reads (AppState publishes neither): the
+/// `SubscriptionStore` — so the link appears the moment the open message
+/// is harvested and re-renders when the unsubscribed flag flips, whichever
+/// surface flipped it (header, menu, drawer, one-click 2xx) — and the
+/// `UnsubscribeEngine` — whose hand-off acknowledgment turns the link into
+/// quiet "Opened in browser" text after an unverifiable click (owner
+/// feedback 2026-07-19: the link silently staying put read as
+/// nothing-happened). `HoverLinkText` per the STYLEGUIDE — plain text, no
+/// fill (a pill here read as a second sender chip); once done, calm
+/// tertiary "Unsubscribed" state text (menus keep the live verb).
+/// Vertical padding matches the ContactChip text line so the link sits on
+/// the chips' baseline inside the flow row.
 private struct ReaderUnsubscribeAffordance: View {
     let state: AppState
     @ObservedObject var subscriptions: SubscriptionStore
+    @ObservedObject var engine: UnsubscribeEngine
     let message: ParsedMessage
 
     var body: some View {

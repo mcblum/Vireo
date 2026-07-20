@@ -161,10 +161,18 @@ final class AppState: ObservableObject {
             try await self?.prepareCredentialFiles(accounts: accounts, servers: servers)
         },
         indexNewMail: { [weak self] in await self?.indexNewMail() },
-        afterSync: { [weak self] in
+        afterSync: { [weak self] scopedPass in
             guard let self else { return }
-            self.refreshContactsAfterSync()   // date-scoped top-up (full rescan at most daily)
-            self.reconcileSubscriptions()     // sidebar auto-matches server subscriptions (LSUB)
+            // Periodic maintenance rides only the FULL pass (the timer's
+            // cadence): the contacts top-up is date-gated anyway, and the
+            // subscription reconcile opens an LSUB connection per account —
+            // per-doorbell that's pure network waste. The routing reconciles
+            // run after EVERY pass: they finish owed server work the
+            // just-completed mbsync run may have exposed.
+            if !scopedPass {
+                self.refreshContactsAfterSync()   // date-scoped top-up (full rescan at most daily)
+                self.reconcileSubscriptions()     // sidebar auto-matches server subscriptions (LSUB)
+            }
             await self.reconcileSpamRouting()    // retry spam moves that never reached the server
             await self.reconcileNotSpamRouting() // …and stranded not-spam rescues, the other direction
             await self.reconcileRestoreRouting() // …and undone deletes still stuck in Trash
@@ -174,11 +182,15 @@ final class AppState: ObservableObject {
 
     // IMAP IDLE (instant new mail) — the "doorbell" engine. Owns its own
     // connections and state (DESIGN.md "AppState stays spare"; nothing here is
-    // observed). Its `requestSync` hook forwards to `syncEngine.refresh()` —
-    // the SAME serialized entry point as the auto-sync timer — because
-    // ARCHITECTURE.md ("Rules for new features" #3) rules that syncs belong
-    // to the timer, the ↻ button, the queue's drain: IDLE joins that list as
-    // a peer of the timer, never as a private sync path.
+    // observed). Both sync hooks forward to SyncEngine entry points on the
+    // SAME serialized chain as the auto-sync timer — ARCHITECTURE.md ("Rules
+    // for new features" #3) rules that syncs belong to the timer, the ↻
+    // button, the queue's drain: IDLE joins that list as a peer of the timer,
+    // never as a private sync path. The normal doorbell payload is a SCOPED
+    // pass (`mbsync <channel>:INBOX` for the one ringing account — the push
+    // names exactly that account's INBOX, so walking every channel × folder
+    // was pure overhead); a multi-account ring burst promotes to one full
+    // refresh (see IdleEngine.fullSyncPromotionThreshold).
     private(set) lazy var idleEngine = IdleEngine(hooks: .init(
         configuration: { [weak self] in
             guard let self else { return ([], []) }
@@ -188,7 +200,8 @@ final class AppState: ObservableObject {
             guard let self else { throw OutboxEngine.AuthError.noServer }
             return try await self.smtpAuth(for: account, server: server)
         },
-        requestSync: { [weak self] in self?.syncEngine.refresh() }))
+        requestScopedSync: { [weak self] account in self?.syncEngine.syncScoped(account: account) },
+        requestFullSync: { [weak self] in self?.syncEngine.refresh() }))
 
     @Published var inboxVersion = 0   // bump → message list reloads (triage OR new mail)
     @Published var mailArrived = 0    // bump ONLY when sync indexes new mail — lets the list
@@ -2665,7 +2678,8 @@ final class AppState: ObservableObject {
                        isTrashed: m.isTrashed || isTrashContext(sidebarSelection),
                        scope: scope,
                        hasKnownSubscription: sub != nil,
-                       isUnsubscribed: sub?.unsubscribed == true)
+                       isUnsubscribed: sub?.unsubscribed == true,
+                       pendingHandOffNote: sub.flatMap { unsubscribeEngine.acknowledgedHandOffs[$0.id]?.label })
     }
 
     /// Thread-row variant (list surfaces). The row's `ThreadSummary` already
@@ -2685,7 +2699,8 @@ final class AppState: ObservableObject {
                        scope: .thread,
                        count: count,
                        hasKnownSubscription: sub != nil,
-                       isUnsubscribed: sub?.unsubscribed == true)
+                       isUnsubscribed: sub?.unsubscribed == true,
+                       pendingHandOffNote: sub.flatMap { unsubscribeEngine.acknowledgedHandOffs[$0.id]?.label })
     }
 
     /// The recorded subscription behind a message's sender (exact address

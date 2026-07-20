@@ -22,8 +22,10 @@ import Network
 /// - The TLS options are stock `NWProtocolTLS.Options()` — default certificate
 ///   chain + hostname validation against the system trust store. No verify
 ///   block is installed, ever. `sec_protocol_options_set_tls_server_name`
-///   pins the hostname (from the connection's own remote endpoint) that the
-///   certificate must match, and provides SNI.
+///   pins the hostname the certificate must match (published by the
+///   establishing client — see `beginEstablishment`; the framer's own
+///   `remote` endpoint is the RESOLVED IP, which broke iCloud live), and
+///   provides SNI.
 /// - Bytes an attacker injects after the server's "go ahead" (the classic
 ///   STARTTLS-injection attack) are never interpreted as protected data: the
 ///   framer consumes exactly through the final prelude CRLF, so leftovers are
@@ -51,6 +53,83 @@ enum StartTLS {
         guard let nwError = error as? NWError, case .posix(let code) = nwError else { return false }
         return code == .EPROTONOSUPPORT || code == .EPROTO
     }
+
+    /// A deterministic TLS-layer failure (e.g. the trust store rejected the
+    /// server's certificate — errSSLBadCert −9808). NWConnection parks these
+    /// in `.waiting` and retries forever; a rejected cert won't get better,
+    /// so the clients fail fast with the real cause instead of burning the
+    /// connect deadline into a generic "couldn't reach" (the exact symptom
+    /// of the 2026-07 iCloud field failure).
+    static func isTLSFailure(_ error: Error) -> Bool {
+        guard let nwError = error as? NWError, case .tls = nwError else { return false }
+        return true
+    }
+
+    // MARK: - Server-name handoff (the establishment slot)
+
+    /// Why a slot instead of per-connection context: Network.framework gives
+    /// a framer instance no channel to per-connection data — `framer.options`
+    /// and `framer.parameters` return fresh wrapper objects (identity-keyed
+    /// maps can't work), app messages don't reach `handleOutput` before the
+    /// connection is ready, and `framer.remote` reports the RESOLVED IP, not
+    /// the configured hostname. That last one was a live bug (2026-07): the
+    /// framer pinned SNI/validation to "17.56.9.36", Apple's certificate
+    /// doesn't cover its IPs, the handshake died with errSSLBadCert (−9808),
+    /// and NWConnection retried in `.waiting` until the client's deadline
+    /// surfaced it as "connection timed out".
+    ///
+    /// So STARTTLS establishment is globally serialized: `beginEstablishment`
+    /// takes an async gate and publishes the hostname; every framer instance
+    /// created while it is held — including parallel Happy-Eyeballs attempts,
+    /// which all belong to the one establishing connection — reads the same
+    /// value; `endEstablishment` clears it and admits the next connection.
+    /// The serialized window is one connection establishment (a few hundred
+    /// ms; bounded by the client's connect deadline), and only STARTTLS-mode
+    /// connections pay it. A framer that finds the slot empty fails closed
+    /// (see `StartTLSFramer.upgrade`).
+    static func beginEstablishment(serverName: String) async {
+        await establishmentGate.acquire()
+        slotLock.lock()
+        currentServerName = serverName
+        slotLock.unlock()
+    }
+
+    /// Balance every `beginEstablishment` on ALL exit paths. The clients'
+    /// `establish` helpers guarantee this — establishment always resolves
+    /// (ready, failed, or the connect deadline).
+    static func endEstablishment() async {
+        slotLock.lock()
+        currentServerName = nil
+        slotLock.unlock()
+        await establishmentGate.release()
+    }
+
+    /// Read by framer instances (synchronous callbacks — hence a lock, not an
+    /// actor). nil = no establishment in flight → the framer fails closed.
+    static func establishingServerName() -> String? {
+        slotLock.lock()
+        defer { slotLock.unlock() }
+        return currentServerName
+    }
+
+    private static let slotLock = NSLock()
+    nonisolated(unsafe) private static var currentServerName: String?
+    private static let establishmentGate = EstablishmentGate()
+}
+
+/// Async mutex serializing STARTTLS connection establishments (FIFO).
+private actor EstablishmentGate {
+    private var isHeld = false
+    private var waiters: [CheckedContinuation<Void, Never>] = []
+
+    func acquire() async {
+        if !isHeld { isHeld = true; return }
+        await withCheckedContinuation { waiters.append($0) }
+    }
+
+    func release() {
+        if waiters.isEmpty { isHeld = false } else { waiters.removeFirst().resume() }
+    }
 }
 
 /// Base framer: line-based prelude plumbing (read reply lines, write command
@@ -74,10 +153,25 @@ class StartTLSFramer: NWProtocolFramerImplementation {
     func start(framer: NWProtocolFramer.Instance) -> NWProtocolFramer.StartResult { .willMarkReady }
 
     func handleInput(framer: NWProtocolFramer.Instance) -> Int {
-        while !finished, let line = nextLine(framer) {
-            linesSeen += 1
-            guard linesSeen <= Self.maxLines else { fail(framer); break }
-            step(line: line, framer: framer)
+        while !finished {
+            let parsed = nextLine(framer)
+            if let line = parsed.line {
+                linesSeen += 1
+                guard linesSeen <= Self.maxLines else { fail(framer); break }
+                step(line: line, framer: framer)
+                continue
+            }
+            if parsed.buffered == 0 {
+                // parseInput couldn't meet the floor — everything received so
+                // far is short of a full line. Yield; new input re-invokes us.
+                return finished ? 0 : minimumParse
+            }
+            // The floor was met but still no CRLF. More bytes may ALREADY be
+            // buffered beyond the delivered window — parseInput hands over
+            // exactly the floor, and a plain return here is NOT re-invoked
+            // for already-buffered bytes (observed live via the probe
+            // harness) — so retry immediately with the floor `nextLine` just
+            // raised, until the line completes or delivery falls short.
         }
         return 0
     }
@@ -115,7 +209,11 @@ class StartTLSFramer: NWProtocolFramerImplementation {
     /// and breaks it — fail closed.
     func upgrade(framer: NWProtocolFramer.Instance) {
         guard !finished else { return }
-        guard let serverName = Self.serverName(of: framer) else { return fail(framer) }
+        // The hostname comes from the establishment slot, NOT framer.remote —
+        // remote is the resolved IP (live iCloud failure: SNI/validation
+        // pinned to "17.56.9.36" → errSSLBadCert). Slot empty = the caller
+        // didn't establish through beginEstablishment → fail closed.
+        guard let serverName = StartTLS.establishingServerName() else { return fail(framer) }
         let tls = NWProtocolTLS.Options()
         sec_protocol_options_set_tls_server_name(tls.securityProtocolOptions, serverName)
         do {
@@ -138,35 +236,40 @@ class StartTLSFramer: NWProtocolFramerImplementation {
         framer.markFailed(error: .posix(code))
     }
 
+    /// Coalescing floor for the next parse. `parseInput` only merges the
+    /// underlying receive buffers when `minimumIncompleteLength` forces it —
+    /// with a floor of 1 it re-delivers the SAME first chunk forever, so a
+    /// reply fragmented mid-line parked the prelude until the connect
+    /// deadline (observed live via the probe harness; pinned by the
+    /// fragmented-greeting regression test). After a fragment with no CRLF,
+    /// the next parse demands at least one byte more than that fragment.
+    private var minimumParse = 1
+
     /// Pull one CRLF-terminated line, consuming exactly through its CRLF.
-    private func nextLine(_ framer: NWProtocolFramer.Instance) -> String? {
+    /// `line` nil = incomplete; `buffered` is the partial fragment's size so
+    /// `handleInput` can request a re-invoke at `buffered + 1` bytes.
+    private func nextLine(_ framer: NWProtocolFramer.Instance) -> (line: String?, buffered: Int) {
         var line: String?
+        var buffered = 0
         var overlong = false
-        _ = framer.parseInput(minimumIncompleteLength: 1, maximumLength: Self.maxLineLength) { buffer, _ in
+        _ = framer.parseInput(minimumIncompleteLength: min(minimumParse, Self.maxLineLength),
+                              maximumLength: Self.maxLineLength) { buffer, _ in
             guard let buffer, !buffer.isEmpty, let base = buffer.baseAddress else { return 0 }
             let data = Data(bytes: base, count: buffer.count)
             guard let crlf = data.firstRange(of: Data("\r\n".utf8)) else {
+                buffered = data.count
                 overlong = data.count >= Self.maxLineLength
                 return 0
             }
             line = String(decoding: data[..<crlf.lowerBound], as: UTF8.self)
             return crlf.upperBound
         }
-        if overlong { fail(framer); return nil }
-        return line
+        if line != nil { minimumParse = 1 }
+        else if buffered > 0 { minimumParse = buffered + 1 }
+        if overlong { fail(framer) }
+        return (line, buffered)
     }
 
-    /// The hostname TLS must validate — from the connection's own remote
-    /// endpoint, so it can never be confused across concurrent connections.
-    private static func serverName(of framer: NWProtocolFramer.Instance) -> String? {
-        guard case .hostPort(let host, _) = framer.remote else { return nil }
-        switch host {
-        case .name(let name, _): return name
-        case .ipv4(let address): return "\(address)"
-        case .ipv6(let address): return "\(address)"
-        @unknown default: return nil
-        }
-    }
 }
 
 /// RFC 3207: greeting → EHLO → capability check → STARTTLS → 220 → upgrade.

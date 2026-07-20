@@ -1,45 +1,129 @@
 import XCTest
 @testable import Vireo
 
-/// Pure pins for the ⌘F find-in-message state machine (ReaderFindModel):
-/// the wrap-around match stepping, the counter label, and the JS-literal
-/// escaping that keeps user-typed queries from breaking the count script.
+/// Pure pins for the ⌘F find-in-thread state machine (ReaderFindModel): the
+/// multi-block sequential stepping (past the last match of block N onto the
+/// first of block N+1, wrapping at the thread's ends, ⇧Enter mirrored), the
+/// thread-wide aggregate counter, and the JS-literal escaping that keeps
+/// user-typed queries from breaking the count script. `counts` is the
+/// per-rendered-block match counts in visual order (top block first); a
+/// single-message render is the one-element case.
 final class ReaderFindTests: XCTestCase {
 
-    // MARK: - advanced(from:total:forward:) — wrap-around stepping
-
-    func testForwardStepsThroughMatches() {
-        XCTAssertEqual(ReaderFindModel.advanced(from: 1, total: 3, forward: true), 2)
-        XCTAssertEqual(ReaderFindModel.advanced(from: 2, total: 3, forward: true), 3)
+    private func p(_ block: Int, _ match: Int) -> ReaderFindPosition {
+        ReaderFindPosition(block: block, match: match)
     }
 
-    func testForwardWrapsFromLastToFirst() {
-        XCTAssertEqual(ReaderFindModel.advanced(from: 3, total: 3, forward: true), 1)
+    // MARK: - firstPosition(counts:forward:) — where a fresh search lands
+
+    func testFirstPositionForwardIsFirstMatchOfFirstNonEmptyBlock() {
+        XCTAssertEqual(ReaderFindModel.firstPosition(counts: [2, 3], forward: true), p(0, 1))
+        XCTAssertEqual(ReaderFindModel.firstPosition(counts: [0, 0, 3], forward: true), p(2, 1))
     }
 
-    func testBackwardStepsThroughMatches() {
-        XCTAssertEqual(ReaderFindModel.advanced(from: 3, total: 3, forward: false), 2)
-        XCTAssertEqual(ReaderFindModel.advanced(from: 2, total: 3, forward: false), 1)
+    func testFirstPositionBackwardIsLastMatchOfLastNonEmptyBlock() {
+        XCTAssertEqual(ReaderFindModel.firstPosition(counts: [2, 3], forward: false), p(1, 3))
+        XCTAssertEqual(ReaderFindModel.firstPosition(counts: [4, 0, 0], forward: false), p(0, 4))
     }
 
-    func testBackwardWrapsFromFirstToLast() {
-        XCTAssertEqual(ReaderFindModel.advanced(from: 1, total: 3, forward: false), 3)
+    func testFirstPositionWithNoMatchesAnywhereIsNil() {
+        XCTAssertNil(ReaderFindModel.firstPosition(counts: [], forward: true))
+        XCTAssertNil(ReaderFindModel.firstPosition(counts: [0, 0], forward: true))
+        XCTAssertNil(ReaderFindModel.firstPosition(counts: [0], forward: false))
     }
 
-    func testStepFromNoCurrentMatchLandsOnAnEnd() {
-        // No current match yet (0): forward finds the first, backward the last.
-        XCTAssertEqual(ReaderFindModel.advanced(from: 0, total: 5, forward: true), 1)
-        XCTAssertEqual(ReaderFindModel.advanced(from: 0, total: 5, forward: false), 5)
+    // MARK: - stepped(from:counts:forward:) — single block (the unchanged
+    // single-message behavior: sequential + wrap, mirroring WKFind's wraps)
+
+    func testForwardStepsThroughASingleBlock() {
+        XCTAssertEqual(ReaderFindModel.stepped(from: p(0, 1), counts: [3], forward: true), p(0, 2))
+        XCTAssertEqual(ReaderFindModel.stepped(from: p(0, 2), counts: [3], forward: true), p(0, 3))
     }
 
-    func testZeroTotalNeverProducesAnIndex() {
-        XCTAssertEqual(ReaderFindModel.advanced(from: 0, total: 0, forward: true), 0)
-        XCTAssertEqual(ReaderFindModel.advanced(from: 2, total: 0, forward: false), 0)
+    func testForwardWrapsFromLastToFirstInASingleBlock() {
+        XCTAssertEqual(ReaderFindModel.stepped(from: p(0, 3), counts: [3], forward: true), p(0, 1))
+    }
+
+    func testBackwardStepsThroughASingleBlock() {
+        XCTAssertEqual(ReaderFindModel.stepped(from: p(0, 3), counts: [3], forward: false), p(0, 2))
+        XCTAssertEqual(ReaderFindModel.stepped(from: p(0, 2), counts: [3], forward: false), p(0, 1))
+    }
+
+    func testBackwardWrapsFromFirstToLastInASingleBlock() {
+        XCTAssertEqual(ReaderFindModel.stepped(from: p(0, 1), counts: [3], forward: false), p(0, 3))
     }
 
     func testSingleMatchStaysPinned() {
-        XCTAssertEqual(ReaderFindModel.advanced(from: 1, total: 1, forward: true), 1)
-        XCTAssertEqual(ReaderFindModel.advanced(from: 1, total: 1, forward: false), 1)
+        XCTAssertEqual(ReaderFindModel.stepped(from: p(0, 1), counts: [1], forward: true), p(0, 1))
+        XCTAssertEqual(ReaderFindModel.stepped(from: p(0, 1), counts: [1], forward: false), p(0, 1))
+    }
+
+    // MARK: - stepped — crossing blocks (the thread-wide behavior)
+
+    func testForwardPastABlocksLastMatchEntersTheNextBlock() {
+        XCTAssertEqual(ReaderFindModel.stepped(from: p(0, 2), counts: [2, 3], forward: true), p(1, 1))
+    }
+
+    func testForwardSkipsBlocksWithoutMatches() {
+        XCTAssertEqual(ReaderFindModel.stepped(from: p(0, 2), counts: [2, 0, 3], forward: true), p(2, 1))
+    }
+
+    func testForwardWrapsFromTheThreadsLastMatchToItsFirst() {
+        XCTAssertEqual(ReaderFindModel.stepped(from: p(2, 3), counts: [2, 0, 3], forward: true), p(0, 1))
+    }
+
+    func testBackwardPastABlocksFirstMatchEntersThePreviousBlocksLast() {
+        XCTAssertEqual(ReaderFindModel.stepped(from: p(2, 1), counts: [2, 0, 3], forward: false), p(0, 2))
+    }
+
+    func testBackwardWrapsFromTheThreadsFirstMatchToItsLast() {
+        XCTAssertEqual(ReaderFindModel.stepped(from: p(0, 1), counts: [2, 0, 3], forward: false), p(2, 3))
+    }
+
+    // MARK: - stepped — entry and degenerate cases
+
+    func testStepFromNoSelectionEntersAtTheAppropriateEnd() {
+        XCTAssertEqual(ReaderFindModel.stepped(from: nil, counts: [0, 5], forward: true), p(1, 1))
+        XCTAssertEqual(ReaderFindModel.stepped(from: nil, counts: [5, 0], forward: false), p(0, 5))
+    }
+
+    func testStepWithNoMatchesAnywhereIsNil() {
+        XCTAssertNil(ReaderFindModel.stepped(from: nil, counts: [], forward: true))
+        XCTAssertNil(ReaderFindModel.stepped(from: p(0, 2), counts: [0, 0], forward: false))
+    }
+
+    func testStepFromAStaleBlockIndexReEntersLikeAFreshSearch() {
+        // The thread spliced under an open bar and the tracked block vanished —
+        // stepping must land somewhere real, not crash or fabricate an index.
+        XCTAssertEqual(ReaderFindModel.stepped(from: p(9, 1), counts: [2], forward: true), p(0, 1))
+        XCTAssertEqual(ReaderFindModel.stepped(from: p(9, 1), counts: [2], forward: false), p(0, 2))
+    }
+
+    // MARK: - globalIndex(of:counts:) — the "7" in "7 of 23" spans the thread
+
+    func testGlobalIndexAccumulatesEarlierBlocksCounts() {
+        XCTAssertEqual(ReaderFindModel.globalIndex(of: p(0, 1), counts: [2, 0, 3]), 1)
+        XCTAssertEqual(ReaderFindModel.globalIndex(of: p(0, 2), counts: [2, 0, 3]), 2)
+        XCTAssertEqual(ReaderFindModel.globalIndex(of: p(2, 1), counts: [2, 0, 3]), 3)
+        XCTAssertEqual(ReaderFindModel.globalIndex(of: p(2, 3), counts: [2, 0, 3]), 5)
+    }
+
+    func testGlobalIndexOfAStaleBlockIsZero() {
+        XCTAssertEqual(ReaderFindModel.globalIndex(of: p(5, 1), counts: [2]), 0)
+    }
+
+    func testSteppingAcrossTheWholeThreadVisitsEveryGlobalIndexOnce() {
+        // Walk forward from a fresh search across [2, 0, 3]: the global index
+        // must read 1, 2, 3, 4, 5 and then wrap to 1 — the counter the bar
+        // shows while Enter steps through the conversation.
+        let counts = [2, 0, 3]
+        var position = ReaderFindModel.firstPosition(counts: counts, forward: true)
+        var seen: [Int] = []
+        for _ in 0..<6 {
+            seen.append(ReaderFindModel.globalIndex(of: position!, counts: counts))
+            position = ReaderFindModel.stepped(from: position, counts: counts, forward: true)
+        }
+        XCTAssertEqual(seen, [1, 2, 3, 4, 5, 1])
     }
 
     // MARK: - counterText(current:total:)
@@ -55,6 +139,15 @@ final class ReaderFindTests: XCTestCase {
     func testCounterReadsCurrentOfTotal() {
         XCTAssertEqual(ReaderFindModel.counterText(current: 3, total: 17), "3 of 17")
         XCTAssertEqual(ReaderFindModel.counterText(current: 1, total: 1), "1 of 1")
+    }
+
+    func testCounterAggregatesAcrossBlocks() {
+        // "7 of 23" spans the thread: current is a global index, total the
+        // sum of every rendered block's count.
+        let counts = [10, 8, 5]
+        let current = ReaderFindModel.globalIndex(of: p(1, 2), counts: counts)
+        XCTAssertEqual(ReaderFindModel.counterText(current: current,
+                                                   total: counts.reduce(0, +)), "12 of 23")
     }
 
     // MARK: - jsStringLiteral(_:) — the count script's escaping
@@ -80,7 +173,7 @@ final class ReaderFindTests: XCTestCase {
         XCTAssertEqual(ReaderFindModel.jsStringLiteral(""), "\"\"")
     }
 
-    // MARK: - countScript(for:)
+    // MARK: - countScript(for:) / selectionFractionScript
 
     func testCountScriptEmbedsTheEscapedQuery() {
         let script = ReaderFindModel.countScript(for: "needle \"q\"")
@@ -91,6 +184,14 @@ final class ReaderFindTests: XCTestCase {
 
     func testCountScriptIsASelfInvokingExpression() {
         let script = ReaderFindModel.countScript(for: "x")
+        XCTAssertTrue(script.hasPrefix("(function ()"))
+        XCTAssertTrue(script.hasSuffix("})()"))
+    }
+
+    func testSelectionFractionScriptIsASelfInvokingExpression() {
+        // The reveal fraction (match position within its block) rides the same
+        // host-initiated JS channel as the counter — same expression shape.
+        let script = ReaderFindModel.selectionFractionScript
         XCTAssertTrue(script.hasPrefix("(function ()"))
         XCTAssertTrue(script.hasSuffix("})()"))
     }

@@ -143,6 +143,9 @@ struct AccountForm: View {
     @State private var newIdentityName = ""
     @State private var identityError: String?
     @State private var identityToDelete: Account.Identity?
+    /// A VALID address left in the add row when Save was clicked — the
+    /// confirm-before-discarding prompt (see `pendingIdentityDecision`).
+    @State private var pendingIdentityPrompt: String?
 
     /// Additional "From" addresses this account can send as (Gmail "Send mail
     /// as", plus-addresses, role addresses — see `Account.Identity`). Edits
@@ -209,6 +212,26 @@ struct AccountForm: View {
         newIdentityName = ""
     }
 
+    /// What Save must do about text sitting in the identities ADD row (owner
+    /// ruling 2026-07-19: a typed-but-unadded address must never silently
+    /// vanish). Pure — pinned in IdentityTests.
+    enum PendingIdentityDecision: Equatable {
+        case proceed                  // nothing typed — save normally
+        case prompt(address: String)  // valid pending text — confirm add-and-save
+        case block(error: String)     // invalid pending text — surface, don't save
+    }
+
+    static func pendingIdentityDecision(pendingAddress: String, ownAddress: String,
+                                        existing: [Account.Identity]) -> PendingIdentityDecision {
+        let address = pendingAddress.trimmingCharacters(in: .whitespaces)
+        guard !address.isEmpty else { return .proceed }
+        if let error = Account.Identity.addError(address: address, ownAddress: ownAddress,
+                                                 existing: existing) {
+            return .block(error: error)
+        }
+        return .prompt(address: address)
+    }
+
     /// Special-folder role overrides for THIS account (moved here from the old
     /// Settings ▸ Folders pane, 2026-07-15 — per-account config belongs on the
     /// account form). Automatic picks a sensible default (a folder named after
@@ -254,6 +277,33 @@ struct AccountForm: View {
                 Button("Verify & Continue") { save() }
                     .buttonStyle(.borderedProminent).disabled(!canSave || busy)
             }
+        }
+        // A valid address left in the identities add row when Save was
+        // clicked (both footers — Settings sheet and the wizard embed route
+        // through save()). Own view node: the "Couldn't connect" alert lives
+        // on the form root and the delete confirm on the identities section —
+        // stacked alerts on one node silently drop all but the last.
+        .alert("Add \u{201C}\(pendingIdentityPrompt ?? "")\u{201D} as a send-as address?",
+               isPresented: Binding(
+                   get: { pendingIdentityPrompt != nil },
+                   set: { if !$0 { pendingIdentityPrompt = nil } }
+               )) {
+            Button("Add and Save") {
+                pendingIdentityPrompt = nil
+                addIdentity()   // commits + clears the row, so save() falls through
+                save()
+            }
+            .keyboardShortcut(.defaultAction)
+            Button("Save Without Adding") {
+                pendingIdentityPrompt = nil
+                newIdentityAddress = ""   // explicitly declined — discard honestly
+                newIdentityName = ""
+                identityError = nil
+                save()
+            }
+            Button("Cancel", role: .cancel) { pendingIdentityPrompt = nil }
+        } message: {
+            Text("It\u{2019}s typed into the add row but wasn\u{2019}t added yet. Add and Save puts it on this account; Save Without Adding discards it.")
         }
     }
 
@@ -395,6 +445,24 @@ struct AccountForm: View {
     /// account (plus any inline server + Keychain password) in one place. On
     /// failure we surface the reason and offer "Save Anyway" (→ `force`).
     private func save(force: Bool = false) {
+        // Text sitting in the identities add row must never silently vanish:
+        // valid → confirm adding it (the alert re-enters save after deciding);
+        // invalid → block with the inline error visible. Both alert paths
+        // clear or commit the row, so the re-entry (and a later "Save
+        // Anyway" force pass) falls through to .proceed.
+        switch Self.pendingIdentityDecision(pendingAddress: newIdentityAddress,
+                                            ownAddress: draft.address,
+                                            existing: draft.identities) {
+        case .proceed:
+            break
+        case .prompt(let address):
+            pendingIdentityPrompt = address
+            return
+        case .block(let error):
+            identityError = error
+            checking = .failure("Fix the send-as address above (or clear it) to save.")
+            return
+        }
         checking = .running(force ? "Saving…" : "Checking connectivity…")
         Task {
             let target: Target

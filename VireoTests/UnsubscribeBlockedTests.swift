@@ -278,7 +278,8 @@ final class UnsubscribeHandOffTests: XCTestCase {
     }
 
     func test_mailtoHandOff_isNeverOptimistic() async {
-        // Nothing verifiable about a drafted mail — state stays subscribed.
+        // Nothing verifiable about a drafted mail — state stays subscribed;
+        // the header still acknowledges the draft.
         store.record(Subscription(id: "list@x.com", senderName: "List", senderEmail: "list@x.com",
                                   info: UnsubscribeInfo(mailto: "leave@x.com"),
                                   lastSubject: "s", lastSeen: Date()))
@@ -290,6 +291,43 @@ final class UnsubscribeHandOffTests: XCTestCase {
         let attempt = store.items["list@x.com"]?.attemptLog.last
         XCTAssertEqual(attempt?.method, .mailto)
         XCTAssertNil(attempt?.succeeded)
+        XCTAssertEqual(engine.acknowledgedHandOffs["list@x.com"], .mailto)
+    }
+
+    // MARK: - Header acknowledgment (owner feedback 2026-07-19: a click that
+    // leaves the link unchanged reads as nothing-happened)
+
+    func test_handOffAcknowledgment_setsOnUnverified_clearsWhenAFreshFlowDiverts() async {
+        record(url: "https://192.0.2.1/unsub")
+        let engine = makeEngine()   // probe: .unverified
+        let info = store.items["list@x.com"]!.info
+        await engine.browserHandOff(URL(string: "https://192.0.2.1/unsub")!,
+                                    info: info, sender: sender).value
+        XCTAssertEqual(engine.acknowledgedHandOffs["list@x.com"], .browser,
+                       "the header gets its quiet 'Opened in browser' note")
+        // A fresh flow that lands on the blocked sheet supersedes the stale
+        // note — the sheet is the feedback now, and on dismissal the link
+        // is live again.
+        await engine.browserHandOff(URL(string: "https://localhost/unsub")!,
+                                    info: info, sender: sender).value
+        XCTAssertNil(engine.acknowledgedHandOffs["list@x.com"])
+        XCTAssertNotNil(engine.unsubscribeBlockedRequest)
+    }
+
+    func test_handOffAcknowledgment_verifiedFlipNeedsNoNote_openAnywayDoes() async {
+        record(url: "https://192.0.2.1/unsub")
+        let engine = makeEngine(probe: { _ in .pageLoads(200) })
+        let info = store.items["list@x.com"]!.info
+        await engine.browserHandOff(URL(string: "https://192.0.2.1/unsub")!,
+                                    info: info, sender: sender).value
+        XCTAssertNil(engine.acknowledgedHandOffs["list@x.com"],
+                     "the optimistic flip IS the feedback — no transient note")
+        XCTAssertEqual(store.items["list@x.com"]?.unsubscribed, true)
+        // Open Anyway (user override while still blocked) is unverifiable —
+        // it acknowledges like any blind hand-off.
+        engine.openUnsubscribeInBrowserAnyway(.init(info: info, sender: sender,
+                                                    url: URL(string: "https://192.0.2.1/unsub")!))
+        XCTAssertEqual(engine.acknowledgedHandOffs["list@x.com"], .browser)
     }
 
     func test_readerClick_onKnownTarget_isConsumedAndPreflighted() async {

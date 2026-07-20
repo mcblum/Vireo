@@ -39,6 +39,12 @@ struct MessageActions {
     /// That known list is already marked unsubscribed (a one-click 2xx, a DoH
     /// confirm, or the user's word via the drawer row menu).
     var isUnsubscribed: Bool = false
+    /// This app-run already handed this sender's unsubscribe off without a
+    /// knowable outcome (browser tab / mailto draft) — the engine's
+    /// acknowledgment note (`UnsubscribeAttempt.Method.label`, e.g. "Opened
+    /// in browser"). Consumed ONLY by `headerUnsubscribe`: menus keep the
+    /// live verb so retry is never blocked.
+    var pendingHandOffNote: String? = nil
 
     // MARK: - Collapses
 
@@ -95,12 +101,17 @@ struct MessageActions {
 
     /// The reader metadata header's quiet affordance (owner's ruling
     /// 2026-07-19): while subscribed, an actionable text LINK; once
-    /// unsubscribed, calm non-interactive state text — the menus keep the
-    /// live "Unsubscribe Again" verb via `unsubscribeAction`. Nil = the
-    /// header shows nothing.
+    /// unsubscribed, calm non-interactive state text. In between — an
+    /// unverifiable hand-off already happened this app-run — the same calm
+    /// treatment acknowledges it ("Opened in browser") instead of silently
+    /// re-offering the link right after the click. The menus keep the live
+    /// "Unsubscribe" / "Unsubscribe Again" verb via `unsubscribeAction`
+    /// throughout. Nil = the header shows nothing.
     var headerUnsubscribe: (text: String, isActionable: Bool)? {
         guard showsUnsubscribe else { return nil }
-        return isUnsubscribed ? ("Unsubscribed", false) : ("Unsubscribe", true)
+        if isUnsubscribed { return ("Unsubscribed", false) }
+        if let note = pendingHandOffNote { return (note, false) }
+        return ("Unsubscribe", true)
     }
 
     // MARK: - Count/scope-aware labels

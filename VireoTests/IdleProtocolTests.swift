@@ -140,6 +140,36 @@ final class IdleProtocolTests: XCTestCase {
         }
     }
 
+    func test_starttlsIdleSession_upgradesInPlace_beforeAnyCredential() async throws {
+        try await runScript { server in
+            let session = IMAPIdleSession(host: "127.0.0.1", port: server.port,
+                                          security: .starttls,
+                                          username: "vireo", auth: .login(password: "vireopass"),
+                                          label: "test@example.com", connectTimeout: 2)
+            let runner = Task { try await session.run(onMailboxChange: { XCTFail("session never establishes") }) }
+            await server.accept()
+            try await server.writeLine("* OK IMAP4rev1 Service Ready")
+            let command = try await server.readLine()
+            XCTAssertEqual(command, "stls STARTTLS", "STARTTLS must be the FIRST command — before LOGIN")
+            try await server.writeLine("stls OK Begin TLS negotiation now")
+            // The next byte on the same socket must open a TLS record (0x16 =
+            // handshake, the ClientHello). This is also the proof that the
+            // session populated the establishment slot: with the slot empty
+            // the framer FAILS CLOSED and no TLS attempt ever happens.
+            let firstUpgradedByte = try await server.readByte()
+            XCTAssertEqual(firstUpgradedByte, 0x16, "the upgrade engages in place, on the same socket")
+            server.close()
+            do {
+                _ = try await runner.value
+                XCTFail("must fail against a scripted peer that can't complete TLS")
+            } catch {}
+            // The gate must be RELEASED on the failure path too — the STARTTLS
+            // suite runs in this same process; a wedged FIFO gate would hang it.
+            XCTAssertFalse(server.transcript.contains("LOGIN"), "no credentials on the plaintext channel")
+            XCTAssertFalse(server.transcript.contains("vireopass"))
+        }
+    }
+
     func test_connectionDrop_surfacesAsThrow_forTheEnginesBackoff() async throws {
         try await runScript { server in
             let bell = Bell()

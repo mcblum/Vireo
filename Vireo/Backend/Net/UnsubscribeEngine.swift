@@ -136,6 +136,18 @@ final class UnsubscribeEngine: ObservableObject {
     }
     @Published var unsubscribeBlockedRequest: UnsubscribeBlockedRequest?
 
+    /// Sender keys whose LAST unsubscribe action this app-run was an
+    /// unverifiable hand-off (browser tab opened / mailto drafted) — the
+    /// reader header shows a quiet acknowledgment (`Method.label`, tertiary
+    /// text) instead of silently re-offering the link right after the click
+    /// (owner feedback 2026-07-19: "I would think the text would then turn
+    /// into 'Unsubscribed' or something"). Set on unverified opens, cleared
+    /// when a knowable outcome replaces it (verified/DoH flip, a blocked
+    /// divert whose sheet IS the feedback, or a fresh flow starting). No
+    /// timers: the note lasts the app run — the menus keep the live verb
+    /// throughout, so retry is never blocked.
+    @Published private(set) var acknowledgedHandOffs: [String: UnsubscribeAttempt.Method] = [:]
+
     /// The most recent hand-off/one-click task — a test seam so the async
     /// preflight can be awaited deterministically.
     private(set) var lastFlowTask: Task<Void, Never>?
@@ -175,6 +187,7 @@ final class UnsubscribeEngine: ObservableObject {
     private func oneClickFlow(_ url: URL, info: UnsubscribeInfo, sender: EmailAddress,
                               key: String) -> Task<Void, Never> {
         let dns = UnsubscribeDNS.current
+        setAcknowledgedHandOff(nil, for: key)   // a fresh flow supersedes any stale note
         let task = Task { [weak self] in
             guard let self else { return }
             if Self.oneClickNeedsPreflight(dns: dns), let host = url.host,
@@ -216,6 +229,7 @@ final class UnsubscribeEngine: ObservableObject {
     @discardableResult
     func browserHandOff(_ url: URL, info: UnsubscribeInfo, sender: EmailAddress) -> Task<Void, Never> {
         let key = sender.address.lowercased()
+        setAcknowledgedHandOff(nil, for: key)   // a fresh flow supersedes any stale note
         let task = Task { [weak self] in
             guard let self else { return }
             if let host = url.host, await UnsubscribePreflight.hostBlackholed(host) {
@@ -245,14 +259,23 @@ final class UnsubscribeEngine: ObservableObject {
                 self.hooks.openInBrowser(url)   // open the page; the user confirms there
                 DebugLog.info("unsubscribe: opened \(url.absoluteString) in browser (unverified) (\(key))")
                 // Hand-off only — an unverified "opened the page" is not
-                // "unsubscribed".
+                // "unsubscribed". The header still ACKNOWLEDGES the click
+                // with quiet "Opened in browser" text.
                 self.subscriptions.recordAttempt(UnsubscribeAttempt(date: Date(), method: .browser,
                                                                     target: url.absoluteString),
                                                  for: key, markUnsubscribed: false)
+                self.setAcknowledgedHandOff(.browser, for: key)
             }
         }
         lastFlowTask = task
         return task
+    }
+
+    /// Equality-guarded write to the header-acknowledgment map (a same-value
+    /// publish is a free invalidation — house rule). Nil clears.
+    private func setAcknowledgedHandOff(_ method: UnsubscribeAttempt.Method?, for key: String) {
+        guard acknowledgedHandOffs[key] != method else { return }
+        acknowledgedHandOffs[key] = method
     }
 
     /// The honest log entry for a preflight-diverted attempt: failed, never
@@ -275,9 +298,10 @@ final class UnsubscribeEngine: ObservableObject {
         draft.allowsBlankSend = true   // unsubscribe mails are empty by convention
         hooks.presentDraft(draft)
         DebugLog.info("unsubscribe: drafted mailto \(mailto) (\(key))")
-        // Hand-off only — the draft may never be sent.
+        // Hand-off only — the draft may never be sent. Header acknowledges.
         subscriptions.recordAttempt(UnsubscribeAttempt(date: Date(), method: .mailto, target: mailto),
                                     for: key, markUnsubscribed: false)
+        setAcknowledgedHandOff(.mailto, for: key)
     }
 
     /// Blocked-sheet escape hatches: the user overrides the preflight (maybe
@@ -289,6 +313,7 @@ final class UnsubscribeEngine: ObservableObject {
         subscriptions.recordAttempt(UnsubscribeAttempt(date: Date(), method: .browser,
                                                        target: request.url.absoluteString),
                                     for: key, markUnsubscribed: false)   // hand-off only
+        setAcknowledgedHandOff(.browser, for: key)                       // header acknowledges
     }
     func draftUnsubscribeEmail(for request: UnsubscribeBlockedRequest) {
         draftUnsubscribeEmail(request.info, key: request.sender.address.lowercased())

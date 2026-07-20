@@ -25,11 +25,13 @@ final class MessageActionsTests: XCTestCase {
     private func oracle(unread: Bool = false, flagged: Bool = false, draft: Bool = false,
                         spamContext: Bool = false, snoozed: Bool = false, trashed: Bool = false,
                         scope: MessageActions.Scope = .message, count: Int = 1,
-                        hasSubscription: Bool = false, unsubscribed: Bool = false) -> MessageActions {
+                        hasSubscription: Bool = false, unsubscribed: Bool = false,
+                        handOffNote: String? = nil) -> MessageActions {
         MessageActions(isUnread: unread, isFlagged: flagged, isDraft: draft,
                        inSpamContext: spamContext, inSnoozedContext: snoozed,
                        isTrashed: trashed, scope: scope, count: count,
-                       hasKnownSubscription: hasSubscription, isUnsubscribed: unsubscribed)
+                       hasKnownSubscription: hasSubscription, isUnsubscribed: unsubscribed,
+                       pendingHandOffNote: handOffNote)
     }
 
     // MARK: - Pure decisions
@@ -145,6 +147,22 @@ final class MessageActionsTests: XCTestCase {
         let done = oracle(hasSubscription: true, unsubscribed: true).headerUnsubscribe
         XCTAssertEqual(done?.text, "Unsubscribed")
         XCTAssertEqual(done?.isActionable, false, "state, not a dead button")
+    }
+
+    func test_headerUnsubscribe_acknowledgesAHandOff_quietly() {
+        // After an unverifiable hand-off (browser tab / mailto draft) the
+        // header shows the engine's acknowledgment as calm non-interactive
+        // text — feedback that something happened (owner, 2026-07-19) without
+        // claiming an outcome. A real flip still wins over the note.
+        let handedOff = oracle(hasSubscription: true, handOffNote: "Opened in browser").headerUnsubscribe
+        XCTAssertEqual(handedOff?.text, "Opened in browser")
+        XCTAssertEqual(handedOff?.isActionable, false)
+        let flipped = oracle(hasSubscription: true, unsubscribed: true,
+                             handOffNote: "Opened in browser").headerUnsubscribe
+        XCTAssertEqual(flipped?.text, "Unsubscribed", "the persistent truth beats the transient note")
+        // The menus stay live regardless — retry is never blocked.
+        XCTAssertEqual(oracle(hasSubscription: true, handOffNote: "Opened in browser")
+                        .unsubscribeAction.label, "Unsubscribe")
     }
 
     func test_unsubscribeAction_staysLiveAfterUnsubscribe() {

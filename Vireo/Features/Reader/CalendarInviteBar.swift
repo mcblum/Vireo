@@ -1,21 +1,25 @@
 import SwiftUI
 
-/// The reader's calendar-invite bar — the full-width reader-top strip (the
-/// summary strip's geometry idiom: 24pt content row, gutter padding, a quiet
-/// wash), shown when the open message carries a `text/calendar` part.
+/// The reader's calendar EVENT CARD — shown when the open message carries a
+/// `text/calendar` part. Unlike the summary/reminder strips above it, this is
+/// a proper card (spec in STYLEGUIDE.md): a `Theme.radius` container on an
+/// accent wash with a hairline border, a leading mini date tile, and the event
+/// split into title / when / where / notes-preview lines. Owner ruling
+/// 2026-07-19: the original one-line strip "just blends right in" — the invite
+/// is the message's whole point, so it earns the reader's one accent-washed
+/// surface.
 ///
-/// METHOD:REQUEST gets the full bar: calendar icon + "TITLE · Thu Jul 23,
-/// 6:00–7:00 PM · from ORGANIZER · LOCATION" + a trailing `TriageMenu`
-/// (Accept / Tentative / Decline / Open in Calendar — the reminder strip's
-/// exact trailing-menu treatment). After an RSVP the response shows as quiet
-/// "Accepted ✓" text where the menu sits; the menu stays to change it.
-/// METHOD:REPLY / CANCEL (and plain PUBLISH .ics) get a quieter informational
-/// strip with just an open-in-Calendar affordance. One bar, no card — sparse
-/// per DESIGN.md, and the ROADMAP fence holds: no calendar UI beyond this.
-struct CalendarInviteBar: View {
+/// METHOD:REQUEST (not self-organized) carries the RSVP: Accept (accent) /
+/// Tentative / Decline `TextPillButton`s + a quiet Open in Calendar. After
+/// replying, the row becomes quiet "Accepted ✓" text + a `TriageMenu` to
+/// change it. Self-organized invites, REPLYs, and CANCELs render the SAME card
+/// minus RSVP, with a caption header ("Your event" / "Bob accepted" /
+/// "Cancelled") — no second-class variant. Still one card, and the ROADMAP
+/// fence holds: no calendar UI beyond it.
+struct CalendarInviteCard: View {
     @EnvironmentObject var state: AppState
     let message: ParsedMessage
-    /// Observed HERE (not on AppState) so an RSVP flip re-renders only this bar.
+    /// Observed HERE (not on AppState) so an RSVP flip re-renders only this card.
     @ObservedObject var rsvps: CalendarRSVPStore
 
     @State private var invite: CalendarInvite?
@@ -24,13 +28,7 @@ struct CalendarInviteBar: View {
         // A VStack (never EmptyView) so `.task` runs even before the part is
         // parsed — the resolve itself decides whether anything renders.
         VStack(spacing: 0) {
-            if let invite {
-                if invite.method == .request && !isOwnInvite(invite) {
-                    requestBar(invite)
-                } else {
-                    infoBar(invite)
-                }
-            }
+            if let invite { card(invite) }
         }
         .task(id: message.id) {
             invite = await state.calendarInvite(for: message)
@@ -44,104 +42,181 @@ struct CalendarInviteBar: View {
         return state.accounts.contains { $0.address.lowercased() == organizer.address.lowercased() }
     }
 
-    // MARK: - METHOD:REQUEST — the RSVP bar
+    // MARK: - The card
 
-    private func requestBar(_ invite: CalendarInvite) -> some View {
-        let text = Self.barText(summary: invite.summary,
-                                when: CalendarInvite.whenText(start: invite.start, end: invite.end),
-                                organizer: invite.organizer?.name ?? invite.organizer?.address,
-                                location: invite.location)
-        let response = rsvps.response(forUID: invite.uid)
-        return HStack(spacing: 8) {
-            Image(systemName: "calendar")
-                .font(.caption)
-                .foregroundStyle(Theme.accent)
-            Text(text)
-                .font(.callout)
-                .foregroundStyle(.secondary)
-                .lineLimit(1)
-                .truncationMode(.middle)
-                .help(text)
-            Spacer(minLength: 8)
-            if let response {
-                Text(response.stateLabel)
-                    .font(.callout)
-                    .foregroundStyle(.secondary)
-            }
-            // Same trailing-menu treatment as the reminder strip.
-            TriageMenu(systemName: "ellipsis",
-                       help: response == nil ? "Accept, decline, or open in Calendar"
-                                             : "Change your response or open in Calendar",
-                       side: 22, iconFont: .caption2) {
-                ForEach(CalendarInvite.Response.allCases, id: \.rawValue) { r in
-                    Button(r.menuLabel) { state.rsvp(r, to: invite, in: message) }
+    private func card(_ invite: CalendarInvite) -> some View {
+        let own = isOwnInvite(invite)
+        let showsRSVP = invite.method == .request && !own
+        return HStack(alignment: .top, spacing: 12) {
+            dateTile(invite.start)
+            VStack(alignment: .leading, spacing: 3) {
+                if let header = Self.headerText(for: invite, isOwnInvite: own) {
+                    Text(header)
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(.secondary)
                 }
-                Divider()
-                Button("Open in Calendar") { state.openInviteInCalendar(invite, message: message) }
+                Text(invite.summary.isEmpty ? "Event" : invite.summary)
+                    .font(Theme.subject)
+                    .strikethrough(invite.method == .cancel)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+                    .help(invite.summary)
+                let when = CalendarInvite.whenText(start: invite.start, end: invite.end)
+                if !when.isEmpty {
+                    Text(when)
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
+                if let location = invite.location {
+                    Text(location)
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                        .help(location)
+                }
+                if let notes = Self.notesPreview(invite.notes) {
+                    Text(notes)
+                        .font(.callout)
+                        .foregroundStyle(.tertiary)
+                        .lineLimit(2)
+                        .help(invite.notes ?? "")
+                }
+                controls(invite, showsRSVP: showsRSVP)
+                    .padding(.top, 6)
             }
+            .frame(maxWidth: .infinity, alignment: .leading)
         }
-        .frame(height: 24)
-        .padding(.horizontal, Theme.gutter).padding(.vertical, 4)
-        .background(Theme.accent.opacity(0.08))
+        .padding(12)
+        .background(RoundedRectangle(cornerRadius: Theme.radius)
+            .fill(Theme.accent.opacity(0.08)))
+        .overlay(RoundedRectangle(cornerRadius: Theme.radius)
+            .strokeBorder(Theme.accent.opacity(0.22), lineWidth: 1))
+        .padding(.horizontal, Theme.gutter)
+        .padding(.vertical, 8)
     }
 
-    // MARK: - REPLY / CANCEL / PUBLISH — the informational strip
-
-    private func infoBar(_ invite: CalendarInvite) -> some View {
-        HStack(spacing: 8) {
-            Image(systemName: invite.method == .cancel ? "calendar.badge.minus" : "calendar")
-                .font(.caption)
-                .foregroundStyle(.secondary)
-            Text(Self.infoText(for: invite))
-                .font(.callout)
-                .foregroundStyle(.secondary)
-                .lineLimit(1)
-                .truncationMode(.middle)
-                .help(Self.infoText(for: invite))
-            Spacer(minLength: 8)
-            // Opening the .ics lets the calendar app apply the reply/cancel too.
-            HoverIconButton(size: CGSize(width: 22, height: 22),
-                            action: { state.openInviteInCalendar(invite, message: message) }) {
-                Image(systemName: "arrow.up.right.square")
-                    .font(.caption2)
-                    .foregroundStyle(Color.secondary)
+    /// The leading mini-calendar block: month in accent caps over the day
+    /// number, on a system-background tile so it reads as a calendar page
+    /// against the card's accent wash in both appearances. Falls back to a
+    /// plain calendar glyph when the event has no parseable date.
+    @ViewBuilder private func dateTile(_ start: CalendarInvite.EventTime?) -> some View {
+        Group {
+            if let parts = Self.dateTileParts(for: start) {
+                VStack(spacing: 0) {
+                    Text(parts.month)
+                        .font(.caption2.weight(.semibold))
+                        .kerning(0.5)
+                        .foregroundStyle(Theme.accent)
+                    Text(parts.day)
+                        .font(Theme.title)
+                        .foregroundStyle(.primary)
+                }
+            } else {
+                Image(systemName: "calendar")
+                    .font(.title3)
+                    .foregroundStyle(Theme.accent)
             }
-            .help("Open in Calendar")
         }
-        .frame(height: 24)
-        .padding(.horizontal, Theme.gutter).padding(.vertical, 4)
-        .background(Color.secondary.opacity(0.05))
+        .frame(width: 44, height: 46)
+        .background(RoundedRectangle(cornerRadius: Theme.controlRadius).fill(.background))
+        .overlay(RoundedRectangle(cornerRadius: Theme.controlRadius)
+            .strokeBorder(Theme.accent.opacity(0.35), lineWidth: 1))
+    }
+
+    // MARK: - Controls row
+
+    @ViewBuilder private func controls(_ invite: CalendarInvite, showsRSVP: Bool) -> some View {
+        if showsRSVP {
+            if let response = rsvps.response(forUID: invite.uid) {
+                // Replied: quiet state text; the menu stays to change it.
+                HStack(spacing: 8) {
+                    Text(response.stateLabel)
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                    TriageMenu(systemName: "ellipsis",
+                               help: "Change your response or open in Calendar",
+                               side: 22, iconFont: .caption2) {
+                        ForEach(CalendarInvite.Response.allCases, id: \.rawValue) { r in
+                            Button(r.menuLabel) { state.rsvp(r, to: invite, in: message) }
+                        }
+                        Divider()
+                        Button("Open in Calendar") { state.openInviteInCalendar(invite, message: message) }
+                    }
+                }
+            } else {
+                // FlowLayout so the pills wrap as whole items in a squeezed reader.
+                FlowLayout(spacing: 8) {
+                    TextPillButton(title: "Accept", tint: Theme.accent, filled: true) {
+                        state.rsvp(.accepted, to: invite, in: message)
+                    }
+                    TextPillButton(title: "Tentative", tint: .secondary, filled: true) {
+                        state.rsvp(.tentative, to: invite, in: message)
+                    }
+                    TextPillButton(title: "Decline", tint: .secondary, filled: true) {
+                        state.rsvp(.declined, to: invite, in: message)
+                    }
+                    TextPillButton(title: "Open in Calendar", tint: .secondary) {
+                        state.openInviteInCalendar(invite, message: message)
+                    }
+                }
+            }
+        } else {
+            // Informational variants keep only the calendar hand-off (opening a
+            // REPLY/CANCEL .ics lets the calendar app apply it too).
+            TextPillButton(title: "Open in Calendar", tint: .secondary) {
+                state.openInviteInCalendar(invite, message: message)
+            }
+        }
     }
 
     // MARK: - Pure text pins (CalendarInviteTests)
 
-    /// "TITLE · Thu Jul 23, 6:00–7:00 PM · from ORGANIZER · LOCATION" — empty
-    /// pieces drop out; a summary-less event still reads as "Event".
-    static func barText(summary: String, when: String, organizer: String?, location: String?) -> String {
-        var parts = [summary.isEmpty ? "Event" : summary]
-        if !when.isEmpty { parts.append(when) }
-        if let organizer, !organizer.isEmpty { parts.append("from \(organizer)") }
-        if let location, !location.isEmpty { parts.append(location) }
-        return parts.joined(separator: " · ")
-    }
-
-    /// The informational strip's line: a cancellation, someone's RSVP, or a
-    /// plain shared event.
-    static func infoText(for invite: CalendarInvite) -> String {
-        let title = invite.summary.isEmpty ? "Event" : invite.summary
-        let when = CalendarInvite.whenText(start: invite.start, end: invite.end)
+    /// The caption header above the title. REQUEST → "Invitation from Jane
+    /// Doe" ("Your event" when self-organized); REPLY → "Bob accepted";
+    /// CANCEL → "Cancelled"; a plain shared .ics (PUBLISH) gets no header.
+    static func headerText(for invite: CalendarInvite, isOwnInvite: Bool) -> String? {
         switch invite.method {
         case .cancel:
-            return when.isEmpty ? "Cancelled: \(title)" : "Cancelled: \(title) · \(when)"
+            return "Cancelled"
         case .reply:
             if let a = invite.attendees.first(where: { $0.partstat != nil }),
                let partstat = a.partstat,
                let response = CalendarInvite.Response(rawValue: partstat) {
-                return "\(a.name ?? a.address) \(response.sentence): \(title)"
+                return "\(a.name ?? a.address) \(response.sentence)"
             }
-            return "Reply to invitation: \(title)"
-        case .request, .publish:
-            return when.isEmpty ? title : "\(title) · \(when)"
+            return "Invitation reply"
+        case .request:
+            if isOwnInvite { return "Your event" }
+            if let organizer = invite.organizer {
+                return "Invitation from \(organizer.name ?? organizer.address)"
+            }
+            return "Invitation"
+        case .publish:
+            return isOwnInvite ? "Your event" : nil
         }
+    }
+
+    /// The date tile's two lines ("JUL", "23"), in the display time zone.
+    /// nil when the event has no parseable start (tile falls back to a glyph).
+    static func dateTileParts(for time: CalendarInvite.EventTime?,
+                              timeZone: TimeZone = .current) -> (month: String, day: String)? {
+        guard let time else { return nil }
+        let f = DateFormatter()
+        f.locale = Locale(identifier: "en_US_POSIX")
+        f.timeZone = timeZone
+        f.dateFormat = "MMM"
+        let month = f.string(from: time.date).uppercased()
+        f.dateFormat = "d"
+        return (month, f.string(from: time.date))
+    }
+
+    /// Notes → a preview-safe single stream: whitespace runs and newlines
+    /// collapse to single spaces (the card line-limits it to 2); empty → nil.
+    static func notesPreview(_ notes: String?) -> String? {
+        guard let notes else { return nil }
+        let collapsed = notes.split(whereSeparator: \.isWhitespace).joined(separator: " ")
+        return collapsed.isEmpty ? nil : collapsed
     }
 }
