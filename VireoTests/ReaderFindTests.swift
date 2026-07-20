@@ -179,6 +179,43 @@ final class ReaderFindTests: XCTestCase {
         XCTAssertEqual(clamped?.count, 0)
     }
 
+    // MARK: - Generation guard (owner repro 2026-07-20 16:08: stale async
+    // scans repainted old queries — dispatched JS can't be cancelled)
+
+    func testStaleReplyIsRecognizedAndNeverParsesAsAScan() {
+        XCTAssertTrue(ReaderFindModel.isStaleReply(["stale": true, "gen": NSNumber(value: 3)]))
+        XCTAssertTrue(ReaderFindModel.isStaleReply(["stale": NSNumber(value: 1)]))
+        XCTAssertFalse(ReaderFindModel.isStaleReply(["count": NSNumber(value: 2), "painted": true]))
+        XCTAssertFalse(ReaderFindModel.isStaleReply(nil))
+        // A stale marker must never read as a real zero-count scan.
+        XCTAssertNil(ReaderFindModel.parseScanResult(["stale": true, "count": NSNumber(value: 0), "painted": true]))
+    }
+
+    func testEveryFindScriptCarriesTheGenerationGuard() {
+        // Each document no-ops any script older than the newest generation
+        // it has executed — the ONLY defense that works where the race
+        // happens (in the document; Swift cancellation can't recall JS).
+        let scripts = [ReaderFindModel.scanScript(for: "x", generation: 41),
+                       ReaderFindModel.activateScript(match: 0, generation: 41),
+                       ReaderFindModel.deactivateScript(generation: 41),
+                       ReaderFindModel.clearScript(generation: 41)]
+        for script in scripts {
+            XCTAssertTrue(script.contains("var gen = 41;"), "missing generation: \(script.prefix(60))…")
+            XCTAssertTrue(script.contains("gen < window.__vireoFindGen"))
+            XCTAssertTrue(script.contains("window.__vireoFindGen = gen;"))
+        }
+        // The scan replies a recognizable stale marker; the others reply -2.
+        XCTAssertTrue(ReaderFindModel.scanScript(for: "x", generation: 41).contains("{ stale: true, gen: gen }"))
+        XCTAssertTrue(ReaderFindModel.activateScript(match: 0, generation: 41).contains("return -2"))
+    }
+
+    func testStaleFractionIsDistinctFromRangesMissing() {
+        // -1 = ranges gone (honest reset); staleFraction = superseded (quiet
+        // abandon) — conflating them would reset live state on every race.
+        XCTAssertEqual(ReaderFindModel.staleFraction, -2)
+        XCTAssertNotEqual(ReaderFindModel.staleFraction, -1)
+    }
+
     // MARK: - jsStringLiteral(_:) — the scan script's escaping
 
     func testPlainStringIsDoubleQuoted() {
@@ -205,14 +242,14 @@ final class ReaderFindTests: XCTestCase {
     // MARK: - Script shape pins (real behavior lives in ReaderFindWebKitTests)
 
     func testScanScriptEmbedsTheEscapedQuery() {
-        let script = ReaderFindModel.scanScript(for: "needle \"q\"")
+        let script = ReaderFindModel.scanScript(for: "needle \"q\"", generation: 1)
         XCTAssertTrue(script.contains("\"needle \\\"q\\\"\""))
         // A hostile query must not be able to close the literal and inject.
         XCTAssertFalse(script.contains("\"needle \"q\""))
     }
 
     func testScanScriptAlwaysCountsAndOnlyPaintsWhenTheAPIExists() {
-        let script = ReaderFindModel.scanScript(for: "x")
+        let script = ReaderFindModel.scanScript(for: "x", generation: 1)
         XCTAssertTrue(script.hasPrefix("(function ()"))
         XCTAssertTrue(script.hasSuffix("})()"))
         // Counting must not depend on the Highlight API (macOS 14.0/14.1
@@ -234,17 +271,17 @@ final class ReaderFindTests: XCTestCase {
         // caused every grey artifact). No find script may read or write the
         // document selection ever again — grey marks must be structurally
         // impossible.
-        for script in [ReaderFindModel.scanScript(for: "x"),
-                       ReaderFindModel.activateScript(match: 0),
-                       ReaderFindModel.deactivateScript,
-                       ReaderFindModel.clearScript] {
+        for script in [ReaderFindModel.scanScript(for: "x", generation: 1),
+                       ReaderFindModel.activateScript(match: 0, generation: 1),
+                       ReaderFindModel.deactivateScript(generation: 1),
+                       ReaderFindModel.clearScript(generation: 1)] {
             XCTAssertFalse(script.contains("getSelection"), "selection access found in: \(script.prefix(60))…")
             XCTAssertFalse(script.contains("removeAllRanges"))
         }
     }
 
     func testActivateScriptEmbedsTheMatchIndexAndActiveName() {
-        let script = ReaderFindModel.activateScript(match: 7)
+        let script = ReaderFindModel.activateScript(match: 7, generation: 1)
         XCTAssertTrue(script.contains("var i = 7;"))
         XCTAssertTrue(script.contains("CSS.highlights.set('\(ReaderFindModel.activeHighlightName)'"))
         // Missing ranges (document changed) must report the honest sentinel.
@@ -256,13 +293,13 @@ final class ReaderFindTests: XCTestCase {
     func testDeactivateScriptDropsOnlyTheActivePaint() {
         // Blocks the stepper leaves KEEP their washes (thread-wide visible
         // matches) — only the active paint may be deleted here.
-        let script = ReaderFindModel.deactivateScript
+        let script = ReaderFindModel.deactivateScript(generation: 1)
         XCTAssertTrue(script.contains("CSS.highlights.delete('\(ReaderFindModel.activeHighlightName)')"))
         XCTAssertFalse(script.contains("CSS.highlights.delete('\(ReaderFindModel.highlightName)')"))
     }
 
     func testClearScriptDropsBothPaintsAndTheStoredRanges() {
-        let script = ReaderFindModel.clearScript
+        let script = ReaderFindModel.clearScript(generation: 1)
         XCTAssertTrue(script.contains("CSS.highlights.delete('\(ReaderFindModel.highlightName)')"))
         XCTAssertTrue(script.contains("CSS.highlights.delete('\(ReaderFindModel.activeHighlightName)')"))
         XCTAssertTrue(script.contains("window.__vireoFind = null"))
@@ -384,7 +421,7 @@ final class ReaderFindTests: XCTestCase {
         model.query = "needle"
         model.dismiss()
         for (name, view) in [("top block", blockA), ("bottom block", blockB)] {
-            XCTAssertTrue(view.scripts.contains(ReaderFindModel.clearScript),
+            XCTAssertTrue(view.scripts.contains { $0.contains("CSS.highlights.delete('\(ReaderFindModel.highlightName)')") && $0.contains("__vireoFind = null") },
                           "\(name) never received the highlight clear script")
         }
     }

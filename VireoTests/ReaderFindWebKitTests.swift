@@ -234,4 +234,74 @@ final class ReaderFindWebKitTests: XCTestCase {
         await waitUntil("wrap") { model.currentMatch == 1 }
         XCTAssertEqual(model.currentMatch, 1)
     }
+
+    // MARK: - Generation-token gates (owner repro 2026-07-20 16:08: stale
+    // async JS repainted old queries; these force the out-of-order execution
+    // the live race produces and assert the document drops it)
+
+    func testOutOfOrderStaleScanCannotRepaint() async throws {
+        // The live race, forced: the len-2 scan ("ve") EXECUTES AFTER the
+        // final len-4 scan ("very") — exactly what happens when a slow
+        // block's earlier keystroke lands late. The document must keep the
+        // newer query's paints and drop the stale scan.
+        let view = try await makeLoadedView(body: "<p>very verdant venue</p>")
+        _ = await withCheckedContinuation { (c: CheckedContinuation<Any?, Never>) in
+            view.evaluateJavaScript(ReaderFindModel.scanScript(for: "very", generation: 2)) { r, _ in c.resume(returning: r) }
+        }
+        let staleReply = await withCheckedContinuation { (c: CheckedContinuation<Any?, Never>) in
+            view.evaluateJavaScript(ReaderFindModel.scanScript(for: "ve", generation: 1)) { r, _ in c.resume(returning: r) }
+        }
+        XCTAssertTrue(ReaderFindModel.isStaleReply(staleReply),
+                      "the late gen-1 scan must reply the stale marker, got \(String(describing: staleReply))")
+        let state = await paintState(in: view)
+        XCTAssertEqual(state.texts, ["very"], "the stale 've' scan must not repaint its 3 prefix matches")
+        XCTAssertEqual(state.wash, 1)
+    }
+
+    func testNewQueryInAnotherBlockUnpaintsTheOldActiveBlock() async throws {
+        // The owner's screenshot: "Ramona" stayed SOLID in the block it was
+        // active in while "Hello" searched elsewhere. After the new query,
+        // the old block must hold NOTHING — no wash, no active.
+        let blockA = try await makeLoadedView(body: "<p>Ramona waves.</p>")
+        let blockB = try await makeLoadedView(body: "<p>Hello there.</p>")
+        ReaderFindModel.register(blockA, at: 0)
+        ReaderFindModel.register(blockB, at: 1)
+        let model = ReaderFindModel()
+        model.activate()
+        model.query = "Ramona"
+        await waitUntil("Ramona active in block A") { model.currentMatch == 1 }
+        let aBefore = await paintState(in: blockA)
+        XCTAssertEqual(aBefore.active, 1)
+        model.query = "Hello"
+        let settled = await waitUntil("Hello active in block B") {
+            let b = await self.paintState(in: blockB)
+            return model.totalMatches == 1 && b.active == 1
+        }
+        XCTAssertTrue(settled)
+        let a = await paintState(in: blockA)
+        XCTAssertEqual(a.active, 0, "the previous query's SOLID paint must leave the old block")
+        XCTAssertEqual(a.wash, 0, "no stale wash may remain anywhere")
+        XCTAssertEqual(a.texts, [], "block A's stored ranges must be gone")
+        let b = await paintState(in: blockB)
+        XCTAssertEqual(b.wash, 1)
+        XCTAssertEqual(b.texts, ["hello"])
+    }
+
+    func testLateScanAfterClearCannotRepaint() async throws {
+        // Esc/Done/empty bumps the generation and clears; a scan dispatched
+        // before the clear but executing after must no-op — the residual
+        // class behind "Esc leaves highlights" if any late scan raced it.
+        let view = try await makeLoadedView(body: "<p>very verdant venue</p>")
+        _ = await withCheckedContinuation { (c: CheckedContinuation<Any?, Never>) in
+            view.evaluateJavaScript(ReaderFindModel.clearScript(generation: 5)) { r, _ in c.resume(returning: r) }
+        }
+        let staleReply = await withCheckedContinuation { (c: CheckedContinuation<Any?, Never>) in
+            view.evaluateJavaScript(ReaderFindModel.scanScript(for: "very", generation: 3)) { r, _ in c.resume(returning: r) }
+        }
+        XCTAssertTrue(ReaderFindModel.isStaleReply(staleReply))
+        let state = await paintState(in: view)
+        XCTAssertEqual(state.wash, 0, "a stale post-clear scan must paint nothing")
+        XCTAssertEqual(state.active, 0)
+        XCTAssertEqual(state.texts, [], "and must not restore stored ranges")
+    }
 }

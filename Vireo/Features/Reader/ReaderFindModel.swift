@@ -42,12 +42,19 @@ struct ReaderFindPosition: Equatable {
 /// moves the solid `vireo-find-active` highlight. Styling:
 /// `MailWebView.findHighlightCSS`; colors: `Theme.findCSSVariables`.
 ///
+/// Ordering: async JS cannot be recalled once dispatched, so every script
+/// carries a monotonic GENERATION token and each document no-ops anything
+/// older than the newest it has executed (see `generation`) — stale
+/// keystroke scans and activates drop instead of repainting (owner repro
+/// 2026-07-20 16:08).
+///
 /// Ground truth for the painting behavior is `ReaderFindWebKitTests` — REAL
 /// WKWebViews loading the REAL wrapped documents, asserting the ACTUALLY
 /// painted state (three rounds of string-pin-only verification shipped
-/// broken paints; never again). Every JS round-trip in this file logs
-/// through `DebugLog` (op, block, result/error) so a field report is
-/// diagnosable from ~/Library/Logs/Vireo/vireo.log.
+/// broken paints; never again), including forced out-of-order execution.
+/// Every JS round-trip in this file logs through `DebugLog` (op, block,
+/// generation, result/error) so a field report is diagnosable from
+/// ~/Library/Logs/Vireo/vireo.log.
 @MainActor
 final class ReaderFindModel: ObservableObject {
 
@@ -149,6 +156,19 @@ final class ReaderFindModel: ObservableObject {
     /// the full-page web view scrolls itself (the activate script does it).
     var revealBlock: ((Int, CGFloat) -> Void)?
 
+    /// Monotonic operation generation (owner repro 2026-07-20 16:08, log-
+    /// verified): every keystroke fires one async scan per block, and Swift-
+    /// side task cancellation cannot recall JS that is already dispatched —
+    /// a slow block's "ve" scan landed AFTER the final "very" scan and
+    /// repainted stale prefix washes; a stale activate left the previous
+    /// query's SOLID paint sitting in another block. Every scan/activate/
+    /// deactivate/clear script now carries this token; each document stores
+    /// the highest generation it has executed and NO-OPS anything older
+    /// (replying a stale marker, logged as "STALE dropped"). `search` bumps
+    /// it per query; `clearAllFindState` bumps it too, so a late scan can
+    /// never repaint after Esc/Done/empty.
+    private var generation = 0
+
     /// Per-block match counts from the last search, in block order.
     private var blockCounts: [Int] = []
     /// The selected match, tracked model-side so stepping knows when to
@@ -199,6 +219,8 @@ final class ReaderFindModel: ObservableObject {
     /// to EVERY registered block target.
     private func clearAllFindState() {
         searchTask?.cancel()
+        generation += 1   // outrank every in-flight scan/activate — a late one
+                          // must never repaint after Esc/Done/empty (16:08 repro)
         if !query.isEmpty { query = "" }   // didSet is inert here (bar closed) or
                                            // re-enters search()'s empty branch (bar
                                            // open), which lands back in this routine
@@ -227,7 +249,9 @@ final class ReaderFindModel: ObservableObject {
             return
         }
         let targets = Self.orderedTargets
-        DebugLog.log("find: search len=\(q.count) targets=\(targets.count)")
+        generation += 1
+        let gen = generation
+        DebugLog.log("find: search len=\(q.count) targets=\(targets.count) gen=\(gen)")
         guard !targets.isEmpty else {
             totalMatches = 0   // no rendered document (DEV_NO_WEBKIT) — honest zero
             currentMatch = 0
@@ -239,7 +263,15 @@ final class ReaderFindModel: ObservableObject {
             var counts: [Int] = []
             var paintedEverywhere = true
             for (i, view) in targets.enumerated() {
-                let raw = await Self.evaluate(Self.scanScript(for: q), op: "scan", block: i, in: view)
+                let raw = await Self.evaluate(Self.scanScript(for: q, generation: gen),
+                                              op: "scan g\(gen)", block: i, in: view)
+                if Self.isStaleReply(raw) {
+                    // A newer generation already executed in this document —
+                    // this whole search is superseded; its state would be
+                    // discarded by the query guard below anyway.
+                    DebugLog.log("find: scan b\(i) gen=\(gen) STALE dropped")
+                    return
+                }
                 // nil (evaluation error, already logged) reads as an honest
                 // zero — an unreadable block simply contributes no matches.
                 let scanned = Self.parseScanResult(raw) ?? (count: 0, painted: true)
@@ -248,7 +280,7 @@ final class ReaderFindModel: ObservableObject {
                 if Task.isCancelled { return }
             }
             if !paintedEverywhere { Self.noteHighlightUnavailable() }
-            guard let self, !Task.isCancelled, self.query == q else { return }
+            guard let self, !Task.isCancelled, self.query == q, self.generation == gen else { return }
             self.blockCounts = counts
             self.totalMatches = counts.reduce(0, +)
             guard let first = Self.firstPosition(counts: counts, forward: true) else {
@@ -259,8 +291,9 @@ final class ReaderFindModel: ObservableObject {
             }
             // The scan painted every wash; light up match #1.
             let fraction = await Self.activate(match: first.match - 1, block: first.block,
-                                               in: targets[first.block])
-            guard !Task.isCancelled, self.query == q else { return }
+                                               generation: gen, in: targets[first.block])
+            guard !Task.isCancelled, self.query == q, self.generation == gen else { return }
+            guard fraction != Self.staleFraction else { return }   // superseded — a newer op owns the paints
             guard fraction >= 0 else { self.honestReset(); return }
             self.position = first
             self.currentMatch = Self.globalIndex(of: first, counts: counts)
@@ -286,18 +319,21 @@ final class ReaderFindModel: ObservableObject {
         guard let next = Self.stepped(from: position, counts: blockCounts, forward: forward) else { return }
         let counts = blockCounts
         let current = position
+        let gen = generation   // steps belong to their search's generation
         searchTask?.cancel()
         searchTask = Task { [weak self] in
             // Crossing blocks: drop the active paint from the block the
             // stepper leaves (its washes stay), then light the destination.
             if let cur = current, cur.block != next.block,
                targets.indices.contains(cur.block) {
-                _ = await Self.evaluate(Self.deactivateScript, op: "deactivate", block: cur.block,
+                _ = await Self.evaluate(Self.deactivateScript(generation: gen),
+                                        op: "deactivate g\(gen)", block: cur.block,
                                         in: targets[cur.block])
             }
             let fraction = await Self.activate(match: next.match - 1, block: next.block,
-                                               in: targets[next.block])
-            guard let self, !Task.isCancelled, self.query == q else { return }
+                                               generation: gen, in: targets[next.block])
+            guard let self, !Task.isCancelled, self.query == q, self.generation == gen else { return }
+            guard fraction != Self.staleFraction else { return }   // superseded — a newer op owns the paints
             guard fraction >= 0 else {
                 // The stored ranges are gone — the document changed under us
                 // (a display change normally dismisses the bar first).
@@ -321,10 +357,14 @@ final class ReaderFindModel: ObservableObject {
     }
 
     /// Drop every find paint + the stored ranges in every registered block.
+    /// Carries the CURRENT generation (bumped by clearAllFindState before it
+    /// calls here), so the clear outranks — and gen-gates out — every
+    /// in-flight scan/activate.
     private func clearHighlights() {
+        let gen = generation
         for (i, view) in Self.orderedTargets.enumerated() {
-            view.evaluateJavaScript(Self.clearScript) { _, error in
-                if let error { DebugLog.log("find: clear b\(i) ERROR \(error.localizedDescription)", level: .warn) }
+            view.evaluateJavaScript(Self.clearScript(generation: gen)) { _, error in
+                if let error { DebugLog.log("find: clear g\(gen) b\(i) ERROR \(error.localizedDescription)", level: .warn) }
             }
         }
     }
@@ -374,10 +414,17 @@ final class ReaderFindModel: ObservableObject {
 
     /// Light the solid active highlight on the 0-based match `index` of this
     /// block's stored ranges and report the match's vertical fraction;
-    /// -1 = the ranges are gone (document changed).
-    private static func activate(match index: Int, block: Int, in webView: WKWebView) async -> CGFloat {
-        let raw = await evaluate(activateScript(match: index), op: "activate(\(index))", block: block, in: webView)
-        return CGFloat((raw as? NSNumber)?.doubleValue ?? -1)
+    /// -1 = the ranges are gone (document changed); `staleFraction` (-2) =
+    /// a newer generation owns this document — the caller abandons quietly.
+    private static func activate(match index: Int, block: Int, generation: Int,
+                                 in webView: WKWebView) async -> CGFloat {
+        let raw = await evaluate(activateScript(match: index, generation: generation),
+                                 op: "activate(\(index)) g\(generation)", block: block, in: webView)
+        let fraction = CGFloat((raw as? NSNumber)?.doubleValue ?? -1)
+        if fraction == staleFraction {
+            DebugLog.log("find: activate b\(block) gen=\(generation) STALE dropped")
+        }
+        return fraction
     }
 
     // MARK: - Pure logic (test pins — ReaderFindTests)
@@ -387,15 +434,42 @@ final class ReaderFindModel: ObservableObject {
     nonisolated static let highlightName = "vireo-find"
     nonisolated static let activeHighlightName = "vireo-find-active"
 
+    /// The activate script's "a newer generation owns this document" reply.
+    nonisolated static let staleFraction: CGFloat = -2
+
+    /// Whether a script reply is the generation-guard's stale marker — the
+    /// dispatching operation was superseded and must drop its results.
+    nonisolated static func isStaleReply(_ raw: Any?) -> Bool {
+        guard let dict = raw as? [String: Any] else { return false }
+        return (dict["stale"] as? Bool ?? (dict["stale"] as? NSNumber)?.boolValue) == true
+    }
+
     /// The scan script's `{count, painted}` reply → Swift. nil = the reply
-    /// isn't a scan result (evaluation error): the caller treats the block
-    /// as an honest zero.
+    /// isn't a scan result (evaluation error, or the stale marker — check
+    /// `isStaleReply` first): the caller treats the block as an honest zero.
     nonisolated static func parseScanResult(_ raw: Any?) -> (count: Int, painted: Bool)? {
         guard let dict = raw as? [String: Any],
+              dict["stale"] == nil,
               let count = (dict["count"] as? NSNumber)?.intValue,
               let painted = dict["painted"] as? Bool ?? (dict["painted"] as? NSNumber)?.boolValue
         else { return nil }
         return (count: max(0, count), painted: painted)
+    }
+
+    /// The generation guard every find script starts with: each document
+    /// remembers the highest generation it has executed; anything older
+    /// no-ops without touching paints or stored state. Swift-side task
+    /// cancellation cannot recall already-dispatched JS (the 16:08 repro:
+    /// a slow "ve" scan landed after the final "very" scan and repainted
+    /// stale washes) — this closes that class IN the document, where the
+    /// ordering actually happens.
+    nonisolated static func generationGuardJS(_ generation: Int, staleReturn: String) -> String {
+        """
+        var gen = \(generation);
+          if (window.__vireoFindGen === undefined) { window.__vireoFindGen = 0; }
+          if (gen < window.__vireoFindGen) { return \(staleReturn); }
+          window.__vireoFindGen = gen;
+        """
     }
 
     /// The thread's first match in stepping order: forward = match 1 of the
@@ -487,9 +561,10 @@ final class ReaderFindModel: ObservableObject {
     /// blocks' text concatenates without a separator, so a query can in
     /// principle straddle a block boundary; locale-sensitive lowercasing
     /// that changes string length (e.g. İ) can skew offsets — tolerated.
-    nonisolated static func scanScript(for query: String) -> String {
+    nonisolated static func scanScript(for query: String, generation: Int) -> String {
         """
         (function () {
+          \(generationGuardJS(generation, staleReturn: "{ stale: true, gen: gen }"))
           var api = (typeof Highlight !== 'undefined' && window.CSS && CSS.highlights) ? true : false;
           var q = \(jsStringLiteral(query)).toLowerCase();
           if (api) {
@@ -552,9 +627,10 @@ final class ReaderFindModel: ObservableObject {
     /// the match's vertical center as a fraction of the document height for
     /// that scroller. -1 = ranges missing (the document changed) — the
     /// model resets honestly.
-    nonisolated static func activateScript(match index: Int) -> String {
+    nonisolated static func activateScript(match index: Int, generation: Int) -> String {
         """
         (function () {
+          \(generationGuardJS(generation, staleReturn: "-2"))
           var ranges = window.__vireoFind;
           var i = \(index);
           if (!ranges || i < 0 || i >= ranges.length) { return -1; }
@@ -578,10 +654,12 @@ final class ReaderFindModel: ObservableObject {
     }
 
     /// Drop only the ACTIVE paint — the block the stepper leaves keeps its
-    /// amber washes (visible thread-wide matches is the point).
-    nonisolated static var deactivateScript: String {
+    /// amber washes (visible thread-wide matches is the point). Gen-gated:
+    /// a stale deactivate must not erase a newer operation's active paint.
+    nonisolated static func deactivateScript(generation: Int) -> String {
         """
         (function () {
+          \(generationGuardJS(generation, staleReturn: "-2"))
           if (window.CSS && CSS.highlights) { CSS.highlights.delete('\(activeHighlightName)'); }
           return 0;
         })()
@@ -589,9 +667,12 @@ final class ReaderFindModel: ObservableObject {
     }
 
     /// Drop every find paint + the stored ranges (dismissal / query cleared).
-    nonisolated static var clearScript: String {
+    /// Gen-gated like everything else — the caller bumps the generation
+    /// first, so a live clear always executes AND outranks in-flight scans.
+    nonisolated static func clearScript(generation: Int) -> String {
         """
         (function () {
+          \(generationGuardJS(generation, staleReturn: "-2"))
           if (window.CSS && CSS.highlights) {
             CSS.highlights.delete('\(highlightName)');
             CSS.highlights.delete('\(activeHighlightName)');
