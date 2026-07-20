@@ -71,14 +71,25 @@ extension AppState {
     /// needs review. Reviewed state lives as notmuch tags, and a maildir
     /// re-download erases them — but llm-verdicts.json survives. A message whose
     /// id already has a real persisted verdict is never re-classified (a user
-    /// retry goes through retryAssistant, not this gate). "error" and
-    /// summary-only entries don't count as reviewed.
+    /// retry goes through retryAssistant, not this gate). "error", "abstain"
+    /// (the model declined the content — never a decision, and a later, better
+    /// model deserves a fresh look after a tag wipe) and summary-only entries
+    /// don't count as reviewed.
     nonisolated static func persistedVerdict(_ entry: LLMActivity?) -> Bool? {
         switch entry?.verdict {
         case "spam":           return true
         case "ham", "trusted": return false
         default:               return nil
         }
+    }
+
+    /// Whether a logged verdict is one the correction machinery may LEARN from
+    /// when the user contradicts it. Only real decisions teach: "spam"/"ham".
+    /// Errors, abstains (the model declined the content and decided nothing),
+    /// trusted skips, and summary-only entries are non-decisions — contradicting
+    /// one must not fabricate a correction the model then carries forever.
+    nonisolated static func teachableVerdict(_ verdict: String) -> Bool {
+        verdict == "spam" || verdict == "ham"
     }
 
     // MARK: - Drafts + authored mail stay out of the assistant (ruled)

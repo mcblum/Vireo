@@ -82,5 +82,44 @@ final class AppleIntelligenceTests: XCTestCase {
         XCTAssertThrowsError(try AppleIntelligenceClient.dynamicSchema(
             name: "bad", json: ["type": "object", "properties": ["x": ["type": "widget"]]]))
     }
+
+    // MARK: - Error normalization (guardrail bug, 2026-07-19)
+
+    /// Content-determined declines — the guardrail's "An unsupported language or
+    /// locale was used", a safety violation, a refusal — must surface as
+    /// `LLMAbstainError` so the classifier ABSTAINS (skip; other filters apply)
+    /// instead of logging a bogus verdict or a forever-retrying error.
+    @available(macOS 26.0, *)
+    func test_normalize_contentDeclinesBecomeAbstains() throws {
+        let ctx = LanguageModelSession.GenerationError.Context(debugDescription: "test")
+        let language = AppleIntelligenceClient.normalize(.unsupportedLanguageOrLocale(ctx))
+        XCTAssertEqual((language as? LLMAbstainError)?.why, "unsupported language")
+        // The provider's own error text rides along as the diagnostic detail.
+        XCTAssertEqual((language as? LLMAbstainError)?.detail,
+                       LanguageModelSession.GenerationError.unsupportedLanguageOrLocale(ctx).errorDescription)
+
+        let guardrail = AppleIntelligenceClient.normalize(.guardrailViolation(ctx))
+        XCTAssertEqual((guardrail as? LLMAbstainError)?.why, "content guardrail")
+
+        let refusal = AppleIntelligenceClient.normalize(
+            .refusal(.init(transcriptEntries: []), ctx))
+        XCTAssertEqual((refusal as? LLMAbstainError)?.why, "the model declined")
+
+        let tooLong = AppleIntelligenceClient.normalize(.exceededContextWindowSize(ctx))
+        XCTAssertEqual((tooLong as? LLMAbstainError)?.why, "message too long")
+    }
+
+    /// Environmental failures stay plain errors — the existing transient
+    /// machinery (llm-error + Retry + the once-per-launch requeue) handles them,
+    /// and an abstain here would silently rob the message of a verdict forever.
+    @available(macOS 26.0, *)
+    func test_normalize_environmentalFailuresStayErrors() {
+        let ctx = LanguageModelSession.GenerationError.Context(debugDescription: "test")
+        for error: LanguageModelSession.GenerationError in
+            [.rateLimited(ctx), .concurrentRequests(ctx), .assetsUnavailable(ctx), .decodingFailure(ctx)] {
+            let out = AppleIntelligenceClient.normalize(error)
+            XCTAssertFalse(out is LLMAbstainError, "\(error) must stay a retryable error")
+        }
+    }
     #endif
 }

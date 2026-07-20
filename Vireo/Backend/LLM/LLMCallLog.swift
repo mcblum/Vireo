@@ -21,7 +21,7 @@ enum LLMCallLog {
         let from: String
         let subject: String
         let latencyMs: Int
-        let verdict: String      // "spam" | "ham" | "error"
+        let verdict: String      // "spam" | "ham" | "abstain" (model declined the content) | "metadata" | "summary" | "error"
         let request: String      // the user content sent to the model
         let response: String     // the raw model response (or the error description)
     }

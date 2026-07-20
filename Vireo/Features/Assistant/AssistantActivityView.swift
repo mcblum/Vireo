@@ -485,7 +485,7 @@ struct AssistantActivityView: View {
 /// allowlist, or an entry the assistant recorded as `trusted`) supersedes any
 /// stale per-message verdict — trusted mail is never spam/error.
 enum VerdictKind: Equatable {
-    case ok, trusted, wouldFlag, spam, summary, error
+    case ok, trusted, wouldFlag, spam, summary, abstain, error
 
     static func from(verdict: String, applied: Bool?, trusted: Bool) -> VerdictKind {
         if trusted || verdict == "trusted" { return .trusted }
@@ -493,6 +493,11 @@ enum VerdictKind: Equatable {
         case "ham":     return .ok
         case "spam":    return applied == true ? .spam : .wouldFlag
         case "summary": return .summary
+        // The model DECLINED the content (guardrail / unsupported language) —
+        // a skip, not a decision and not a failure. Must never read as OK or
+        // Error: the FoundationModels guardrail refusal once rendered as a
+        // confident spam:false (field find 2026-07-19).
+        case "abstain": return .abstain
         default:        return .error
         }
     }
@@ -506,6 +511,7 @@ enum VerdictKind: Equatable {
         case .wouldFlag: return ("Would flag", .yellow)
         case .spam:      return ("Spam", .red)
         case .summary:   return ("Summary", .secondary)
+        case .abstain:   return ("Skipped", .secondary)
         case .error:     return ("Error", .gray)
         }
     }
@@ -597,25 +603,7 @@ private struct ActivityRow: View {
         .padding(12)
     }
 
-    private var displayBody: String {
-        if let raw = entry.raw, !raw.isEmpty { return Self.prettyJSON(raw) }
-        // Older entries (pre raw-capture): synthesize from the parsed fields.
-        var obj: [String: Any] = ["spam": entry.verdict == "spam"]
-        if let c = entry.confidence { obj["confidence"] = c }
-        if let cat = entry.category { obj["category"] = cat }
-        if let r = entry.reason { obj["reason"] = r }
-        let data = (try? JSONSerialization.data(withJSONObject: obj, options: [.prettyPrinted, .sortedKeys])) ?? Data()
-        return (String(data: data, encoding: .utf8) ?? "{}") + "\n\n(no raw response stored — re-scan to capture)"
-    }
-
-    /// Pretty-print JSON if it parses; otherwise show the raw text as-is.
-    private static func prettyJSON(_ s: String) -> String {
-        guard let data = s.data(using: .utf8),
-              let obj = try? JSONSerialization.jsonObject(with: data),
-              let pretty = try? JSONSerialization.data(withJSONObject: obj, options: [.prettyPrinted, .sortedKeys]),
-              let out = String(data: pretty, encoding: .utf8) else { return s }
-        return out
-    }
+    private var displayBody: String { entry.responseDisplayText }
 
     /// Bottom action line: the spam chips that make sense for this verdict on the left,
     /// the "⋯" menu always right-justified. Chip set mirrors the badge:
@@ -633,6 +621,7 @@ private struct ActivityRow: View {
                 case .wouldFlag: markSpamChip; notSpamChip
                 case .spam:      notSpamChip
                 case .summary:   EmptyView()   // a summary isn't a decision — nothing to act on
+                case .abstain:   markSpamChip; if isRetrying { retryingIndicator } else { rescanChip }
                 case .error:     if isRetrying { retryingIndicator } else { retryChip }
                 }
             }
@@ -658,6 +647,13 @@ private struct ActivityRow: View {
     /// Re-run the assistant on a message it couldn't classify (e.g. a transient outage).
     private var retryChip: some View {
         TextPillButton(title: "Retry", tint: Theme.accent, filled: true) { onRetry() }
+    }
+    /// Re-run the assistant on a message it ABSTAINED from (the model declined the
+    /// content). Deliberately quieter than Retry — it usually re-abstains — but a
+    /// rescan is how the raw diagnostic gets recaptured, and how a smarter model
+    /// (an OS update) gets a second look at the same mail.
+    private var rescanChip: some View {
+        TextPillButton(title: "Rescan", tint: .secondary) { onRetry() }
     }
     /// Shown in place of Retry while the re-run is in flight, so it can't be re-clicked.
     private var retryingIndicator: some View {
@@ -715,6 +711,43 @@ private struct ActivityRow: View {
             .background(Capsule().fill(color.opacity(0.18)))
             .foregroundStyle(color)
             .frame(width: 78, alignment: .leading)   // fixed column so subjects align
+    }
+}
+
+/// What the row's "Show LLM response" popover displays. Internal (not view-private)
+/// so the honesty rule is unit-testable:
+///
+///  - the stored raw response, pretty-printed, when there is one;
+///  - for a REAL verdict logged before raw-capture, a synthesis from the parsed
+///    fields — clearly labeled as synthesized;
+///  - for a NON-verdict (error / abstain / trusted) with no raw, the plain truth.
+///    Never response-shaped JSON: fabricating `{"spam": false}` around an entry
+///    whose reason was an error string is how the FoundationModels guardrail
+///    refusal ("An unsupported language or locale was used") read as a confident
+///    not-spam verdict (field find 2026-07-19).
+extension LLMActivity {
+    var responseDisplayText: String {
+        if let raw, !raw.isEmpty { return Self.prettyJSON(raw) }
+        guard verdict == "spam" || verdict == "ham" else {
+            return "(no model response — \(reason ?? "the model returned nothing"))"
+                + "\n\n(re-scan to capture the model's raw output)"
+        }
+        // Older real verdicts (pre raw-capture): synthesize from the parsed fields.
+        var obj: [String: Any] = ["spam": verdict == "spam"]
+        if let confidence { obj["confidence"] = confidence }
+        if let category { obj["category"] = category }
+        if let reason { obj["reason"] = reason }
+        let data = (try? JSONSerialization.data(withJSONObject: obj, options: [.prettyPrinted, .sortedKeys])) ?? Data()
+        return (String(data: data, encoding: .utf8) ?? "{}") + "\n\n(no raw response stored — re-scan to capture)"
+    }
+
+    /// Pretty-print JSON if it parses; otherwise show the raw text as-is.
+    private static func prettyJSON(_ s: String) -> String {
+        guard let data = s.data(using: .utf8),
+              let obj = try? JSONSerialization.jsonObject(with: data),
+              let pretty = try? JSONSerialization.data(withJSONObject: obj, options: [.prettyPrinted, .sortedKeys]),
+              let out = String(data: pretty, encoding: .utf8) else { return s }
+        return out
     }
 }
 

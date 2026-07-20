@@ -54,6 +54,7 @@ final class AssistantGuardTests: XCTestCase {
     func test_persistedVerdict_nonVerdictsStillClassify() {
         XCTAssertNil(AppState.persistedVerdict(nil))                    // never reviewed
         XCTAssertNil(AppState.persistedVerdict(verdict("error")))      // failed review — retryable
+        XCTAssertNil(AppState.persistedVerdict(verdict("abstain")))    // model declined — fresh look after a wipe
         XCTAssertNil(AppState.persistedVerdict(verdict("summary")))    // summary-only, never reviewed
     }
 

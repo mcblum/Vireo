@@ -191,7 +191,7 @@ struct LLMActivity: Codable, Identifiable {
     /// message list. Optional for back-compat / errors.
     var messageID: String? = nil
     let model: String
-    var verdict: String          // "spam" | "ham" | "trusted" | "error" (mutable: a user spam/not-spam decision overrides the model)
+    var verdict: String          // "spam" | "ham" | "trusted" | "abstain" (the model declined the content — not a decision) | "summary" | "error" (mutable: a user spam/not-spam decision overrides the model)
     let confidence: Double?
     let category: String?
     let reason: String?

@@ -3,6 +3,24 @@ import Foundation
 import FoundationModels
 #endif
 
+/// A model-side DECLINE: the engine judged that it cannot (or will not) process
+/// THIS message's content — FoundationModels' "An unsupported language or locale
+/// was used", a safety-guardrail trip, an outright refusal. Distinct from an
+/// infrastructure failure (server down, timeout, busy model) on purpose:
+/// declines are deterministic for the content, so retrying re-trips the same
+/// refusal, and the honest outcome is an ABSTAIN — the assistant skips the
+/// message (no verdict, no llm-spam/llm-ham, nothing trained) and the
+/// deterministic filters (rules/bogofilter) still screen it. `LLMClassifier`
+/// keys its abstain path off this type; providers throw it (today: the Apple
+/// Intelligence client wrapping `LanguageModelSession.GenerationError`).
+struct LLMAbstainError: LocalizedError, Equatable, Sendable {
+    /// Short human phrase for the activity row — "unsupported language".
+    let why: String
+    /// The provider's full error text, preserved as the diagnostic detail.
+    let detail: String
+    var errorDescription: String? { detail }
+}
+
 /// Whether Apple Intelligence can serve as the assistant's engine on this
 /// machine — and if not, WHY, because the Settings UI treats the reasons
 /// differently: an ineligible chipset disables the option outright, while
@@ -73,14 +91,49 @@ struct AppleIntelligenceClient: LLMChatting, Sendable {
         // A fresh session per call: our passes are single-turn (no dialogue
         // state), and per-message prompts must not bleed into each other.
         let session = LanguageModelSession(instructions: system)
-        if let schema {
-            let root = try Self.dynamicSchema(name: "response", json: schema)
-            let generation = try GenerationSchema(root: root, dependencies: [])
-            let response = try await session.respond(to: user, schema: generation)
-            return response.content.jsonString
+        do {
+            if let schema {
+                let root = try Self.dynamicSchema(name: "response", json: schema)
+                let generation = try GenerationSchema(root: root, dependencies: [])
+                let response = try await session.respond(to: user, schema: generation)
+                return response.content.jsonString
+            }
+            let response = try await session.respond(to: user)
+            return response.content
+        } catch let error as LanguageModelSession.GenerationError {
+            throw Self.normalize(error)
         }
-        let response = try await session.respond(to: user)
-        return response.content
+    }
+
+    /// FoundationModels' thrown failures, split by MEANING for the caller.
+    /// Content the model DECLINES — the guardrail ("An unsupported language or
+    /// locale was used"), a safety violation, a refusal, an over-long prompt —
+    /// becomes `LLMAbstainError`: deterministic for this message, so the
+    /// classifier abstains instead of recording a bogus verdict or a retryable
+    /// error (field find 2026-07-19: the guardrail text was logged as a
+    /// confident spam:false "reason"). ENVIRONMENTAL failures (model busy,
+    /// assets mid-download, a flaky generation) rethrow unchanged so the
+    /// existing transient machinery — `llm-error`, Retry, the once-per-launch
+    /// requeue — keeps handling them. Static + internal so tests can pin the
+    /// mapping without a model call.
+    static func normalize(_ error: LanguageModelSession.GenerationError) -> Error {
+        let detail = error.errorDescription ?? String(describing: error)
+        switch error {
+        case .unsupportedLanguageOrLocale:
+            return LLMAbstainError(why: "unsupported language", detail: detail)
+        case .guardrailViolation:
+            return LLMAbstainError(why: "content guardrail", detail: detail)
+        case .refusal:
+            return LLMAbstainError(why: "the model declined", detail: detail)
+        case .exceededContextWindowSize:
+            return LLMAbstainError(why: "message too long", detail: detail)
+        case .unsupportedGuide:
+            return LLMAbstainError(why: "unsupported output format", detail: detail)
+        case .assetsUnavailable, .rateLimited, .concurrentRequests, .decodingFailure:
+            return error   // environmental / nondeterministic — retry can genuinely help
+        @unknown default:
+            return error
+        }
     }
 
     /// "Connectivity" check for parity with the Ollama client: on-device has no

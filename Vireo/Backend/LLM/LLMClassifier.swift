@@ -36,6 +36,11 @@ struct LLMClassifier: SpamClassifier {
     /// Called with (messageID, isSpam) whenever a verdict is produced, so the
     /// caller can persist it as notmuch tags (the durable DB record).
     var onVerdict: (@Sendable (String, Bool) async -> Void)? = nil
+    /// Called with the messageID when the model ABSTAINED (it declined the
+    /// content — guardrail / unsupported language), so the caller can watermark
+    /// the message as seen WITHOUT a verdict. Deliberately separate from
+    /// `onVerdict`: an abstention must never write `llm-spam`/`llm-ham`.
+    var onAbstain: (@Sendable (String) async -> Void)? = nil
 
     /// Summary comes back in the spam call only when summaries are on AND no separate
     /// summary model was chosen. Otherwise the spam call stays summary-free.
@@ -216,6 +221,22 @@ struct LLMClassifier: SpamClassifier {
             guard mode == .fullAuto else { return nil }
             return SpamVerdict(label: parsed.spam ? .spam : .ham, score: parsed.confidence,
                                source: "llm:\(client.model)", reason: parsed.reason)
+        } catch let abstain as LLMAbstainError {
+            // The MODEL declined this content (guardrail / unsupported language) —
+            // an ABSTAIN, not a verdict and not a retryable error. It must never
+            // look like a decision: no confidence, no llm-spam/llm-ham (onAbstain
+            // watermarks `llm-reviewed` only), nothing taught. The deterministic
+            // layers (rules/bogofilter) still screen the message through their own
+            // `spam-checked` watermark, so an abstained message is never unscreened.
+            // The provider's full error text rides in `raw` as the diagnostic.
+            let latency = audit("abstain", abstain.detail)
+            await log.record(.init(date: Date(), from: msg.from, subject: msg.subject,
+                                   messageID: mid, model: client.model, verdict: "abstain",
+                                   confidence: nil, category: nil,
+                                   reason: "\(client.service) couldn't process this message (\(abstain.why)) — other filters applied",
+                                   latencyMs: latency, applied: false, raw: abstain.detail))
+            if let mid { await onAbstain?(mid) }
+            return nil   // no vote — the other classifiers decide
         } catch {
             let latency = audit("error", error.localizedDescription)
             await log.record(.init(date: Date(), from: msg.from, subject: msg.subject,
@@ -352,10 +373,14 @@ struct LLMClassifier: SpamClassifier {
                 summary = summaries ? Self.cleanSummary(obj["summary"] as? String) : nil
             }
         } catch {
+            // A model decline is audited as "abstain", not "error" — same honesty
+            // as the classify path (the raw call log must not imply a failure the
+            // Retry machinery could fix).
             LLMCallLog.record(.init(date: Date(), model: mdClient.model, service: mdClient.service, messageID: mid,
                                     from: msg.from, subject: msg.subject,
                                     latencyMs: Int(Date().timeIntervalSince(started) * 1000),
-                                    verdict: "error", request: user, response: error.localizedDescription))
+                                    verdict: error is LLMAbstainError ? "abstain" : "error",
+                                    request: user, response: error.localizedDescription))
         }
         let latency = category == nil ? nil : Int(Date().timeIntervalSince(started) * 1000)
         await log.record(.init(date: Date(), from: msg.from, subject: msg.subject,
@@ -410,7 +435,7 @@ struct LLMClassifier: SpamClassifier {
             }
             return summary
         } catch {
-            audit("error", error.localizedDescription)
+            audit(error is LLMAbstainError ? "abstain" : "error", error.localizedDescription)
             return nil
         }
     }

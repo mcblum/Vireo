@@ -140,6 +140,9 @@ final class AssistantEngine: ObservableObject {
                       summaryClient: summaryClient,
                       onVerdict: { [weak self] mid, spam in
                           await self?.applyLLMTags(messageID: mid, spam: spam)
+                      },
+                      onAbstain: { [weak self] mid in
+                          await self?.markReviewedWithoutVerdict(messageID: mid)
                       })
     }
 
@@ -197,6 +200,19 @@ final class AssistantEngine: ObservableObject {
         if userDecided { add.append("llm-user") }
         try? await notmuch.tag(add: add, remove: [spam ? "llm-ham" : "llm-spam"],
                                matching: AppState.llmTagSelector(messageID: mid, userDecided: userDecided),
+                               lane: .background)
+    }
+
+    /// Watermark an ABSTAINED message (the model declined its content — a
+    /// guardrail trip, an unsupported language) as seen WITHOUT a verdict:
+    /// `llm-reviewed` only. No `llm-spam`/`llm-ham` — an abstention is not a
+    /// decision and nothing downstream may read one into it — and no
+    /// `llm-error`: retrying deterministically re-trips the same refusal, so
+    /// the error-requeue machinery must not burn a model call on it every
+    /// launch. The deterministic layers (rules/bogofilter) still screen the
+    /// message through their own `spam-checked` watermark in SpamPipeline.
+    func markReviewedWithoutVerdict(messageID mid: String) async {
+        try? await notmuch.tag(add: ["llm-reviewed"], matching: NotmuchClient.idTerm(mid),
                                lane: .background)
     }
 
@@ -286,9 +302,9 @@ final class AssistantEngine: ObservableObject {
     func reconcileAssistant(messageIDs ids: [String], spam: Bool, reason: String?) {
         for mid in ids {
             if let entry = llmActivity.byMessage[mid],
-               (entry.verdict == "spam") != spam,        // the model had it backwards
-               entry.verdict == "spam" || entry.verdict == "ham" {
-                correctAssistant(entry, note: reason)    // teach it (reads the ORIGINAL verdict)
+               (entry.verdict == "spam") != spam,               // the model had it backwards
+               AppState.teachableVerdict(entry.verdict) {       // only real decisions teach — never error/abstain
+                correctAssistant(entry, note: reason)           // teach it (reads the ORIGINAL verdict)
             }
             llmActivity.setUserDecision(messageID: mid, spam: spam)
             // Deciding on a message the assistant never reviewed upserts a
@@ -517,9 +533,12 @@ final class AssistantEngine: ObservableObject {
             // Full auto: a spam verdict is filed for real. Source .automatic so the
             // event listeners don't train on the model's own decision (feedback loop).
             if llm.mode == .fullAuto, let v = verdict, v.isSpam { hooks.markSpam(mid, nil, .automatic) }
-            // A clean verdict tags `llm-reviewed` via onVerdict.
+            // A clean verdict tags `llm-reviewed` via onVerdict; an ABSTAIN (the
+            // model declined the content) tags it via onAbstain — done either way,
+            // and an abstain must never fall through to the llm-error path below
+            // (a retry re-trips the same refusal; rules/bogofilter still screen it).
             let v = llmActivity.byMessage[mid]?.verdict
-            if v == "spam" || v == "ham" { continue }
+            if v == "spam" || v == "ham" || v == "abstain" { continue }
             // No verdict. Distinguish a TRANSIENT outage (the Ollama box dropped mid-pass —
             // exactly what once left a call hanging ~49 min) from a real per-message failure
             // the model can't parse. If the model just went unreachable, stop and leave these
@@ -665,8 +684,11 @@ final class AssistantEngine: ObservableObject {
             if await skipIfRuled(file, classifier) { hooks.bumpInboxVersion(); return }
             let verdict = await classifier.classify(file: file)
             if llm.mode == .fullAuto, let v = verdict, v.isSpam { hooks.markSpam(mid, nil, .automatic) }
+            // An abstain is a terminal outcome, not a failure: no llm-error (the
+            // same content re-trips the same refusal — the Rescan chip stays
+            // available, but nothing auto-requeues it).
             let v = llmActivity.byMessage[mid]?.verdict
-            if v != "spam" && v != "ham" {
+            if v != "spam" && v != "ham" && v != "abstain" {
                 try? await notmuch.tag(add: ["llm-error"], matching: NotmuchClient.idTerm(mid))
             }
             hooks.bumpInboxVersion()
