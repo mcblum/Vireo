@@ -200,12 +200,38 @@ final class ReaderFindTests: XCTestCase {
 
     // MARK: - CSS Custom Highlight scripts (the visible-match paints)
 
-    func testHighlightsSupportedReadsTheScanSentinel() {
-        // -1 is the scan script's "CSS.highlights missing" sentinel (WebKit
-        // < 17.2) → selection fallback; any real count means highlights work.
-        XCTAssertFalse(ReaderFindModel.highlightsSupported(scanResult: -1))
-        XCTAssertTrue(ReaderFindModel.highlightsSupported(scanResult: 0))
-        XCTAssertTrue(ReaderFindModel.highlightsSupported(scanResult: 23))
+    func testEngineDecisionResolvesOnlyFromADefiniteProbe() {
+        // 1 = highlight engine, 0 = selection fallback; anything else (the
+        // probe failed to evaluate) stays unresolved — nothing may paint
+        // under an unknown engine, the search is dropped and re-probed.
+        XCTAssertEqual(ReaderFindModel.engineDecision(probe: 1), true)
+        XCTAssertEqual(ReaderFindModel.engineDecision(probe: 0), false)
+        XCTAssertNil(ReaderFindModel.engineDecision(probe: nil))
+        XCTAssertNil(ReaderFindModel.engineDecision(probe: 7))
+        XCTAssertNil(ReaderFindModel.engineDecision(probe: -1))
+    }
+
+    func testDetectScriptTouchesNoDOM() {
+        // The probe must be safe against a mid-load document — a thrown scan
+        // misread as "API missing" is how the selection engine's grey mark
+        // ended up beside the amber paints. API detection only, no DOM.
+        let script = ReaderFindModel.detectScript
+        XCTAssertTrue(script.hasPrefix("(function ()"))
+        XCTAssertTrue(script.hasSuffix("})()"))
+        XCTAssertFalse(script.contains("document"), "detection must not touch the document")
+        XCTAssertTrue(script.contains("typeof Highlight"))
+        XCTAssertTrue(script.contains("CSS.highlights"))
+    }
+
+    func testScanScriptFailsHonestlyAndClearsTheSelectionChannel() {
+        let script = ReaderFindModel.scanScript(for: "x")
+        // Cross-engine hygiene: the highlight scan clears the selection
+        // channel before painting, so no grey mark can sit beside the amber.
+        XCTAssertTrue(script.contains("removeAllRanges"))
+        // A mid-load document (no body) or a thrown walk is an honest zero —
+        // never an engine signal.
+        XCTAssertTrue(script.contains("!document.body"))
+        XCTAssertTrue(script.contains("catch"))
     }
 
     func testScanScriptEmbedsTheEscapedQuery() {
@@ -266,15 +292,27 @@ final class ReaderFindTests: XCTestCase {
     /// (the registry is parked first — the test host runs the real app).
     private final class RecordingWebView: WKWebView {
         var scripts: [String] = []
+        /// Scripted per test: what each evaluated script answers (default 0,
+        /// which the detection probe reads as "API unsupported" and count
+        /// scripts read as "zero matches"). Resumes any awaiting
+        /// continuation synchronously so cancelled tasks can't leak one.
+        var reply: (String) -> NSNumber = { _ in NSNumber(value: 0) }
         override func evaluateJavaScript(_ javaScriptString: String,
                                          completionHandler: (@MainActor @Sendable (Any?, (any Error)?) -> Void)? = nil) {
             scripts.append(javaScriptString)
-            // "Supported, zero matches" — resumes any awaiting continuation
-            // synchronously so cancelled scan tasks can never leak one.
+            let answer = reply(javaScriptString)
             if let completionHandler {
-                MainActor.assumeIsolated { completionHandler(NSNumber(value: 0), nil) }
+                MainActor.assumeIsolated { completionHandler(answer, nil) }
             }
         }
+    }
+
+    /// Spin the main actor until `condition` holds (the recorder resumes
+    /// continuations synchronously, so a search task settles within a few
+    /// yields) — bounded so a broken pipeline fails fast instead of hanging.
+    @MainActor
+    private func settle(_ condition: () -> Bool) async {
+        for _ in 0..<500 where !condition() { await Task.yield() }
     }
 
     /// Park any live app-host registrations for the duration of the test
@@ -328,9 +366,19 @@ final class ReaderFindTests: XCTestCase {
     /// Dismissal must issue the clear scripts to EVERY registered block
     /// target — the washes live thread-wide, so clearing only the active
     /// block would leave every other block painted.
+    /// Park the app host's live registrations AND the process-wide engine
+    /// cache (a recorder's probe answer must not leak into other tests or
+    /// the host app's own find).
+    @MainActor
+    private func withCleanFindWorld() {
+        withParkedRegistry()
+        ReaderFindModel.resetHighlightSupportForTesting()
+        addTeardownBlock { @MainActor in ReaderFindModel.resetHighlightSupportForTesting() }
+    }
+
     @MainActor
     func testDismissIssuesClearScriptsToEveryRegisteredTarget() {
-        withParkedRegistry()
+        withCleanFindWorld()
         let blockA = RecordingWebView()
         let blockB = RecordingWebView()
         ReaderFindModel.register(blockA, at: 0)
@@ -349,6 +397,61 @@ final class ReaderFindTests: XCTestCase {
             XCTAssertTrue(view.scripts.contains { $0.contains("removeAllRanges") },
                           "\(name) never received the selection clear")
         }
+    }
+
+    // MARK: - Engine detection (owner screenshot 2026-07-20: amber "Ramona"
+    // AND a grey "ra" — both engines' marks at once)
+
+    /// The engine mode must be a settled fact BEFORE anything paints: the
+    /// very first script a search issues is the DOM-free detection probe,
+    /// and only then does the (now mode-correct) scan run. Lazy detection
+    /// off the first scan's result is what let early find-as-you-type
+    /// keystrokes paint through the wrong engine.
+    @MainActor
+    func testDetectionProbeResolvesBeforeAnythingPaints() async {
+        withCleanFindWorld()
+        let block = RecordingWebView()
+        block.reply = { $0 == ReaderFindModel.detectScript ? NSNumber(value: 1) : NSNumber(value: 0) }
+        ReaderFindModel.register(block, at: 0)
+        addTeardownBlock { @MainActor in ReaderFindModel.unregister(block) }
+        let model = ReaderFindModel()
+        model.activate()
+        model.query = "needle"
+        await settle { block.scripts.count >= 2 }
+        XCTAssertEqual(block.scripts.first, ReaderFindModel.detectScript,
+                       "the engine probe must be the FIRST script — before any paint")
+        XCTAssertTrue(block.scripts.contains(ReaderFindModel.scanScript(for: "needle")),
+                      "a supported probe must route the search to the highlight engine")
+        XCTAssertFalse(block.scripts.contains(ReaderFindModel.countScript(for: "needle")),
+                       "the selection engine's counter must not run in highlight mode")
+    }
+
+    /// Cross-engine clearing, fallback direction: when the probe reports
+    /// the API missing, every fallback search first drops the highlight
+    /// channel in each block, THEN counts/steps — so highlight residue can
+    /// never sit beside the selection's mark (and vice versa: the highlight
+    /// scan clears the selection channel in-script, pinned above).
+    @MainActor
+    func testFallbackSearchClearsTheHighlightChannelFirst() async {
+        withCleanFindWorld()
+        let block = RecordingWebView()   // default reply 0 → probe: unsupported
+        ReaderFindModel.register(block, at: 0)
+        addTeardownBlock { @MainActor in ReaderFindModel.unregister(block) }
+        let model = ReaderFindModel()
+        model.activate()
+        model.query = "needle"
+        await settle { block.scripts.contains(ReaderFindModel.countScript(for: "needle")) }
+        XCTAssertEqual(block.scripts.first, ReaderFindModel.detectScript)
+        let clearIndex = block.scripts.firstIndex(of: ReaderFindModel.clearScript)
+        let countIndex = block.scripts.firstIndex(of: ReaderFindModel.countScript(for: "needle"))
+        XCTAssertNotNil(clearIndex, "fallback search must clear the highlight channel")
+        XCTAssertNotNil(countIndex)
+        if let clearIndex, let countIndex {
+            XCTAssertLessThan(clearIndex, countIndex,
+                              "the highlight clear must precede the fallback count")
+        }
+        XCTAssertFalse(block.scripts.contains(ReaderFindModel.scanScript(for: "needle")),
+                       "the highlight engine must not run once the probe said unsupported")
     }
 
     func testHighlightCSSStylesExactlyTheRegisteredNames() {

@@ -42,9 +42,12 @@ struct ReaderFindPosition: Equatable {
 /// stepping moves the solid `vireo-find-active` highlight (priority above
 /// the wash) onto the current match. Styling lives in
 /// `MailWebView.findHighlightCSS`; colors in `Theme.findCSSVariables`.
-/// The API shipped in WebKit 17.2 (macOS 14.2); on older WebKit the scan
-/// reports it missing and the model falls back to the original
-/// `WKWebView.find` selection behavior (functional, logged once).
+/// The API shipped in WebKit 17.2 (macOS 14.2); a one-time DOM-free probe
+/// resolves the engine mode BEFORE anything paints (`resolveHighlightSupport`
+/// — never lazily off a scan result), and on older WebKit the model falls
+/// back to the original `WKWebView.find` selection behavior (functional,
+/// logged once). Every search structurally clears the OTHER engine's
+/// channel, so the two marks can never mix.
 @MainActor
 final class ReaderFindModel: ObservableObject {
 
@@ -159,9 +162,43 @@ final class ReaderFindModel: ObservableObject {
     /// real fix (amber paints, independent of the text selection, so the
     /// match is obvious even while the find field holds focus);
     /// `.selection` is the WebKit < 17.2 (macOS 14.0/14.1) fallback — the
-    /// original WKWebView.find behavior. Probed on every fresh search.
+    /// original WKWebView.find behavior.
     private enum HighlightEngine { case cssHighlights, selection }
     private var engine: HighlightEngine = .cssHighlights
+
+    /// Whether the CSS Custom Highlight API exists in THIS WebKit — a
+    /// process-wide fact (a WebKit version, not a per-document property),
+    /// resolved ONCE by the detection-only probe and cached forever. It
+    /// deliberately does NOT resolve lazily off a real search's scan
+    /// result: a scan against a mid-load document can error, and reading
+    /// that error as "API missing" is exactly how find-as-you-type's first
+    /// keystrokes fell through to the selection engine and left its grey
+    /// mark sitting beside the amber paints (owner screenshot 2026-07-20).
+    /// nil = not yet probed.
+    private static var highlightSupport: Bool?
+
+    /// TESTING seam: the cache is process-global state shared with the app
+    /// host — deterministic tests reset it around themselves.
+    static func resetHighlightSupportForTesting() { highlightSupport = nil }
+
+    /// Resolve the engine mode BEFORE anything paints. The probe script
+    /// touches no DOM, so it cannot throw on a mid-load document — it
+    /// answers the API question and nothing else, in one ~ms round-trip on
+    /// the first search of the process. nil = the probe itself failed to
+    /// evaluate: stay unresolved — the caller drops that search (nothing
+    /// may paint under an unknown engine) and the next keystroke retries.
+    private static func resolveHighlightSupport(probing view: WKWebView) async -> Bool? {
+        if let known = highlightSupport { return known }
+        let probed: Int? = await withCheckedContinuation { continuation in
+            view.evaluateJavaScript(detectScript) { result, _ in
+                continuation.resume(returning: (result as? NSNumber)?.intValue)
+            }
+        }
+        guard let decided = engineDecision(probe: probed) else { return nil }
+        highlightSupport = decided
+        if !decided { noteHighlightFallback() }
+        return decided
+    }
 
     /// Log the fallback once per process, not once per keystroke.
     private static var loggedFallback = false
@@ -219,11 +256,13 @@ final class ReaderFindModel: ObservableObject {
     // MARK: - Engine
 
     /// Rescan every block and select the thread's first match for the
-    /// current query (runs on every query edit). In highlight mode one scan
-    /// per block builds the ranges, paints the amber washes, and returns the
-    /// count; a -1 flips this search to the selection fallback (counted the
-    /// old innerText way). Serialized through `searchTask` so a stale scan
-    /// can never land over a newer query's.
+    /// current query (runs on every query edit). The engine mode (highlight
+    /// vs selection fallback) is a resolved, process-wide fact BEFORE
+    /// anything paints — see `resolveHighlightSupport`. In highlight mode
+    /// one scan per block builds the ranges, paints the amber washes, and
+    /// returns the count; in fallback mode each block is highlight-cleared
+    /// first, then counted the innerText way. Serialized through
+    /// `searchTask` so a stale scan can never land over a newer query's.
     private func search() {
         searchTask?.cancel()
         let q = query
@@ -242,19 +281,30 @@ final class ReaderFindModel: ObservableObject {
             return
         }
         searchTask = Task { [weak self] in
+            // The engine mode is resolved ONCE per process, by the DOM-free
+            // probe, BEFORE anything paints — never lazily off a scan result
+            // and never mid-search, so the two engines' marks can't mix
+            // (the "amber Ramona + grey ra" residue, owner 2026-07-20).
+            // Unresolved probe → drop this search; the next keystroke retries.
+            guard let supported = await Self.resolveHighlightSupport(probing: targets[0]),
+                  !Task.isCancelled else { return }
+            let mode: HighlightEngine = supported ? .cssHighlights : .selection
             var counts: [Int] = []
-            var mode = HighlightEngine.cssHighlights
             for view in targets {
-                if mode == .cssHighlights {
-                    let scanned = await Self.evaluateCount(Self.scanScript(for: q), in: view, missing: -1)
-                    if Self.highlightsSupported(scanResult: scanned) {
-                        counts.append(scanned)
-                    } else {
-                        mode = .selection
-                        Self.noteHighlightFallback()
-                        counts.append(await Self.countMatches(of: q, in: view))
-                    }
-                } else {
+                switch mode {
+                case .cssHighlights:
+                    // The scan clears BOTH channels in-script (its own old
+                    // paints AND the selection) before painting, and the
+                    // result clamps to ≥ 0: after a positive detection a
+                    // scan can only ever report a count — a mid-load or
+                    // unreadable document reads as an honest zero, never as
+                    // an engine flip.
+                    counts.append(max(0, await Self.evaluateCount(Self.scanScript(for: q), in: view)))
+                case .selection:
+                    // Structural cross-clear: a fallback search first drops
+                    // any highlight paints in this block, so highlight
+                    // residue can never sit beside the selection's mark.
+                    await Self.runScript(Self.clearScript, in: view)
                     counts.append(await Self.countMatches(of: q, in: view))
                 }
                 if Task.isCancelled { return }
@@ -398,12 +448,21 @@ final class ReaderFindModel: ObservableObject {
     // so these wrap the completion-handler forms explicitly.
 
     /// Run an Int-returning script; a non-numeric result (evaluation error)
-    /// reads as `missing`.
-    private static func evaluateCount(_ script: String, in webView: WKWebView,
-                                      missing: Int = 0) async -> Int {
+    /// reads as 0 — an honest "nothing countable", NEVER an engine signal
+    /// (engine detection has its own dedicated probe).
+    private static func evaluateCount(_ script: String, in webView: WKWebView) async -> Int {
         await withCheckedContinuation { continuation in
             webView.evaluateJavaScript(script) { result, _ in
-                continuation.resume(returning: (result as? NSNumber)?.intValue ?? missing)
+                continuation.resume(returning: (result as? NSNumber)?.intValue ?? 0)
+            }
+        }
+    }
+
+    /// Run a script for its side effect, awaiting completion (result ignored).
+    private static func runScript(_ script: String, in webView: WKWebView) async {
+        await withCheckedContinuation { continuation in
+            webView.evaluateJavaScript(script) { _, _ in
+                continuation.resume()
             }
         }
     }
@@ -466,10 +525,29 @@ final class ReaderFindModel: ObservableObject {
     nonisolated static let highlightName = "vireo-find"
     nonisolated static let activeHighlightName = "vireo-find-active"
 
-    /// Whether the scan script's result means the CSS Custom Highlight API
-    /// is available (-1 is its "API missing" sentinel; any count ≥ 0 works).
-    nonisolated static func highlightsSupported(scanResult: Int) -> Bool {
-        scanResult >= 0
+    /// The detection probe's result → the engine decision: 1 = highlight
+    /// engine, 0 = selection fallback, anything else (the probe failed to
+    /// evaluate) = unresolved — drop the search and re-probe next time.
+    /// Nothing may paint under an unresolved engine.
+    nonisolated static func engineDecision(probe: Int?) -> Bool? {
+        switch probe {
+        case 1: return true
+        case 0: return false
+        default: return nil
+        }
+    }
+
+    /// The detection-only probe: answers "does the CSS Custom Highlight API
+    /// exist" and NOTHING else. Deliberately touches no DOM whatsoever, so
+    /// it cannot throw against a mid-load document — a thrown scan misread
+    /// as "API missing" is how the selection engine's grey mark ended up
+    /// beside the amber paints (owner screenshot 2026-07-20).
+    nonisolated static var detectScript: String {
+        """
+        (function () {
+          return (typeof Highlight !== 'undefined' && window.CSS && CSS.highlights) ? 1 : 0;
+        })()
+        """
     }
 
     /// The thread's first match in stepping order: forward = match 1 of the
@@ -562,6 +640,13 @@ final class ReaderFindModel: ObservableObject {
     /// can in principle straddle a block boundary. Locale-sensitive
     /// lowercasing that changes string length (e.g. İ) can skew offsets —
     /// tolerated, rare.
+    ///
+    /// Failure semantics: -1 ONLY for the API genuinely missing (a belt —
+    /// detection normally settles that before any scan runs; the caller
+    /// clamps). A mid-load document (no body yet) or a walk that throws is
+    /// an honest ZERO — never an engine signal. The script also clears the
+    /// SELECTION channel before painting (structural cross-engine hygiene:
+    /// no grey mark may sit beside the amber paints).
     nonisolated static func scanScript(for query: String) -> String {
         """
         (function () {
@@ -570,43 +655,48 @@ final class ReaderFindModel: ObservableObject {
           CSS.highlights.delete('\(activeHighlightName)');
           CSS.highlights.delete('\(highlightName)');
           window.__vireoFind = null;
-          if (!q) { return 0; }
-          var walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT, {
-            acceptNode: function (node) {
-              var p = node.parentElement;
-              if (!p) { return NodeFilter.FILTER_REJECT; }
-              var t = p.tagName;
-              if (t === 'STYLE' || t === 'SCRIPT' || t === 'NOSCRIPT' || t === 'TITLE' || t === 'TEMPLATE') {
-                return NodeFilter.FILTER_REJECT;
+          if (window.getSelection) { window.getSelection().removeAllRanges(); }
+          if (!q || !document.body) { return 0; }
+          try {
+            var walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT, {
+              acceptNode: function (node) {
+                var p = node.parentElement;
+                if (!p) { return NodeFilter.FILTER_REJECT; }
+                var t = p.tagName;
+                if (t === 'STYLE' || t === 'SCRIPT' || t === 'NOSCRIPT' || t === 'TITLE' || t === 'TEMPLATE') {
+                  return NodeFilter.FILTER_REJECT;
+                }
+                if (p.checkVisibility && !p.checkVisibility()) { return NodeFilter.FILTER_REJECT; }
+                return NodeFilter.FILTER_ACCEPT;
               }
-              if (p.checkVisibility && !p.checkVisibility()) { return NodeFilter.FILTER_REJECT; }
-              return NodeFilter.FILTER_ACCEPT;
+            });
+            var nodes = [], starts = [], text = '';
+            var n;
+            while ((n = walker.nextNode())) { nodes.push(n); starts.push(text.length); text += n.data; }
+            var hay = text.toLowerCase();
+            function place(off) {
+              var lo = 0, hi = nodes.length - 1;
+              while (lo < hi) { var mid = (lo + hi + 1) >> 1; if (starts[mid] <= off) { lo = mid; } else { hi = mid - 1; } }
+              return { node: nodes[lo], offset: off - starts[lo] };
             }
-          });
-          var nodes = [], starts = [], text = '';
-          var n;
-          while ((n = walker.nextNode())) { nodes.push(n); starts.push(text.length); text += n.data; }
-          var hay = text.toLowerCase();
-          function place(off) {
-            var lo = 0, hi = nodes.length - 1;
-            while (lo < hi) { var mid = (lo + hi + 1) >> 1; if (starts[mid] <= off) { lo = mid; } else { hi = mid - 1; } }
-            return { node: nodes[lo], offset: off - starts[lo] };
+            var ranges = [];
+            var i = hay.indexOf(q);
+            while (i !== -1) {
+              var s = place(i), e = place(i + q.length - 1);
+              ranges.push(new StaticRange({ startContainer: s.node, startOffset: s.offset,
+                                            endContainer: e.node, endOffset: e.offset + 1 }));
+              i = hay.indexOf(q, i + q.length);
+            }
+            window.__vireoFind = ranges;
+            if (ranges.length) {
+              var wash = new Highlight();
+              for (var k = 0; k < ranges.length; k++) { wash.add(ranges[k]); }
+              CSS.highlights.set('\(highlightName)', wash);
+            }
+            return ranges.length;
+          } catch (err) {
+            return 0;
           }
-          var ranges = [];
-          var i = hay.indexOf(q);
-          while (i !== -1) {
-            var s = place(i), e = place(i + q.length - 1);
-            ranges.push(new StaticRange({ startContainer: s.node, startOffset: s.offset,
-                                          endContainer: e.node, endOffset: e.offset + 1 }));
-            i = hay.indexOf(q, i + q.length);
-          }
-          window.__vireoFind = ranges;
-          if (ranges.length) {
-            var wash = new Highlight();
-            for (var k = 0; k < ranges.length; k++) { wash.add(ranges[k]); }
-            CSS.highlights.set('\(highlightName)', wash);
-          }
-          return ranges.length;
         })()
         """
     }

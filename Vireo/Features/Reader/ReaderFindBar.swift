@@ -92,6 +92,11 @@ struct ReaderFindBar: View {
                         find.findNext()
                     }
                 }
+                // Esc belt only — the PRIMARY Esc route is ReaderView's
+                // AppKit key monitor (handleEscapeKey), which catches the
+                // key wherever focus sits; onExitCommand proved unreliable
+                // even with the field focused (owner live test 2026-07-20).
+                // Both land in the same equality-guarded dismiss().
                 .onExitCommand { find.dismiss() }
                 .accessibilityIdentifier("find.field")
             if !find.query.isEmpty {
