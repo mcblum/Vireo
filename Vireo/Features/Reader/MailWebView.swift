@@ -71,9 +71,13 @@ struct MailWebView: NSViewRepresentable {
     func makeNSView(context: Context) -> WKWebView {
         let view = WebViewPool.shared.acquire()
         if printTarget { MessagePrinter.target = view }
-        // ⌘F searches every registered block, keyed by position (multi-target,
-        // unlike ⌘P's single active-render-wins slot — see ReaderFindModel).
-        if let findIndex { ReaderFindModel.register(view, at: findIndex) }
+        // ⌘F: assign the block's registration SLOT — the view registers
+        // itself when (and only while) it is actually in a window (see
+        // PMWebView.findRegistrationIndex; owner repro 2026-07-20 16:24:
+        // unconditional registration let a hidden twin instance hold the
+        // slot while the displayed view kept stale paints).
+        if let pm = view as? PMWebView { pm.findRegistrationIndex = findIndex }
+        else if let findIndex { ReaderFindModel.register(view, at: findIndex) }
         view.navigationDelegate = context.coordinator
         view.configuration.defaultWebpagePreferences.allowsContentJavaScript = false
         // Original mode: email is designed for a white page, so force a light
@@ -109,10 +113,13 @@ struct MailWebView: NSViewRepresentable {
         context.coordinator.onHeight = onHeight
         // Keep the ⌘P and ⌘F registrations tracking the current render (before
         // the document guard — the flags can flip without the document changing,
-        // and a block's position can shift when the thread splices).
+        // and a block's position can shift when the thread splices). The ⌘F
+        // slot assignment is idempotent and window-gated — an update pass on a
+        // stale off-screen instance can NEVER (re-)register it (16:24 repro).
         if printTarget { MessagePrinter.target = view }
         else if MessagePrinter.target === view { MessagePrinter.target = nil }
-        if let findIndex { ReaderFindModel.register(view, at: findIndex) }
+        if let pm = view as? PMWebView { pm.findRegistrationIndex = findIndex }
+        else if let findIndex { ReaderFindModel.register(view, at: findIndex) }
         else { ReaderFindModel.unregister(view) }
         // Pooled views are reused across modes/messages — set the appearance every
         // render so a view that last showed a dark Reader message can't carry that
@@ -143,7 +150,8 @@ struct MailWebView: NSViewRepresentable {
         if let obs = coordinator.frameObserver { NotificationCenter.default.removeObserver(obs) }
         coordinator.frameObserver = nil
         if MessagePrinter.target === view { MessagePrinter.target = nil }
-        ReaderFindModel.unregister(view)
+        (view as? PMWebView)?.findRegistrationIndex = nil
+        ReaderFindModel.unregister(view)   // belt for non-PMWebView paths
         WebViewPool.shared.release(view)
     }
 

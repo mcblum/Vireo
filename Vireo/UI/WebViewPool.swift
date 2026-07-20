@@ -51,6 +51,31 @@ final class PMWebView: WKWebView {
     /// cleared when the view returns to the pool.
     var contextActions: MailContextActions?
 
+    /// ⌘F registration slot (nil = not a find target). MailWebView SETS the
+    /// slot; the actual registration follows WINDOW MEMBERSHIP — the view
+    /// registers when it is on screen and unregisters the moment it leaves
+    /// (or the slot clears). Owner repro 2026-07-20 16:24 proved the registry
+    /// can otherwise diverge from the screen: scans landed in a hidden twin
+    /// instance while the DISPLAYED view kept its stale paints. Tying
+    /// registration to `viewDidMoveToWindow` makes "registered" mean
+    /// "on screen" by construction. See `ReaderFindModel.register`.
+    var findRegistrationIndex: Int? {
+        didSet { if findRegistrationIndex != oldValue { syncFindRegistration() } }
+    }
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        syncFindRegistration()
+    }
+
+    private func syncFindRegistration() {
+        if let index = findRegistrationIndex, window != nil {
+            ReaderFindModel.register(self, at: index)
+        } else {
+            ReaderFindModel.unregister(self)
+        }
+    }
+
     // MARK: - Compose-cover snapshot (the Tahoe cursor-IPC off-switch)
 
     /// While the compose panel covers the reader, macOS 26's WebKit keeps pushing
@@ -185,6 +210,7 @@ final class WebViewPool {
         (view as? PMWebView)?.passesScrollToParent = false          // back to normal internal scroll
         (view as? PMWebView)?.contextActions = nil                  // drop the prior message's menu actions
         (view as? PMWebView)?.setCoveredByOverlay(false)            // never pool a hidden/snapshotted view
+        (view as? PMWebView)?.findRegistrationIndex = nil           // a pooled view is never a ⌘F target
         if available.count < warmCount { available.append(view) }
     }
 

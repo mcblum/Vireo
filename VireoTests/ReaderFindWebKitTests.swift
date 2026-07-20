@@ -22,6 +22,11 @@ final class ReaderFindWebKitTests: XCTestCase {
     """
 
     private var parked: [(view: WKWebView, index: Int)] = []
+    /// Unshown NSWindows hosting the fixture views: searching prunes any
+    /// instance with `view.window == nil` (the on-screen guarantee), so the
+    /// harness views must genuinely be IN windows — never ordered front, so
+    /// no focus theft.
+    private var windows: [NSWindow] = []
 
     override func setUp() async throws {
         try await super.setUp()
@@ -32,6 +37,7 @@ final class ReaderFindWebKitTests: XCTestCase {
         _ = ReaderFindModel.parkRegistrationsForTesting()   // drop test views
         for (view, index) in parked { ReaderFindModel.register(view, at: index) }
         parked = []
+        windows = []
         try await super.tearDown()
     }
 
@@ -39,10 +45,20 @@ final class ReaderFindWebKitTests: XCTestCase {
 
     /// A real WKWebView, configured the way MailWebView configures pooled
     /// views (content JS disabled — find runs on the host-initiated channel),
-    /// loaded with the REAL wrapped reader document and settled.
-    private func makeLoadedView(body: String = ReaderFindWebKitTests.fixtureBody) async throws -> WKWebView {
+    /// loaded with the REAL wrapped reader document and settled. Hosted in an
+    /// unshown NSWindow (`hosted: false` = a deliberately off-screen twin,
+    /// for the pruning gate).
+    private func makeLoadedView(body: String = ReaderFindWebKitTests.fixtureBody,
+                                hosted: Bool = true) async throws -> WKWebView {
         let view = WKWebView(frame: NSRect(x: 0, y: 0, width: 800, height: 600))
         view.configuration.defaultWebpagePreferences.allowsContentJavaScript = false
+        if hosted {
+            let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 820, height: 620),
+                                  styleMask: [.titled], backing: .buffered, defer: true)
+            window.isReleasedWhenClosed = false
+            window.contentView?.addSubview(view)
+            windows.append(window)
+        }
         let document = MailWebView(html: body,
                                    readerCSS: ReaderView.readerCSS,
                                    themeVars: Theme.cssVariables(for: .light)).wrap(body)
@@ -303,5 +319,52 @@ final class ReaderFindWebKitTests: XCTestCase {
         XCTAssertEqual(state.wash, 0, "a stale post-clear scan must paint nothing")
         XCTAssertEqual(state.active, 0)
         XCTAssertEqual(state.texts, [], "and must not restore stored ranges")
+    }
+
+    // MARK: - Registry/screen coherence gates (owner repro 2026-07-20 16:24:
+    // scans hit a hidden twin instance while the displayed view kept its
+    // stale paints — the registry had diverged from the screen)
+
+    func testOffscreenInstanceIsNeverScannedOrCounted() async throws {
+        // A window-less instance holding a slot must be pruned from the
+        // search: not scanned, not painted, not counted.
+        let onScreen = try await makeLoadedView(body: "<p>Ramona waves.</p>")
+        let offScreen = try await makeLoadedView(body: "<p>Ramona hides. Ramona hides.</p>", hosted: false)
+        ReaderFindModel.register(onScreen, at: 0)
+        ReaderFindModel.register(offScreen, at: 1)
+        let model = ReaderFindModel()
+        model.activate()
+        model.query = "Ramona"
+        let settled = await waitUntil("search settled") { model.currentMatch == 1 }
+        XCTAssertTrue(settled)
+        XCTAssertEqual(model.totalMatches, 1,
+                       "only the ON-SCREEN block's match may count — the off-screen twin's 2 must not")
+        let hidden = await paintState(in: offScreen)
+        XCTAssertEqual(hidden.wash, 0, "the off-screen twin must receive no paint at all")
+        XCTAssertEqual(hidden.texts, [])
+        let visible = await paintState(in: onScreen)
+        XCTAssertEqual(visible.wash, 1)
+        XCTAssertEqual(visible.active, 1)
+    }
+
+    func testLatestRegistrationAtAPositionEvictsTheOldInstance() async throws {
+        // One position, one view: when a second instance claims a slot, the
+        // first is evicted — clears/scans go ONLY to the latest claimant, so
+        // duplicate-instance divergence is structurally impossible.
+        let old = try await makeLoadedView(body: "<p>Ramona waves.</p>")
+        let new = try await makeLoadedView(body: "<p>Ramona nods.</p>")
+        ReaderFindModel.register(old, at: 0)
+        ReaderFindModel.register(new, at: 0)   // evicts `old`
+        let model = ReaderFindModel()
+        model.activate()
+        model.query = "Ramona"
+        let settled = await waitUntil("search settled") { model.currentMatch == 1 }
+        XCTAssertTrue(settled)
+        XCTAssertEqual(model.totalMatches, 1, "exactly one view may hold the position")
+        let evicted = await paintState(in: old)
+        XCTAssertEqual(evicted.wash, 0, "the evicted instance must receive no scans")
+        XCTAssertEqual(evicted.texts, [])
+        let current = await paintState(in: new)
+        XCTAssertEqual(current.wash, 1)
     }
 }

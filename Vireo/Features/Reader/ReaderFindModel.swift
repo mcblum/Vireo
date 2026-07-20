@@ -80,17 +80,40 @@ final class ReaderFindModel: ObservableObject {
     /// the find bar no-ops ("No matches") — same guard as ⌘P.
     static func register(_ view: WKWebView, at index: Int) {
         let id = ObjectIdentifier(view)
+        // POSITION-EXCLUSIVE: one position, one view — the LATEST claimant
+        // wins and any other instance holding the slot is evicted. Duplicate
+        // instances per position are how scans went to a hidden twin while
+        // the displayed view kept stale paints (owner repro 2026-07-20
+        // 16:24); registration is also window-gated at the caller
+        // (PMWebView.findRegistrationIndex), so an off-screen instance
+        // cannot claim a slot at all.
+        let evicted = registrations.filter { $0.index == index && $0.id != id && $0.view != nil }
+        for r in evicted {
+            DebugLog.log("find: register b\(index) EVICTS v=\(identity(r.view))")
+        }
+        registrations.removeAll { $0.view == nil || ($0.index == index && $0.id != id) }
         if let existing = registrations.firstIndex(where: { $0.id == id }) {
             registrations[existing].index = index
         } else {
             registrations.append(Registration(id: id, index: index, view: view))
+            DebugLog.log("find: register b\(index) v=\(identity(view)) win=\(view.window != nil ? 1 : 0)")
         }
-        registrations.removeAll { $0.view == nil }
     }
 
     static func unregister(_ view: WKWebView) {
         let id = ObjectIdentifier(view)
+        if registrations.contains(where: { $0.id == id }) {
+            DebugLog.log("find: unregister v=\(identity(view))")
+        }
         registrations.removeAll { $0.id == id || $0.view == nil }
+    }
+
+    /// Short, stable instance tag for the find log lines — lets a field
+    /// report show WHICH web view instance a scan/registration hit (the
+    /// 16:24 repro was only explicable once instance identity was visible).
+    private static func identity(_ view: WKWebView?) -> String {
+        guard let view else { return "gone" }
+        return String(UInt(bitPattern: ObjectIdentifier(view).hashValue) & 0xFFFF, radix: 16)
     }
 
     /// TESTING seam (ReaderFindTests / ReaderFindWebKitTests): the unit-test
@@ -103,12 +126,30 @@ final class ReaderFindModel: ObservableObject {
         return parked
     }
 
-    /// The live targets in visual order (top block first).
+    /// Every live registration in visual order (top block first) — used by
+    /// the CLEAR paths, which should reach even an instance that slipped
+    /// off-screen still painted.
     private static var orderedTargets: [WKWebView] {
         registrations
             .compactMap { r in r.view.map { (index: r.index, view: $0) } }
             .sorted { $0.index < $1.index }
             .map(\.view)
+    }
+
+    /// The ON-SCREEN targets, for searching: a window-less instance is never
+    /// scanned or counted (belt — registration itself is window-gated now),
+    /// and each skip is logged so a field report shows the divergence.
+    private static var onScreenTargets: [WKWebView] {
+        registrations
+            .compactMap { r in r.view.map { (index: r.index, view: $0) } }
+            .sorted { $0.index < $1.index }
+            .compactMap { entry in
+                guard entry.view.window != nil else {
+                    DebugLog.log("find: scan b\(entry.index) SKIPPED offscreen-instance v=\(identity(entry.view))", level: .warn)
+                    return nil
+                }
+                return entry.view
+            }
     }
 
     // MARK: - Published state
@@ -248,7 +289,7 @@ final class ReaderFindModel: ObservableObject {
             clearAllFindState()
             return
         }
-        let targets = Self.orderedTargets
+        let targets = Self.onScreenTargets
         generation += 1
         let gen = generation
         DebugLog.log("find: search len=\(q.count) targets=\(targets.count) gen=\(gen)")
@@ -264,7 +305,8 @@ final class ReaderFindModel: ObservableObject {
             var paintedEverywhere = true
             for (i, view) in targets.enumerated() {
                 let raw = await Self.evaluate(Self.scanScript(for: q, generation: gen),
-                                              op: "scan g\(gen)", block: i, in: view)
+                                              op: "scan g\(gen) v=\(Self.identity(view)) win=\(view.window != nil ? 1 : 0)",
+                                              block: i, in: view)
                 if Self.isStaleReply(raw) {
                     // A newer generation already executed in this document —
                     // this whole search is superseded; its state would be
@@ -308,7 +350,7 @@ final class ReaderFindModel: ObservableObject {
     private func step(forward: Bool) {
         let q = query
         guard !q.isEmpty, let total = totalMatches, total > 0 else { return }
-        let targets = Self.orderedTargets
+        let targets = Self.onScreenTargets   // the same set the search counted
         // Registration churned under an open bar (e.g. a sync spliced a new
         // reply into the thread) — rescan rather than stepping stale indices.
         guard targets.count == blockCounts.count else {
