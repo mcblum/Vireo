@@ -20,6 +20,19 @@ struct ReleaseNote: Identifiable {
 enum ReleaseNotes {
     static let all: [ReleaseNote] = [
         ReleaseNote(
+            version: "0.0.50",
+            date: "July 2026",
+            headline: "The assistant explains itself",
+            changes: [
+                "The assistant panel is about the message you\u{2019}re reading. It used to show a second list of messages \u{2014} which, reasonably enough, read as a confusing duplicate of your inbox (the most visible rows were the mail it had already filed as spam, so they weren\u{2019}t even in the list beside it). Now selecting a message shows what the assistant thought of THAT message: the verdict, why it decided that, the one-line summary, and the model\u{2019}s raw response, with the same Mark as Spam / Not Spam buttons. The chronological feed of every decision is still there when you want it \u{2014} it\u{2019}s the \u{201C}Recent Activity\u{201D} tab beside \u{201C}This Message\u{201D}.",
+                "When the assistant flags something, the yellow banner in the message now has a details button that opens the panel on that exact message \u{2014} so \u{201C}why does it think this is spam?\u{201D} is one click from the question, not a hunt.",
+                "Long messages no longer defeat the on-device model. A big HTML ticket confirmation or receipt could overflow Apple Intelligence\u{2019}s context window, and the assistant would honestly skip it \u{2014} no verdict, no summary. Vireo now sends a trimmed excerpt (keeping the beginning and the ending, where the useful signal lives), and if the model still says the message is too long, it automatically retries with less until it fits. There\u{2019}s a new \u{201C}Message text per scan\u{201D} setting under Settings \u{25B8} Assistant \u{25B8} Engine if you want to send more or less than the default.",
+                "Mail you delete on your phone now disappears from Vireo promptly. The delete always arrived within seconds, but the message could linger in the list for far longer while Vireo\u{2019}s index caught up \u{2014} and any action you took on that stale row quietly did nothing. The catch-up pass now runs on every sync instead of only when new mail arrives.",
+                "Actions that can\u{2019}t be applied say so. If a message has moved or been deleted elsewhere and a Mark as Spam / Not Spam / Delete can\u{2019}t take effect, you get a plain explanation at the bottom of the list instead of a click that silently accomplished nothing.",
+                "Marking something \u{201C}Not Spam\u{201D} after you\u{2019}ve deleted it on another device now teaches the assistant without dragging the message back out of the trash \u{2014} you deleted it on purpose; it stays deleted.",
+                "A brief network hiccup at launch no longer reports a sync failure. When some accounts connect and others blip \u{2014} common when several accounts live on the same server \u{2014} Vireo quietly retries the ones that stumbled instead of showing an alarming error. A genuinely unreachable server still tells you right away.",
+            ]),
+        ReleaseNote(
             version: "0.0.49",
             date: "July 2026",
             headline: "Mail the instant it lands \u{2014} and find that finally finds",

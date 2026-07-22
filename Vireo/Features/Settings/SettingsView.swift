@@ -442,15 +442,28 @@ private struct AssistantSettings: View {
                     // What actually gets shared, per engine — the privacy fact users
                     // deserve to see exactly where they make the choice.
                     if draft.backend == .appleIntelligence {
-                        Tip("To judge and summarize mail, the assistant reads each message's sender, subject, and the beginning of its text — all processed on this Mac by Apple Intelligence. Mail content never leaves your machine.",
+                        Tip("To judge and summarize mail, the assistant reads each message's sender, subject, and an excerpt of its text — all processed on this Mac by Apple Intelligence. Mail content never leaves your machine.",
                             icon: "lock.shield",
                             link: ("Privacy policy", URL(string: "https://dearvireo.com/privacy.html")!))
                     } else {
-                        Tip("To judge and summarize mail, the assistant sends each message's sender, subject, and the beginning of its text (plus snippets of earlier messages in a thread) to the server you configure below — and nowhere else. Use a server you trust.",
+                        Tip("To judge and summarize mail, the assistant sends each message's sender, subject, and an excerpt of its text (plus snippets of earlier messages in a thread) to the server you configure below — and nowhere else. Use a server you trust.",
                             icon: "network",
                             link: ("Privacy policy", URL(string: "https://dearvireo.com/privacy.html")!))
                     }
                 }
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack {
+                        Text("Message text per scan")
+                        Spacer()
+                        TextField("", value: $draft.scanCharLimit, format: .number)
+                            .frame(width: 80)
+                            .multilineTextAlignment(.trailing)
+                            .onSubmit { commitScanLimit() }
+                        Text("characters").foregroundStyle(.secondary)
+                    }
+                    Tip("How much of each message's text one scan may include. The default (\(LLMConfig.defaultScanCharLimit.formatted())) is sized for Apple Intelligence's on-device window; a server model with a larger context can go higher. Longer messages keep their beginning and ending (the middle is trimmed) — and if the model still reports its window overflowed, Vireo automatically retries with less.", icon: "scissors")
+                }
+                .disabled(!draft.enabled)
             }
             if draft.backend == .api {
                 Section("Server") {
@@ -577,6 +590,10 @@ private struct AssistantSettings: View {
                     HStack(spacing: 10) {
                         Button("Preview on recent mail") {
                             commit(); state.showAssistantDrawer = true
+                            // The preview's results land in the decisions feed — make
+                            // sure that's the scope showing (the panel now defaults to
+                            // the selected message's detail).
+                            state.requestedAssistantPane = .recentActivity
                             Task { await assistant.previewLLM(count: 20) }
                         }
                         .disabled(assistant.llmBusy || !draft.enabled || draft.baseURL.isEmpty)
@@ -616,6 +633,13 @@ private struct AssistantSettings: View {
 
     /// Push the edited draft into AppState (persists + rebuilds the spam pipeline).
     private func commit() { if draft != state.llm { state.llm = draft } }
+
+    /// Scan-limit field: pin the typed value into bounds, then commit. The same
+    /// clamp guards config decode, so out-of-range can't arrive from either door.
+    private func commitScanLimit() {
+        draft.scanCharLimit = draft.scanCharLimit.clamped(to: LLMConfig.scanCharLimitRange)
+        commit()
+    }
 
     /// Synced models, always including the current selection so the picker can
     /// display a model that isn't in the fetched list (e.g. before a sync).

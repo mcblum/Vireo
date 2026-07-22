@@ -18,6 +18,10 @@ struct LLMAbstainError: LocalizedError, Equatable, Sendable {
     let why: String
     /// The provider's full error text, preserved as the diagnostic detail.
     let detail: String
+    /// The decline was a context-window overflow — the ONE decline that isn't
+    /// deterministic for the message: less content can fit, so the classifier
+    /// retries down its shrink ladder before abstaining (chatFittingWindow).
+    var isContextOverflow: Bool = false
     var errorDescription: String? { detail }
 }
 
@@ -126,7 +130,7 @@ struct AppleIntelligenceClient: LLMChatting, Sendable {
         case .refusal:
             return LLMAbstainError(why: "the model declined", detail: detail)
         case .exceededContextWindowSize:
-            return LLMAbstainError(why: "message too long", detail: detail)
+            return LLMAbstainError(why: "message too long", detail: detail, isContextOverflow: true)
         case .unsupportedGuide:
             return LLMAbstainError(why: "unsupported output format", detail: detail)
         case .assetsUnavailable, .rateLimited, .concurrentRequests, .decodingFailure:

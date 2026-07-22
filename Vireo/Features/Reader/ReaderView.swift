@@ -1083,12 +1083,23 @@ struct ReaderView: View {
                     }
                 }
                 Spacer(minLength: 8)
-                TextPillButton(title: "Move to Spam", tint: .orange, filled: true) {
+                TextPillButton(title: "Mark as Spam", tint: .orange, filled: true) {
                     state.approveFlagged(v)
                     advancePastCurrent()   // filed to spam → flow to the next message
                 }
                 // "Not spam" rescues it — the message stays in the inbox, so don't advance.
                 TextPillButton(title: "Not spam", tint: .secondary) { state.rejectFlagged(v, reason: "") }
+                // Pop-out: the assistant panel's per-message detail — the model's
+                // reason, confidence, and raw response for THIS message.
+                HoverIconButton(size: CGSize(width: 26, height: 22), action: {
+                    state.requestedAssistantPane = .messageDetail(m.id)
+                    state.showAssistantDrawer = true
+                }) {
+                    Image(systemName: "sidebar.right")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(.secondary)
+                }
+                .help("Show details in the assistant panel")
             }
             .padding(.horizontal, Theme.gutter).padding(.vertical, 8)
             .background(Color.yellow.opacity(0.10))

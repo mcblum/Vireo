@@ -29,6 +29,9 @@ struct LLMClassifier: SpamClassifier {
     /// The user's standing spam-judging guidance (Settings ▸ Assistant) —
     /// injected alongside the learned corrections.
     var spamGuidance: String = ""
+    /// Max characters of body snippet one call may carry (Settings ▸ Assistant).
+    /// The starting rung of the shrink ladder — see `chatFittingWindow`.
+    var scanCharLimit: Int = LLMConfig.defaultScanCharLimit
     /// A distinct, usually cheaper, model for summaries. nil = summarize with `client`
     /// in the same call as the spam check (the free path). Set it to summarize with a
     /// different model — scanned mail then costs a second call.
@@ -167,6 +170,61 @@ struct LLMClassifier: SpamClassifier {
         return lines
     }
 
+    // MARK: - Fitting content into the model's context window
+
+    /// Fits body text into `limit` characters by keeping the head (the opening
+    /// pitch — most of the spam signal and the summary facts) and the tail
+    /// (footer, sender identity, unsubscribe block — the rest of the signal),
+    /// dropping the middle. Marketing filler lives in the middle; both ends
+    /// carry the judgment-relevant parts.
+    static func truncated(_ text: String, to limit: Int) -> String {
+        guard limit > 0, text.count > limit else { return text }
+        let marker = " […] "
+        let budget = max(limit - marker.count, 20)
+        let headLength = budget * 7 / 10
+        return text.prefix(headLength) + marker + text.suffix(budget - headLength)
+    }
+
+    /// The shrink ladder for context-window overflows: the configured budget,
+    /// half of it, then a floor that virtually always fits. Descending, deduped,
+    /// never below the floor. Pure so the rungs are unit-testable.
+    static func overflowBudgets(from limit: Int) -> [Int] {
+        let floor = 800
+        var seen = Set<Int>()
+        return [limit, limit / 2, floor].map { max($0, floor) }
+            .filter { seen.insert($0).inserted }
+    }
+
+    /// One model call that FITS: builds the user prompt with the body budgeted
+    /// to `scanCharLimit` and, when the provider reports a context-window
+    /// overflow, retries down the shrink ladder — Apple Intelligence's 4,096
+    /// on-device tokens are SHARED by instructions, content, and response, so
+    /// no fixed budget is provably safe and the overflow is the only reliable
+    /// signal. Thread context is dropped on retries (it shares the window).
+    /// Returns the outcome plus the request actually sent, for auditing.
+    private func chatFittingWindow(system: String, msg: Extracted, threadContext: String?,
+                                   using client: any LLMChatting, schema: [String: Any]?)
+        async -> (result: Result<String, Error>, request: String) {
+        let budgets = Self.overflowBudgets(from: scanCharLimit)
+        var request = ""
+        for (attempt, budget) in budgets.enumerated() {
+            let fitted = Extracted(from: msg.from, subject: msg.subject,
+                                   snippet: Self.truncated(msg.snippet, to: budget))
+            request = Self.userPrompt(fitted, threadContext: attempt == 0 ? threadContext : nil)
+            do {
+                return (.success(try await client.chat(system: system, user: request, schema: schema)), request)
+            } catch let overflow as LLMAbstainError where overflow.isContextOverflow
+                        && attempt < budgets.count - 1 {
+                DebugLog.info("llm: \(client.model) context overflow at \(budget) chars — retrying at \(budgets[attempt + 1])")
+            } catch {
+                return (.failure(error), request)
+            }
+        }
+        // Unreachable — the ladder is never empty and its last rung returns above.
+        return (.failure(LLMAbstainError(why: "message too long",
+                                         detail: "empty shrink ladder", isContextOverflow: true)), request)
+    }
+
     /// SpamClassifier witness — the pipeline path has no thread context.
     func classify(file: String) async -> SpamVerdict? {
         await classify(file: file, threadContext: nil)
@@ -175,8 +233,11 @@ struct LLMClassifier: SpamClassifier {
     func classify(file: String, threadContext: String?) async -> SpamVerdict? {
         guard let msg = Self.extract(file) else { return nil }
         let mid = MaildirMessage.messageID(fromFile: file)
-        let user = Self.userPrompt(msg, threadContext: threadContext)
         let started = Date()
+        let attempt = await chatFittingWindow(system: systemPrompt(sender: MailSender.extractAddress(msg.from)),
+                                              msg: msg, threadContext: threadContext,
+                                              using: client, schema: responseSchema)
+        let user = attempt.request
         // Audit EVERY call (request + raw response) to the persistent JSONL log, and a
         // one-liner to the diagnostic log so repeat-calls on one message are obvious.
         func audit(_ verdict: String, _ response: String) -> Int {
@@ -188,8 +249,7 @@ struct LLMClassifier: SpamClassifier {
             return latency
         }
         do {
-            let content = try await client.chat(system: systemPrompt(sender: MailSender.extractAddress(msg.from)),
-                                                user: user, schema: responseSchema)
+            let content = try attempt.result.get()
             guard let parsed = Self.parse(content) else {
                 let latency = audit("error", content)
                 await log.record(.init(date: Date(), from: msg.from, subject: msg.subject,
@@ -359,11 +419,13 @@ struct LLMClassifier: SpamClassifier {
         // the main model — one call either way. Audited to the raw call log like
         // every other call. NO thread context: this produces a per-message row
         // summary, and context bleeds attribution on a small model.
-        let user = Self.userPrompt(msg, threadContext: nil)
         let mdClient = summaryClient ?? client
+        let attempt = await chatFittingWindow(system: Self.metadataSystem + summaryStyleSuffix,
+                                              msg: msg, threadContext: nil,
+                                              using: mdClient, schema: metadataSchema)
+        let user = attempt.request
         do {
-            let content = try await mdClient.chat(system: Self.metadataSystem + summaryStyleSuffix,
-                                                  user: user, schema: metadataSchema)
+            let content = try attempt.result.get()
             LLMCallLog.record(.init(date: Date(), model: mdClient.model, service: mdClient.service, messageID: mid,
                                     from: msg.from, subject: msg.subject,
                                     latencyMs: Int(Date().timeIntervalSince(started) * 1000),
@@ -403,8 +465,11 @@ struct LLMClassifier: SpamClassifier {
     /// calls did this message cost?" needs ALL of them).
     private func generateSummary(_ msg: Extracted, messageID mid: String?, using client: any LLMChatting,
                                  threadContext: String? = nil) async -> String? {
-        let user = Self.userPrompt(msg, threadContext: threadContext)
         let started = Date()
+        let attempt = await chatFittingWindow(system: Self.summarySystem + summaryStyleSuffix,
+                                              msg: msg, threadContext: threadContext,
+                                              using: client, schema: Self.summarySchema)
+        let user = attempt.request
         func audit(_ verdict: String, _ response: String) {
             LLMCallLog.record(.init(date: Date(), model: client.model, service: client.service, messageID: mid,
                                     from: msg.from, subject: msg.subject,
@@ -412,7 +477,7 @@ struct LLMClassifier: SpamClassifier {
                                     verdict: verdict, request: user, response: response))
         }
         do {
-            let content = try await client.chat(system: Self.summarySystem + summaryStyleSuffix, user: user, schema: Self.summarySchema)
+            let content = try attempt.result.get()
             audit("summary", content)
             guard let obj = Self.jsonObject(content),
                   let summary = Self.cleanSummary(obj["summary"] as? String) else { return nil }
@@ -586,7 +651,9 @@ struct LLMClassifier: SpamClassifier {
         s = s.replacingOccurrences(of: "\\S{80,}", with: " ", options: .regularExpression)
         s = s.replacingOccurrences(of: "\\s+", with: " ", options: .regularExpression)
             .trimmingCharacters(in: .whitespacesAndNewlines)
-        return String(s.prefix(2000))
+        // Raw retention ceiling only — the per-call budget (`scanCharLimit`,
+        // user-set) is applied by `chatFittingWindow` at prompt-build time.
+        return String(s.prefix(LLMConfig.scanCharLimitRange.upperBound))
     }
 
     /// Base64 → text, or nil when the input genuinely isn't base64. Tolerates a part

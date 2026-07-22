@@ -55,4 +55,28 @@ final class SpamContextTests: XCTestCase {
     func test_clauseDegradesToTagOnlyWithNothingResolved() {
         XCTAssertEqual(QueryBuilder.notSpamClause(inboxClause: "", junkPaths: []), "(tag:spam)")
     }
+
+    // MARK: - external deletes (owner ruling 2026-07-22: teach, don't resurrect)
+
+    /// A phone-deleted message (server Trash, no `deleted` tag) must be FOUND by
+    /// the thread-level not-spam so the decision teaches…
+    func test_clauseAlsoCoversTrashFolders() {
+        let clause = QueryBuilder.notSpamClause(inboxClause: "folder:\"acct/INBOX\"",
+                                                junkPaths: ["acct/Junk"], trashPaths: ["acct/Trash"])
+        XCTAssertEqual(clause,
+            "(tag:spam or (folder:\"acct/INBOX\") or folder:\"acct/Junk\" or folder:\"acct/Trash\")")
+    }
+
+    /// …while the restore side must EXCLUDE trash-located copies, so the same
+    /// decision never resurrects mail another client buried.
+    func test_excludingTrashLocated_scopesOutTrashFolders() {
+        XCTAssertEqual(
+            TriageEngine.excludingTrashLocated("thread:x and not tag:deleted",
+                                               trashPaths: ["acct/Trash", "gmail/[Gmail]/Trash"]),
+            "(thread:x and not tag:deleted) and not (folder:\"acct/Trash\" or folder:\"gmail/[Gmail]/Trash\")")
+    }
+
+    func test_excludingTrashLocated_isIdentityWithoutTrashFolders() {
+        XCTAssertEqual(TriageEngine.excludingTrashLocated("thread:x", trashPaths: []), "thread:x")
+    }
 }

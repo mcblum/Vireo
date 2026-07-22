@@ -11,7 +11,7 @@ enum AssistantTab: String, CaseIterable, Identifiable {
     var id: String { rawValue }
     var icon: String {
         switch self {
-        case .activity:      return "list.bullet.rectangle"
+        case .activity:      return "sparkles"
         case .workflows:     return "arrow.trianglehead.branch"
         case .subscriptions: return "bell.slash"
         case .logs:          return "doc.text"
@@ -20,7 +20,7 @@ enum AssistantTab: String, CaseIterable, Identifiable {
     }
     var title: String {
         switch self {
-        case .activity:      return "Assistant activity"
+        case .activity:      return "Assistant review"
         case .workflows:     return "Workflow activity"
         case .subscriptions: return "Subscriptions"
         case .logs:          return "Logs"
@@ -29,13 +29,41 @@ enum AssistantTab: String, CaseIterable, Identifiable {
     }
 }
 
+/// A deep-link into the assistant panel: which pane to land on next time it shows.
+/// Richer than a bare tab because the review tab has two scopes — the selected
+/// message's detail (default) and the recent-decisions feed (what Settings ▸
+/// Assistant's "Preview on recent mail" needs to be watching).
+enum AssistantPaneRequest: Equatable {
+    case tab(AssistantTab)
+    /// The review tab's recent-decisions feed.
+    case recentActivity
+    /// The review tab's per-message detail, pinned to this Message-ID (the
+    /// reader banner's pop-out) until the selection moves on.
+    case messageDetail(String)
+}
+
 struct AssistantPanel: View {
     @EnvironmentObject var assistant: AssistantEngine
     @EnvironmentObject var state: AppState
+    @EnvironmentObject var activity: LLMActivityLog   // per-message detail lookups
+    @EnvironmentObject var selection: SelectionModel  // the detail scope follows selection
     @Environment(\.colorScheme) private var scheme
     @Environment(\.openWindow) private var openWindow
     @State private var confirmingReset = false
     @State private var tab: AssistantTab = .activity
+
+    /// The review tab's two scopes: the selected message's detail (the default,
+    /// normal-user face) and the chronological decisions feed (the tuning/audit
+    /// view, one segment over).
+    enum ActivityScope: String, CaseIterable, Identifiable {
+        case message, recent
+        var id: String { rawValue }
+        var title: String { self == .message ? "This Message" : "Recent Activity" }
+    }
+    @State private var scope: ActivityScope = .message
+    /// Message-ID the banner pop-out pinned the detail to — beats the live
+    /// selection until the user selects something else.
+    @State private var detailMessageID: String? = nil
 
     private var modeBinding: Binding<AssistantMode> {
         Binding(get: { state.llm.mode },
@@ -97,39 +125,43 @@ struct AssistantPanel: View {
         .onChange(of: state.llm.isConfigured) {
             if !state.llm.isConfigured && tab == .chat { tab = .activity }
         }
-        // Deep-link: land on a requested tab (Settings ▸ Workflows' "View all
-        // activity" jumps to the workflow traces here).
-        .onAppear(perform: consumeRequestedTab)
-        .onChange(of: state.requestedAssistantTab) { consumeRequestedTab() }
+        // Deep-link: land on a requested pane (Settings ▸ Workflows' "View all
+        // activity" jumps to the workflow traces; the reader banner's pop-out
+        // lands on that message's detail; Settings' preview opens the feed).
+        .onAppear(perform: consumeRequestedPane)
+        .onChange(of: state.requestedAssistantPane) { consumeRequestedPane() }
+        // A pinned detail is only meaningful for the selection it came from —
+        // moving on returns the detail scope to following the selection.
+        .onChange(of: selection.selectedMessageID) { detailMessageID = nil }
     }
 
-    private func consumeRequestedTab() {
-        guard let requested = state.requestedAssistantTab else { return }
-        tab = requested
-        state.requestedAssistantTab = nil
+    private func consumeRequestedPane() {
+        guard let requested = state.requestedAssistantPane else { return }
+        switch requested {
+        case .tab(let t):
+            tab = t
+        case .recentActivity:
+            tab = .activity; scope = .recent
+        case .messageDetail(let id):
+            tab = .activity; scope = .message; detailMessageID = id
+        }
+        state.requestedAssistantPane = nil
     }
 
     /// The selected tab's content.
     @ViewBuilder private var content: some View {
         switch tab {
         case .activity:
-            // Activity is an AI feature — when the assistant is off, guide the user to
-            // turn it on rather than showing an empty log. (Logs & Subscriptions still work.)
+            // Review is an AI feature — when the assistant is off, guide the user to
+            // turn it on rather than showing an empty pane. (Logs & Subscriptions still work.)
             if state.llm.isConfigured {
-                AssistantActivityView(log: state.llmActivity,
-                                      senderRules: state.senderRules,
-                                      retrying: assistant.retryingMessageIDs,
-                                      onReveal: { entry in
-                                          if let mid = entry.messageID {
-                                              // Already-moved mail lives in Spam — switch there so it can be highlighted.
-                                              state.revealMessage(mid, in: entry.applied == true ? "spam" : "inbox")
-                                          }
-                                      },
-                                      onApprove: { state.approveFlagged($0) },
-                                      onReject: { state.rejectFlagged($0, reason: $1) },
-                                      onUnspam: { state.unmarkSpam($0) },
-                                      onRetry: { assistant.retryAssistant($0) },
-                                      onReclassifySpam: { state.flagAsSpam($0, reason: "") })
+                VStack(spacing: 0) {
+                    scopeBar
+                    switch scope {
+                    case .message: messageDetail
+                    case .recent:  recentFeed
+                    }
+                }
             } else {
                 aiDisabledPrompt
             }
@@ -152,6 +184,54 @@ struct AssistantPanel: View {
                 aiDisabledPrompt
             }
         }
+    }
+
+    /// The review tab's scope switch — per-message detail vs. the decisions feed.
+    private var scopeBar: some View {
+        Picker("", selection: $scope) {
+            ForEach(ActivityScope.allCases) { Text($0.title).tag($0) }
+        }
+        .pickerStyle(.segmented).labelsHidden()
+        .padding(.horizontal, 12).padding(.vertical, 8)
+    }
+
+    /// Candidate ids for the detail scope, in priority order: the banner pop-out's
+    /// pinned id, then the collapsed single-message focus, then the list selection.
+    private var detailCandidateIDs: [String?] {
+        [detailMessageID, selection.focusedMessageID, selection.selectedMessageID]
+    }
+
+    private var messageDetail: some View {
+        let entry = AssistantMessageDetailView.resolveEntry(ids: detailCandidateIDs,
+                                                            byMessage: activity.byMessage)
+        let trusted = entry.flatMap { MailSender.extractAddress($0.from) }
+            .map(state.senderRules.contains) ?? false
+        return AssistantMessageDetailView(
+            entry: entry,
+            hasSelection: detailCandidateIDs.contains { $0 != nil },
+            isTrusted: trusted,
+            isRetrying: entry?.messageID.map(assistant.retryingMessageIDs.contains) ?? false,
+            onApprove: { state.approveFlagged($0) },
+            onReject: { state.rejectFlagged($0, reason: $1) },
+            onUnspam: { state.unmarkSpam($0) },
+            onRetry: { assistant.retryAssistant($0) })
+    }
+
+    private var recentFeed: some View {
+        AssistantActivityView(log: state.llmActivity,
+                              senderRules: state.senderRules,
+                              retrying: assistant.retryingMessageIDs,
+                              onReveal: { entry in
+                                  if let mid = entry.messageID {
+                                      // Already-moved mail lives in Spam — switch there so it can be highlighted.
+                                      state.revealMessage(mid, in: entry.applied == true ? "spam" : "inbox")
+                                  }
+                              },
+                              onApprove: { state.approveFlagged($0) },
+                              onReject: { state.rejectFlagged($0, reason: $1) },
+                              onUnspam: { state.unmarkSpam($0) },
+                              onRetry: { assistant.retryAssistant($0) },
+                              onReclassifySpam: { state.flagAsSpam($0, reason: "") })
     }
 
     /// Shown on the AI tabs when the assistant is unconfigured — the inspector itself

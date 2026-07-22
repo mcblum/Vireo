@@ -55,3 +55,47 @@ struct UndoToast: View {
         }
     }
 }
+
+/// Transient failure capsule sharing UndoToast's slot and styling — no Undo
+/// action, just the plain truth that an operation could NOT be applied
+/// (UndoModel.notice: ops must never end in silence). Lives a little longer
+/// than the undo toast so the explanation can actually be read. Dismiss
+/// follows Rule #0 via `HoverIconButton`.
+struct NoticeToast: View {
+    let notice: UndoModel.Notice
+    let onDismiss: () -> Void
+
+    private static let lifetime: Duration = .seconds(9)
+
+    var body: some View {
+        HStack(spacing: 10) {
+            Image(systemName: "exclamationmark.triangle")
+                .font(.callout)
+                .foregroundStyle(.orange)
+            Text(notice.text)
+                .font(.callout)
+                .foregroundStyle(.primary)
+                .lineLimit(2)
+                .fixedSize(horizontal: false, vertical: true)
+            HoverIconButton(size: CGSize(width: 22, height: 22), action: onDismiss) {
+                Image(systemName: "xmark").font(.caption2).foregroundStyle(.secondary)
+            }
+            .help("Dismiss")
+        }
+        .padding(.leading, 14)
+        .padding(.trailing, 6)
+        .padding(.vertical, 7)
+        .frame(maxWidth: 440)
+        .background(
+            Capsule(style: .continuous)
+                .fill(.regularMaterial)
+                .overlay(Capsule(style: .continuous).strokeBorder(Color(nsColor: .separatorColor), lineWidth: 0.5))
+        )
+        .shadow(color: .black.opacity(0.18), radius: 12, x: 0, y: 4)
+        .task(id: notice.id) {
+            try? await Task.sleep(for: Self.lifetime)
+            guard !Task.isCancelled else { return }
+            onDismiss()
+        }
+    }
+}

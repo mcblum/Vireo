@@ -73,6 +73,19 @@ struct LLMConfig: Codable, Equatable {
     /// which keeps summaries free (one combined call). Set a different — e.g. cheaper —
     /// model to summarize with it instead; scanned mail then costs a second call.
     var summaryModel: String = ""
+    /// Max characters of message text one scan call may carry (body snippet;
+    /// thread context rides on top and is dropped first under pressure). The
+    /// default is sized for Apple Intelligence's on-device session window —
+    /// 4,096 tokens SHARED by the instructions, the content, and the response —
+    /// so no fixed number is provably safe: when a provider still reports an
+    /// overflow, the classifier retries with progressively less content
+    /// (LLMClassifier.chatFittingWindow). Server models with bigger windows can
+    /// raise this for richer judgments and summaries.
+    var scanCharLimit: Int = LLMConfig.defaultScanCharLimit
+    static let defaultScanCharLimit = 2_000
+    /// Settings bounds: below the floor the model has nothing to judge; the
+    /// ceiling is what `cleanBody` retains before budgeting even applies.
+    static let scanCharLimitRange = 500...12_000
 
     static let `default` = LLMConfig()
 
@@ -126,7 +139,7 @@ struct LLMConfig: Codable, Equatable {
     var summariesUseSeparateModel: Bool { !summaryModel.isEmpty && summaryModel != model }
 
     enum CodingKeys: String, CodingKey {
-        case enabled, backend, baseURL, model, spamDetection, mode, corrections, structuredCorrections, summaries, summaryModel, summaryStyle, spamGuidance
+        case enabled, backend, baseURL, model, spamDetection, mode, corrections, structuredCorrections, summaries, summaryModel, summaryStyle, spamGuidance, scanCharLimit
     }
     private enum LegacyKeys: String, CodingKey { case observeOnly }   // migrate the old bool
     init() {}
@@ -141,6 +154,8 @@ struct LLMConfig: Codable, Equatable {
         structuredCorrections = try c.decodeIfPresent([AssistantCorrection].self, forKey: .structuredCorrections) ?? []
         summaries = try c.decodeIfPresent(Bool.self, forKey: .summaries) ?? false
         summaryModel = try c.decodeIfPresent(String.self, forKey: .summaryModel) ?? ""
+        scanCharLimit = (try c.decodeIfPresent(Int.self, forKey: .scanCharLimit) ?? LLMConfig.defaultScanCharLimit)
+            .clamped(to: LLMConfig.scanCharLimitRange)
         summaryStyle = try c.decodeIfPresent(String.self, forKey: .summaryStyle) ?? ""
         spamGuidance = try c.decodeIfPresent(String.self, forKey: .spamGuidance) ?? ""
         if let m = try c.decodeIfPresent(AssistantMode.self, forKey: .mode) {
@@ -177,6 +192,14 @@ struct AssistantCorrection: Codable, Equatable {
             : "Mail like “\(subject)” from \(sender) is legitimate — do NOT mark it spam."
         guard let reason, !reason.isEmpty else { return base }
         return "\(base) Reason: \(reason)"
+    }
+}
+
+extension Comparable {
+    /// The value pinned into `range` — shared by config decode and the Settings
+    /// field so an out-of-bounds scan limit can't arrive from either door.
+    func clamped(to range: ClosedRange<Self>) -> Self {
+        min(max(self, range.lowerBound), range.upperBound)
     }
 }
 

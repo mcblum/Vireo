@@ -243,15 +243,25 @@ struct MessageListView: View {
         // clears the optimistic-hide set so a just-undone row reappears immediately,
         // even if its triage reload hadn't committed yet.
         .overlay(alignment: .bottom) {
-            if let op = undoModel.toast {
-                UndoToast(operation: op,
-                          onUndo: { optimisticallyHidden = []; state.undo() },
-                          onDismiss: { if undoModel.toast?.id == op.id { undoModel.toast = nil } })
-                    .padding(.bottom, Theme.bottomBarHeight + Theme.sidebarBottomInset + 10)
-                    .transition(.move(edge: .bottom).combined(with: .opacity))
+            // The failure notice stacks ABOVE the undo toast when both are live
+            // (rare — e.g. a bulk gesture where one op applied and one couldn't).
+            VStack(spacing: 8) {
+                if let n = undoModel.notice {
+                    NoticeToast(notice: n,
+                                onDismiss: { if undoModel.notice?.id == n.id { undoModel.notice = nil } })
+                        .transition(.move(edge: .bottom).combined(with: .opacity))
+                }
+                if let op = undoModel.toast {
+                    UndoToast(operation: op,
+                              onUndo: { optimisticallyHidden = []; state.undo() },
+                              onDismiss: { if undoModel.toast?.id == op.id { undoModel.toast = nil } })
+                        .transition(.move(edge: .bottom).combined(with: .opacity))
+                }
             }
+            .padding(.bottom, Theme.bottomBarHeight + Theme.sidebarBottomInset + 10)
         }
         .animation(.spring(response: 0.32, dampingFraction: 0.86), value: undoModel.toast?.id)
+        .animation(.spring(response: 0.32, dampingFraction: 0.86), value: undoModel.notice?.id)
         .task(id: state.reloadKey) { await reload() }
         .onChange(of: loadAll) { if loadAll { Task { await reload() } } }   // "Load all" → re-query uncapped
         // Recompute the cached view ONLY when an input changes (never on selection).

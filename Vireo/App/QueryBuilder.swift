@@ -211,10 +211,16 @@ struct QueryBuilder {
 
     /// Pure core (tests pin it) — the Not Spam rescue selector's spam-side arm;
     /// see the doc on `AppState.notSpamClause()`.
-    nonisolated static func notSpamClause(inboxClause: String, junkPaths: [String]) -> String {
+    nonisolated static func notSpamClause(inboxClause: String, junkPaths: [String],
+                                          trashPaths: [String] = []) -> String {
         var clauses = ["tag:spam"]
         if !inboxClause.isEmpty { clauses.append("(\(inboxClause))") }
         clauses += junkPaths.map { "folder:\"\($0)\"" }
+        // Externally-deleted copies too (a phone delete lands in the server Trash
+        // with NO `deleted` tag): the decision must still FIND them so it teaches
+        // — applySpamLabel keeps them buried (owner ruling 2026-07-22, extending
+        // the 2026-07-17 "teach, don't restore" ruling to external deletes).
+        clauses += trashPaths.map { "folder:\"\($0)\"" }
         return "(\(clauses.joined(separator: " or ")))"
     }
 

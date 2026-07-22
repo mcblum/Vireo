@@ -135,6 +135,17 @@ pill row stays ONE row at any column width.
 | **`SidebarRow`** | `Features/Sidebar/SidebarView.swift` | Sidebar rows (smart mailboxes, accounts, groups). Full-bleed selection, indent, chevron, ⋯ menu. |
 | `ThreadRow` / `ThreadChildRow` | `Features/MessageList/MessageListView.swift` | Message-list rows (and expanded-thread sub-rows). Feature-local; not for reuse elsewhere. |
 
+### Toasts (transient bottom-of-list capsules)
+
+| Component | File | Use it for |
+|-----------|------|-----------|
+| **`UndoToast`** | `UI/UndoToast.swift` | The "· Undo" capsule after a reversible triage action (driven by `UndoModel.toast`). Auto-dismisses ~6s. |
+| **`NoticeToast`** | `UI/UndoToast.swift` | A failure notice — an op that could NOT be applied (driven by `UndoModel.notice` via `showNotice`). Ops must never end in silence. Orange warning glyph, no action button, auto-dismisses ~9s. |
+
+Both share the capsule treatment: `.regularMaterial` fill, hairline
+`separatorColor` stroke, soft shadow, dismiss `HoverIconButton` (Rule #0). They
+stack (notice above undo) in the message list's bottom overlay slot.
+
 **`HoverRow`** — `RoundedRectangle` `Theme.controlRadius`; selected = neutral grey
 `secondary` 0.30 + semibold content in the caller (DESIGN.md rule 4 — never an
 accent fill); hover = `secondary` ~0.12; trailing controls fade in on hover only

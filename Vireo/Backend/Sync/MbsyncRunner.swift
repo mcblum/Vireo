@@ -136,6 +136,35 @@ actor MbsyncRunner {
                 }
             }
         }
+        // LAN-blip resilience (recurring field find, 2026-06→07): the launch
+        // burst opens a dozen connections to one host at once and macOS
+        // sporadically answers "No route to host" for a LAN server that is UP —
+        // IDLE reconnects to the very same host seconds later. One delayed
+        // retry for connection-class failures, and only when OTHER channels
+        // succeeded: a truly-down network/server still reports honestly, with
+        // no added delay.
+        let retriable = Self.connectionRetryChannels(failures: report.failures,
+                                                     anySucceeded: !report.succeeded.isEmpty)
+        if !retriable.isEmpty {
+            DebugLog.warn("sync: \(retriable.count) channel(s) failed with connection errors — retrying once in \(Int(Self.connectionRetryDelay))s")
+            try? await Task.sleep(for: .seconds(Self.connectionRetryDelay))
+            for channel in retriable where !Task.isCancelled {
+                guard let account = pulling.first(where: { $0.maildir == channel }) else { continue }
+                do {
+                    try await runPull(rcURL: rcURL,
+                                      target: Self.invocationTarget(channel: channel, box: box),
+                                      onProgress: onProgress)
+                    report.succeeded.append(channel)
+                    report.failures.removeAll { $0.channel == channel }
+                    DebugLog.log("sync: channel \(channel) recovered on retry")
+                } catch {
+                    let raw = (error as? SyncError).flatMap {
+                        if case .mbsync(let stderr) = $0 { return stderr.split(separator: "\n").first.map(String.init) } else { return nil }
+                    } ?? error.localizedDescription
+                    DebugLog.error("sync: channel \(channel) (\(account.address)) retry FAILED [raw: \(raw)]")
+                }
+            }
+        }
         // Nothing synced at all → the caller's existing failure path (incl. the
         // transient-network retry) still applies; single-account setups and the
         // integration tests keep their throw-on-failure contract.
@@ -143,6 +172,35 @@ actor MbsyncRunner {
             throw SyncError.mbsync(first.raw)
         }
         return report
+    }
+
+    /// How long the one connection-failure retry waits — long enough for the
+    /// launch burst / Wi-Fi blip to clear, short enough that the status line's
+    /// "partial" verdict still arrives promptly when the retry also fails.
+    static let connectionRetryDelay: TimeInterval = 10
+
+    /// The stderr phrases that mean "couldn't reach the host at all" — the only
+    /// failure class the delayed retry may touch (auth/TLS/UIDVALIDITY failures
+    /// are deterministic; retrying them would just double the noise).
+    static let connectionFailurePhrases = [
+        "no route to host", "network is unreachable", "connection refused",
+        "could not resolve host", "name resolution", "timed out",
+        "connection reset", "host is down", "network is down",
+    ]
+
+    /// Whether a channel failure is connection-class (see above). Pure for tests.
+    static func isTransientConnectionFailure(stderr: String) -> Bool {
+        let s = stderr.lowercased()
+        return connectionFailurePhrases.contains { s.contains($0) }
+    }
+
+    /// Which failed channels earn the one delayed retry: connection-class
+    /// failures, and ONLY when at least one channel succeeded (all-failed means
+    /// the network or server is genuinely down — report it, don't stall).
+    /// Pure for tests.
+    static func connectionRetryChannels(failures: [ChannelFailure], anySucceeded: Bool) -> [String] {
+        guard anySucceeded else { return [] }
+        return failures.filter { isTransientConnectionFailure(stderr: $0.raw) }.map(\.channel)
     }
 
     // MARK: - Failure hardening (0.0.39)
@@ -167,10 +225,7 @@ actor MbsyncRunner {
         if s.contains("certificate") || s.contains("ssl") || s.contains("tls") {
             return "Couldn't make a secure connection to the server (certificate/TLS problem)."
         }
-        for phrase in ["no route to host", "network is unreachable", "connection refused",
-                       "could not resolve host", "name resolution", "timed out",
-                       "connection reset", "host is down", "network is down"]
-        where s.contains(phrase) {
+        if connectionFailurePhrases.contains(where: s.contains) {
             return "Couldn't reach the mail server — the network or the server looks down."
         }
         // Fallback: mbsync's own last line, which at least names the operation.

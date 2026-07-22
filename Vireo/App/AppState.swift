@@ -621,10 +621,11 @@ final class AppState: ObservableObject {
     /// Deep-link one level further: the workflow Settings ▸ Workflows should
     /// select on arrival (the "Create Workflow from Search/Nest" paths).
     @Published var requestedWorkflowID: UUID? = nil
-    /// Deep-link into the assistant panel: land on a specific tab next time it
+    /// Deep-link into the assistant panel: land on a specific pane next time it
     /// shows (AssistantPanel consumes and clears it) — e.g. Settings ▸
-    /// Workflows' "View all activity" jumping to the Workflow activity tab.
-    @Published var requestedAssistantTab: AssistantTab? = nil
+    /// Workflows' "View all activity" jumping to the Workflow activity tab, or
+    /// the reader banner's pop-out landing on that message's review detail.
+    @Published var requestedAssistantPane: AssistantPaneRequest? = nil
 
     init() {
         // Debounce live typing into the query layer. Synchronous didSet hook:
@@ -1166,11 +1167,21 @@ final class AppState: ObservableObject {
         // churned every observer for nothing. On error, assume changed (a spurious
         // refresh is safe; a skipped real one is not).
         let changed = (try? await sync.reindex()) ?? true
+        // Hygiene runs EVERY pass, not only on changed reindexes: a server-side
+        // move (a phone delete) lands in one sync, and if that pass's tag write
+        // fails or races, gating on `changed` left the stale inbox row until the
+        // next NEW mail arrived — half an hour, in the 2026-07-22 field find.
+        // Idempotent + indexed, so the steady-state pass is a cheap no-op.
+        let retagged = await retagAfterIndex()   // inbox hygiene + spam mirror + bogofilter (all fast)
         if changed {
-            await retagAfterIndex()        // inbox hygiene + spam mirror + bogofilter (all fast)
             await notmuch.clearThreadCache()
             mailArrived += 1              // new mail → the list does a full re-query (not a scoped reconcile)
             inboxVersion += 1              // surface new mail NOW — never blocked on the LLM
+        } else if retagged {
+            // Quiet reindex but hygiene corrected tags (e.g. an externally-moved
+            // message dropped out of the inbox) — the list must re-query to show it.
+            await notmuch.clearThreadCache()   // row tags are baked into cached summaries
+            inboxVersion += 1
         }
         // The assistant's LLM review is the slow part (model calls), so run it DETACHED:
         // the list already shows the mail; verdict badges fill in when it finishes.
@@ -2237,7 +2248,8 @@ final class AppState: ObservableObject {
     /// "(inbox) or tag:spam" selector matched nothing — "Not Spam" from the
     /// Spam folder view silently did nothing for them.
     private func notSpamClause() -> String {
-        QueryBuilder.notSpamClause(inboxClause: inboxFolderClause(), junkPaths: junkFolderPaths())
+        QueryBuilder.notSpamClause(inboxClause: inboxFolderClause(), junkPaths: junkFolderPaths(),
+                                   trashPaths: trashFolderPaths())
     }
     /// Batched read/unread for a multi-selection — ONE notmuch pass over a single
     /// selector. Per-thread toggling fired N concurrent `notmuch tag` writes that
@@ -2486,7 +2498,8 @@ final class AppState: ObservableObject {
     func sentFolderClause() -> String { folderStore.sentFolderClause() }
 
     // Post-index pass + is:human screen (forwarded — the pipeline owns them).
-    private func retagAfterIndex() async { await spamPipeline.retagAfterIndex() }
+    @discardableResult
+    private func retagAfterIndex() async -> Bool { await spamPipeline.retagAfterIndex() }
     private func screenSenders() async { await spamPipeline.screenSenders() }
     func setSenderOverride(_ verdict: SenderOverrideStore.Verdict?, for address: String) {
         spamPipeline.setSenderOverride(verdict, for: address)
@@ -2598,7 +2611,8 @@ final class AppState: ObservableObject {
                 self.inboxVersion += 1
             },
             rebuildSpamFilter: { [weak self] in self?.rebuildSpamFilter() },
-            pushUndo: { [weak self] in self?.undoModel.push($0) }))
+            pushUndo: { [weak self] in self?.undoModel.push($0) },
+            notifyOpFailed: { [weak self] in self?.undoModel.showNotice($0) }))
 
     /// The op queue, owned by the triage engine (forwarded — the E2E harness
     /// quiesces it, and diagnostics read its pending count).

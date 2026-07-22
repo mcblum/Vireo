@@ -596,7 +596,7 @@ struct WorkflowsSettings: View {
                 HStack {
                     Spacer()
                     TextPillButton(title: "View all activity", tint: .secondary) {
-                        state.requestedAssistantTab = .workflows
+                        state.requestedAssistantPane = .tab(.workflows)
                         state.showAssistantDrawer = true
                         // Settings is its own window; the panel is in the main one.
                         NSApp.windows.first { $0.frameAutosaveName == "VireoMain" }?

@@ -25,6 +25,19 @@ final class UndoModel: ObservableObject {
     /// is dismissed or times out; the op stays on `stack` for ⌘Z regardless.
     @Published var toast: UndoableOperation?
 
+    /// A transient failure notice ("Couldn't apply — …") sharing the toast slot.
+    /// Ops must never end in silence: a triage verb whose capture finds nothing
+    /// even after the sync-chain retry says so here instead of no-op'ing
+    /// invisibly (field find 2026-07-22: Not Spam on a phone-deleted message).
+    struct Notice: Identifiable, Equatable {
+        let id = UUID()
+        let text: String
+    }
+    @Published var notice: Notice?
+
+    /// Surface a failure notice (replaces any current one — newest wins).
+    func showNotice(_ text: String) { notice = Notice(text: text) }
+
     private let stackLimit = 20
 
     /// A reversible mailbox op is available (a held send is AppState's concern).

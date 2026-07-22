@@ -137,6 +137,7 @@ final class AssistantEngine: ObservableObject {
                       corrections: llm.corrections, structuredCorrections: llm.structuredCorrections,
                       summaries: summaries ?? llm.summaries,
                       summaryStyle: llm.summaryStyle, spamGuidance: llm.spamGuidance,
+                      scanCharLimit: llm.scanCharLimit,
                       summaryClient: summaryClient,
                       onVerdict: { [weak self] mid, spam in
                           await self?.applyLLMTags(messageID: mid, spam: spam)

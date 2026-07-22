@@ -90,13 +90,26 @@ final class SpamPipeline {
     /// The correctness + classification pass after each reindex. Re-entrancy-guarded
     /// so overlapping index passes (the periodic one mid-sync + the final one) don't
     /// double-run it.
-    func retagAfterIndex() async {
-        guard !isRetagging else { return }
+    /// The hygiene strip's target set, counted BEFORE the write so a quiet sync
+    /// can tell the list to re-query when hygiene actually changed something.
+    /// Names spam/deleted to lift notmuch's exclusion — a server-trashed file
+    /// with a stale `inbox` tag is exactly what this pass exists to catch.
+    /// Pure so the exclusion-lifting is unit-testable.
+    nonisolated static func staleInboxQuery(inboxClause: String) -> String {
+        "tag:inbox and not (\(inboxClause)) and (tag:spam or not tag:spam) and (tag:deleted or not tag:deleted)"
+    }
+
+    /// Returns whether the user-visible passes (inbox hygiene, server-spam
+    /// mirror) had anything to correct — the caller re-queries the list on a
+    /// quiet sync only when they did.
+    @discardableResult
+    func retagAfterIndex() async -> Bool {
+        guard !isRetagging else { return false }
         isRetagging = true
         defer { isRetagging = false }
 
         let inboxClause = folders.inboxFolderClause()
-        guard !inboxClause.isEmpty else { return }
+        guard !inboxClause.isEmpty else { return false }
         // Safety: only run the hygiene strip if the INBOX maildirs actually exist on
         // disk. A bogus clause matching nothing would make `tag:inbox and not (…)`
         // match EVERYTHING and nuke every inbox tag. (A filesystem check, not a
@@ -105,17 +118,29 @@ final class SpamPipeline {
         let inboxDirsExist = hooks.accounts().contains {
             fm.fileExists(atPath: "\(MbsyncConfig.maildirRoot)/\($0.maildir)/INBOX/cur")
         }
-        guard inboxDirsExist else { DebugLog.log("spam: no INBOX maildir on disk — skipping retag"); return }
+        guard inboxDirsExist else { DebugLog.log("spam: no INBOX maildir on disk — skipping retag"); return false }
         // 1. Inbox hygiene: `inbox` only for mail physically in an INBOX folder.
-        try? await notmuch.tag(remove: ["inbox"], matching: "tag:inbox and not (\(inboxClause))", lane: .background)
+        //    Counted first (did a server-side move leave a stale tag?), and the
+        //    write is LOGGED on failure, not swallowed: a lost single-writer race
+        //    here once left a phone-deleted message showing in the inbox for half
+        //    an hour with zero diagnostic trace (field find 2026-07-22).
+        let staleInbox = (try? await notmuch.count(.freeText(Self.staleInboxQuery(inboxClause: inboxClause)),
+                                                   includeSnoozed: true, lane: .background)) ?? 0
+        do { try await notmuch.tag(remove: ["inbox"], matching: "tag:inbox and not (\(inboxClause))", lane: .background) }
+        catch { DebugLog.log("spam: inbox hygiene tag write FAILED (\(staleInbox) stale): \(error)") }
         // 2. Mirror the server's spam decision — once per message (the `spam-checked`
         //    marker also stops a just-rescued "Not Spam" message being re-flagged
         //    before its file relocates out of the Spam folder).
+        var mirrored = 0
         let junk = folders.junkFolderPaths()
         if !junk.isEmpty {
             let q = junk.map { "folder:\"\($0)\"" }.joined(separator: " or ")
-            try? await notmuch.tag(add: ["spam", "spam-checked"], remove: ["inbox"],
-                                   matching: "(\(q)) and not tag:spam-checked", lane: .background)
+            let mirrorQuery = "(\(q)) and not tag:spam-checked and (tag:spam or not tag:spam) and (tag:deleted or not tag:deleted)"
+            mirrored = (try? await notmuch.count(.freeText(mirrorQuery), includeSnoozed: true, lane: .background)) ?? 0
+            do {
+                try await notmuch.tag(add: ["spam", "spam-checked"], remove: ["inbox"],
+                                      matching: "(\(q)) and not tag:spam-checked", lane: .background)
+            } catch { DebugLog.log("spam: server-spam mirror tag write FAILED (\(mirrored) pending): \(error)") }
             // A junk-folder copy means any Vireo-owed spam move LANDED — clear the
             // routing marker. From here on, this message reappearing in an INBOX
             // folder means the server (another client's "Not spam") put it there,
@@ -142,11 +167,13 @@ final class SpamPipeline {
         //     idempotent DB op over ALL history — the clause IS its own backfill,
         //     no budgeted screening-style pass needed.
         try? await notmuch.tag(add: ["event"], matching: Self.eventTagClause, lane: .background)
+        let corrected = staleInbox > 0 || mirrored > 0
         // 3. Learned classifier on new inbox arrivals.
-        guard hooks.spamFilteringEnabled() else { return }
+        guard hooks.spamFilteringEnabled() else { return corrected }
         if !spamBootstrapped { await bootstrap(inboxClause: inboxClause) }
-        guard spamBootstrapped else { return }   // don't classify on an untrained filter
+        guard spamBootstrapped else { return corrected }   // don't classify on an untrained filter
         await classifyNewInbox(inboxClause: inboxClause)
+        return corrected
         // NOTE: the LLM assistant catch-up is deliberately NOT awaited here. It's the slow
         // step (model calls), and blocking on it made newly-synced mail take ages to
         // appear. indexNewMail() kicks it off in the background AFTER it surfaces the mail

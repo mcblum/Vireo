@@ -40,6 +40,10 @@ final class TriageEngine {
         var rebuildSpamFilter: @MainActor () -> Void
         /// Record an operation on the (observed) UndoModel stack.
         var pushUndo: @MainActor (UndoableOperation) -> Void
+        /// Surface a user-visible failure notice (UndoModel.showNotice) — a
+        /// user-sourced op whose capture resolves nothing must say so, never
+        /// end in silence.
+        var notifyOpFailed: @MainActor (String) -> Void
     }
 
     private let notmuch: NotmuchClient
@@ -95,6 +99,11 @@ final class TriageEngine {
         Task {
             // Capture file locations BEFORE tagging (notmuch still resolves them).
             let files = await capturedFiles(matching: selector)
+            // Same never-silent rule as applySpamLabel: an empty capture after the
+            // sync-chain retry means the delete can't take effect — say so.
+            if files.isEmpty, source == .user {
+                hooks.notifyOpFailed("Couldn't delete — the message isn't where Vireo expected it. It may have been moved or deleted on the server already.")
+            }
             // Which of these the user hadn't read yet — undo restores exactly that
             // state (a read message must NOT come back as unread).
             let unreadIDs = (try? await notmuch.messageIDs(matching: "(\(selector)) and tag:unread")) ?? []
@@ -210,6 +219,19 @@ final class TriageEngine {
     /// The mail-state half of a spam decision: capture the files, tag, and relocate.
     /// It does NOT call the reactions directly — it PUBLISHES a `.spamDecision`, and the
     /// listeners (training, assistant sync, future plugins) each do their own thing.
+    /// Narrow `selector` to copies NOT living in a trash folder — the
+    /// externally-deleted case: another client's delete lands in the server
+    /// Trash with no `deleted` tag, so the tag-based guard can't see it. A
+    /// not-spam decision on such mail teaches but must not resurrect (owner
+    /// ruling 2026-07-22: the assistant only ever files inbox→Spam, so a trash
+    /// location is always some other actor's deliberate choice). Pure so the
+    /// selector shape is unit-testable.
+    nonisolated static func excludingTrashLocated(_ selector: String, trashPaths: [String]) -> String {
+        guard !trashPaths.isEmpty else { return selector }
+        let clause = trashPaths.map { "folder:\"\($0)\"" }.joined(separator: " or ")
+        return "(\(selector)) and not (\(clause))"
+    }
+
     func applySpamLabel(selector: String, spam: Bool, reason: String? = nil, source: MailEventSource = .user) {
         Task {
             // Capture with exclusions lifted: the message may itself be tag:spam (a
@@ -220,11 +242,23 @@ final class TriageEngine {
             // without changing which message matches (see `unexcludedSelector`).
             let files = await capturedFiles(
                 matching: "(\(selector)) and (tag:deleted or not tag:deleted) and (tag:spam or not tag:spam)")
+            // Nothing resolved even after riding out the sync chain — the message
+            // isn't where this selector looks (e.g. another device moved it to
+            // Trash and the folder-scoped clause can't see it). The tag writes
+            // below will no-op on the same selector, so for a USER gesture this
+            // must be said out loud, not swallowed (field find 2026-07-22).
+            if files.isEmpty, source == .user {
+                hooks.notifyOpFailed("Couldn't mark this \(spam ? "as spam" : "as not spam") — the message isn't in the inbox or Spam anymore. It may have been moved or deleted on the server.")
+            }
             // The subset a not-spam rescue MOVES: deleted copies stay in Trash (the
-            // ruling above), so the server rescue must skip them — `files` still
-            // carries them for training. Resolved here, before any tag changes.
+            // ruling above) — whether Vireo trashed them (`tag:deleted`) or another
+            // client did (file physically in a trash folder, no tag) — so the
+            // server rescue must skip both; `files` still carries them for training.
+            // Resolved here, before any tag changes.
+            let notDeleted = Self.excludingTrashLocated(
+                "(\(selector)) and not tag:deleted", trashPaths: folders.trashFolderPaths())
             let rescueFiles = spam ? files : (try? await notmuch.files(
-                matching: "(\(selector)) and not tag:deleted and (tag:spam or not tag:spam)")) ?? []
+                matching: "(\(notDeleted)) and (tag:spam or not tag:spam)")) ?? []
             // Tag immediately for instant feedback (mirrors trash/move).
             // `spam-routing` marks a filing VIREO owes the server: the reconcile
             // only re-routes marked files, and the junk mirror clears the marker
@@ -235,13 +269,16 @@ final class TriageEngine {
                 try? await notmuch.tag(add: ["spam", "spam-checked", "spam-routing"], remove: ["inbox"], matching: selector)
             } else {
                 // Not spam → clear the verdict; TRASHED mail stays trashed (field
-                // ruling 2026-07-17): "Not spam" on a message the user deliberately
-                // deleted means "trust this sender," not "bring it back" — Restore
-                // is the explicit un-delete. So `deleted` is untouched and `inbox`
-                // returns only to the non-deleted copies (a deleted message with a
-                // stray `inbox` tag would fight the trash reconcile).
+                // ruling 2026-07-17, extended 2026-07-22 to external deletes):
+                // "Not spam" on a message the user deliberately deleted — from
+                // Vireo (`tag:deleted`) or from another client (file in a trash
+                // folder, no tag) — means "trust this sender," not "bring it
+                // back"; Restore is the explicit un-delete. So `deleted` is
+                // untouched and `inbox` returns only to copies that are neither
+                // tag-deleted nor trash-located (a buried message with a stray
+                // `inbox` tag would fight the trash reconcile / hygiene pass).
                 try? await notmuch.tag(add: ["spam-checked"], remove: ["spam", "spam-routing"], matching: selector)
-                try? await notmuch.tag(add: ["inbox"], matching: "(\(selector)) and not tag:deleted")
+                try? await notmuch.tag(add: ["inbox"], matching: notDeleted)
             }
             // A USER decision is ground truth — set the `llm-reviewed` watermark (+ verdict
             // tags) NOW, synchronously, BEFORE routeSpamFiles triggers a sync → catch-up.
