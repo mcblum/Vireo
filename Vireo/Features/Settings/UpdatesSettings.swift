@@ -22,6 +22,7 @@ private struct UpdatesSettingsContent: View {
     // Mirrors Sparkle's persisted automaticallyChecksForUpdates (SPUUpdater isn't
     // observable) — seeded onAppear, written back on toggle.
     @State private var autoCheckUpdates = true
+    @State private var autoDownloadUpdates = true
 
     init(updater: SPUUpdater, updateReady: String?) {
         self.updater = updater
@@ -37,7 +38,9 @@ private struct UpdatesSettingsContent: View {
                     LabeledContent("Update ready") {
                         Text("Vireo \(ready)").foregroundStyle(Theme.accent)
                     }
-                    Text("Click “Relaunch to update” in the sidebar to install it.")
+                    Text(autoDownloadUpdates
+                         ? "Downloaded and ready — click “Relaunch to update” in the sidebar, or just quit Vireo and it installs itself."
+                         : "Choose Install now or Install on quit in the sidebar.")
                         .font(.caption).foregroundStyle(.secondary)
                 } else {
                     LabeledContent("Latest found",
@@ -58,11 +61,22 @@ private struct UpdatesSettingsContent: View {
                         .onChange(of: autoCheckUpdates) {
                             updater.automaticallyChecksForUpdates = autoCheckUpdates
                         }
-                    Tip("On by default. Vireo asks its update server for the latest version shortly after launch and about every 30 minutes; the request reveals your IP address and Vireo's version — nothing else. Updates never install without you clicking the sidebar's “Relaunch to update.” Turn this off and Vireo only checks when you press Check for Updates.", icon: "arrow.down.circle")
+                    Tip("On by default. Vireo asks its update server for the latest version shortly after launch and about every 30 minutes; the request reveals your IP address and Vireo's version — nothing else. Turn this off and Vireo only checks when you press Check for Updates.", icon: "arrow.down.circle")
+                }
+                VStack(alignment: .leading, spacing: 6) {
+                    Toggle("Download updates in the background", isOn: $autoDownloadUpdates)
+                        .onChange(of: autoDownloadUpdates) {
+                            updater.automaticallyDownloadsUpdates = autoDownloadUpdates
+                        }
+                        .disabled(!autoCheckUpdates)
+                    Tip("On by default. A new version downloads quietly, then the sidebar shows “Relaunch to update” — one click and it's running, no waiting. If you never click it, the update installs when you next quit Vireo, so you're on the new version the next time you open it. Turn this off to be asked first: the sidebar then offers **Install now** or **Install on quit**, and nothing downloads until you choose.", icon: "square.and.arrow.down")
                 }
             }
         }
         .formStyle(.grouped).padding()
-        .onAppear { autoCheckUpdates = updater.automaticallyChecksForUpdates }
+        .onAppear {
+            autoCheckUpdates = updater.automaticallyChecksForUpdates
+            autoDownloadUpdates = updater.automaticallyDownloadsUpdates
+        }
     }
 }

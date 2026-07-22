@@ -108,8 +108,16 @@ enum SmokeTest {
         // history of it silently never rendering). `--demo-update-pill` stages a
         // fake ready-update at launch; the pill's onAppear flips the probe, so an
         // unfired probe means the sidebar gate stopped inserting it.
+        // Both variants get a probe: the DOWNLOADED pill ("Relaunch to update") and
+        // the found-only pill ("Install now" / "On quit"). They are separate views
+        // behind a flag, so one rendering says nothing about the other — and this
+        // whole surface is only otherwise reachable by living through a real
+        // release cycle, which is how it stayed broken from 0.0.34 to 0.0.50.
         if CommandLine.arguments.contains("--demo-update-pill") {
-            assert("update pill renders (demo-staged)", updatePillDidRender)
+            assert("update pill renders (demo-staged, downloaded)", updatePillDidRender)
+        }
+        if CommandLine.arguments.contains("--demo-update-pill-found") {
+            assert("update pill renders (demo-staged, found-not-downloaded)", updatePillDidRender)
         }
 
         print("[smoke] \(failures == 0 ? "ALL PASS" : "\(failures) FAILED")")

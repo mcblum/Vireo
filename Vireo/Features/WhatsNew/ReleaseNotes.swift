@@ -20,6 +20,14 @@ struct ReleaseNote: Identifiable {
 enum ReleaseNotes {
     static let all: [ReleaseNote] = [
         ReleaseNote(
+            version: "0.0.51",
+            date: "July 2026",
+            headline: "Updates that update",
+            changes: [
+                "Software updates finally work the way they always should have. A new version now downloads quietly in the background, and only once it\u{2019}s ready does the sidebar show \u{201C}Relaunch to update\u{201D} \u{2014} one click and you\u{2019}re running it, with no waiting and no extra dialog. If you never click it, the update installs the next time you quit, so you simply open into the new version. (Previously the notification appeared before anything had downloaded, and clicking it popped open Vireo\u{2019}s installer window instead of just updating \u{2014} the button promised a relaunch it couldn\u{2019}t yet deliver.)",
+                "Prefer to be asked first? Turn off \u{201C}Download updates in the background\u{201D} in Settings \u{25B8} Updates, and the sidebar will offer Install now or Install on quit when a new version is found \u{2014} nothing downloads until you choose.",
+            ]),
+        ReleaseNote(
             version: "0.0.50",
             date: "July 2026",
             headline: "The assistant explains itself",
