@@ -20,6 +20,21 @@ struct ReleaseNote: Identifiable {
 enum ReleaseNotes {
     static let all: [ReleaseNote] = [
         ReleaseNote(
+            version: "0.0.52",
+            date: "July 2026",
+            headline: "Mail your server can\u{2019}t lose",
+            changes: [
+                "Vireo now keeps its own copy of every message it has ever seen \u{2014} and it costs essentially nothing. Each message is stored once and referenced twice, so the vault takes up no meaningful space until the day something actually goes wrong. Nothing to set up: it is already protecting the mail you have.",
+                "If a server ever loses mail \u{2014} a botched upgrade, a restore from an old backup, an account rebuilt from scratch \u{2014} those messages no longer disappear from your Mac when it syncs. They move to a new Purgatory nest in the sidebar, with their tags, dates and threads intact, and Vireo tells you it happened rather than letting years of mail quietly vanish behind a sync. (This is the situation that eats mail in practice: the server forgets, every client dutifully agrees, and the last copy is gone.)",
+                "Anything in Purgatory can be put back. Select one message or a hundred and choose Restore to Inbox: Vireo returns them to your inbox and, on the next sync, uploads them back to the server \u{2014} so your phone and every other client get them again too. Mail that landed there because you deleted it deliberately somewhere else can be cleared with Delete Forever. Those are the only two actions Purgatory offers; it is a recovery room, not another mailbox.",
+                "Deleting mail in Vireo still simply deletes it. Emptying a folder, deleting a folder, or removing an account are recorded as things you meant to do, so they never come back to haunt you in Purgatory \u{2014} only mail that disappeared without your say-so does.",
+                "A new Settings \u{25B8} Backups pane shows how many messages are protected, how much disk the vault is genuinely using, and how many messages are waiting in Purgatory.",
+                "You can now choose how messages open. Settings \u{25B8} Appearance \u{25B8} \u{201C}Messages open in\u{201D} picks Reader or Original, and a second switch decides whether flipping one message to the other view carries over to the next message you click. Previously that choice always stuck, so switching a single awkward message to Original quietly left everything after it in Original too.",
+                "\u{2318}-click and \u{21E7}-click now select the way they do everywhere else on the Mac. \u{2318}-click adds or removes any row, and \u{21E7}-click selects the whole range from where you started \u{2014} click a message, \u{21E7}-click one four below it and you get all five; \u{21E7}-click further down and the range grows from the first message rather than from the last one you touched.",
+                "Mail you send from one of your accounts to another of your accounts now arrives in the inbox. The copy Vireo saved when you sent it was claiming the message before the incoming copy landed, so it only ever appeared in Sent \u{2014} never where you were waiting for it.",
+                "The list\u{2019}s preview line always shows something now: messages the assistant hasn\u{2019}t summarized fall back to the message text, and \u{201C}Preview length\u{201D} governs both, so the setting no longer looks like it does nothing.",
+            ]),
+        ReleaseNote(
             version: "0.0.51",
             date: "July 2026",
             headline: "Updates that update",
