@@ -63,6 +63,12 @@ actor NotmuchClient {
         // its wake restores it.
         let mentionsSnoozed = base.range(of: "tag:snoozed(?![\\w-])", options: .regularExpression) != nil
         if !mentionsSnoozed && !includeSnoozed { q += " and not tag:snoozed" }
+        // Purgatory (BACKUPS.md §2.2): a vault-only message is tagged
+        // `vireo::purgatory` and must vanish from All Mail/badges/counts
+        // everywhere EXCEPT the Purgatory nest's own query, which names the
+        // tag explicitly — same opt-in contract as spam/deleted/snoozed above.
+        let mentionsPurgatory = base.range(of: "tag:vireo::purgatory(?![\\w-])", options: .regularExpression) != nil
+        if !mentionsPurgatory { q += " and not tag:vireo::purgatory" }
         return q
     }
 
@@ -238,6 +244,20 @@ actor NotmuchClient {
                                   "--exclude=false", "--limit=\(limit)",
                                   "lastmod:\(from)..\(to)"], lane: .background)
         return Self.parseThreadIDs(String(decoding: data, as: UTF8.self))
+    }
+
+    /// Message-ids with a change inside the revision window — INCLUDING
+    /// excluded (spam/deleted/purgatory) messages, at MESSAGE granularity
+    /// (`changedThreadIDs` above is thread-level). This is the Purgatory
+    /// reconcile's candidate sweep (BACKUPS-IMPL.md Stage 2 log): `Expunge
+    /// Near` removing a message's last non-vault file rewrites that message's
+    /// file list in the index, which bumps its lastmod exactly like a tag
+    /// write does — so this is the cheap, correct way to find "what changed
+    /// since last pass" without scanning every id in the store.
+    func changedMessageIDs(from: Int, to: Int, lane: Lane = .background) async throws -> [String] {
+        let data = try await run(["search", "--output=messages", "--format=json",
+                                  "--exclude=false", "lastmod:\(from)..\(to)"], lane: lane)
+        return try JSONDecoder().decode([String].self, from: data)
     }
 
     /// "thread:<id>" lines → bare ids. Pure for tests.

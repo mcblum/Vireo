@@ -31,10 +31,16 @@ enum Theme {
 
     // Message-list row typography, scaled by the user's Text Size setting
     // (Settings ▸ Advanced). Rows read the setting via @AppStorage and pass it
-    // here — same tokens, one knob. Bases: body/subject 14, detail 11,
-    // summary 12, caption (dates) 10.
+    // here — same tokens, one knob. Bases: sender 15, body/subject 14, detail
+    // 11, summary 12, caption (dates) 10.
     static func listBody(_ ts: TextSize) -> Font { .system(size: ts.scaled(14)) }
-    static func listSubject(_ ts: TextSize) -> Font { .system(size: ts.scaled(14), weight: .semibold) }
+    /// The sender line — a point larger than the subject (15 vs 14) so the
+    /// person reads as the row's headline and rows separate by eye without extra
+    /// whitespace. Semibold unread, regular read (the size + brighter color
+    /// carry the read-state contrast; see `senderColor` in ThreadRow).
+    static func listSender(_ ts: TextSize, unread: Bool) -> Font {
+        .system(size: ts.scaled(15), weight: unread ? .semibold : .regular)
+    }
     static func listDetail(_ ts: TextSize) -> Font { .system(size: ts.scaled(11)) }
     static func listSummary(_ ts: TextSize) -> Font { .system(size: ts.scaled(12)) }
     static func listCaption(_ ts: TextSize) -> Font { .system(size: ts.scaled(10)) }
@@ -42,9 +48,45 @@ enum Theme {
     /// Uniform list row height for a Text Size (base 56, or 86 with the
     /// AI-summary line) — the fixed-height NSTableView path needs the height to
     /// scale WITH the type or Large clips the second line.
+    ///
+    /// The summary height is nearly EXACTLY consumed, so it moves with the
+    /// padding: 18 (15pt sender) + 3 + 17 (14pt subject) + 3 + 30 (two 12pt
+    /// summary lines) = 71 of content, plus `listRowVerticalPadding` top and
+    /// bottom (14) = 85, inside 86. Shrink the padding or grow the type without
+    /// revisiting this and the second summary line clips.
     static func listRowHeight(withSummary: Bool, textSize ts: TextSize) -> CGFloat {
         ts.scaled(withSummary ? 86 : 56)
     }
+
+    // MARK: - Message-list row margins
+    //
+    // Top, bottom, and trailing sit at an even 12pt. The LEADING side is wider
+    // by design: it carries the unread-dot gutter, and a dot squeezed into a
+    // 12pt margin (as it briefly was) had no room to read as a row marker. A
+    // margin with a dot in it isn't perceived as whitespace the way the empty
+    // trailing margin is — the eye discounts the dot's column — so a wider
+    // leading inset still reads as balanced against the 12pt trailing one.
+    //
+    // Prior states this replaces: a 4pt trailing inset against 21pt leading
+    // (invisible until the always-present preview line ran full width), and then
+    // a fully even 12pt box that left the dot cramped.
+
+    /// Leading cell-edge → dot. Small: the dot reads as an edge marker.
+    static let listRowEdgePadding: CGFloat = 5
+    /// The unread dot.
+    static let listRowDotWidth: CGFloat = 7
+    /// Dot → text. The real gutter — this is the "room for the dot".
+    static let listRowDotGap: CGFloat = 8
+    /// Where a row's text begins: edge + dot + gap. Wider than the trailing
+    /// inset on purpose (the dot lives in here).
+    static let listRowLeadingInset: CGFloat = listRowEdgePadding + listRowDotWidth + listRowDotGap
+    /// Trailing inset for the date/pill/summary, matching top and bottom. Parent
+    /// and child rows share it so their right edges line up in an expanded thread.
+    static let listRowTrailingInset: CGFloat = 12
+    /// Top and bottom — the most compact margin (rows separate by the sender's
+    /// size/contrast, not by whitespace). Baked into `listRowHeight` — the two
+    /// must move together. Deliberately smaller than the horizontal insets.
+    static let listRowVerticalPadding: CGFloat = 7
 
     /// Colors exported to `reader.css` as `--ink`, `--muted`, etc.
     /// Resolve against the active color scheme before injecting.

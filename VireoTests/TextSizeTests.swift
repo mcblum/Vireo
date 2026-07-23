@@ -76,6 +76,28 @@ final class TextSizeTests: XCTestCase {
         XCTAssertEqual(Theme.listRowHeight(withSummary: true, textSize: .large), 99)
     }
 
+    /// The summary row height must COVER its content plus the row padding — the
+    /// two are set independently in Theme, and shrinking the padding (or growing
+    /// the type) without revisiting the height silently clips the second summary
+    /// line, with no runtime warning: the text just disappears mid-word.
+    func testSummaryRowHeightCoversItsContentPlusPadding() {
+        // 18 (15pt sender) + 3 + 17 (14pt subject) + 3 + 2×15 (12pt summary lines).
+        let content: CGFloat = 18 + 3 + 17 + 3 + 30
+        XCTAssertGreaterThanOrEqual(Theme.listRowHeight(withSummary: true, textSize: .standard),
+                                    content + 2 * Theme.listRowVerticalPadding)
+    }
+
+    /// The row margins form a deliberate hierarchy, NOT an even box: top/bottom
+    /// are the most compact (rows separate by the sender's size + contrast, not
+    /// whitespace), trailing is roomier, and leading is widest because it carries
+    /// the unread-dot gutter.
+    func testRowMarginHierarchy() {
+        XCTAssertLessThan(Theme.listRowVerticalPadding, Theme.listRowTrailingInset,
+                          "top/bottom are the most compact margin")
+        XCTAssertLessThan(Theme.listRowTrailingInset, Theme.listRowLeadingInset,
+                          "leading is widest — it holds the dot gutter")
+    }
+
     func testRowHeightGrowsAtLeastAsFastAsType() {
         // Two text lines + AI summary must never outgrow the fixed row height:
         // the height uses the same factor as the fonts, so the padding ratio is

@@ -12,6 +12,11 @@ enum MbsyncConfig {
     /// ignored by the server, so this superset is safe across providers.
     static let defaultPatterns = ["*", "![Gmail]/Important", "![Gmail]/Starred"]
 
+    /// The Vault (BACKUPS.md §2.1) negative pattern's bare name (without the
+    /// leading `!` — callers add that). Kept as a named constant so
+    /// `VaultKeeper.vaultDirName` and this pattern can't drift apart.
+    static let vaultExclusionPattern = "Vault*"
+
     /// Test seam: the integration suite (VireoTests/Integration) points the
     /// maildir root at a per-test temp dir — set alongside
     /// `BundledTools.supportDirectoryOverride` so the generated mbsyncrc, the
@@ -61,7 +66,12 @@ enum MbsyncConfig {
             guard let server = servers.first(where: { $0.name == account.server }) else { continue }
             let channel = account.maildir
             let negatives = (exclusions[channel] ?? []).map { "!\($0)" }
-            let patterns = ((server.patterns ?? defaultPatterns) + negatives)
+            // Defense-in-depth (BACKUPS.md §2.1): the Vault already sits
+            // structurally outside every channel's own `Path` (a sibling of
+            // the per-account maildirs, not nested inside one), so this isn't
+            // currently load-bearing — but it costs nothing and guards a
+            // future shared-root refactor or an account literally named "Vault".
+            let patterns = ((server.patterns ?? defaultPatterns) + negatives + ["!\(MbsyncConfig.vaultExclusionPattern)"])
                 .map { "\"\($0)\"" }.joined(separator: " ")
             let dir = "\(maildirRoot)/\(account.maildir)"
             let authMech = account.auth == .oauth ? "XOAUTH2" : "LOGIN"

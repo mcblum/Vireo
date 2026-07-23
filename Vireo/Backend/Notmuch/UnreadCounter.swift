@@ -16,6 +16,10 @@ final class UnreadCounter: ObservableObject {
     /// Snoozed THREAD total (not unread — snoozed mail is usually read):
     /// shows the conditional sidebar row + its badge.
     @Published private(set) var snoozedCount = 0
+    /// Purgatory THREAD total (BACKUPS.md §2.2 — presence, not read state,
+    /// same rationale as `snoozedCount`): shows the conditional Purgatory
+    /// sidebar row + its badge.
+    @Published private(set) var purgatoryCount = 0
 
     /// One recount pass's inputs, snapshotted by the hook at schedule time.
     struct Scope {
@@ -80,6 +84,9 @@ final class UnreadCounter: ObservableObject {
             let snoozed = (try? await notmuch.count(.tag("snoozed"), output: .threads, lane: .background)) ?? 0
             guard !Task.isCancelled else { return }
             if snoozedCount != snoozed { snoozedCount = snoozed }
+            let purgatory = (try? await notmuch.count(.tag(PurgatoryEngine.purgatoryTag), output: .threads, lane: .background)) ?? 0
+            guard !Task.isCancelled else { return }
+            if purgatoryCount != purgatory { purgatoryCount = purgatory }
         }
     }
 

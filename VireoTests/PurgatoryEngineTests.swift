@@ -1,0 +1,779 @@
+import XCTest
+@testable import Vireo
+
+/// BACKUPS.md Phase A, Stage 2 — the §3 edge-case matrix for the Purgatory
+/// reconcile: vault-only detection, moved-not-lost, tombstone honoring, and
+/// the mass-loss banner. Same tier-2 fixture as `VaultKeeperTests` (scratch
+/// maildir + the REAL bundled `notmuch`, no Docker/IMAP).
+@MainActor
+final class PurgatoryEngineTests: XCTestCase {
+
+    private var tempSupport: URL!
+    private var tempMail: URL!
+    private var tempDB: URL!
+
+    override func setUp() {
+        super.setUp()
+        let id = UUID().uuidString
+        // See VaultKeeperTests.setUp for why this must be realpath(3)'d, not
+        // `.resolvingSymlinksInPath()` — the enumerator/maildir-prefix checks
+        // downstream need the override to already be in resolved form.
+        let resolvedTmp: String = {
+            guard let real = realpath(NSTemporaryDirectory(), nil) else { return NSTemporaryDirectory() }
+            defer { free(real) }
+            return String(cString: real)
+        }()
+        tempSupport = URL(fileURLWithPath: resolvedTmp, isDirectory: true)
+            .appendingPathComponent("vireo-purgatory-\(id)", isDirectory: true)
+        tempMail = tempSupport.appendingPathComponent("Mail", isDirectory: true)
+        tempDB = tempSupport.appendingPathComponent("purgatory-test.sqlite")
+        try? FileManager.default.createDirectory(at: tempMail, withIntermediateDirectories: true)
+        BundledTools.supportDirectoryOverride = tempSupport
+        MbsyncConfig.maildirRootOverride = tempMail.path
+        VaultStore.databaseURLOverride = tempDB
+        PurgatoryEngine.massLossBannerHook = nil
+    }
+
+    override func tearDown() {
+        BundledTools.supportDirectoryOverride = nil
+        MbsyncConfig.maildirRootOverride = nil
+        VaultStore.databaseURLOverride = nil
+        PurgatoryEngine.massLossBannerHook = nil
+        if let tempSupport { try? FileManager.default.removeItem(at: tempSupport) }
+        super.tearDown()
+    }
+
+    private var account: Account {
+        Account(displayName: "T", address: "t@x.example", username: "t",
+                server: "S", maildir: "acct", keychainService: "T", authMethod: .password)
+    }
+
+    @discardableResult
+    private func writeMessage(folder: String = "INBOX", messageID: String, body: String = "Body.") throws -> String {
+        let dir = tempMail.appendingPathComponent("acct/\(folder)/cur", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let name = MaildirMessage.uniqueFilename()
+        let path = dir.appendingPathComponent(name).path
+        let eml = """
+        From: Sender <sender@example.com>
+        Subject: Test
+        Message-ID: <\(messageID)>
+        Date: Mon, 1 Jan 2026 00:00:00 +0000
+
+        \(body)
+        """
+        try eml.write(toFile: path, atomically: true, encoding: .utf8)
+        return path
+    }
+
+    private func notmuchNew() async throws {
+        BundledTools.ensureNotmuchConfig()
+        _ = try await Subprocess.run(BundledTools.path(for: "notmuch"), ["new"], env: BundledTools.childEnvironment)
+    }
+
+    private func engine(notmuch: NotmuchClient, store: VaultStore, accounts: [Account] = [],
+                        reconcileIndex: @escaping () async -> Void = {},
+                        notifyOpFailed: @escaping (String) -> Void = { _ in }) -> PurgatoryEngine {
+        PurgatoryEngine(notmuch: notmuch, vaultStore: store,
+                        hooks: .init(accounts: { accounts.isEmpty ? [self.account] : accounts },
+                                    bumpInboxVersion: {},
+                                    reconcileIndex: reconcileIndex,
+                                    notifyOpFailed: notifyOpFailed))
+    }
+
+    /// Drive one message all the way to purgatory-tagged, vault-only state
+    /// (write → vault → prime the watermark → expunge the original → sweep),
+    /// returning the live `NotmuchClient`/`VaultStore` the restore/delete
+    /// tests act on. Shared setup for the Stage-3 restore/delete-forever
+    /// tests below — the Stage-2 tests above build this sequence inline
+    /// since each pins a different intermediate step.
+    private func purgatoriedMessage(id: String, reconcileIndex: @escaping () async -> Void = {},
+                                    notifyOpFailed: @escaping (String) -> Void = { _ in }
+    ) async throws -> (notmuch: NotmuchClient, store: VaultStore, engine: PurgatoryEngine) {
+        let orig = try writeMessage(messageID: id)
+        try await notmuchNew()
+        let notmuch = NotmuchClient()
+        let store = VaultStore()
+        let vk = VaultKeeper(store: store, hooks: .init(vaultEnabled: { true }))
+        await vk.vault(accounts: [account])
+        try await notmuchNew()
+
+        let eng = engine(notmuch: notmuch, store: store,
+                         reconcileIndex: reconcileIndex, notifyOpFailed: notifyOpFailed)
+        await eng.reconcile()   // prime the watermark
+
+        try FileManager.default.removeItem(atPath: orig)
+        try await notmuchNew()
+        await eng.reconcile()   // sweeps it into Purgatory
+
+        return (notmuch, store, eng)
+    }
+
+    /// The CURRENT on-disk vault file for an id, resolved live via notmuch —
+    /// never the sidecar's `vault_path` verbatim. `[maildir]
+    /// synchronize_flags=true` renames a message's indexed files (vault copy
+    /// included) the moment notmuch reconciles the bare vault filename
+    /// against the message's tags, so the recorded path can already be stale
+    /// by the time a test (or `PurgatoryEngine` itself) looks it up. Mirrors
+    /// `PurgatoryEngine.vaultFiles(among:)`'s own resolution.
+    private func currentVaultFile(notmuch: NotmuchClient, id: String) async throws -> String? {
+        let files = try await notmuch.files(matching: NotmuchClient.unexcludedSelector(forMessageID: id))
+        return PurgatoryEngine.vaultFiles(among: files).first
+    }
+
+    // MARK: - Rule 3: vault-only → Purgatory
+
+    func test_vaultOnlyMessage_getsTaggedPurgatory_inboxRemoved_otherTagsIntact() async throws {
+        let id = "vault-only@vireo.test"
+        _ = try writeMessage(messageID: id)
+        try await notmuchNew()
+
+        let notmuch = NotmuchClient()
+        let store = VaultStore()
+        try await notmuch.tag(add: ["flagged"], matching: NotmuchClient.idTerm(id))
+
+        let vk = VaultKeeper(store: store, hooks: .init(vaultEnabled: { true }))
+        await vk.vault(accounts: [account])
+        try await notmuchNew()   // index the fresh vault copy
+
+        let eng = engine(notmuch: notmuch, store: store)
+        await eng.reconcile()   // primes the watermark — must NOT act yet
+
+        // The server's expunge: the original file is gone, only the vault copy
+        // survives. Resolve its CURRENT path via notmuch rather than the
+        // write-time path — tagging can flag-rename the file
+        // (`[maildir] synchronize_flags=true`), the same mbsync-style rename
+        // `VaultKeeperTests` pins for the vault side.
+        let liveFiles = try await notmuch.files(matching: NotmuchClient.idTerm(id))
+        for f in liveFiles where !f.contains("/Vault/") {
+            try FileManager.default.removeItem(atPath: f)
+        }
+        try await notmuchNew()
+
+        await eng.reconcile()
+
+        let msg = try await notmuch.show(messageID: id)
+        XCTAssertTrue(msg.tags.contains(PurgatoryEngine.purgatoryTag), "vault-only mail must be tagged purgatory")
+        XCTAssertFalse(msg.tags.contains("inbox"), "purgatory mail must lose the inbox tag")
+        XCTAssertTrue(msg.tags.contains("flagged"), "unrelated tags must survive untouched")
+    }
+
+    /// Stage 4 cross-stage check (BACKUPS-IMPL.md): `vaultEnabled=false` must
+    /// only gate `VaultKeeper`'s own link pass (already pinned by
+    /// `VaultKeeperTests.test_vaultDisabled_passIsANoOp`) — it must NOT make
+    /// `PurgatoryEngine.reconcile()` unsafe against a vault that already has
+    /// content from before the toggle. `PurgatoryEngine` takes no
+    /// `vaultEnabled` hook at all; this pins that its behavior is unaffected
+    /// (no crash, correct — not spurious — tagging) regardless of the flag's
+    /// current value.
+    func test_vaultDisabled_purgatoryReconcile_stillRunsSafelyAgainstExistingVault() async throws {
+        let id = "toggled-off-after-vaulting@vireo.test"
+        let orig = try writeMessage(messageID: id)
+        try await notmuchNew()
+
+        let notmuch = NotmuchClient()
+        let store = VaultStore()
+
+        // Vault it while enabled (as if it had been vaulted before the user
+        // flipped the setting off).
+        let vkEnabled = VaultKeeper(store: store, hooks: .init(vaultEnabled: { true }))
+        await vkEnabled.vault(accounts: [account])
+        try await notmuchNew()
+
+        let eng = engine(notmuch: notmuch, store: store)
+        await eng.reconcile()   // primes the watermark
+
+        // Now the user disables the vault. A disabled VaultKeeper pass must
+        // be a pure no-op against the ALREADY-vaulted content...
+        let vkDisabled = VaultKeeper(store: store, hooks: .init(vaultEnabled: { false }))
+        await vkDisabled.vault(accounts: [account])
+
+        // ...and the server-side expunge + reconcile must still work exactly
+        // as if the flag had stayed on: no crash, and the message correctly
+        // (not spuriously) lands in Purgatory because it genuinely has no
+        // non-vault file left.
+        try FileManager.default.removeItem(atPath: orig)
+        try await notmuchNew()
+        await eng.reconcile()
+
+        let msg = try await notmuch.show(messageID: id)
+        XCTAssertTrue(msg.tags.contains(PurgatoryEngine.purgatoryTag),
+                     "reconcile must still correctly detect vault-only mail while vaultEnabled=false")
+        XCTAssertFalse(msg.tags.contains("inbox"))
+
+        let vaultPaths = try await store.vaultPaths(forMessageID: id)
+        XCTAssertEqual(vaultPaths.count, 1, "the disabled pass must not have touched the existing vault row")
+    }
+
+    // MARK: - Rule 1: moved, not lost
+
+    func test_messageMovedToAnotherFolder_isUntouched() async throws {
+        let id = "moved@vireo.test"
+        let path = try writeMessage(folder: "INBOX", messageID: id)
+        try await notmuchNew()
+
+        let notmuch = NotmuchClient()
+        let store = VaultStore()
+        let vk = VaultKeeper(store: store, hooks: .init(vaultEnabled: { true }))
+        await vk.vault(accounts: [account])
+        try await notmuchNew()
+
+        let eng = engine(notmuch: notmuch, store: store)
+        await eng.reconcile()   // prime
+
+        // Simulate the server moving the message: the INBOX copy relocates to
+        // Archive instead of being expunged — a non-vault file still exists.
+        let archiveDir = tempMail.appendingPathComponent("acct/Archive/cur", isDirectory: true)
+        try FileManager.default.createDirectory(at: archiveDir, withIntermediateDirectories: true)
+        try FileManager.default.moveItem(atPath: path,
+                                         toPath: archiveDir.appendingPathComponent((path as NSString).lastPathComponent).path)
+        try await notmuchNew()
+
+        await eng.reconcile()
+
+        let msg = try await notmuch.show(messageID: id)
+        XCTAssertFalse(msg.tags.contains(PurgatoryEngine.purgatoryTag),
+                       "a message with a surviving non-vault file must never be purgatoried")
+    }
+
+    // MARK: - Trash/Spam-only mail (excluded tags) must not be mistaken for vault-only
+
+    func test_messageOnlyInTrash_isUntouched_unexcludedQuerySeesIt() async throws {
+        let id = "trash-only@vireo.test"
+        try writeMessage(folder: "Trash", messageID: id)
+        try await notmuchNew()
+        let notmuch = NotmuchClient()
+        try await notmuch.tag(add: ["deleted"], remove: ["inbox"], matching: NotmuchClient.idTerm(id))
+
+        let store = VaultStore()
+        let eng = engine(notmuch: notmuch, store: store)
+        await eng.reconcile()   // prime — nothing to act on yet regardless
+
+        // Re-tag to force a lastmod bump so this id becomes a candidate.
+        try await notmuch.tag(add: ["flagged"], matching: "\(NotmuchClient.idTerm(id)) and (tag:deleted or not tag:deleted)")
+        await eng.reconcile()
+
+        // `show`/bare `id:` both apply notmuch's default deleted/spam
+        // exclusion, so a trashed message must be checked the same way the
+        // engine itself does — via the unexcluded selector.
+        let selector = NotmuchClient.unexcludedSelector(forMessageID: id)
+        let purgatoried = try await notmuch.count(.freeText("(\(selector)) and tag:vireo::purgatory"))
+        XCTAssertEqual(purgatoried, 0,
+                      "a message still physically in Trash — deleted-tagged though it is — must not be purgatoried")
+    }
+
+    // MARK: - Rule 2: tombstoned → honored, never purgatoried
+
+    func test_tombstonedID_vaultFileAndSidecarRowsRemoved_notTagged_tombstoneDropped() async throws {
+        let id = "tombstoned@vireo.test"
+        let path = try writeMessage(messageID: id)
+        try await notmuchNew()
+
+        let notmuch = NotmuchClient()
+        let store = VaultStore()
+        let vk = VaultKeeper(store: store, hooks: .init(vaultEnabled: { true }))
+        await vk.vault(accounts: [account])
+        try await notmuchNew()
+
+        let eng = engine(notmuch: notmuch, store: store)
+        await eng.reconcile()   // prime
+
+        try await store.writeTombstones([id], reason: "test: emptied folder")
+        try FileManager.default.removeItem(atPath: path)
+        try await notmuchNew()
+
+        await eng.reconcile()
+
+        let remaining = try await store.tombstonedIDs(among: [id])
+        XCTAssertTrue(remaining.isEmpty, "an honored tombstone must be dropped")
+        let rows = try await store.rowCount()
+        XCTAssertEqual(rows, 0, "the vault's sidecar row must be removed once the tombstone is honored")
+
+        // The vault file is gone from disk — a fresh `notmuch new` must drop
+        // the now-file-less message from the index entirely.
+        try await notmuchNew()
+        let files = try await notmuch.files(matching: NotmuchClient.unexcludedSelector(forMessageID: id))
+        XCTAssertTrue(files.isEmpty, "the vault copy must actually be deleted from disk")
+    }
+
+    // MARK: - Re-sweep idempotency (2026-07-23 storm fix)
+
+    /// The core regression: a candidate can re-surface on a later pass
+    /// whenever its lastmod is bumped for a reason OTHER than newly going
+    /// vault-only (an unrelated tag write here stands in for the
+    /// `synchronize_flags` rename the real storm traced to). Once a message
+    /// already carries `vireo::purgatory`, a second reconcile must be a
+    /// true no-op: no further hook call, no further tag write attempt.
+    func test_reconcile_reSweepOfAlreadyPurgatoriedMessage_isSilentNoOp() async throws {
+        let id = "resweep@vireo.test"
+        let orig = try writeMessage(messageID: id)
+        try await notmuchNew()
+
+        let notmuch = NotmuchClient()
+        let store = VaultStore()
+        let vk = VaultKeeper(store: store, hooks: .init(vaultEnabled: { true }))
+        await vk.vault(accounts: [account])
+        try await notmuchNew()
+
+        var bumpCount = 0
+        let eng = PurgatoryEngine(notmuch: notmuch, vaultStore: store, hooks: .init(
+            accounts: { [self.account] }, bumpInboxVersion: { bumpCount += 1 }))
+        await eng.reconcile()   // prime
+
+        try FileManager.default.removeItem(atPath: orig)
+        try await notmuchNew()
+        await eng.reconcile()   // genuinely sweeps it into Purgatory
+        XCTAssertEqual(bumpCount, 1, "the real tagging pass must bump inbox version exactly once")
+
+        let taggedAfterFirstSweep = try await notmuch.show(messageID: id)
+        XCTAssertTrue(taggedAfterFirstSweep.tags.contains(PurgatoryEngine.purgatoryTag))
+
+        // Bump this id's lastmod for an unrelated reason — it must re-enter
+        // the candidate set (that's the watermark design working correctly)
+        // without re-triggering any purgatory-tagging side effect.
+        try await notmuch.tag(add: ["flagged"], matching: NotmuchClient.idTerm(id))
+        await eng.reconcile()
+
+        XCTAssertEqual(bumpCount, 1,
+                      "a re-swept already-purgatoried id must not bump inbox version again")
+        let msg = try await notmuch.show(messageID: id)
+        XCTAssertTrue(msg.tags.contains(PurgatoryEngine.purgatoryTag), "must remain purgatoried")
+        XCTAssertTrue(msg.tags.contains("flagged"), "the unrelated tag that bumped lastmod must be untouched")
+    }
+
+    /// The mass-loss-count-inflation shape the storm fix specifically
+    /// guards against: a pass that mixes re-swept already-purgatoried ids
+    /// (stale candidates from an incidental lastmod bump) with genuinely
+    /// new ones must count ONLY the new ones toward the mass-loss
+    /// threshold — otherwise stale re-sweeps can push a small genuine loss
+    /// over the threshold and fire a false banner.
+    func test_massLoss_reSweptAlreadyPurgatoriedIDs_notCountedTowardThreshold() async throws {
+        // 30 total messages → threshold = min(50, 30/10) = 3.
+        var paths: [String] = []
+        for i in 0..<30 { paths.append(try writeMessage(messageID: "acct-msg-\(i)@vireo.test")) }
+        try await notmuchNew()
+
+        let notmuch = NotmuchClient()
+        let store = VaultStore()
+        let vk = VaultKeeper(store: store, hooks: .init(vaultEnabled: { true }))
+        await vk.vault(accounts: [account])
+        try await notmuchNew()
+
+        let eng = engine(notmuch: notmuch, store: store)
+        await eng.reconcile()   // prime
+
+        // First genuine loss: 2 messages go vault-only — under the
+        // threshold of 3, so no banner yet.
+        let firstLoss = Array(paths[0..<2])
+        for p in firstLoss { try FileManager.default.removeItem(atPath: p) }
+        try await notmuchNew()
+
+        var calls: [(String, Int)] = []
+        PurgatoryEngine.massLossBannerHook = { account, count in calls.append((account, count)) }
+        await eng.reconcile()
+        XCTAssertEqual(calls.count, 0, "2 under a threshold of 3 must not bank a banner")
+
+        let firstIDs = (0..<2).map { "acct-msg-\($0)@vireo.test" }
+        for id in firstIDs {
+            let msg = try await notmuch.show(messageID: id)
+            XCTAssertTrue(msg.tags.contains(PurgatoryEngine.purgatoryTag))
+        }
+
+        // Bump the already-purgatoried pair's lastmod incidentally (stands
+        // in for the storm's synchronize_flags rename), AND cause 2 MORE
+        // genuinely new messages to go vault-only in the SAME pass. Old
+        // (buggy) behavior recomputes toPurgatory as all 4 candidates
+        // (2 stale + 2 new) → 4 > 3 → false mass-loss banner. Fixed
+        // behavior must see only the 2 genuinely new arrivals.
+        try await notmuch.tag(add: ["flagged"], matching: AppState.idSelector(firstIDs))
+        let secondLoss = Array(paths[2..<4])
+        for p in secondLoss { try FileManager.default.removeItem(atPath: p) }
+        try await notmuchNew()
+
+        await eng.reconcile()
+        XCTAssertEqual(calls.count, 0,
+                      "2 genuinely-new losses must still read as 2 (not 4) against the threshold of 3")
+    }
+
+    // MARK: - Rule 1, global: moved-not-lost across ACCOUNTS
+
+    /// The self-send shape from the 2026-07-23 live-test forensics: a
+    /// message can have a copy that lives in a DIFFERENT account's maildir
+    /// (e.g. a Sent-folder copy in the sending account, its Inbox copy
+    /// expunged from the receiving account). Rule 1's file check is a bare
+    /// `id:` query — global across the whole notmuch database, never
+    /// scoped to one account's maildir path — so this must never be
+    /// purgatoried as long as ANY account still holds a non-vault file.
+    func test_selfSendShapedMessage_liveCopyInAnotherAccount_neverPurgatoried() async throws {
+        let otherAccount = Account(displayName: "Other", address: "other@x.example", username: "other",
+                                   server: "S", maildir: "other-acct", keychainService: "O",
+                                   authMethod: .password)
+        let id = "self-send@vireo.test"
+
+        // The "received" copy, in the primary test account — this is the
+        // one that gets vaulted and later expunged.
+        _ = try writeMessage(folder: "INBOX", messageID: id)
+
+        // The "sent" copy, in a SECOND account's maildir — never vaulted,
+        // never touched; it must be enough on its own to block Rule 3.
+        let sentDir = tempMail.appendingPathComponent("other-acct/Sent/cur", isDirectory: true)
+        try FileManager.default.createDirectory(at: sentDir, withIntermediateDirectories: true)
+        let sentName = MaildirMessage.uniqueFilename()
+        let sentPath = sentDir.appendingPathComponent(sentName).path
+        try """
+        From: Sender <sender@example.com>
+        To: someone@example.com
+        Subject: Test
+        Message-ID: <\(id)>
+        Date: Mon, 1 Jan 2026 00:00:00 +0000
+
+        Body.
+        """.write(toFile: sentPath, atomically: true, encoding: .utf8)
+        try await notmuchNew()
+
+        let notmuch = NotmuchClient()
+        let store = VaultStore()
+        let vk = VaultKeeper(store: store, hooks: .init(vaultEnabled: { true }))
+        await vk.vault(accounts: [account, otherAccount])
+        try await notmuchNew()
+
+        let eng = engine(notmuch: notmuch, store: store, accounts: [account, otherAccount])
+        await eng.reconcile()   // prime
+
+        // The receiving account's copy is expunged — but the sent copy in
+        // the OTHER account is still live.
+        let receivedFiles = try await notmuch.files(matching: NotmuchClient.idTerm(id))
+        for f in receivedFiles where f.contains("/acct/") && !f.contains("/Vault/") {
+            try FileManager.default.removeItem(atPath: f)
+        }
+        try await notmuchNew()
+
+        await eng.reconcile()
+
+        let msg = try await notmuch.show(messageID: id)
+        XCTAssertFalse(msg.tags.contains(PurgatoryEngine.purgatoryTag),
+                       "a live copy in ANY account's maildir must block purgatory, not just the same account's")
+    }
+
+    func test_massLossThreshold_isMinOf50AndTenPercent() {
+        XCTAssertEqual(PurgatoryEngine.massLossThreshold(accountMessageCount: 10_000), 50)
+        XCTAssertEqual(PurgatoryEngine.massLossThreshold(accountMessageCount: 200), 20)
+        XCTAssertEqual(PurgatoryEngine.massLossThreshold(accountMessageCount: 0), 0)
+    }
+
+    func test_massLoss_overThreshold_requestsBannerOnce() async throws {
+        // 3 messages, account "total" will be tiny (threshold 0) — any loss > 0 fires.
+        var paths: [String] = []
+        for i in 0..<3 {
+            paths.append(try writeMessage(messageID: "mass-\(i)@vireo.test"))
+        }
+        try await notmuchNew()
+
+        let notmuch = NotmuchClient()
+        let store = VaultStore()
+        let vk = VaultKeeper(store: store, hooks: .init(vaultEnabled: { true }))
+        await vk.vault(accounts: [account])
+        try await notmuchNew()
+
+        let eng = engine(notmuch: notmuch, store: store)
+        await eng.reconcile()   // prime
+
+        for p in paths { try FileManager.default.removeItem(atPath: p) }
+        try await notmuchNew()
+
+        var calls: [(String, Int)] = []
+        PurgatoryEngine.massLossBannerHook = { account, count in calls.append((account, count)) }
+
+        await eng.reconcile()
+
+        XCTAssertEqual(calls.count, 1, "one mass-loss banner per account per reconcile pass over threshold")
+        XCTAssertEqual(calls.first?.0, account.address)
+        XCTAssertEqual(calls.first?.1, 3)
+    }
+
+    func test_underThreshold_noBannerRequested() async throws {
+        // 20 total messages, only 1 goes vault-only — threshold is
+        // min(50, 20/10) = 2, so a single loss must NOT fire the banner.
+        var paths: [String] = []
+        for i in 0..<20 {
+            paths.append(try writeMessage(messageID: "bulk-\(i)@vireo.test"))
+        }
+        try await notmuchNew()
+
+        let notmuch = NotmuchClient()
+        let store = VaultStore()
+        let vk = VaultKeeper(store: store, hooks: .init(vaultEnabled: { true }))
+        await vk.vault(accounts: [account])
+        try await notmuchNew()
+
+        let eng = engine(notmuch: notmuch, store: store)
+        await eng.reconcile()   // prime
+
+        try FileManager.default.removeItem(atPath: paths[0])   // just the one
+        try await notmuchNew()
+
+        var calls = 0
+        PurgatoryEngine.massLossBannerHook = { _, _ in calls += 1 }
+        await eng.reconcile()
+
+        XCTAssertEqual(calls, 0, "a loss under the per-account threshold must not post the banner")
+    }
+
+    func test_bannerFiresAtMostOncePerAccountPerRun_evenAcrossMultiplePasses() async throws {
+        var paths: [String] = []
+        for i in 0..<3 {
+            paths.append(try writeMessage(messageID: "run-\(i)@vireo.test"))
+        }
+        try await notmuchNew()
+
+        let notmuch = NotmuchClient()
+        let store = VaultStore()
+        let vk = VaultKeeper(store: store, hooks: .init(vaultEnabled: { true }))
+        await vk.vault(accounts: [account])
+        try await notmuchNew()
+
+        let eng = engine(notmuch: notmuch, store: store)
+        await eng.reconcile()   // prime
+
+        for p in paths { try FileManager.default.removeItem(atPath: p) }
+        try await notmuchNew()
+
+        var calls = 0
+        PurgatoryEngine.massLossBannerHook = { _, _ in calls += 1 }
+        await eng.reconcile()
+        XCTAssertEqual(calls, 1)
+
+        // A second pass with nothing new to sweep (lastmod hasn't advanced)
+        // must not re-fire for the SAME engine instance / app run.
+        await eng.reconcile()
+        XCTAssertEqual(calls, 1, "at most one banner per account per app run")
+    }
+
+    // MARK: - Stage 3: Restore to Inbox (BACKUPS.md §2.4)
+
+    func test_restoreToInbox_roundTrip_hardlinksIntoInboxNew_flipsTags_keepsVaultCopy() async throws {
+        let id = "restore-me@vireo.test"
+        let (notmuch, store, eng) = try await purgatoriedMessage(
+            id: id, reconcileIndex: { try? await self.notmuchNew() })
+
+        let before = try await notmuch.show(messageID: id)
+        XCTAssertTrue(before.tags.contains(PurgatoryEngine.purgatoryTag), "setup sanity: must start purgatoried")
+
+        await eng.restoreToInbox(ids: [id])
+
+        let after = try await notmuch.show(messageID: id)
+        XCTAssertTrue(after.tags.contains("inbox"), "restore must add tag:inbox")
+        XCTAssertFalse(after.tags.contains(PurgatoryEngine.purgatoryTag), "restore must drop the purgatory tag")
+
+        let inboxNew = tempMail.appendingPathComponent("acct/INBOX/new", isDirectory: true)
+        let entries = (try? FileManager.default.contentsOfDirectory(atPath: inboxNew.path)) ?? []
+        XCTAssertEqual(entries.count, 1, "restore must hardlink exactly one fresh file into INBOX/new")
+
+        let vaultPaths = try await store.vaultPaths(forMessageID: id)
+        XCTAssertEqual(vaultPaths.count, 1, "the sidecar row must be untouched")
+        let currentVault = try await currentVaultFile(notmuch: notmuch, id: id)
+        XCTAssertNotNil(currentVault, "the vault copy must survive a restore — it's the backup, not a one-shot")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: currentVault ?? ""))
+    }
+
+    /// Stage 4 cross-stage check (BACKUPS-IMPL.md): a subsequent `VaultKeeper`
+    /// pass after a restore must not double-vault the restored file.
+    /// `restoreToInbox` hardlinks the VAULT file itself into `INBOX/new`
+    /// (BACKUPS.md §2.4 — "keep the vault copy after restore... the restored
+    /// file is a new inode" refers to the inode being new to the *account*
+    /// maildir, but restore's own hardlink means the restored file and the
+    /// vault copy in fact share one inode). That inode is already present in
+    /// `VaultStore.knownInodes()`, so the inode-keyed dedup (Stage 1's
+    /// PRIMARY key, checked before the id+sha secondary key ever runs) must
+    /// make the next `VaultKeeper` pass over `INBOX` a complete no-op for
+    /// this message: no new sidecar row, no new hardlink, no second file
+    /// under the vault tree.
+    func test_restoreToInbox_thenVaultKeeperPass_doesNotDoubleVault() async throws {
+        let id = "restore-then-revault@vireo.test"
+        let (notmuch, store, eng) = try await purgatoriedMessage(
+            id: id, reconcileIndex: { try? await self.notmuchNew() })
+
+        let vaultPathsBefore = try await store.vaultPaths(forMessageID: id)
+        XCTAssertEqual(vaultPathsBefore.count, 1, "setup sanity: exactly one vault row before restore")
+        let rowCountBefore = try await store.rowCount()
+
+        await eng.restoreToInbox(ids: [id])
+
+        // The restored INBOX/new file shares the vault copy's inode (restore
+        // hardlinks FROM the vault), so it's already a "known inode" — the
+        // next VaultKeeper pass must recognize that and do nothing further.
+        let vk = VaultKeeper(store: store, hooks: .init(vaultEnabled: { true }))
+        await vk.vault(accounts: [account])
+
+        let vaultPathsAfter = try await store.vaultPaths(forMessageID: id)
+        XCTAssertEqual(vaultPathsAfter, vaultPathsBefore,
+                       "the vault path must be untouched — no re-vaulting of an already-known inode")
+
+        let rowCountAfter = try await store.rowCount()
+        XCTAssertEqual(rowCountAfter, rowCountBefore,
+                       "no new sidecar row — the restored file's inode was already known to the vault")
+
+        let vaultRoot = tempMail.appendingPathComponent("Vault", isDirectory: true)
+        let vaultFileCount = try countFilesRecursively(at: vaultRoot)
+        XCTAssertEqual(vaultFileCount, 1,
+                       "only one physical file should exist under the vault tree for this message's content")
+    }
+
+    private func countFilesRecursively(at url: URL) throws -> Int {
+        guard let e = FileManager.default.enumerator(at: url, includingPropertiesForKeys: [.isRegularFileKey]) else { return 0 }
+        var count = 0
+        for case let fileURL as URL in e {
+            let values = try fileURL.resourceValues(forKeys: [.isRegularFileKey])
+            if values.isRegularFile == true { count += 1 }
+        }
+        return count
+    }
+
+    func test_restoreToInbox_multiSelect_batchesThreeOrMoreMessages() async throws {
+        let ids = (0..<3).map { "batch-restore-\($0)@vireo.test" }
+        var origPaths: [String] = []
+        for id in ids { origPaths.append(try writeMessage(messageID: id)) }
+        try await notmuchNew()
+
+        let notmuch = NotmuchClient()
+        let store = VaultStore()
+        let vk = VaultKeeper(store: store, hooks: .init(vaultEnabled: { true }))
+        await vk.vault(accounts: [account])
+        try await notmuchNew()
+
+        let eng = engine(notmuch: notmuch, store: store, reconcileIndex: { try? await self.notmuchNew() })
+        await eng.reconcile()   // prime
+        for p in origPaths { try FileManager.default.removeItem(atPath: p) }
+        try await notmuchNew()
+        await eng.reconcile()   // sweeps all three into Purgatory
+
+        // One batched call, not a per-message loop — assert the FINAL state
+        // for every id (the practical fallback the recon calls out when the
+        // fixture can't directly count subprocess invocations).
+        await eng.restoreToInbox(ids: ids)
+
+        for id in ids {
+            let msg = try await notmuch.show(messageID: id)
+            XCTAssertTrue(msg.tags.contains("inbox"), "\(id) must be restored")
+            XCTAssertFalse(msg.tags.contains(PurgatoryEngine.purgatoryTag), "\(id) must lose the purgatory tag")
+        }
+        let inboxNew = tempMail.appendingPathComponent("acct/INBOX/new", isDirectory: true)
+        let entries = (try? FileManager.default.contentsOfDirectory(atPath: inboxNew.path)) ?? []
+        XCTAssertEqual(entries.count, 3, "every message in the batch must get its own hardlinked file")
+    }
+
+    /// Mixed-selection rule (Purgatory action lockdown, 2026-07-23): the list's
+    /// context menu decides which verbs to offer off the CLICKED thread + view
+    /// context (the existing `isTrashed`/`spamAction` precedent), then applies
+    /// the verb to the WHOLE multi-select `targets` array — never a filtered
+    /// subset. That's safe here specifically because
+    /// `AppState.restoreFromPurgatory(_ threads:)`/`deleteForeverFromPurgatory
+    /// (_ threads:)` AND the selection's thread selector with
+    /// `tag:vireo::purgatory` before resolving message-ids (mirrored exactly
+    /// below); a live thread swept into a mixed selection contributes ZERO
+    /// ids and is never touched by the restore/delete-forever pass.
+    func test_mixedSelection_threadSelectorAndPurgatoryTag_touchesOnlyTaggedMessages() async throws {
+        let purgatoryID = "mixed-purgatory@vireo.test"
+        let liveID = "mixed-live@vireo.test"
+        let (notmuch, _, eng) = try await purgatoriedMessage(id: purgatoryID)
+        // An ordinary live message, never vaulted or purgatoried at all —
+        // stands in for a live reply mixed into the same multi-select.
+        _ = try writeMessage(messageID: liveID)
+        try await notmuchNew()
+
+        // AppState.restoreFromPurgatory(_ threads:)'s exact selector shape:
+        // "(<thread selector>) and tag:vireo::purgatory".
+        let mixedSelector = "(id:\(purgatoryID) or id:\(liveID)) and tag:\(PurgatoryEngine.purgatoryTag)"
+        let ids = try await notmuch.messageIDs(matching: mixedSelector)
+        XCTAssertEqual(ids, [purgatoryID], "the live thread must contribute zero ids")
+
+        await eng.restoreToInbox(ids: ids)
+
+        let restored = try await notmuch.show(messageID: purgatoryID)
+        XCTAssertTrue(restored.tags.contains("inbox"), "the purgatory message must be restored")
+        XCTAssertFalse(restored.tags.contains(PurgatoryEngine.purgatoryTag))
+
+        // The live message keeps its normal `[new] tags=unread;inbox` state
+        // exactly as written — never purgatory-tagged, never touched by the
+        // restore machinery meant for the OTHER message in the selection.
+        let untouchedLive = try await notmuch.show(messageID: liveID)
+        XCTAssertTrue(untouchedLive.tags.contains("inbox"), "unchanged — was never in the restore batch")
+        XCTAssertFalse(untouchedLive.tags.contains(PurgatoryEngine.purgatoryTag))
+    }
+
+    func test_restoreToInbox_unresolvableAccount_rollsBackTags_surfacesFailure() async throws {
+        // The failure path exercised here is "no owning account resolves for
+        // this vault path" — NOT a genuinely missing vault file: if the
+        // vault file itself were gone with nothing hardlinked in its place,
+        // the message would have zero backing files anywhere, and
+        // `reconcileIndex()` (a real `notmuch new` in this fixture) would
+        // correctly PRUNE it from the index outright — there's nothing left
+        // to roll a tag back onto. This is the realistic failure shape:
+        // the vault copy survives; only the account lookup fails.
+        let id = "broken-vault@vireo.test"
+        var failures: [String] = []
+        let (notmuch, store, _) = try await purgatoriedMessage(id: id)
+        let otherAccount = Account(displayName: "Other", address: "o@x.example", username: "o",
+                                   server: "S", maildir: "other-acct", keychainService: "O",
+                                   authMethod: .password)
+        let brokenEngine = engine(notmuch: notmuch, store: store, accounts: [otherAccount],
+                                  reconcileIndex: { try? await self.notmuchNew() },
+                                  notifyOpFailed: { failures.append($0) })
+
+        await brokenEngine.restoreToInbox(ids: [id])
+
+        let msg = try await notmuch.show(messageID: id)
+        XCTAssertTrue(msg.tags.contains(PurgatoryEngine.purgatoryTag),
+                     "a failed restore must roll back to purgatory-tagged")
+        XCTAssertFalse(msg.tags.contains("inbox"),
+                      "a failed restore must never leave tag:inbox on a message with no file anywhere")
+        XCTAssertEqual(failures.count, 1, "a hardlink failure must surface exactly one notice")
+
+        // The vault copy itself must be untouched by a failed restore.
+        let vaultPaths = try await store.vaultPaths(forMessageID: id)
+        XCTAssertEqual(vaultPaths.count, 1)
+    }
+
+    // MARK: - Stage 3: Delete Forever (BACKUPS.md §2.3)
+
+    func test_deleteForever_removesVaultFileAndSidecarRows_dropsTag() async throws {
+        let id = "gone-forever@vireo.test"
+        let (notmuch, store, eng) = try await purgatoriedMessage(
+            id: id, reconcileIndex: { try? await self.notmuchNew() })
+
+        let currentVault = try await currentVaultFile(notmuch: notmuch, id: id)
+        XCTAssertNotNil(currentVault)
+
+        await eng.deleteForever(ids: [id])
+
+        XCTAssertFalse(FileManager.default.fileExists(atPath: currentVault ?? ""), "the vault file must be unlinked")
+        let remaining = try await store.vaultPaths(forMessageID: id)
+        XCTAssertTrue(remaining.isEmpty, "the sidecar rows must be dropped")
+
+        let files = try await notmuch.files(matching: NotmuchClient.unexcludedSelector(forMessageID: id))
+        XCTAssertTrue(files.isEmpty, "no files must remain anywhere for a fully deleted message")
+    }
+
+    func test_allPurgatoryIDs_returnsEveryTaggedID_forClearPurgatory() async throws {
+        let idA = "clear-a@vireo.test"
+        let idB = "clear-b@vireo.test"
+        var paths: [String] = [try writeMessage(messageID: idA)]
+        paths.append(try writeMessage(messageID: idB))
+        try await notmuchNew()
+
+        let notmuch = NotmuchClient()
+        let store = VaultStore()
+        let vk = VaultKeeper(store: store, hooks: .init(vaultEnabled: { true }))
+        await vk.vault(accounts: [account])
+        try await notmuchNew()
+
+        let eng = engine(notmuch: notmuch, store: store)
+        await eng.reconcile()   // prime
+        for p in paths { try FileManager.default.removeItem(atPath: p) }
+        try await notmuchNew()
+        await eng.reconcile()
+
+        let ids = Set(await eng.allPurgatoryIDs())
+        XCTAssertEqual(ids, Set([idA, idB]))
+    }
+}

@@ -137,6 +137,8 @@ private struct MessageBlock: View {
     @State private var hovering = false
     // "Discard Draft…" pending confirmation (destructive → always confirm).
     @State private var draftToDiscard: ParsedMessage?
+    // "Delete Forever…" pending confirmation (Purgatory's escape hatch).
+    @State private var deleteForeverTarget: [String]?
 
     private static let railWidth: CGFloat = 30
     private static let nodeY: CGFloat = 16        // node center, aligned to the sender line (8pt pad + ~half-line)
@@ -211,13 +213,16 @@ private struct MessageBlock: View {
         // include/exclude) stays its own, more specific target.
         .contextMenu {
             MessageMenuItems(state: state, openWindow: openWindow, message: message,
-                             onDiscardDraft: { draftToDiscard = message })
+                             onDiscardDraft: { draftToDiscard = message },
+                             onDeleteForever: { deleteForeverTarget = [message.id] })
         }
         // Discard is destructive → always confirm. The dialog lives on this
         // block's own node (one alert-family modifier per node — macOS drops
         // extras silently).
         .modifier(DraftDiscardConfirm(item: $draftToDiscard,
                                       discard: { state.discardDraftMessage($0) }))
+        .modifier(PurgatoryDeleteForeverConfirm(item: $deleteForeverTarget, count: { $0.count },
+                                                deleteForever: { state.deleteForeverFromPurgatory(messageIDs: $0) }))
         // A little breathing room between messages. It's outside the highlight (so the
         // selection stays tight) and inside the block (so the rail spans it and the
         // timeline line stays continuous).

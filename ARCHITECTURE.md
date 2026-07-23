@@ -36,7 +36,8 @@ notmuch database.**
 │     and drained by ONE serial worker. See "The queue contract" below.     │
 ├───────────────────────────────────────────────────────────────────────────┤
 │ L3  SYNC + RECONCILE                                        post-drain     │
-│     syncMail (serialized chain) → retagAfterIndex → the self-heal matrix:  │
+│     syncMail (serialized chain) → retagAfterIndex → inbox adoption →       │
+│     the self-heal matrix:                                                  │
 │     reconcileSpamRouting / NotSpam / Restore / Trash (incl. orphan purge)  │
 │     ONE sync per queue drain — never one per click. Reconciles run after   │
 │     each OK sync and re-route anything the server didn't hear about.      │
@@ -70,6 +71,23 @@ the inverse intent (`.restoreFromTrash`). The queue cancels the pair —
 `ops: N intent pair(s) cancelled out before reaching the network` — and the
 server never hears about either. Delete → undo → mark-spam → undo costs zero
 network operations, exactly as a queue design should.
+
+## Inbox adoption (InboxAdoptionEngine)
+
+`notmuch new` applies `new.tags` (`unread;inbox`) only to message-ids it has
+never indexed — a new FILE joining an already-indexed message gets nothing.
+Classic casualty: mail sent between two configured accounts (the local Sent
+append indexes the message before the recipient's INBOX copy syncs down), plus
+external moves of known messages into an inbox and undone folder moves coming
+home. The adoption pass (run from `indexNewMail`, right after
+`retagAfterIndex`) is the hygiene strip's symmetric half: a message that
+gained a *fresh* file physically inside an account's INBOX folder re-gains
+`inbox` (+`unread` when the copy is unseen). Three guards keep archived mail
+archived — the `vireo::unboxed` marker Vireo's own inbox-removing verbs stamp
+(tag-only archive, pending folder moves; it self-cleans once no INBOX file
+remains), APFS-birthtime freshness against the lastmod watermark (protects
+pre-marker history from vault/screening lastmod bumps), and a physical-path
+check that ignores Vault and All Mail copies. See the engine's header doc.
 
 ## The queue contract (MailOpQueue)
 

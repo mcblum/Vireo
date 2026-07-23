@@ -348,8 +348,14 @@ final class AssistantEngine: ObservableObject {
         guard !pending.isEmpty else { hooks.bumpInboxVersion(); return }
         let pairs = AppState.orderedPairs(ids: pending,
                                           pairs: (try? await notmuch.firstFiles(forMessageIDs: pending)) ?? [])
+        // Claim the batch so the list can show what's waiting on this pass; the
+        // defer covers every exit, so no row is left wearing a stale dot.
+        llmActivity.enqueue(pairs.map(\.0))
+        defer { llmActivity.clearQueue() }
         let classifier = classifier(mode: .previewOnly)
-        for (_, file) in pairs {
+        for (mid, file) in pairs {
+            llmActivity.beginProcessing(mid)
+            defer { llmActivity.endProcessing(mid) }   // per ITERATION, including the continues below
             if excludedFiles([file]) { continue }           // drafts/authored mail: belt-and-braces
             if await skipIfRuled(file, classifier) { continue }   // ruled senders bypass the model
             _ = await classifier.classify(file: file)
@@ -391,10 +397,15 @@ final class AssistantEngine: ObservableObject {
         let pairs = AppState.orderedPairs(ids: ids,
                                           pairs: (try? await notmuch.firstFiles(forMessageIDs: ids)) ?? [])
         let classifier = classifier(mode: .previewOnly, summaries: true)
+        // Claim the batch so the rows the user just asked about show they're on it.
+        llmActivity.enqueue(pairs.map(\.0))
+        defer { llmActivity.clearQueue() }
         // Explicit, bounded action → always (re)generate, so it also refreshes existing
         // summaries (e.g. after a prompt/model change). The auto-pass still skips
         // already-reviewed mail, so this is the only path that re-summarizes.
         for (mid, file) in pairs {
+            llmActivity.beginProcessing(mid)
+            defer { llmActivity.endProcessing(mid) }   // per ITERATION, including the continue below
             if excludedFiles([file]) { continue }   // drafts/authored mail: belt-and-braces
             if llmActivity.byMessage[mid] != nil {
                 // Reviewed already (or user-decided) → refresh just the summary on
@@ -516,8 +527,16 @@ final class AssistantEngine: ObservableObject {
         }
         let pairs = AppState.orderedPairs(ids: scanIDs,
                                           pairs: (try? await notmuch.firstFiles(forMessageIDs: scanIDs, lane: .background)) ?? [])
+        // Claim the batch AFTER the reachability probe above — a pass that bails
+        // before making a single call should never have shown a queue at all. The
+        // defer covers the mid-pass `break` (model went away), which is exactly the
+        // case where rows would otherwise keep a dot for a pass that stopped.
+        llmActivity.enqueue(pairs.map(\.0))
+        defer { llmActivity.clearQueue() }
         let classifier = classifier(mode: llm.mode)
         for (mid, capturedFile) in pairs {
+            llmActivity.beginProcessing(mid)
+            defer { llmActivity.endProcessing(mid) }   // per ITERATION, incl. the continues/break below
             // Re-resolve a path that died under us: reading a message renames its
             // maildir file (the seen-flag rename), and workflows/spam routing move
             // files too — the paths captured above can be seconds old by now.

@@ -82,6 +82,7 @@ struct SidebarView: View {
     @State private var folderRenameText = ""
     @State private var emptyTarget: FolderConfirm?       // folder awaiting empty confirm (+count)
     @State private var deleteTarget: FolderConfirm?      // folder awaiting delete confirm (+count)
+    @State private var clearingPurgatory = false         // "Clear Purgatory…" pending confirm
 
     var body: some View {
         core
@@ -242,6 +243,9 @@ struct SidebarView: View {
             }
             Button("Cancel", role: .cancel) { deletingGroup = nil }
         } message: { Text("Member accounts move back to the top level; the mail isn't affected.") }
+        // Its own modifier (not a chained `.alert`) — the body's modifier
+        // chain is already at the type-checker's limit (the SidebarView lesson).
+        .modifier(ClearPurgatoryConfirm(clearing: $clearingPurgatory, clear: state.clearPurgatory))
         // Folder rename/empty/delete confirmations — bundled in one modifier so the
         // body's modifier chain stays short enough for the SwiftUI type-checker.
         .modifier(FolderActionAlerts(
@@ -458,7 +462,8 @@ struct SidebarView: View {
     /// is ALWAYS visible, unlike the smart-mailbox list (which is the contextual
     /// bottom area and vanishes whenever an account/group is selected).
     @ViewBuilder private func searchesSection(index: Int) -> some View {
-        if !state.savedSearches.isEmpty || unreadCounter.snoozedCount > 0 || state.reminderCount > 0 {
+        if !state.savedSearches.isEmpty || unreadCounter.snoozedCount > 0 || state.reminderCount > 0
+            || unreadCounter.purgatoryCount > 0 || state.sidebarSelection == "purgatory" {
             collapsibleHeader("NESTS", section: "nests")
                 .modifier(SavedSearchAlerts(
                     state: state, renamingSearch: $renamingSearch,
@@ -489,6 +494,26 @@ struct SidebarView: View {
                                selected: state.sidebarSelection == "reminders",
                                badge: state.reminderCount) {
                         state.sidebarSelection = "reminders"
+                    }
+                }
+                // Purgatory (BACKUPS.md §2.2): a built-in, undeletable/
+                // unrenamable nest — like Snoozed/Reminders, not a SavedSearch —
+                // shown only while non-empty (or currently open, so restoring
+                // the last message doesn't yank the row out from under you).
+                if unreadCounter.purgatoryCount > 0 || state.sidebarSelection == "purgatory" {
+                    SidebarRow(title: "Purgatory", icon: "questionmark.folder",
+                               selected: state.sidebarSelection == "purgatory",
+                               badge: unreadCounter.purgatoryCount) {
+                        state.sidebarSelection = "purgatory"
+                    }
+                    .contextMenu {
+                        Button("Mark All as Read") { state.markAllRead(sidebarID: "purgatory") }
+                        Divider()
+                        // The bulk escape hatch (BACKUPS.md §2.3) — other-client
+                        // deletions that keep haunting Purgatory. Single-step
+                        // confirm (not the two-step account-delete pattern —
+                        // that's reserved for account deletion specifically).
+                        Button("Clear Purgatory…", role: .destructive) { clearingPurgatory = true }
                     }
                 }
                 ForEach(Array(state.savedSearches.enumerated()), id: \.element.id) { i, saved in
@@ -842,6 +867,23 @@ private struct SavedSearchAlerts: ViewModifier {
                 }
                 Button("Cancel", role: .cancel) { deletingSearch = nil }
             } message: { Text("Only the nest is removed; the mail isn't affected.") }
+    }
+}
+
+/// "Clear Purgatory…" (BACKUPS.md §2.3's bulk escape hatch) — its own tiny
+/// modifier rather than one more chained `.alert` on `core` (the SidebarView
+/// lesson: that chain is already at the type-checker's limit).
+private struct ClearPurgatoryConfirm: ViewModifier {
+    @Binding var clearing: Bool
+    let clear: () -> Void
+
+    func body(content: Content) -> some View {
+        content.alert("Clear Purgatory?", isPresented: $clearing) {
+            Button("Delete Forever", role: .destructive) { clear() }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text("Permanently deletes every message in Purgatory — their vault copies are removed too. This can't be undone.")
+        }
     }
 }
 

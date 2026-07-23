@@ -24,12 +24,13 @@ final class MessageActionsTests: XCTestCase {
 
     private func oracle(unread: Bool = false, flagged: Bool = false, draft: Bool = false,
                         spamContext: Bool = false, snoozed: Bool = false, trashed: Bool = false,
+                        purgatory: Bool = false,
                         scope: MessageActions.Scope = .message, count: Int = 1,
                         hasSubscription: Bool = false, unsubscribed: Bool = false,
                         handOffNote: String? = nil) -> MessageActions {
         MessageActions(isUnread: unread, isFlagged: flagged, isDraft: draft,
                        inSpamContext: spamContext, inSnoozedContext: snoozed,
-                       isTrashed: trashed, scope: scope, count: count,
+                       isTrashed: trashed, isPurgatory: purgatory, scope: scope, count: count,
                        hasKnownSubscription: hasSubscription, isUnsubscribed: unsubscribed,
                        pendingHandOffNote: handOffNote)
     }
@@ -84,6 +85,58 @@ final class MessageActionsTests: XCTestCase {
         XCTAssertFalse(state.messageActions(for: live).isTrashed)
     }
 
+    // MARK: - Purgatory (BACKUPS.md §2.2/§2.4)
+
+    func test_purgatoryLabels_areCountAware() {
+        XCTAssertEqual(oracle(purgatory: true).restorePurgatoryLabel, "Restore to Inbox")
+        XCTAssertEqual(oracle(purgatory: true).deleteForeverLabel, "Delete Forever")
+        let five = oracle(purgatory: true, scope: .thread, count: 5)
+        XCTAssertEqual(five.restorePurgatoryLabel, "Restore 5 to Inbox")
+        XCTAssertEqual(five.deleteForeverLabel, "Delete 5 Forever")
+    }
+
+    func test_purgatoryContext_flagsTheOracle_viaTagOrViewContext() {
+        let state = AppState()
+        state.sidebarSelection = "inbox"
+        addTeardownBlock { @MainActor in state.sidebarSelection = "inbox" }
+
+        let purgatoried = message(id: "p1", tags: ["vireo::purgatory"])
+        XCTAssertTrue(state.messageActions(for: purgatoried).isPurgatory)
+        XCTAssertFalse(state.messageActions(for: purgatoried).isTrashed,
+                       "purgatory and trashed are mutually exclusive by construction")
+
+        let live = message(id: "p2", tags: ["inbox"])
+        XCTAssertFalse(state.messageActions(for: live).isPurgatory)
+
+        // The VIEW context alone (the Purgatory nest) flags the oracle even
+        // for a message snapshot that hasn't loaded the tag — same shape as
+        // the trash-context test above.
+        state.sidebarSelection = "purgatory"
+        XCTAssertTrue(state.messageActions(for: live).isPurgatory)
+    }
+
+    func test_purgatoryContext_flagsTheOracle_threadRowVariant() {
+        let state = AppState()
+        state.sidebarSelection = "inbox"
+        addTeardownBlock { @MainActor in state.sidebarSelection = "inbox" }
+        let purgatoried = ThreadSummary(threadID: "t1", topMessageID: "t1m", authors: "Someone",
+                                        subject: "s", date: Date(timeIntervalSince1970: 1_784_200_000),
+                                        dateRelative: "today", tags: ["vireo::purgatory"], matched: 1, total: 1)
+        XCTAssertTrue(state.messageActions(for: purgatoried).isPurgatory)
+        let live = ThreadSummary(threadID: "t2", topMessageID: "t2m", authors: "Someone",
+                                 subject: "s", date: Date(timeIntervalSince1970: 1_784_200_000),
+                                 dateRelative: "today", tags: ["inbox"], matched: 1, total: 1)
+        XCTAssertFalse(state.messageActions(for: live).isPurgatory)
+    }
+
+    func test_nonPurgatoryContext_leavesTheOracleUnaffected() {
+        // Sanity: adding isPurgatory must not perturb the existing isTrashed
+        // decisions the oracle already made (field find 2026-07-16 was
+        // exactly this kind of drift between branches).
+        XCTAssertFalse(oracle(trashed: true).isPurgatory)
+        XCTAssertFalse(oracle(purgatory: true).isTrashed)
+    }
+
     func test_trashContext_matchesTrashRoleFoldersAndGroupTrash() {
         let paths = ["work/Trash", "gmail/[Gmail]/Trash"]
         XCTAssertTrue(QueryBuilder.isTrashContext("folder:gmail/[Gmail]/Trash", trashPaths: paths))
@@ -118,6 +171,30 @@ final class MessageActionsTests: XCTestCase {
         XCTAssertFalse(draft.showsReplyCluster)
         XCTAssertFalse(draft.showsTriage)
         XCTAssertTrue(oracle().showsTriage)
+    }
+
+    /// Purgatory action lockdown (owner ruling 2026-07-23): the ONLY actions
+    /// offered anywhere for vault-only mail are Restore to Inbox and Delete
+    /// Forever. `showsTriage` collapses the whole triage cluster; Reply/
+    /// Forward are suppressed too via `showsReplyCluster`, gated by the one
+    /// re-enable flag `purgatoryAllowsReplyForward`.
+    func test_purgatoryCollapse() {
+        let purgatory = oracle(purgatory: true)
+        XCTAssertFalse(purgatory.showsTriage)
+        XCTAssertFalse(purgatory.showsReplyCluster)
+        XCTAssertTrue(oracle().showsTriage)
+        XCTAssertTrue(oracle().showsReplyCluster)
+        // Mutually exclusive with the draft collapse — a purgatory message is
+        // never a draft (Drafts are excluded from vaulting entirely).
+        XCTAssertFalse(oracle(purgatory: true).showsDraftVerbs)
+    }
+
+    func test_purgatoryAllowsReplyForward_isTheOneFlagReEnable() {
+        // Pinning the flag itself is what makes "flip one flag" true — if
+        // this ever needs flipping to `true`, `showsReplyCluster` must start
+        // returning `true` for a purgatory context with no other code change.
+        XCTAssertFalse(MessageActions.purgatoryAllowsReplyForward,
+                       "shipped OFF per the 2026-07-23 ruling — flip deliberately, not by accident")
     }
 
     // MARK: - Unsubscribe (0.0.49: a first-class verb, oracle-decided)

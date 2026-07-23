@@ -67,6 +67,19 @@ final class NotmuchQueryTests: XCTestCase {
         XCTAssertTrue(q.contains("not tag:deleted"))
     }
 
+    // MARK: - Purgatory (BACKUPS.md §2.2 — vault-only mail hidden everywhere
+    // except a query that names the tag explicitly)
+
+    func test_excluding_hidesPurgatoryByDefault() {
+        let q = NotmuchClient.excluding(.inbox)
+        XCTAssertTrue(q.contains("not tag:vireo::purgatory"))
+    }
+
+    func test_excluding_purgatoryViewOptsInByNamingTheTag() {
+        let q = NotmuchClient.excluding(.tag("vireo::purgatory"))
+        XCTAssertFalse(q.contains("not tag:vireo::purgatory"))
+    }
+
     // MARK: - folderContents (Spam/Trash folder views show their contents)
 
     func test_folderContents_namesBothExcludeTags() {

@@ -21,9 +21,32 @@ struct MessageMenuItems: View {
     let openWindow: OpenWindowAction
     let message: ParsedMessage
     let onDiscardDraft: () -> Void
+    /// Report the intent only — the caller presents the confirmation on its
+    /// own node (the `DraftDiscardConfirm` pattern; DESIGN.md: destructive
+    /// actions always confirm).
+    var onDeleteForever: () -> Void = {}
 
     var body: some View {
-        if message.isDraft { draftItems } else { standardItems }
+        if message.isDraft { draftItems }
+        else if state.messageActions(for: message).isPurgatory { purgatoryItems }
+        else { standardItems }
+    }
+
+    /// Purgatory collapses the whole menu to Restore to Inbox + Delete
+    /// Forever (owner ruling 2026-07-23) — every other verb (reply/flag/
+    /// read/snooze/move/archive/spam/etc.) assumes a live server copy and
+    /// would no-op or corrupt state on vault-only mail. Reading is
+    /// unaffected (the reader still renders the message normally); this is
+    /// the ACTION menu only. Reply/Forward stay out here too for now — see
+    /// `MessageActions.purgatoryAllowsReplyForward` for the one-flag re-enable.
+    @ViewBuilder private var purgatoryItems: some View {
+        let actions = state.messageActions(for: message)
+        Button { state.restoreFromPurgatory(messageID: message.id) } label: {
+            Label(actions.restorePurgatoryLabel, systemImage: "arrow.uturn.backward")
+        }
+        Button(role: .destructive) { onDeleteForever() } label: {
+            Label(actions.deleteForeverLabel, systemImage: "trash.slash")
+        }
     }
 
     /// Unsent draft — resume it, discard it, or inspect it. Triage verbs
@@ -123,6 +146,8 @@ struct MessageMenuItems: View {
                 Label("Restore to Inbox", systemImage: "arrow.uturn.backward")
             }
         } else {
+            // isPurgatory never reaches here — `body` branches to
+            // `purgatoryItems` before `standardItems` is ever built.
             Button(role: .destructive) { state.trash(messageID: message.id) } label: {
                 Label("Trash", systemImage: "trash")
             }

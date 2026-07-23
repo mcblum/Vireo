@@ -112,6 +112,119 @@ final class AssistantBadgeTests: XCTestCase {
         XCTAssertEqual(AssistantBadge(activity(verdict: "ham"))?.display.text, "OK")
     }
 
+    // MARK: - Row precedence (AssistantBadge.forRow)
+
+    /// The design rule for the live states, pinned: show a mark only while it is
+    /// LIVE or ACTIONABLE. Done and skipped render nothing — success is signalled
+    /// by the summary line appearing, and mail past the backlog cap is skipped
+    /// forever, so a permanent dot on most of a large mailbox would be noise.
+    func test_forRow_doneShowsItsVerdictNotAStatusMark() {
+        let badge = AssistantBadge.forRow(entry: activity(verdict: "ham", summary: "Lunch Saturday"),
+                                          isTrusted: false, line: "Lunch Saturday",
+                                          isQueued: false, isWorking: false, badgesHidden: false)
+        XCTAssertEqual(badge?.kind, .ok)
+    }
+
+    func test_forRow_neverScannedShowsNoMark() {
+        // No entry, no live state: the snippet line alone, no pill. This is the
+        // backlog-capped majority of a real mailbox.
+        let badge = AssistantBadge.forRow(entry: nil, isTrusted: false, line: "Your package shipped",
+                                          isQueued: false, isWorking: false, badgesHidden: false)
+        XCTAssertEqual(badge?.kind, .summaryOnly)
+        XCTAssertFalse(badge?.hasMark ?? true)
+        XCTAssertEqual(badge?.summary, "Your package shipped")
+    }
+
+    func test_forRow_queuedShowsTheWaitingDot() {
+        let badge = AssistantBadge.forRow(entry: nil, isTrusted: false, line: "Your package shipped",
+                                          isQueued: true, isWorking: false, badgesHidden: false)
+        XCTAssertEqual(badge?.kind, .queued)
+        XCTAssertTrue(badge?.hasMark ?? false)
+        XCTAssertNil(badge?.symbol)                       // drawn as a dot, not a glyph
+        XCTAssertEqual(badge?.summary, "Your package shipped")   // the line is unaffected
+    }
+
+    func test_forRow_workingShowsThePulsingSparkles() {
+        let badge = AssistantBadge.forRow(entry: nil, isTrusted: false, line: "",
+                                          isQueued: false, isWorking: true, badgesHidden: false)
+        XCTAssertEqual(badge?.kind, .working)
+        XCTAssertEqual(badge?.symbol, "sparkles")   // same mark a summarized row settles into
+    }
+
+    /// A row with no preview line yet still gets its live mark — "there is always
+    /// something there" is the whole point of the dot.
+    func test_forRow_liveStateSurvivesAnEmptyPreviewLine() {
+        let queued = AssistantBadge.forRow(entry: nil, isTrusted: false, line: "",
+                                           isQueued: true, isWorking: false, badgesHidden: false)
+        XCTAssertEqual(queued?.kind, .queued)
+        XCTAssertTrue(queued?.hasMark ?? false)
+    }
+
+    func test_forRow_workingOutranksQueued() {
+        // Defensive: the two sets are kept disjoint by beginProcessing, but if they
+        // ever overlap, in-flight is the more specific truth.
+        let badge = AssistantBadge.forRow(entry: nil, isTrusted: false, line: "",
+                                          isQueued: true, isWorking: true, badgesHidden: false)
+        XCTAssertEqual(badge?.kind, .working)
+    }
+
+    /// Re-summarizing an already-classified message: the live mark takes over for
+    /// as long as the call lasts, then the verdict pill comes back on its own.
+    func test_forRow_liveStateOutranksASettledVerdict() {
+        let entry = activity(verdict: "spam", applied: true, summary: "Wire transfer scam")
+        let working = AssistantBadge.forRow(entry: entry, isTrusted: false, line: "Wire transfer scam",
+                                            isQueued: false, isWorking: true, badgesHidden: false)
+        XCTAssertEqual(working?.kind, .working)
+        let settled = AssistantBadge.forRow(entry: entry, isTrusted: false, line: "Wire transfer scam",
+                                            isQueued: false, isWorking: false, badgesHidden: false)
+        XCTAssertEqual(settled?.kind, .spam)
+    }
+
+    /// Appearance ▸ "Assistant badges" off hides the LIVE marks too — a queue dot
+    /// is an assistant badge like any other.
+    func test_forRow_badgesHiddenSuppressesTheLiveMarks() {
+        for (queued, working) in [(true, false), (false, true)] {
+            let badge = AssistantBadge.forRow(entry: nil, isTrusted: false, line: "Opening text",
+                                              isQueued: queued, isWorking: working, badgesHidden: true)
+            XCTAssertEqual(badge?.kind, .summaryOnly)
+            XCTAssertEqual(badge?.summary, "Opening text", "the preview line must survive")
+        }
+    }
+
+    func test_forRow_badgesHiddenKeepsTheLineButDropsTheVerdictPill() {
+        let badge = AssistantBadge.forRow(entry: activity(verdict: "spam", applied: true,
+                                                          summary: "Wire transfer scam"),
+                                          isTrusted: false, line: "Wire transfer scam",
+                                          isQueued: false, isWorking: false, badgesHidden: true)
+        XCTAssertEqual(badge?.kind, .summaryOnly)
+        XCTAssertEqual(badge?.summary, "Wire transfer scam")
+    }
+
+    /// Nothing to say and nothing to show → no map entry at all, so the row draws
+    /// neither a mark nor an empty line.
+    func test_forRow_nothingKnownProducesNoBadge() {
+        XCTAssertNil(AssistantBadge.forRow(entry: nil, isTrusted: false, line: "",
+                                           isQueued: false, isWorking: false, badgesHidden: false))
+        XCTAssertNil(AssistantBadge.forRow(entry: nil, isTrusted: false, line: "",
+                                           isQueued: false, isWorking: false, badgesHidden: true))
+    }
+
+    func test_forRow_trustedSenderStillSupersedes() {
+        let badge = AssistantBadge.forRow(entry: activity(verdict: "spam", applied: true),
+                                          isTrusted: true, line: "x",
+                                          isQueued: false, isWorking: false, badgesHidden: false)
+        XCTAssertEqual(badge?.kind, .trusted)
+    }
+
+    /// The fallback line replaces whatever the entry carried — `forRow` takes the
+    /// already-resolved line (see ListPreviewResolver) rather than re-deriving it.
+    func test_forRow_usesTheResolvedLineNotTheEntrysSummary() {
+        let badge = AssistantBadge.forRow(entry: activity(verdict: "ham", summary: "stale"),
+                                          isTrusted: false, line: "resolved",
+                                          isQueued: false, isWorking: false, badgesHidden: false)
+        XCTAssertEqual(badge?.summary, "resolved")
+    }
+
     // MARK: - Activity-feed VerdictKind (the switch that painted summaries as "Error")
 
     /// The regression: `"summary"` had no case in the Assistant Activity view, so it

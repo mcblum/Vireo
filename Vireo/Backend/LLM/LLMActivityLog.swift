@@ -23,6 +23,51 @@ final class LLMActivityLog: ObservableObject {
     func beginSummarizing(_ id: String) { summarizing.insert(id) }
     func endSummarizing(_ id: String) { summarizing.remove(id) }
 
+    // MARK: - The live queue (session-only, never persisted)
+
+    /// Message-IDs the running pass has claimed but not yet reached — the list's
+    /// "waiting" dot. Deliberately NOT persisted: a queue is a claim about what is
+    /// about to happen, and one that survived a relaunch would promise work no
+    /// pass is going to do.
+    @Published private(set) var queued: Set<String> = []
+    /// Message-IDs with a classification call in flight right now. Distinct from
+    /// `summarizing` (which the reader's own spinner keys off) so neither pass has
+    /// to know about the other's UI; the list treats them as one "working" state.
+    @Published private(set) var processing: Set<String> = []
+
+    /// Claim a pass's message-ids. `revision` carries the change so every existing
+    /// observer picks it up — the message list already debounces on it, which is
+    /// what keeps a 25-message pass from driving 25 full badge rebuilds.
+    func enqueue(_ ids: [String]) {
+        guard !ids.isEmpty else { return }
+        queued.formUnion(ids)
+        revision += 1
+    }
+
+    func beginProcessing(_ id: String) {
+        queued.remove(id)
+        processing.insert(id)
+        revision += 1
+    }
+
+    /// Done with this message however it went — verdict, skip, abstain or error.
+    /// What it shows now is whatever the verdict store says.
+    func endProcessing(_ id: String) {
+        queued.remove(id)
+        processing.remove(id)
+        revision += 1
+    }
+
+    /// A pass ended — finished, halted on an unreachable model, or bailed. Anything
+    /// still claimed is not getting processed, and a dot that outlives its pass is
+    /// a lie the user can't dismiss.
+    func clearQueue() {
+        guard !queued.isEmpty || !processing.isEmpty else { return }
+        queued.removeAll()
+        processing.removeAll()
+        revision += 1
+    }
+
     private static let recentCap = 1000
     private var storeURL: URL { BundledTools.supportDirectory.appendingPathComponent("llm-verdicts.json") }
 
@@ -193,6 +238,8 @@ final class LLMActivityLog: ObservableObject {
     func reset() {
         recent.removeAll()
         byMessage.removeAll()
+        queued.removeAll()
+        processing.removeAll()
         revision += 1
         try? FileManager.default.removeItem(at: storeURL)
     }

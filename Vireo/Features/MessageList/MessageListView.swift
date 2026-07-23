@@ -24,6 +24,7 @@ struct MessageListView: View {
     @State private var threadsByQuery: [String: [ThreadSummary]] = [:]  // last results per folder/search (instant switch-back)
     @State private var scrollTarget: String?                       // row to scroll into view (query change / keyboard nav)
     @State private var draftToDiscard: DraftDiscardTarget?          // pending Discard Draft confirmation (menus / Delete key)
+    @State private var deleteForeverTarget: PurgatoryDeleteTarget?  // pending Delete Forever confirmation (Purgatory)
     @State private var optimisticallyHidden: Set<String> = []      // trashed/archived/moved rows, dropped instantly; cleared on reload
     @State private var dirty: [ThreadSummary] = []                 // threads touched by triage → reconcile just these, not the whole mailbox
     @State private var lastMailArrived = 0                         // mirrors state.mailArrived to tell new mail from triage
@@ -49,7 +50,7 @@ struct MessageListView: View {
     // threads to the top while unread-since-wake.
     @State private var wakeDates: [String: Date] = [:]
 
-    // Row heights live in Theme.listRowHeight (base 56, 86 with the AI-summary
+    // Row heights live in Theme.listRowHeight (base 66, 96 with the AI-summary
     // line — uniform, not per-row, to keep the fast fixed-height table path)
     // and scale with the user's Text Size setting; a change flows through
     // ThreadTableView's rowHeight compare → one reloadData.
@@ -111,57 +112,69 @@ struct MessageListView: View {
     /// keeps the summary/preview line — only the colored pill goes.
     @AppStorage("pmShowAssistantBadges") private var showAssistantBadges = true
 
-    /// Body-preview mode: rows show the message's opening text instead of the
-    /// AI summary (Settings ▸ Appearance). Verdict pills are unaffected.
+    /// Body-preview mode: rows show the message's opening text INSTEAD of the AI
+    /// summary (Settings ▸ Appearance), even where a summary exists. Distinct from
+    /// the FALLBACK below, which fills only the rows that have no summary — so
+    /// every row renders a preview line in every mode. Verdict pills are
+    /// unaffected either way.
     private var bodyPreviewMode: Bool {
         UserDefaults.standard.string(forKey: "pmListPreview") == "body"
             || !(state.llm.isConfigured && state.llm.summaries)
     }
 
     private func rebuildVerdicts() {
-        // Body-preview snippets: fetch-once, stored forever (SnippetStore).
-        // Ask for whatever the current view is missing; the store debounces,
-        // batches, and bumps its revision when they land (observed below).
-        if bodyPreviewMode {
-            state.snippetStore.request(displayedCache.map(\.topMessageID))
-        }
         let chars = max(40, min(SnippetStore.storedLength, listPreviewChars))
         func bodyPreview(_ mid: String) -> String? {
             state.snippetStore.snippet(for: mid).map { String($0.prefix(chars)) }
         }
-        // Body previews need NO assistant (SnippetStore reads the maildir), so the
-        // llm gate applies only to the verdict/summary path — without this split,
-        // a machine that never configured the assistant rendered no preview lines
-        // at all, while Settings claimed a preview mode was selected.
-        guard (state.llm.isConfigured && !activity.byMessage.isEmpty) || bodyPreviewMode else {
-            if !verdictsCache.isEmpty { verdictsCache = [:]; badgeVersion += 1 }
-            return
+        func needsSnippet(_ mid: String) -> Bool {
+            ListPreviewResolver.needsSnippet(summary: activity.byMessage[mid]?.summary,
+                                             bodyPreferred: bodyPreviewMode)
         }
-        // Badges hidden (Appearance): keep the summary/preview line, drop the
-        // colored pill — a snippet-shaped badge renders exactly that.
-        func pillStripped(_ badge: AssistantBadge) -> AssistantBadge {
-            showAssistantBadges ? badge : AssistantBadge(snippet: badge.summary)
+        // Snippets: fetch-once, stored forever (SnippetStore). Ask for whatever the
+        // current view is missing — in summary mode that's only the un-summarized
+        // rows, which on a real mailbox is still most of them (the backlog cap
+        // watermarks older mail reviewed without ever scanning it). The store
+        // debounces, batches, and bumps its revision when they land (observed
+        // below); the ask is bounded by the list cap, not the whole mailbox.
+        var wanted = displayedCache.map(\.topMessageID).filter(needsSnippet)
+        for (threadID, msgs) in previews where expanded.contains(threadID) {
+            wanted.append(contentsOf: msgs.map(\.id).filter(needsSnippet))
+        }
+        state.snippetStore.request(wanted)
+        // NOTE: no "assistant unconfigured / nothing classified yet" early-out any
+        // more. Snippets need NO assistant (SnippetStore reads the maildir) and now
+        // back EVERY mode, so this pass has work to do in every configuration — the
+        // old guard is exactly what left summary-mode rows blank until their first
+        // verdict landed.
+        /// One row's badge: its live assistant state or settled verdict, plus the
+        /// preview line. The precedence lives in `AssistantBadge.forRow` (pure,
+        /// tested); this closure only gathers the inputs.
+        func badge(forMessage mid: String) -> AssistantBadge? {
+            let entry = activity.byMessage[mid]
+            let line = ListPreviewResolver.line(summary: entry?.summary ?? "",
+                                                snippet: bodyPreview(mid),
+                                                bodyPreferred: bodyPreviewMode)
+            return AssistantBadge.forRow(
+                entry: entry,
+                isTrusted: entry.flatMap { MailSender.extractAddress($0.from) }
+                    .map(state.senderRules.contains) ?? false,
+                line: line,
+                isQueued: activity.queued.contains(mid),
+                // A summary call in flight counts as working too — same state to the
+                // user, and it's what the reader's own spinner already keys off.
+                isWorking: activity.processing.contains(mid) || activity.summarizing.contains(mid),
+                badgesHidden: !showAssistantBadges)
         }
         var out: [String: AssistantBadge] = [:]
         for thread in displayedCache {
-            if let entry = activity.byMessage[thread.topMessageID],
-               var badge = AssistantBadge(entry, isTrusted: MailSender.extractAddress(entry.from)
-                   .map(state.senderRules.contains) ?? false) {
-                if bodyPreviewMode { badge.summary = bodyPreview(thread.topMessageID) ?? "" }
-                out[thread.id] = pillStripped(badge)
-            } else if bodyPreviewMode, let snippet = bodyPreview(thread.topMessageID) {
-                out[thread.id] = AssistantBadge(snippet: snippet)
-            }
+            out[thread.id] = badge(forMessage: thread.topMessageID)
         }
         // Sub-messages of expanded threads badge/summarize like top-level rows —
         // same dict, keyed by their own message id (bounded: only open threads).
         for (threadID, msgs) in previews where expanded.contains(threadID) {
             for m in msgs where out[m.id] == nil {
-                if let entry = activity.byMessage[m.id],
-                   let badge = AssistantBadge(entry, isTrusted: MailSender.extractAddress(entry.from)
-                       .map(state.senderRules.contains) ?? false) {
-                    out[m.id] = pillStripped(badge)
-                }
+                out[m.id] = badge(forMessage: m.id)
             }
         }
         verdictsCache = out
@@ -270,7 +283,11 @@ struct MessageListView: View {
         .modifier(PreviewPrefRefresh(pref: listPreviewPref, chars: listPreviewChars,
                                      badges: showAssistantBadges,
                                      onPref: rebuildVerdicts, onChars: rebuildVerdicts))
-        .onReceive(state.snippetStore.$revision) { _ in if bodyPreviewMode { rebuildVerdicts() } }
+        // Snippets back the preview line in EVERY mode now (as the body-preview
+        // source, or as the fallback for un-summarized rows), so a batch landing
+        // always re-renders — the old bodyPreviewMode gate left summary-mode rows
+        // blank until some unrelated rebuild happened to run.
+        .onReceive(state.snippetStore.$revision) { _ in rebuildVerdicts() }
         // Child badges/summaries key off expanded threads' previews — refresh the
         // map when a thread opens and again when its previews finish loading.
         // (A ViewModifier, not two inline onChange — the body chain is at the
@@ -278,6 +295,10 @@ struct MessageListView: View {
         .modifier(ChildBadgeRefresh(expanded: expanded, previews: previews, refresh: rebuildVerdicts))
         // "Discard Draft…" (context menu / Delete key) confirmation.
         .modifier(DraftDiscardConfirm(item: $draftToDiscard, discard: discardDraft))
+        // "Delete Forever…" (Purgatory's escape hatch, both zoom levels).
+        .modifier(PurgatoryDeleteForeverConfirm(item: $deleteForeverTarget,
+                                                count: purgatoryDeleteTargetCount,
+                                                deleteForever: deleteForeverConfirmed))
         // Trusting/untrusting a sender ("Not Spam", Settings) re-badges rows right away,
         // so the list's pill always agrees with the activity pane's "Trusted". The Task
         // defers past objectWillChange so we read the store AFTER the mutation lands.
@@ -949,7 +970,7 @@ struct MessageListView: View {
 
     // MARK: - Triage actions
 
-    private enum Action { case archive, trash, restore, move(MailFolder), markSpam, notSpam, toggleFlag, toggleUnread, reply, replyAll, forward, snooze(Date), remind(Date) }
+    private enum Action { case archive, trash, restore, restoreFromPurgatory, move(MailFolder), markSpam, notSpam, toggleFlag, toggleUnread, reply, replyAll, forward, snooze(Date), remind(Date) }
 
     /// Run a triage verb on one or more threads (a single row, the whole
     /// selection, or a right-click target set). For actions that remove threads
@@ -975,6 +996,10 @@ struct MessageListView: View {
             // Un-delete: the thread leaves the Trash view for the Inbox.
             dismiss(targets)
             state.restore(targets)
+        case .restoreFromPurgatory:
+            // Hardlink-back, not an IMAP move — see AppState.restoreFromPurgatory.
+            dismiss(targets)
+            state.restoreFromPurgatory(targets)
         case .move(let folder):
             dismiss(targets)
             state.move(targets, to: folder)
@@ -1061,6 +1086,38 @@ struct MessageListView: View {
         // Labels come from the shared oracle (live state + one wording),
         // rebuilt fresh on right-click via the eager-menu rebuild seam.
         let actions = state.messageActions(for: thread, count: n)
+        if actions.isPurgatory {
+            purgatoryContextMenu(actions: actions, targets: targets)
+        } else {
+            standardContextMenuLive(for: thread, targets: targets, n: n, actions: actions)
+        }
+    }
+
+    /// Purgatory collapses the WHOLE context menu to Restore to Inbox +
+    /// Delete Forever (owner ruling 2026-07-23) — every other verb assumes a
+    /// live server copy. Mixed selections: gated by the CLICKED thread +
+    /// view context, same precedent `isTrashed`/`spamAction` already use
+    /// above (decide off the clicked row, apply to the whole `targets`) — safe
+    /// here because `AppState.restoreFromPurgatory`/`deleteForeverFromPurgatory`
+    /// already resolve to just the purgatory-tagged message-ids WITHIN
+    /// `targets` (Stage 3a's `thread:… and tag:vireo::purgatory` selector), so
+    /// an incidental non-purgatory thread caught in a mixed selection is a
+    /// no-op, never touched. (A mixed purgatory/live selection is already an
+    /// edge case in this app: purgatory-tagged mail is excluded from every
+    /// view except the Purgatory nest itself, whose query is exactly
+    /// `tag:vireo::purgatory` — reachable only via a raw tag-naming search.)
+    @ViewBuilder private func purgatoryContextMenu(actions: MessageActions, targets: [ThreadSummary]) -> some View {
+        Button { perform(.restoreFromPurgatory, on: targets) } label: {
+            Label(actions.restorePurgatoryLabel, systemImage: "arrow.uturn.backward")
+        }
+        Button(role: .destructive) { deleteForeverTarget = .threads(targets) } label: {
+            Label(actions.deleteForeverLabel, systemImage: "trash.slash")
+        }
+    }
+
+    @ViewBuilder private func standardContextMenuLive(for thread: ThreadSummary,
+                                                       targets: [ThreadSummary], n: Int,
+                                                       actions: MessageActions) -> some View {
         Button { perform(.toggleFlag, on: targets) } label: {
             Label(actions.flagToggle.label, systemImage: actions.flagToggle.systemImage)
         }
@@ -1216,6 +1273,8 @@ struct MessageListView: View {
                 }
             }
         }
+        // isPurgatory never reaches here — `standardContextMenu` branches to
+        // `purgatoryContextMenu` before this function is ever called.
         if actions.isTrashed {
             // In a Trash view the destructive slot flips to rescue: trashing
             // what's already trashed is meaningless — Restore un-deletes.
@@ -1298,7 +1357,8 @@ struct MessageListView: View {
     /// ride in explicitly: the hosted row tree carries no SwiftUI environment.
     @ViewBuilder private func childContextMenu(for m: ParsedMessage) -> some View {
         MessageMenuItems(state: state, openWindow: openWindow, message: m,
-                         onDiscardDraft: { draftToDiscard = .message(m) })
+                         onDiscardDraft: { draftToDiscard = .message(m) },
+                         onDeleteForever: { deleteForeverTarget = .messageIDs([m.id]) })
     }
 
     /// Delete / forward-delete on the selection. A LONE selected draft asks to
@@ -1307,6 +1367,10 @@ struct MessageListView: View {
     private func deleteKeyPressed() {
         let t = selectedThreads
         guard !t.isEmpty else { return }
+        // Purgatory: Delete Forever is destructive and menu-only (it always
+        // confirms) — the bare key must not silently Trash vault-only mail,
+        // which has no live copy for Trash to act on (owner ruling 2026-07-23).
+        if state.sidebarSelection == "purgatory" { return }
         if t.count == 1, let only = t.first, only.isDraftOnly {
             draftToDiscard = .thread(only)
             return
@@ -1319,6 +1383,34 @@ struct MessageListView: View {
     private enum DraftDiscardTarget {
         case thread(ThreadSummary)
         case message(ParsedMessage)
+    }
+
+    /// What a pending Delete Forever acts on: a batched thread selection (the
+    /// list's own selector, right-click on a Purgatory row) or specific
+    /// message-ids (the sub-message child-row menu, one zoom level down —
+    /// same shape as `DraftDiscardTarget`).
+    private enum PurgatoryDeleteTarget {
+        case threads([ThreadSummary])
+        case messageIDs([String])
+    }
+    private func purgatoryDeleteTargetCount(_ target: PurgatoryDeleteTarget) -> Int {
+        switch target {
+        case .threads(let t):    return t.count
+        case .messageIDs(let i): return i.count
+        }
+    }
+    /// Delete Forever, CONFIRMED: hide the row(s) now (thread targets only —
+    /// a sub-message delete doesn't remove the parent row) and hand off to
+    /// the engine.
+    private func deleteForeverConfirmed(_ target: PurgatoryDeleteTarget) {
+        switch target {
+        case .threads(let threads):
+            dismiss(threads)
+            dirty.append(contentsOf: threads)
+            state.deleteForeverFromPurgatory(threads)
+        case .messageIDs(let ids):
+            state.deleteForeverFromPurgatory(messageIDs: ids)
+        }
     }
 
     /// Discard a CONFIRMED draft: a draft-only thread leaves every view, so hide
@@ -1399,6 +1491,12 @@ struct MessageListView: View {
     private func handleTriageChar(_ ch: Character) -> Bool {
         let targets = selectedThreads
         guard !targets.isEmpty else { return false }
+        // Purgatory suppresses every one of these keys — vault-only mail has
+        // no live server copy for any of them to act on (owner ruling
+        // 2026-07-23). Restore/Delete Forever stay mouse-only (context
+        // menu), matching this view's existing keyboard scope (Trash's own
+        // Restore has no key either).
+        if state.sidebarSelection == "purgatory" { return false }
         switch ch {
         case "e": perform(.archive, on: targets);      return true
         case "#": perform(.trash, on: targets);        return true
@@ -1610,6 +1708,9 @@ struct ThreadChildRow: View {
     /// Text Size setting — same scaling as the parent ThreadRow.
     @AppStorage(TextSize.storageKey) private var textSizeRaw = TextSize.standard.rawValue
     private var textSize: TextSize { TextSize.from(textSizeRaw) }
+    /// Mirrors the parent row's sender emphasis in dark mode (see senderColor).
+    @Environment(\.colorScheme) private var colorScheme
+    private var senderColor: Color { colorScheme == .dark ? .white : .primary }
 
     var body: some View {
         Button(action: onOpen) {
@@ -1623,13 +1724,13 @@ struct ThreadChildRow: View {
                     .padding(.leading, 14)
                 Circle()
                     .fill(message.isUnread ? Theme.accent : .clear)
-                    .frame(width: 7, height: 7)
+                    .frame(width: Theme.listRowDotWidth, height: Theme.listRowDotWidth)
 
-                VStack(alignment: .leading, spacing: 4) {
+                VStack(alignment: .leading, spacing: 3) {
                     HStack(spacing: 6) {
                         Text(message.from.display)
-                            .font(message.isUnread ? Theme.listSubject(textSize) : Theme.listBody(textSize))
-                            .foregroundStyle(.primary)
+                            .font(Theme.listSender(textSize, unread: message.isUnread))
+                            .foregroundStyle(senderColor)
                             .lineLimit(1)
                         Spacer(minLength: 6)
                         Text(message.date, format: .dateTime.month().day().hour().minute())
@@ -1645,17 +1746,21 @@ struct ThreadChildRow: View {
                             Image(systemName: "paperclip").font(.caption2).foregroundStyle(.secondary)
                         }
                     }
-                    // The sub-message's own AI summary, mirroring the parent row.
-                    if let summary = badge?.summary, !summary.isEmpty {
-                        Text(summary)
-                            .font(Theme.listSummary(textSize))
-                            .foregroundStyle(.secondary)
-                            .lineLimit(2)
-                            .fixedSize(horizontal: false, vertical: true)
-                    }
+                    // The sub-message's own preview line — reserves two lines
+                    // like the parent row so expanded threads keep the same even
+                    // rhythm regardless of how long each message's summary is.
+                    Text(badge?.summary ?? "")
+                        .font(Theme.listSummary(textSize))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(2, reservesSpace: true)
+                        .fixedSize(horizontal: false, vertical: true)
                 }
             }
-            .padding(.vertical, 7).padding(.trailing, 8)
+            // Trailing inset MATCHES the parent row's, so an expanded thread's
+            // dates and summaries line up on the right edge instead of the child
+            // rows running further out. Vertical matches too.
+            .padding(.vertical, Theme.listRowVerticalPadding)
+            .padding(.trailing, Theme.listRowTrailingInset)
             // Fill the CELL height (rows are taller when summaries are on) so the
             // hover background and hit target span the full row, per the list-row
             // standard — content-hugging chrome read as a floating chip.
@@ -2363,6 +2468,9 @@ struct ThreadRow: View, Equatable {
     /// gate below, which only filters parent-pushed updates.
     @AppStorage(TextSize.storageKey) private var textSizeRaw = TextSize.standard.rawValue
     private var textSize: TextSize { TextSize.from(textSizeRaw) }
+    /// Dark mode gives the sender a brighter-than-label white for row separation
+    /// (see `senderColor`); light mode leaves it at the standard label color.
+    @Environment(\.colorScheme) private var colorScheme
 
     // Equatable short-circuits re-render on unchanged data. Emphasis is observed separately,
     // so it never participates in identity here.
@@ -2377,22 +2485,33 @@ struct ThreadRow: View, Equatable {
     private var selected: Bool { emphasis.on }
     private var primary: Color { selected ? .white : .primary }
     private var secondary: Color { selected ? .white.opacity(0.9) : .primary.opacity(0.72) }
+    /// The sender headline. Brighter than `.primary` (the ~85% label white) in
+    /// dark mode, so the person's name is the most contrasty thing on the row and
+    /// messages separate by eye. Light mode keeps the standard label color — pure
+    /// black would be heavier than the design wants — and selection stays white.
+    private var senderColor: Color {
+        if selected { return .white }
+        return colorScheme == .dark ? .white : .primary
+    }
 
     var body: some View {
-        HStack(spacing: 10) {
-            // Leading unread dot (fixed-width gutter keeps text aligned whether
-            // or not the dot is present). Nudged right so it sits centered in the
-            // gutter between the row edge and the text (offset, so text stays put).
+        HStack(spacing: Theme.listRowDotGap) {
+            // Leading unread dot in its own gutter (fixed-width, so text stays
+            // aligned whether or not the dot is present). Sits close to the cell
+            // edge with the real breathing room on its trailing side (the gap to
+            // the text), so it reads as a row marker, not crammed against the text.
             Circle()
                 .fill(thread.isUnread ? (selected ? Color.white : Theme.accent) : .clear)
-                .frame(width: 7, height: 7)
-                .offset(x: 3)
+                .frame(width: Theme.listRowDotWidth, height: Theme.listRowDotWidth)
 
-            VStack(alignment: .leading, spacing: 4) {
+            // spacing 3 (not 4): the sender is a point larger now, so tightening
+            // the intra-row lines keeps the two-line summary inside the row while
+            // the vertical padding stays compact.
+            VStack(alignment: .leading, spacing: 3) {
                 HStack(spacing: 6) {
                     Text(thread.authors)
-                        .font(thread.isUnread ? Theme.listSubject(textSize) : Theme.listBody(textSize))
-                        .foregroundStyle(primary)
+                        .font(Theme.listSender(textSize, unread: thread.isUnread))
+                        .foregroundStyle(senderColor)
                         .lineLimit(1)
                     Spacer(minLength: 6)
                     Text(thread.dateRelative)
@@ -2432,28 +2551,37 @@ struct ThreadRow: View, Equatable {
                         .buttonStyle(.plain)
                         .help(isExpanded ? "Collapse thread" : "Show \(thread.total) messages")
                     }
-                    if let badge, badge.kind != .summaryOnly {
+                    if let badge, badge.hasMark {
                         Spacer(minLength: 6)
                         AssistantPill(badge: badge)
                     }
                 }
-                // Apple-style one-line AI summary, when generated.
-                if let summary = badge?.summary, !summary.isEmpty {
-                    Text(summary)
-                        .font(Theme.listSummary(textSize))
-                        .foregroundStyle(secondary)
-                        .lineLimit(2)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
+                // The preview line (AI summary or body snippet). ALWAYS rendered
+                // and ALWAYS reserving two lines, even when it's one line or
+                // empty: the row height is fixed for the two-line case, so a
+                // one-line preview otherwise left a ragged gap under it that made
+                // adjacent rows' spacing look uneven. Reserving the space pins
+                // every row to the same shape (empty string still reserves it).
+                Text(badge?.summary ?? "")
+                    .font(Theme.listSummary(textSize))
+                    .foregroundStyle(secondary)
+                    .lineLimit(2, reservesSpace: true)
+                    .fixedSize(horizontal: false, vertical: true)
             }
         }
-        // Fill the FIXED row height, content pinned to the top: a row whose
-        // summary hasn't landed yet is only two lines tall, and without the
-        // fill it floated vertically centered with a hover/selection box that
-        // hugged the shrunken content instead of the cell (field report).
+        // Fill the FIXED row height, content pinned to the top. The preview line
+        // now reserves two lines (above), so every row's content is the same
+        // height and the top-pin lands them all identically — the fill still
+        // matters so the hover/selection box spans the whole cell rather than
+        // hugging the content (field report).
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
-        .padding(.vertical, 7)
-        .padding(.horizontal, 4)
+        // Even 12pt top/bottom/trailing; the leading side is wider to give the
+        // unread dot a real gutter (edge padding here + the dot + the HStack
+        // gap = listRowLeadingInset). The hover/selection fill is applied
+        // outside this padding, so it still spans the whole cell.
+        .padding(.vertical, Theme.listRowVerticalPadding)
+        .padding(.leading, Theme.listRowEdgePadding)
+        .padding(.trailing, Theme.listRowTrailingInset)
         .contentShape(Rectangle())
         // Background-only hover. The selected row's fill is drawn by the native
         // NSTableView selection beneath this, so suppress hover while selected.
@@ -2465,82 +2593,8 @@ struct ThreadRow: View, Equatable {
     }
 }
 
-/// The assistant's verdict for a row, derived from a logged `LLMActivity`.
-struct AssistantBadge: Equatable {
-    // `.summarized` = the assistant summarized this message but didn't classify it
-    // (a summary-only verdict) — shows a subtle sparkles pill so the row doesn't look
-    // untouched. `.summaryOnly` = a body-preview snippet (Appearance ▸ body mode), which
-    // is just the message's opening text and carries NO pill.
-    enum Kind { case ok, trusted, wouldFlag, spam, error, summarized, summaryOnly }
-    let kind: Kind
-    let reason: String
-    /// One-line preview under the subject: the AI summary — or, in body-preview
-    /// mode, the first characters of the message text (see rebuildVerdicts).
-    var summary: String
-
-    /// `isTrusted`: the sender is on the live allowlist — it supersedes any stale
-    /// logged verdict, mirroring the activity pane's `effectivelyTrusted` (a sender
-    /// you vouched for is never shown as OK/spam/error).
-    /// Snippet-only badge (body-preview mode, no verdict entry): renders the
-    /// preview line with no pill.
-    init(snippet: String) {
-        kind = .summaryOnly
-        reason = ""
-        summary = snippet
-    }
-
-    init?(_ a: LLMActivity, isTrusted: Bool = false) {
-        if isTrusted || a.verdict == "trusted" {
-            kind = .trusted   // allowlisted sender — deliberately not scanned
-        } else {
-            switch a.verdict {
-            case "ham":     kind = .ok
-            case "spam":    kind = (a.applied == true) ? .spam : .wouldFlag
-            case "error":   kind = .error   // the model couldn't be reached / parsed for this one
-            case "summary": kind = .summarized   // summarized but not classified — subtle pill
-            default:        return nil
-            }
-        }
-        reason = a.reason ?? ""
-        summary = a.summary ?? ""
-    }
-
-    var display: (text: String, color: Color) {
-        switch kind {
-        case .ok:        return ("OK", .green)
-        case .trusted:   return ("Trusted", .blue)
-        case .wouldFlag:   return ("Flag?", .yellow)
-        case .spam:        return ("Spam", .red)
-        case .error:       return ("Error", .gray)
-        case .summarized:  return ("Summary", .secondary)   // shown as a sparkles glyph (see `symbol`)
-        case .summaryOnly: return ("", .secondary)   // never rendered — no pill for a body-preview snippet
-        }
-    }
-
-    /// SF Symbol shown instead of text, for pills that read better as a glyph.
-    /// `.summarized` uses a subtle sparkles mark rather than the word "Summary".
-    var symbol: String? { kind == .summarized ? "sparkles" : nil }
-}
-
-/// Small inline pill showing the assistant's verdict; hover reveals the reason.
-private struct AssistantPill: View {
-    let badge: AssistantBadge
-    var body: some View {
-        let d = badge.display
-        Group {
-            if let symbol = badge.symbol {
-                Image(systemName: symbol).font(.system(size: 8, weight: .semibold))
-            } else {
-                Text(d.text).font(.system(size: 9, weight: .semibold))
-            }
-        }
-        .padding(.horizontal, 5).padding(.vertical, 1)
-        .background(Capsule().fill(d.color.opacity(0.18)))
-        .foregroundStyle(d.color)
-        .help(badge.reason.isEmpty ? "Assistant: \(d.text)" : badge.reason)
-    }
-}
-
+// AssistantBadge + AssistantPill live in AssistantBadge.swift (this file was
+// already far past the size rule; the badge is self-contained).
 
 /// Reports this view's horizontal span in WINDOW coordinates (via NSView
 /// conversion), updating on layout and window resize. Exists because the

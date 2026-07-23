@@ -137,4 +137,76 @@ enum MaildirMessage {
         guard let data = headData(atPath: path, limit: 65536) else { return nil }
         return NotmuchClient.headerBlock(data)
     }
+
+    // MARK: - File-arrival forensics (inbox adoption)
+
+    /// Whether a maildir file is an UNSEEN copy: delivered into `new/` (bare
+    /// name, pre-flags) or carrying no `S` in its `:2,` flag section. Drives
+    /// the adopt-with-`unread` call in `InboxAdoptionEngine`.
+    static func isUnseen(_ path: String) -> Bool {
+        !ParsedMessage.maildirFlags(of: path).contains("S")
+    }
+
+    /// The file's creation date (APFS birthtime) — nil when the file is gone.
+    /// Birthtime survives the `synchronize_flags` renames that churn
+    /// mtime/ctime, so it's the one timestamp that still says "this copy was
+    /// DELIVERED recently" after notmuch has re-flagged the filename.
+    static func creationDate(_ path: String) -> Date? {
+        (try? URL(fileURLWithPath: path).resourceValues(forKeys: [.creationDateKey]))?.creationDate
+    }
+
+    // MARK: - Maildir-unique filenames + hardlinking (Vault + Restore-to-Inbox)
+
+    /// Process-local monotonic counter — the "Q<n>" component below. Guards
+    /// against two links generated within the same wall-clock microsecond on
+    /// the same process (a tight VaultKeeper loop over many small files).
+    private static let uniqueCounterLock = NSLock()
+    nonisolated(unsafe) private static var uniqueCounter: Int = 0
+
+    /// A fresh maildir-unique filename: `<seconds>.M<micros>P<pid>Q<n>.<host>` —
+    /// no flag suffix (`:2,...`). The vault is not a live mailbox, so flags are
+    /// notmuch's job, not the filename's; Restore-to-Inbox also wants a bare
+    /// name since the file lands in `new/`, pre-flags. `host` is sanitized the
+    /// way qmail-style generators do (maildir filenames are `/`/`:`-delimited).
+    static func uniqueFilename(now: Date = Date(),
+                               pid: Int32 = ProcessInfo.processInfo.processIdentifier,
+                               host: String = ProcessInfo.processInfo.hostName) -> String {
+        uniqueCounterLock.lock()
+        uniqueCounter += 1
+        let n = uniqueCounter
+        uniqueCounterLock.unlock()
+        let seconds = Int(now.timeIntervalSince1970)
+        let micros = Int((now.timeIntervalSince1970 - Double(seconds)) * 1_000_000)
+        let safeHost = host
+            .replacingOccurrences(of: "/", with: "\\057")
+            .replacingOccurrences(of: ":", with: "\\072")
+        return "\(seconds).M\(micros)P\(pid)Q\(n).\(safeHost)"
+    }
+
+    /// Hardlink `sourcePath` into `destDir` under a fresh unique name (creating
+    /// `destDir` if needed) and return the full destination path. `link(2)`
+    /// (via `FileManager.linkItem`) keeps the same inode — zero extra bytes,
+    /// and the original can be deleted/renamed afterward without touching the
+    /// link. An `EEXIST` collision (astronomically unlikely given the counter
+    /// above, but maildir tooling always assumes it can happen) retries with a
+    /// freshly generated name; every other error (notably `EXDEV` — the
+    /// destination isn't on the same volume, which must never happen since the
+    /// Vault lives under the same `~/Mail` root by construction) is rethrown.
+    @discardableResult
+    static func hardlink(from sourcePath: String, intoDir destDir: String) throws -> String {
+        let fm = FileManager.default
+        try fm.createDirectory(atPath: destDir, withIntermediateDirectories: true)
+        var attempts = 0
+        while true {
+            attempts += 1
+            let destPath = (destDir as NSString).appendingPathComponent(uniqueFilename())
+            do {
+                try fm.linkItem(atPath: sourcePath, toPath: destPath)
+                return destPath
+            } catch let error as NSError
+                where error.code == NSFileWriteFileExistsError && attempts < 5 {
+                continue
+            }
+        }
+    }
 }

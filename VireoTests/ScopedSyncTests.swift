@@ -19,6 +19,7 @@ final class ScopedSyncTests: XCTestCase {
         SyncEngine(runner: MbsyncRunner(), hooks: .init(
             configuration: { ([], []) },     // empty config → runOnce returns before any I/O
             prepareCredentials: { _, _ in },
+            vaultPass: { _ in },
             indexNewMail: { },
             afterSync: { _ in }))
     }

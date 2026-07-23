@@ -31,4 +31,23 @@ final class ListColumnLayoutTests: XCTestCase {
         // room inside the smallest column the split view allows (~300pt).
         XCTAssertLessThanOrEqual(ListColumnLayout.searchFieldMinWidth + 180, 320)
     }
+
+    // MARK: - Row margins
+
+    /// Where a row's text begins is the full leading run — edge padding, the
+    /// dot, and the gap after it. Pinning this keeps the constant and the row's
+    /// actual `edge padding + HStack(spacing:) + dot` layout in agreement.
+    func testLeadingInsetIsTheFullDotRun() {
+        XCTAssertEqual(Theme.listRowLeadingInset,
+                       Theme.listRowEdgePadding + Theme.listRowDotWidth + Theme.listRowDotGap,
+                       "leading inset must equal edge + dot + gap")
+    }
+
+    /// The dot sits INSIDE its gutter with real clearance to the text — a dot
+    /// squeezed flush against the text (gutter == dot width) is the cramped
+    /// state this margin work exists to prevent.
+    func testUnreadDotHasClearanceToText() {
+        XCTAssertLessThan(Theme.listRowEdgePadding + Theme.listRowDotWidth, Theme.listRowLeadingInset)
+        XCTAssertGreaterThanOrEqual(Theme.listRowDotGap, 6, "dot needs a real gap to the text")
+    }
 }

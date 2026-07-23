@@ -40,6 +40,10 @@ final class FolderStore: ObservableObject {
         /// Escape the sidebar selection when its folder is renamed away (new id)
         /// or deleted (nil → fall back to the inbox).
         var remapSelection: @MainActor (_ fromFolderID: String, _ toFolderID: String?) -> Void
+        /// Publish a permanent-delete `MailEvent` (BACKUPS.md §2.3) — the
+        /// tombstone writer is just another `mailEvents` subscriber; this
+        /// store never touches the sidecar directly.
+        var publishPurge: @MainActor (_ messageIDs: [String], _ reason: String) -> Void
     }
 
     private let notmuch: NotmuchClient
@@ -287,11 +291,30 @@ final class FolderStore: ObservableObject {
         }
     }
 
+    /// A folder-scoped selector that lifts notmuch's default deleted/spam
+    /// exclusion (the `unexcludedSelector` trick) — Empty Folder/Delete Folder
+    /// must be able to name EVERY id physically in the folder, including when
+    /// the folder itself IS Trash or Spam. Pure so it's unit-testable without
+    /// any I/O.
+    nonisolated static func unexcludedFolderSelector(_ folder: MailFolder) -> String {
+        "path:\(folder.notmuchPath)/** and (tag:deleted or not tag:deleted) and (tag:spam or not tag:spam)"
+    }
+
     /// Empty a folder: expunge every message server-side, then sync so mbsync's
     /// `Gone` propagation removes the local copies (same model as trashing mail).
     func emptyFolder(_ folder: MailFolder) {
         Task {
             guard let (account, server, auth) = await folderTarget(folder) else { return }
+            // Tombstone BEFORE the server expunge (BACKUPS.md §2.3): the actual
+            // byte-removal is deferred to the NEXT mbsync's `Expunge Near`, so
+            // the Purgatory reconcile must already know this was intentional
+            // by the time that fires — resolve every id in the folder now,
+            // while the files still exist to be queried.
+            let ids = (try? await notmuch.messageIDs(
+                matching: Self.unexcludedFolderSelector(folder), lane: .background)) ?? []
+            if !ids.isEmpty {
+                hooks.publishPurge(ids, "emptied folder “\(folder.display)”")
+            }
             do {
                 try await IMAPClient(server: server)
                     .emptyMailbox(folder.relativePath, username: account.username, auth: auth)
@@ -309,6 +332,14 @@ final class FolderStore: ObservableObject {
         guard folder.common == nil else { return }   // never delete system folders
         Task {
             guard let (account, server, auth) = await folderTarget(folder) else { return }
+            // Same tombstone-before-delete discipline as emptyFolder (BACKUPS.md
+            // §2.3) — the local `removeItem` below is itself the byte-removal
+            // here (no mbsync round-trip needed), so resolve ids BEFORE it.
+            let ids = (try? await notmuch.messageIDs(
+                matching: Self.unexcludedFolderSelector(folder), lane: .background)) ?? []
+            if !ids.isEmpty {
+                hooks.publishPurge(ids, "deleted folder “\(folder.display)”")
+            }
             do {
                 try await IMAPClient(server: server)
                     .deleteMailbox(folder.relativePath, username: account.username, auth: auth)

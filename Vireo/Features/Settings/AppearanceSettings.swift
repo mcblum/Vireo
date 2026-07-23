@@ -59,15 +59,20 @@ struct AppearanceSettings: View {
                         .selectionDisabled(!summariesAvailable)
                     Text("First characters of the message").tag("body")
                 }
-                // Subordinate to the EFFECTIVE body choice.
-                if !summariesAvailable || listPreview == "body" {
-                    HStack(spacing: 12) {
-                        Text("Preview length")
-                        Spacer(minLength: 12)
-                        TextField("", value: $listPreviewChars, format: .number)
-                            .frame(width: 80).multilineTextAlignment(.trailing).textFieldStyle(.roundedBorder)
-                        Text("characters").foregroundStyle(.secondary)
-                    }
+                // Always shown: body text now backs BOTH modes — it's the whole
+                // line in body mode, and the fallback for messages the assistant
+                // hasn't summarized in summary mode — so its length is never a
+                // setting that does nothing.
+                HStack(spacing: 12) {
+                    Text("Preview length")
+                    Spacer(minLength: 12)
+                    TextField("", value: $listPreviewChars, format: .number)
+                        .frame(width: 80).multilineTextAlignment(.trailing).textFieldStyle(.roundedBorder)
+                    Text("characters").foregroundStyle(.secondary)
+                }
+                if summariesAvailable && listPreview == "summary" {
+                    Text("Messages without a summary show this much of the message text instead.")
+                        .font(.caption).foregroundStyle(.secondary)
                 }
                 // The one affordance that can't speak for itself: why the first
                 // option is unavailable, and where to change that.

@@ -321,13 +321,19 @@ private struct FindMenuCommands: View {
 private struct MessageMenuCommands: View {
     @ObservedObject var state: AppState
     @ObservedObject var selection: SelectionModel
+    /// Purgatory suppresses every verb below — vault-only mail has no live
+    /// server copy for reply/snooze/archive/trash to act on (owner ruling
+    /// 2026-07-23). This generic Message menu has never carried a
+    /// Trash-aware Restore item either, so Restore/Delete Forever stay
+    /// menu/toolbar-only for now — same scope, same precedent.
+    private var isPurgatoryContext: Bool { state.sidebarSelection == "purgatory" }
     var body: some View {
         Button("Reply") { state.replyToSelection(all: false) }
             .keyboardShortcut("r", modifiers: .command)
-            .disabled(selection.selectedMessageID == nil || state.composeDraft != nil)
+            .disabled(selection.selectedMessageID == nil || state.composeDraft != nil || isPurgatoryContext)
         Button("Reply All") { state.replyToSelection(all: true) }
             .keyboardShortcut("r", modifiers: [.command, .shift])
-            .disabled(selection.selectedMessageID == nil || state.composeDraft != nil)
+            .disabled(selection.selectedMessageID == nil || state.composeDraft != nil || isPurgatoryContext)
         Divider()
         // Parity with the row / message context menus — every triage verb
         // reachable from the menu bar, acting on the selected conversation.
@@ -338,7 +344,7 @@ private struct MessageMenuCommands: View {
                 }
             }
         }
-        .disabled(selection.selectedMessageID == nil)
+        .disabled(selection.selectedMessageID == nil || isPurgatoryContext)
         Menu("Remind Me") {
             SnoozeMenuItems { date in state.remindSelection(at: date) } custom: {
                 state.customSnoozeRequest = CustomSnoozeRequest(kind: .reminder) { date in
@@ -346,16 +352,16 @@ private struct MessageMenuCommands: View {
                 }
             }
         }
-        .disabled(selection.selectedMessageID == nil)
+        .disabled(selection.selectedMessageID == nil || isPurgatoryContext)
         Divider()
         Button("Archive") {
             if let id = selection.selectedMessageID { state.archiveThread(messageID: id) }
         }
-        .disabled(selection.selectedMessageID == nil)
+        .disabled(selection.selectedMessageID == nil || isPurgatoryContext)
         Button("Trash") {
             if let id = selection.selectedMessageID { state.trashThread(messageID: id) }
         }
-        .disabled(selection.selectedMessageID == nil)
+        .disabled(selection.selectedMessageID == nil || isPurgatoryContext)
     }
 }
 

@@ -13,6 +13,13 @@ struct MailContextActions {
     let trash: () -> Void
     /// Un-delete — shown in place of `trash` when `liveState().isTrashed`.
     let restore: () -> Void
+    /// Purgatory's restore verb — shown INSTEAD of the whole standard cluster
+    /// when `liveState().isPurgatory` (owner ruling 2026-07-23: vault-only
+    /// mail offers only Restore/Delete Forever, nowhere else in the menu).
+    let restoreFromPurgatory: () -> Void
+    /// Delete Forever only reports the intent — the owning view confirms
+    /// (one alert per node), same as every other destructive action here.
+    let deleteForever: () -> Void
     let spam: () -> Void
     /// Open the message's raw RFC822 source (inspection — shown on drafts too).
     let viewRawSource: () -> Void
@@ -166,22 +173,35 @@ final class PMWebView: WKWebView {
             ]
         } else {
             let s = a.liveState()   // labels from the oracle, at open time
-            items = [
-                ClosureMenuItem("Reply", symbol: "arrowshape.turn.up.left", handler: a.reply),
-                ClosureMenuItem("Reply All", symbol: "arrowshape.turn.up.left.2", handler: a.replyAll),
-                ClosureMenuItem("Forward", symbol: "arrowshape.turn.up.right", handler: a.forward),
-                .separator(),
-                ClosureMenuItem(s.flagToggle.label, symbol: s.flagToggle.systemImage, handler: a.toggleFlag),
-                ClosureMenuItem(s.readToggle.label, symbol: s.readToggle.systemImage, handler: a.toggleUnread),
-                .separator(),
-                ClosureMenuItem(s.archiveLabel, symbol: "archivebox", handler: a.archive),
-                ClosureMenuItem(s.spamAction.label, symbol: s.spamAction.systemImage, handler: a.spam),
-                s.isTrashed
-                    ? ClosureMenuItem(s.restoreLabel, symbol: "arrow.uturn.backward", handler: a.restore)
-                    : ClosureMenuItem(s.trashLabel, symbol: "trash", handler: a.trash),
-                .separator(),
-                ClosureMenuItem("View Raw Source", symbol: "doc.plaintext", handler: a.viewRawSource),
-            ]
+            if s.isPurgatory {
+                // Purgatory collapses this menu to Restore/Delete Forever
+                // ONLY (owner ruling 2026-07-23) — no reply, no triage, no
+                // View Raw Source; every other verb assumes a live server
+                // copy. Reading itself (the body rendered under this menu)
+                // is unaffected.
+                items = [
+                    ClosureMenuItem(s.restorePurgatoryLabel, symbol: "arrow.uturn.backward",
+                                     handler: a.restoreFromPurgatory),
+                    ClosureMenuItem(s.deleteForeverLabel, symbol: "trash.slash", handler: a.deleteForever),
+                ]
+            } else {
+                items = [
+                    ClosureMenuItem("Reply", symbol: "arrowshape.turn.up.left", handler: a.reply),
+                    ClosureMenuItem("Reply All", symbol: "arrowshape.turn.up.left.2", handler: a.replyAll),
+                    ClosureMenuItem("Forward", symbol: "arrowshape.turn.up.right", handler: a.forward),
+                    .separator(),
+                    ClosureMenuItem(s.flagToggle.label, symbol: s.flagToggle.systemImage, handler: a.toggleFlag),
+                    ClosureMenuItem(s.readToggle.label, symbol: s.readToggle.systemImage, handler: a.toggleUnread),
+                    .separator(),
+                    ClosureMenuItem(s.archiveLabel, symbol: "archivebox", handler: a.archive),
+                    ClosureMenuItem(s.spamAction.label, symbol: s.spamAction.systemImage, handler: a.spam),
+                    s.isTrashed
+                        ? ClosureMenuItem(s.restoreLabel, symbol: "arrow.uturn.backward", handler: a.restore)
+                        : ClosureMenuItem(s.trashLabel, symbol: "trash", handler: a.trash),
+                    .separator(),
+                    ClosureMenuItem("View Raw Source", symbol: "doc.plaintext", handler: a.viewRawSource),
+                ]
+            }
         }
         if menu.numberOfItems > 0 { items.append(.separator()) }   // divide ours from WebKit's Copy / Look Up
         for (i, item) in items.enumerated() { menu.insertItem(item, at: i) }

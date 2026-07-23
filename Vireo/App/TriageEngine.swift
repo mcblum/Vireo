@@ -167,7 +167,11 @@ final class TriageEngine {
             for maildir in taggedOnly {
                 let sel = maildir.isEmpty ? selector : "(\(selector)) and path:\(maildir)/**"
                 publishOutcome(.archived, matching: sel, source: source)
-                try? await notmuch.tag(remove: ["inbox"], matching: sel)
+                // `vireo::unboxed`: a tag-only archive leaves the file physically
+                // in the INBOX maildir forever — the marker tells the inbox
+                // adoption pass this was deliberate, not a fresh arrival.
+                try? await notmuch.tag(add: [InboxAdoptionEngine.unboxedTag],
+                                       remove: ["inbox"], matching: sel)
             }
             if !taggedOnly.isEmpty { hooks.bumpInboxVersion() }
         }
@@ -206,8 +210,13 @@ final class TriageEngine {
                                            files: srcFiles, source: source)))
             // UI-first: leave the Inbox NOW. The op queue relocates the file behind
             // us; postSyncInboxUntagIDs re-strips `inbox` after the drain sync, and
-            // a failed move re-adds it (see executeMailIntents).
-            try? await notmuch.tag(remove: ["inbox"], matching: scoped)
+            // a failed move re-adds it (see executeMailIntents). The `unboxed`
+            // marker keeps the adoption pass from re-inboxing the copy that still
+            // sits in INBOX until the drain — it self-cleans once the file lands
+            // elsewhere. A move INTO an inbox skips the marker so adoption can
+            // re-tag the relocated copy when it arrives.
+            let marker = folder.common == .inbox ? [] : [InboxAdoptionEngine.unboxedTag]
+            try? await notmuch.tag(add: marker, remove: ["inbox"], matching: scoped)
             hooks.bumpInboxVersion()
             await mailOps.enqueue(locations.map {
                 MailIntent(accountMaildir: folder.accountMaildir, messageID: $0.messageID,
@@ -404,7 +413,8 @@ final class TriageEngine {
                 // didn't happen, so put the mail back where the user still sees it.
                 // Background per ARCHITECTURE.md rule 2 — no user gesture: this is
                 // the queue worker's failure path (parks before the write gate).
-                try? await notmuch.tag(add: ["inbox"], matching: AppState.idSelector(batch.map(\.messageID)),
+                try? await notmuch.tag(add: ["inbox"], remove: [InboxAdoptionEngine.unboxedTag],
+                                       matching: AppState.idSelector(batch.map(\.messageID)),
                                        lane: .background)
                 hooks.bumpInboxVersion()
             case .moveBack(_, let folder):
@@ -834,12 +844,14 @@ final class TriageEngine {
                                               sourceFolder: m.from, kind: .restoreFromTrash(to: m.to)) }
             })
         case .archive:
-            try? await notmuch.tag(add: ["inbox"], matching: sel)
+            try? await notmuch.tag(add: ["inbox"], remove: [InboxAdoptionEngine.unboxedTag], matching: sel)
             hooks.bumpInboxVersion()
         case .move:
-            // The drain sync after the move-back relocates the file; inbox hygiene
-            // (retagAfterIndex) then re-pins `inbox` from its new physical location,
-            // so a folder→folder move undoes correctly too.
+            // Drop the `unboxed` marker NOW so the adoption pass re-inboxes the
+            // returning copy when the move-back's file lands in INBOX; for a
+            // folder→folder undo the drain sync + inbox hygiene re-pin `inbox`
+            // from the file's new physical location as before.
+            try? await notmuch.tag(remove: [InboxAdoptionEngine.unboxedTag], matching: sel)
             await mailOps.enqueue(op.moves.flatMap { m in
                 m.messageIDs.map { MailIntent(accountMaildir: m.accountMaildir, messageID: $0,
                                               sourceFolder: m.from, kind: .moveBack(from: m.from, to: m.to)) }

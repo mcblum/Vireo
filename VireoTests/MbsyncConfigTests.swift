@@ -87,6 +87,13 @@ final class MbsyncConfigTests: XCTestCase {
         XCTAssertFalse(rc.contains("STARTTLS"))
     }
 
+    // MARK: - Vault exclusion (BACKUPS.md §2.1 — defense-in-depth)
+
+    func test_generatedPatterns_excludeVault() {
+        let rc = MbsyncConfig.generate(servers: [.gmail], accounts: [account(auth: .password)])
+        XCTAssertTrue(rc.contains("\"!Vault*\""), "generated:\n\(rc)")
+    }
+
     func test_smtpTLSMode_neverLeaksIntoMbsyncrc() {
         // mbsync is IMAP-only — the SMTP mode must not perturb its render.
         var server = MailServer(name: "iCloud", imapHost: "imap.mail.me.com", imapPort: 993,

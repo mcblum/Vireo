@@ -34,6 +34,9 @@ final class SyncEngine: ObservableObject {
         var configuration: @MainActor () -> (servers: [MailServer], accounts: [Account])
         /// Write the per-account credential files mbsync's PassCmd reads.
         var prepareCredentials: @MainActor ([MailServer], [Account]) async throws -> Void
+        /// The Vault link pass (BACKUPS.md §2.1), run BEFORE mbsync so this
+        /// sync's expunges can't outrun it. A no-op when the vault is off.
+        var vaultPass: @MainActor ([Account]) async -> Void
         /// The app's single indexer (`notmuch new` + refresh cascade). Called
         /// every few seconds DURING a pull (progressive fill) and once after.
         var indexNewMail: @MainActor () async -> Void
@@ -197,6 +200,12 @@ final class SyncEngine: ObservableObject {
         // internally throttled, so doorbell-frequency passes stay cheap.
         let journals = SyncForensics.journalSnapshot(accounts: pulling)
         await SyncForensics.backUpTags()
+        // Vault pass BEFORE mbsync: hardlink any not-yet-vaulted message file
+        // so this pass's `Expunge Near` can never outrun the copy (BACKUPS.md
+        // §2.1). Disjoint state from SyncForensics above — order between the
+        // two doesn't matter, only that both land before `attempt(...)` runs
+        // mbsync itself.
+        await hooks.vaultPass(pulling)
         // Index + surface mail every few seconds *while* mbsync downloads, so a
         // big initial sync fills the list progressively instead of staying
         // blank until the very end (and the final index isn't one long stall).

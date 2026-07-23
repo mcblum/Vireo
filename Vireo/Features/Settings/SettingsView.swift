@@ -9,6 +9,7 @@ struct SettingsView: View {
         case spam = "Spam", subscriptions = "Subscriptions"
         case assistant = "Assistant", workflows = "Workflows"
         case notifications = "Notifications", mcp = "MCP"
+        case backups = "Backups"
         case diagnostics = "Diagnostics", advanced = "Advanced"
         var id: String { rawValue }
 
@@ -25,6 +26,7 @@ struct SettingsView: View {
             case .workflows:     "arrow.trianglehead.branch"
             case .notifications: "bell"
             case .mcp:           "puzzlepiece.extension"
+            case .backups:       "archivebox"
             case .diagnostics:   "ladybug"
             case .advanced:      "slider.horizontal.3"
             }
@@ -38,6 +40,7 @@ struct SettingsView: View {
             ("Composing",               [.signatures]),
             ("Filtering",               [.spam, .subscriptions, .assistant, .workflows]),
             ("Notifications & Access",  [.notifications, .mcp]),
+            ("Backups",                 [.backups]),
             ("Privacy & Advanced",      [.diagnostics, .advanced]),
         ]
     }
@@ -92,6 +95,7 @@ struct SettingsView: View {
         case .workflows: WorkflowsSettings()
         case .notifications: NotificationSettings()
         case .mcp:       MCPSettings()
+        case .backups:   BackupsSettings()
         case .diagnostics: DiagnosticsSettings()
         case .advanced:  AdvancedSettings()
         }

@@ -52,6 +52,15 @@ enum MailEvent {
     /// (before the delete's reconcile settles) leaves the row hidden forever.
     /// Never recorded by the undo log (no redo cruft).
     case undone(messageIDs: [String])
+    /// A PERMANENT delete (BACKUPS.md §2.3) — mail is gone forever, not just
+    /// moved to Trash (`.outcome(.trashed)` is reversible and must NOT tombstone,
+    /// or Purgatory would be blind to a message still sitting safely in Trash).
+    /// Fired at the point of IRREVERSIBLE intent (Empty Folder, Delete Folder,
+    /// Delete Account), `messageIDs` captured BEFORE the server call/file
+    /// removal that makes them ungettable, so the tombstone writer can record
+    /// "the user deleted this on purpose" before the Purgatory reconcile ever
+    /// has to guess.
+    case purged(messageIDs: [String], reason: String, source: MailEventSource)
 
     /// Payload of an `.outcome` event. Carries the maildir `files` captured BEFORE any
     /// move (so a subscriber — the undo log — can resolve the source folders) plus the
@@ -112,6 +121,9 @@ final class AppState: ObservableObject {
     let sync = MbsyncRunner()
     let mailer = Mailer()
     let oauth = OAuthService()
+    /// The Vault's sidecar index (BACKUPS.md §2.1) — inode/id+sha → vault-path
+    /// maps, in Application Support, never inside `~/Mail`.
+    let vaultStore = VaultStore()
 
     // Configuration (source of truth = config.json; secrets in Keychain).
     @Published var servers: [MailServer] = []
@@ -160,9 +172,15 @@ final class AppState: ObservableObject {
         prepareCredentials: { [weak self] servers, accounts in
             try await self?.prepareCredentialFiles(accounts: accounts, servers: servers)
         },
+        vaultPass: { [weak self] accounts in await self?.vaultKeeper.vault(accounts: accounts) },
         indexNewMail: { [weak self] in await self?.indexNewMail() },
         afterSync: { [weak self] scopedPass in
             guard let self else { return }
+            // Second Vault pass ("catch files that arrived in the same tick",
+            // BACKUPS.md §2.1) — runs on EVERY pass (not gated by scopedPass,
+            // same cadence as the routing reconciles below), right after the
+            // final indexNewMail() call inside runOnce has already run.
+            await self.vaultKeeper.vault(accounts: self.accounts)
             // Periodic maintenance rides only the FULL pass (the timer's
             // cadence): the contacts top-up is date-gated anyway, and the
             // subscription reconcile opens an LSUB connection per account —
@@ -177,6 +195,10 @@ final class AppState: ObservableObject {
             await self.reconcileNotSpamRouting() // …and stranded not-spam rescues, the other direction
             await self.reconcileRestoreRouting() // …and undone deletes still stuck in Trash
             await self.reconcileTrashRouting()   // …and deletes the server never heard about
+            // Runs LAST (BACKUPS.md §2.2): a message mid-transit between
+            // Trash/Spam/Inbox this same sync must resolve via the four
+            // reconciles above FIRST, so it isn't falsely flagged vault-only.
+            await self.purgatoryEngine.reconcile()
         }))
     var syncActivity: SyncActivity { syncEngine.activity }
 
@@ -421,6 +443,9 @@ final class AppState: ObservableObject {
             remapSelection: { [weak self] from, to in
                 guard let self, self.sidebarSelection == from else { return }
                 self.sidebarSelection = to ?? "inbox"
+            },
+            publishPurge: { [weak self] ids, reason in
+                self?.mailEvents.send(.purged(messageIDs: ids, reason: reason, source: .user))
             }))
     @Published var showHiddenFolders = false
 
@@ -472,6 +497,43 @@ final class AppState: ObservableObject {
     @Published var spamFilteringEnabled = (UserDefaults.standard.object(forKey: "spamFilteringEnabled") as? Bool ?? true) {
         didSet { UserDefaults.standard.set(spamFilteringEnabled, forKey: "spamFilteringEnabled") }
     }
+
+    /// The Vault on/off toggle (BACKUPS.md §2.1, "Default ON") — mirrors
+    /// `spamFilteringEnabled` exactly: a `UserDefaults`-backed `@Published` a
+    /// background engine (`VaultKeeper`) reads via a `Hooks` closure, not by
+    /// reaching into AppState directly.
+    @Published var vaultEnabled = (UserDefaults.standard.object(forKey: VaultKeeper.enabledKey) as? Bool ?? true) {
+        didSet { UserDefaults.standard.set(vaultEnabled, forKey: VaultKeeper.enabledKey) }
+    }
+
+    /// The Vault link pass (Phase A / Stage 1): pre-mbsync + post-index
+    /// hardlink passes wired via `syncEngine`'s Hooks below. Not observable —
+    /// its output is files on disk + sidecar rows, nothing views render (yet —
+    /// Stage 3 adds Settings-pane stats).
+    private(set) lazy var vaultKeeper = VaultKeeper(
+        store: vaultStore,
+        hooks: .init(vaultEnabled: { [weak self] in self?.vaultEnabled ?? true }))
+
+    /// Reconcile → Purgatory (BACKUPS.md §2.2/§2.3/§2.4, Phase A / Stage 2+3):
+    /// the candidate-sweep pass that tags vault-only mail `vireo::purgatory`
+    /// (or honors a tombstone), run at the end of `afterSync` below, plus the
+    /// Stage-3 Restore to Inbox / Delete Forever verbs the sidebar nest and
+    /// message-action surfaces call.
+    /// Inbox adoption: a new FILE joining an already-indexed message gets no
+    /// `new.tags` from notmuch, so a known message arriving in an INBOX (the
+    /// send-to-yourself-across-accounts case) never surfaced. This pass adopts
+    /// fresh INBOX copies after each reindex — see InboxAdoptionEngine's doc
+    /// for the three guards that keep archived mail archived.
+    private(set) lazy var inboxAdoption = InboxAdoptionEngine(
+        notmuch: notmuch,
+        hooks: .init(inboxFolderClause: { [weak self] in self?.folderStore.inboxFolderClause() ?? "" }))
+
+    private(set) lazy var purgatoryEngine = PurgatoryEngine(
+        notmuch: notmuch, vaultStore: vaultStore,
+        hooks: .init(accounts: { [weak self] in self?.accounts ?? [] },
+                     bumpInboxVersion: { [weak self] in self?.inboxVersion += 1 },
+                     reconcileIndex: { [weak self] in await self?.reconcileIndex() },
+                     notifyOpFailed: { [weak self] in self?.undoModel.showNotice($0) }))
 
     /// The most recent un-reviewed messages the assistant will ever work through after
     /// being enabled / reset. Older un-reviewed mail is watermarked without scanning, so
@@ -705,7 +767,18 @@ final class AppState: ObservableObject {
                 self.llmActivity.note(messageIDs: Set(o.messageIDs), outcome: o.label)
             case .undone:
                 break   // applyInverse un-strikes the activity log itself (clearOutcome)
+            case .purged:
+                break   // a permanent delete has no activity-log strike to make
             }
+        }.store(in: &eventCancellables)
+
+        // Tombstones (BACKUPS.md §2.3): a PERMANENT delete writes an intent
+        // record so the Purgatory reconcile can tell "the user deleted this"
+        // from "the server lost this" — just another sink, never called
+        // directly from the operation that publishes.
+        mailEvents.sink { [weak self] event in
+            guard case let .purged(ids, reason, _) = event, !ids.isEmpty, let self else { return }
+            Task { try? await self.vaultStore.writeTombstones(ids, reason: reason) }
         }.store(in: &eventCancellables)
 
         // The undo log records every USER-initiated reversible op as it's published, so
@@ -1173,11 +1246,18 @@ final class AppState: ObservableObject {
         // next NEW mail arrived — half an hour, in the 2026-07-22 field find.
         // Idempotent + indexed, so the steady-state pass is a cheap no-op.
         let retagged = await retagAfterIndex()   // inbox hygiene + spam mirror + bogofilter (all fast)
+        // Inbox adoption (the hygiene strip's symmetric half): a fresh file
+        // joining an ALREADY-INDEXED message gets no `new.tags`, so a known
+        // message landing in an INBOX folder — mail sent between two
+        // configured accounts, an external move into the inbox, an undone
+        // move coming home — re-gains `inbox` (+`unread`) here. Runs after
+        // hygiene, watermarked, cheap no-op steady-state.
+        let adopted = await inboxAdoption.reconcile()
         if changed {
             await notmuch.clearThreadCache()
             mailArrived += 1              // new mail → the list does a full re-query (not a scoped reconcile)
             inboxVersion += 1              // surface new mail NOW — never blocked on the LLM
-        } else if retagged {
+        } else if retagged || adopted {
             // Quiet reindex but hygiene corrected tags (e.g. an externally-moved
             // message dropped out of the inbox) — the list must re-query to show it.
             await notmuch.clearThreadCache()   // row tags are baked into cached summaries
@@ -1392,19 +1472,38 @@ final class AppState: ObservableObject {
     }
 
     /// Remove an account from config + groups, delete its Keychain password,
-    /// remove its downloaded mail, and purge it from the index.
+    /// remove its downloaded mail, and purge it from the index. Also purges
+    /// the account's Vault mirror + sidecar rows + tombstones (BACKUPS.md
+    /// §2.3): the account and every message-id under it are about to be gone
+    /// for good, so nothing should linger to haunt a future Purgatory
+    /// reconcile as a false "the server lost this" positive.
     func deleteAccount(_ address: String) {
         guard let account = accounts.first(where: { $0.id == address }) else { return }
         Keychain.delete(account: account.username, service: account.keychainService)
         try? FileManager.default.removeItem(at: MbsyncConfig.tokenURL(for: account))   // its plaintext credential file
         outbox.clearPasswordCache(username: account.username)
         let maildirPath = "\(MbsyncConfig.maildirRoot)/\(account.maildir)"
+        let vaultPrefix = "\(MbsyncConfig.maildirRoot)/\(VaultKeeper.vaultDirName)/\(account.maildir)/"
         for i in groups.indices { groups[i].accounts.removeAll { $0 == address } }
         accounts.removeAll { $0.id == address }
         if sidebarSelection == address { sidebarSelection = "inbox" }
         saveConfig()
         // Delete downloaded mail and reindex so its messages leave the list.
         Task {
+            // Resolve BEFORE the maildir removal below — the live copies are
+            // about to vanish, and this is the tombstone-worthy id set (see
+            // the MailEvent.purged doc comment).
+            let selector = "path:\(account.maildir)/** and (tag:deleted or not tag:deleted) and (tag:spam or not tag:spam)"
+            let ids = (try? await self.notmuch.messageIDs(matching: selector, lane: .background)) ?? []
+            if !ids.isEmpty {
+                self.mailEvents.send(.purged(messageIDs: ids, reason: "account “\(account.address)” deleted", source: .user))
+            }
+            if let vaultPaths = try? await self.vaultStore.deleteVaultRows(vaultPathPrefix: vaultPrefix) {
+                for path in vaultPaths { try? FileManager.default.removeItem(atPath: path) }
+            }
+            // The account is gone for good — no tombstone can ever be honored
+            // for these ids again, so drop them rather than let them linger.
+            if !ids.isEmpty { try? await self.vaultStore.dropTombstones(ids) }
             try? FileManager.default.removeItem(atPath: maildirPath)
             try? await sync.reindex()
             inboxVersion += 1
@@ -2288,6 +2387,58 @@ final class AppState: ObservableObject {
     private func trashSideClause() -> String {
         QueryBuilder.trashSideClause(trashPaths: trashFolderPaths())
     }
+
+    // MARK: - Purgatory Restore / Delete Forever (BACKUPS.md §2.4/§2.3)
+    //
+    // NOT `restoreWithMove`/`.restoreFromTrash` — that path issues an IMAP
+    // MOVE assuming a live server copy in Trash, which a vault-only message
+    // never has (see PurgatoryEngine.restoreToInbox's doc). No op-queue entry
+    // either: the next sync's `Push New` uploads the hardlinked INBOX file on
+    // its own schedule.
+
+    func restoreFromPurgatory(messageID id: String) {
+        Task { await self.purgatoryEngine.restoreToInbox(ids: [id]) }
+    }
+    /// Thread-level, batched: only the messages ACTUALLY tagged
+    /// `vireo::purgatory` within the selection (a thread can mix a
+    /// vault-only message with a live reply) — one selector, resolved to ids
+    /// once, then one restore pass. Not a per-thread loop.
+    func restoreFromPurgatory(_ threads: [ThreadSummary]) {
+        guard !threads.isEmpty else { return }
+        let sel = "(\(selector(threads: threads))) and tag:\(PurgatoryEngine.purgatoryTag)"
+        Task {
+            let ids = (try? await self.notmuch.messageIDs(matching: sel)) ?? []
+            guard !ids.isEmpty else { return }
+            await self.purgatoryEngine.restoreToInbox(ids: ids)
+        }
+    }
+
+    func deleteForeverFromPurgatory(messageID id: String) {
+        Task { await self.purgatoryEngine.deleteForever(ids: [id]) }
+    }
+    func deleteForeverFromPurgatory(messageIDs ids: [String]) {
+        guard !ids.isEmpty else { return }
+        Task { await self.purgatoryEngine.deleteForever(ids: ids) }
+    }
+    func deleteForeverFromPurgatory(_ threads: [ThreadSummary]) {
+        guard !threads.isEmpty else { return }
+        let sel = "(\(selector(threads: threads))) and tag:\(PurgatoryEngine.purgatoryTag)"
+        Task {
+            let ids = (try? await self.notmuch.messageIDs(matching: sel)) ?? []
+            guard !ids.isEmpty else { return }
+            await self.purgatoryEngine.deleteForever(ids: ids)
+        }
+    }
+    /// "Clear Purgatory…" — the nest row's bulk escape hatch (BACKUPS.md
+    /// §2.3): delete-forever everything currently tagged, after the caller's
+    /// confirmation.
+    func clearPurgatory() {
+        Task {
+            let ids = await self.purgatoryEngine.allPurgatoryIDs()
+            guard !ids.isEmpty else { return }
+            await self.purgatoryEngine.deleteForever(ids: ids)
+        }
+    }
     func move(messageID id: String, to folder: MailFolder, source: MailEventSource = .user) {
         moveToFolder(selector: selector(message: id), to: folder, source: source)
     }
@@ -2569,6 +2720,9 @@ final class AppState: ObservableObject {
     func reconcileTrashRouting() async { await triage.reconcileTrashRouting() }
     func reconcileRestoreRouting() async { await triage.reconcileRestoreRouting() }
     func reconcileNotSpamRouting() async { await triage.reconcileNotSpamRouting() }
+    // The Purgatory reconcile lives on its own engine (BACKUPS.md §2.2);
+    // forwarded for the sync engine's afterSync hook and tests.
+    func reconcilePurgatory() async { await purgatoryEngine.reconcile() }
 
     // The `stranded*Selector` / `externalRescueSelector` query builders live on
     // TriageEngine (their only consumer); the junk-folder file filter lives on
@@ -2690,6 +2844,7 @@ final class AppState: ObservableObject {
                        // Message state OR view context: a Trash-folder view shows
                        // externally-trashed mail with no local `deleted` tag.
                        isTrashed: m.isTrashed || isTrashContext(sidebarSelection),
+                       isPurgatory: m.tags.contains(PurgatoryEngine.purgatoryTag) || sidebarSelection == "purgatory",
                        scope: scope,
                        hasKnownSubscription: sub != nil,
                        isUnsubscribed: sub?.unsubscribed == true,
@@ -2710,6 +2865,7 @@ final class AppState: ObservableObject {
                        inSpamContext: isSpamContext(sidebarSelection),
                        inSnoozedContext: sidebarSelection == "snoozed",
                        isTrashed: t.tags.contains("deleted") || isTrashContext(sidebarSelection),
+                       isPurgatory: t.tags.contains(PurgatoryEngine.purgatoryTag) || sidebarSelection == "purgatory",
                        scope: .thread,
                        count: count,
                        hasKnownSubscription: sub != nil,
