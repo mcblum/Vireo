@@ -230,6 +230,33 @@ instant scrolling regardless of row count.
 - **Selection/hover is full-width** — the highlight runs the entire width of the
   column. The hosted row fills the cell (`.frame(maxWidth: .infinity)`) and draws
   its highlight edge-to-edge; content is padded *inside* it. No inset gutters.
+- **Multi-select follows Finder/Mail, and the ⇧-anchor is explicit.** ⌘-click
+  toggles the clicked row into/out of the selection wherever it is; ⇧-click
+  selects the whole range from the **anchor** — the row of the last plain-click,
+  ⌘-click, or arrow-key move — and leaves the anchor put, so successive
+  ⇧-clicks all range from that same point (select 1, ⇧-click 4 → 1–4, then
+  ⇧-click 5 → 1–5). **Never use `NSTableView.selectedRow` as the anchor**: it's
+  just the last-selected index, which makes each ⇧-click range from the previous
+  ⇧-click (1–4 then 4–5). The rules live in `ListClickSelection` as pure
+  arithmetic so they stay test-pinned (`ListClickSelectionTests`); the table only
+  supplies the anchor and applies the result.
+- **One click, one selection handler.** A row's hosting view resolves the click
+  (`selectFromClick`) and then hands the SAME event to SwiftUI so in-row controls
+  fire without a second click. When SwiftUI doesn't consume it, `NSResponder`
+  walks that event back down the chain into `PMTableView.mouseDown`, where
+  `super` would run NSTableView's **native** selection on it — applied second, so
+  it wins. That silently broke both gestures for a release: ⌘ toggled our
+  just-added row straight back off (⌘-click "did nothing"), and ⇧ re-ranged from
+  AppKit's anchor, which our own `selectRowIndexes` had just reset to the clicked
+  row. The table claims each click by `event.eventNumber` and swallows the
+  duplicate. **Symptom to recognize:** selection gestures that behave as though
+  your code never ran, even though it demonstrably did.
+  **Claim ⌘/⇧ clicks ONLY.** A plain click has to reach AppKit: native selection
+  agrees with ours there (the one clicked row), and that event is what starts
+  `NSTableView`'s mouse-tracking loop — so swallowing it silently killed
+  drag-selecting a range by dragging across rows, a gesture no test covers
+  because it lives entirely inside AppKit. `ListClickSelection.claimsEvent`
+  holds the rule.
 - `Form`-based screens (Settings) and the navigation sidebar are not data tables
   and stay as they are.
 

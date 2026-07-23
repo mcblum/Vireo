@@ -33,6 +33,16 @@ struct ReaderView: View {
     /// views re-render off `@AppStorage` — never an AppState `@Published`.
     @AppStorage(ReaderView.showSummaryInReaderKey) private var showSummaryInReader = true
     static let showSummaryInReaderKey = "pmShowReaderSummary"
+    /// Settings ▸ Appearance ▸ "Message view" — which mode a newly opened message
+    /// starts in, and whether flipping the toggle sticks as you move down the list.
+    /// Sticky was the old (only) behavior: switching ONE message to Original left
+    /// every message after it in Original, which reads as the app forgetting your
+    /// default rather than honoring a per-message choice.
+    @AppStorage(ReaderView.defaultModeKey) private var defaultModeRaw = Mode.reader.rawValue
+    @AppStorage(ReaderView.keepModeAcrossMessagesKey) private var keepModeAcrossMessages = false
+    static let defaultModeKey = "pmReaderDefaultMode"
+    static let keepModeAcrossMessagesKey = "pmReaderKeepMode"
+    private var defaultMode: Mode { Mode(rawValue: defaultModeRaw) ?? .reader }
 
     /// When set, this reader is a standalone window showing THIS thread, instead of
     /// following the main window's selection. Such windows show the conversation
@@ -47,7 +57,10 @@ struct ReaderView: View {
     @State private var messages: [ParsedMessage] = []   // the whole thread, oldest → newest
     @State private var loadFailed = false               // showThread threw even after reconcile — show an error, not a blank
     @State private var reconciling = false              // reconciling a stale index path (notmuch new) — show a spinner
+    /// Seeded from `defaultMode` on first appearance and re-seeded per message
+    /// unless the user asked the choice to stick (see keepModeAcrossMessages).
     @State private var mode: Mode = .reader
+    @State private var didSeedMode = false
     @State private var loadRemote = false
     // Local mirrors of the open message's tags, for responsive toolbar icons
     // (the index update is async; we don't reload the message to see it).
@@ -171,6 +184,15 @@ struct ReaderView: View {
                maxHeight: .infinity, alignment: .topLeading)
         .clipped()
         .task(id: sourceID) {
+            // A new message starts in the user's default view unless they asked
+            // the Reader/Original choice to carry across messages. The first
+            // message of a session seeds from the default either way — "keep the
+            // choice" carries a choice the user actually made, not `mode`'s
+            // arbitrary initial value.
+            if !didSeedMode || !keepModeAcrossMessages {
+                didSeedMode = true
+                if mode != defaultMode { mode = defaultMode }
+            }
             await load()
             // Summarize-on-view: a conversation you actually settle on gets a
             // summary if it has none. The 2s dwell + task cancellation (keyed on
@@ -214,6 +236,10 @@ struct ReaderView: View {
         // dismiss() equality-guards, so these are free when the bar is closed.
         .onChange(of: loadedID) { dismissFindOnDisplayChange() }
         .onChange(of: mode) { dismissFindOnDisplayChange() }
+        // Changing the default in Settings retargets the OPEN message too — when
+        // the choice isn't sticky, nothing else would show the new default until
+        // the next message, which reads as the setting doing nothing.
+        .onChange(of: defaultModeRaw) { if !keepModeAcrossMessages { mode = defaultMode } }
         .onChange(of: selection.focusedMessageID) { dismissFindOnDisplayChange() }
         .onChange(of: state.composeDraft != nil) { _, composeOpen in
             if composeOpen { dismissFindOnDisplayChange() }

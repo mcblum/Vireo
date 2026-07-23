@@ -2280,6 +2280,29 @@ private final class BrandSelectionRowView: NSTableRowView {
 /// NSTableView subclass: routes keyboard triage + child clicks to the coordinator.
 private final class PMTableView: NSTableView {
     weak var coord: ThreadTableView.Coordinator?
+    /// The ⇧-click anchor row — where a range selection grows FROM. Set by a plain
+    /// or ⌘ click (and by keyboard single-selection); a ⇧-click reads it but leaves
+    /// it put, so successive ⇧-clicks all range from the same point (select 1,
+    /// ⇧-click 4 → 1–4, ⇧-click 5 → 1–5). `NSTableView.selectedRow` can't stand in
+    /// for this — it's just the last-selected index, so it made every ⇧-click range
+    /// from the previous ⇧-click instead of the anchor. See ListClickSelection.
+    private var selectionAnchor: Int?
+    /// Clamp the stored anchor to the live row set — a rebuild can shrink the list
+    /// out from under a stale index.
+    private var liveAnchor: Int? {
+        guard let a = selectionAnchor, a >= 0, a < numberOfRows else { return nil }
+        return a
+    }
+    /// The click `selectFromClick` already resolved. A row's hosting view selects
+    /// through us and then hands the SAME event to SwiftUI so in-row controls fire;
+    /// when SwiftUI doesn't consume it, NSResponder walks it back down the chain to
+    /// our own `mouseDown`, where `super` would run NSTableView's NATIVE selection on
+    /// that same click. Applied second, native wins — and for ⌘ it's an exact
+    /// inversion (we add the row, AppKit toggles it right back off), which is why
+    /// ⌘-click appeared to do nothing at all. For ⇧ it re-ranged from AppKit's own
+    /// anchor, which our `selectRowIndexes` had just reset to the clicked row —
+    /// the 1–4-then-4–5 behavior. One click, one handler.
+    private var handledEventNumber: Int?
     override var acceptsFirstResponder: Bool { true }
     // Act on the very first click even when the table isn't yet first responder
     // (otherwise the first click after launch is swallowed just focusing the table,
@@ -2304,9 +2327,17 @@ private final class PMTableView: NSTableView {
             }
         }
         super.keyDown(with: event)   // arrows: native selection move + scroll
+        // Arrowing to a row re-anchors, so a ⇧-click after keyboard navigation
+        // ranges from where the user actually is.
+        if selectedRowIndexes.count == 1 { selectionAnchor = selectedRow }
     }
 
     override func mouseDown(with event: NSEvent) {
+        // Already resolved by selectFromClick on its way through the row's hosting
+        // view — swallow it so native selection can't re-apply the same gesture
+        // (see handledEventNumber). Clicks on empty space below the rows never went
+        // through a row view, so they still fall through to AppKit as before.
+        if let n = handledEventNumber, n == event.eventNumber { return }
         let p = convert(event.locationInWindow, from: nil)
         let r = row(at: p)
         if r >= 0, case .child(let m, let top)? = coord?.item(at: r) {
@@ -2336,14 +2367,25 @@ private final class PMTableView: NSTableView {
         // so the selection binding wouldn't otherwise clear the focus).
         coord?.parent.onClearFocus()
         let mods = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
-        if mods.contains(.command) {
-            if selectedRowIndexes.contains(r) { deselectRow(r) }
-            else { selectRowIndexes(IndexSet([r]), byExtendingSelection: true) }
-        } else if mods.contains(.shift), selectedRow >= 0 {
-            selectRowIndexes(IndexSet(integersIn: min(selectedRow, r)...max(selectedRow, r)), byExtendingSelection: false)
-        } else {
-            selectRowIndexes(IndexSet([r]), byExtendingSelection: false)
+        let command = mods.contains(.command), shift = mods.contains(.shift)
+        // Swallow ⌘/⇧ clicks only — a plain click must reach AppKit, or its
+        // mouse-tracking loop never starts and dragging across rows selects
+        // nothing (owner report 2026-07-23). See ListClickSelection.claimsEvent.
+        if ListClickSelection.claimsEvent(command: command, shift: shift) {
+            handledEventNumber = event.eventNumber
         }
+        let outcome = ListClickSelection.resolve(
+            click: r,
+            command: command,
+            shift: shift,
+            current: selectedRowIndexes,
+            anchor: liveAnchor,
+            // Keep expanded sub-message rows out of a ⇧-range: they aren't
+            // selectable (tableView(_:shouldSelectRow:)), and asking AppKit to
+            // select them silently drops the whole range.
+            isSelectable: { [weak self] i in self?.coord?.item(at: i)?.isThread ?? false })
+        selectionAnchor = outcome.anchor
+        selectRowIndexes(outcome.selected, byExtendingSelection: false)
         return false
     }
 }

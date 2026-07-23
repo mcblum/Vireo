@@ -16,9 +16,18 @@ struct AppearanceSettings: View {
     @AppStorage("pmListPreviewChars") private var listPreviewChars = 120
     @AppStorage("pmShowAssistantBadges") private var showAssistantBadges = true
     @AppStorage(ReaderView.showSummaryInReaderKey) private var showSummaryInReader = true
+    @AppStorage(ReaderView.defaultModeKey) private var readerDefaultMode = ReaderView.Mode.reader.rawValue
+    @AppStorage(ReaderView.keepModeAcrossMessagesKey) private var readerKeepMode = false
     @AppStorage(SyncInterval.storageKey) private var syncMinutes = SyncInterval.defaultMinutes
 
     private var summariesAvailable: Bool { state.llm.isConfigured && state.llm.summaries }
+
+    /// The mode the user would be switching TO — names the non-default one, so the
+    /// caption under the toggle describes their actual gesture.
+    private var otherReaderMode: String {
+        (ReaderView.Mode(rawValue: readerDefaultMode) ?? .reader) == .reader
+            ? ReaderView.Mode.original.rawValue : ReaderView.Mode.reader.rawValue
+    }
 
     // Default-app row state (see DefaultMailClient).
     @State private var isDefaultMailApp = false
@@ -85,6 +94,18 @@ struct AppearanceSettings: View {
                             .controlSize(.small)
                     }
                 }
+                // Which mode a message opens in, and whether flipping the reader's
+                // Reader/Original toggle carries to the next message you select.
+                Picker("Messages open in", selection: $readerDefaultMode) {
+                    ForEach(ReaderView.Mode.allCases, id: \.self) { mode in
+                        Text(mode.rawValue).tag(mode.rawValue)
+                    }
+                }
+                Toggle("Keep that choice when switching messages", isOn: $readerKeepMode)
+                Text(readerKeepMode
+                     ? "Switching one message to \(otherReaderMode) keeps every message after it in \(otherReaderMode)."
+                     : "Switching one message to \(otherReaderMode) affects only that message.")
+                    .font(.caption).foregroundStyle(.secondary)
                 // Hides the READER's summary strip only — the list's summary
                 // preview stays governed by "Preview line" above.
                 Toggle("Summary in message view", isOn: $showSummaryInReader)
