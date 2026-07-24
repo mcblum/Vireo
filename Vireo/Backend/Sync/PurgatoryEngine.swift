@@ -102,11 +102,20 @@ final class PurgatoryEngine {
         // Rule 1 (moved, not lost): any non-vault file anywhere → do nothing.
         // Group the survivors by the account whose Vault subtree holds them —
         // the mass-loss threshold and banner are per-account (BACKUPS.md §2.2).
+        //
+        // Batched via `fileSets` (one `notmuch show` per 200 candidates), not a
+        // per-candidate `files` query: a server wipe makes the WHOLE mailbox a
+        // candidate in one sync, and the 0.0.53 DR rehearsal measured the
+        // per-candidate loop at ~25ms/message — ~40 minutes of sweeping at
+        // 100k, versus seconds batched. (`show` doesn't apply tag exclusions,
+        // so a candidate carrying `deleted`/`spam` still resolves — the same
+        // property the restore path already leans on.) An id notmuch dropped
+        // entirely (zero files anywhere) simply isn't in the result, matching
+        // the old loop's `!files.isEmpty` skip.
         var vaultOnlyByAccount: [String: [String]] = [:]
-        for id in candidates {
-            let selector = NotmuchClient.unexcludedSelector(forMessageID: id)
-            guard let files = try? await notmuch.files(matching: selector, lane: .background),
-                  !files.isEmpty, Self.isVaultOnly(files) else { continue }
+        let sets = (try? await notmuch.fileSets(forMessageIDs: candidates, lane: .background)) ?? []
+        for (id, files) in sets {
+            guard Self.isVaultOnly(files) else { continue }
             guard let acctMaildir = Self.accountMaildir(fromVaultPath: files[0]) else { continue }
             vaultOnlyByAccount[acctMaildir, default: []].append(id)
         }
