@@ -62,6 +62,20 @@ actor VaultStore {
       db_uuid TEXT NOT NULL,
       lastmod INTEGER NOT NULL
     );
+
+    -- Bulk restore's durable work queue (BACKUPS.md §2.4's "safe to quit
+    -- mid-way"): one row per message-id still OWED a restore. Rows are deleted
+    -- as each chunk lands, so the table always *is* the remaining work — an
+    -- interrupted 100k-message DR restore resumes by reading it at launch,
+    -- with no separate cursor to keep honest. `failed` parks an id whose vault
+    -- copy couldn't be resolved so a permanently unrestorable message can't
+    -- spin the runner forever; the job reports and clears those at the end.
+    CREATE TABLE IF NOT EXISTS restore_queue (
+      message_id  TEXT PRIMARY KEY,
+      failed      INTEGER NOT NULL DEFAULT 0,
+      enqueued_at REAL NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_restore_queue_failed ON restore_queue(failed);
     """
 
     /// Test seam mirroring `BundledTools.supportDirectoryOverride` /
@@ -315,6 +329,113 @@ actor VaultStore {
         sqlite3_bind_text(stmt, 1, dbUUID, -1, SQLITE_TRANSIENT)
         sqlite3_bind_int64(stmt, 2, Int64(lastmod))
         sqlite3_step(stmt)
+    }
+
+    // MARK: - Restore queue (BACKUPS.md §2.4 — the resumable bulk restore)
+
+    /// Enqueue ids owed a restore. `INSERT OR IGNORE`, so re-enqueuing an id
+    /// already pending is a no-op (it keeps its original position) and
+    /// re-enqueuing one parked as `failed` leaves it parked — a user who
+    /// re-runs Restore on a message whose vault copy is genuinely gone
+    /// shouldn't reopen the same doomed work. `clearRestoreQueue` is the
+    /// deliberate reset.
+    func enqueueRestore(_ ids: [String]) throws {
+        guard !ids.isEmpty else { return }
+        try ensureOpen()
+        try exec("BEGIN")
+        defer { try? exec("COMMIT") }
+        let sql = "INSERT OR IGNORE INTO restore_queue (message_id, failed, enqueued_at) VALUES (?, 0, ?)"
+        var stmt: OpaquePointer?
+        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { throw err() }
+        defer { sqlite3_finalize(stmt) }
+        let now = Date().timeIntervalSince1970
+        for id in ids {
+            sqlite3_bind_text(stmt, 1, id, -1, SQLITE_TRANSIENT)
+            sqlite3_bind_double(stmt, 2, now)
+            sqlite3_step(stmt)
+            sqlite3_reset(stmt)
+        }
+    }
+
+    /// The next chunk of ids still owed a restore, oldest enqueue first (FIFO —
+    /// a restore requested before the app quit finishes before one requested
+    /// after it resumed). Parked failures are excluded, so the runner's
+    /// "chunk came back empty" is a true end-of-work signal.
+    func pendingRestoreIDs(limit: Int) throws -> [String] {
+        try ensureOpen()
+        var stmt: OpaquePointer?
+        let sql = "SELECT message_id FROM restore_queue WHERE failed = 0 ORDER BY enqueued_at, message_id LIMIT ?"
+        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { throw err() }
+        defer { sqlite3_finalize(stmt) }
+        sqlite3_bind_int(stmt, 1, Int32(limit))
+        var out: [String] = []
+        while sqlite3_step(stmt) == SQLITE_ROW {
+            if let c = sqlite3_column_text(stmt, 0) { out.append(String(cString: c)) }
+        }
+        return out
+    }
+
+    /// Drop rows for ids that landed — the chunk's commit point.
+    func finishRestore(_ ids: [String]) throws {
+        guard !ids.isEmpty else { return }
+        try ensureOpen()
+        try exec("BEGIN")
+        defer { try? exec("COMMIT") }
+        var stmt: OpaquePointer?
+        guard sqlite3_prepare_v2(db, "DELETE FROM restore_queue WHERE message_id = ?", -1, &stmt, nil) == SQLITE_OK else { throw err() }
+        defer { sqlite3_finalize(stmt) }
+        for id in ids {
+            sqlite3_bind_text(stmt, 1, id, -1, SQLITE_TRANSIENT)
+            sqlite3_step(stmt)
+            sqlite3_reset(stmt)
+        }
+    }
+
+    /// Park ids whose vault copy couldn't be resolved. They stay on the table
+    /// (so the count is reportable) but never come back from
+    /// `pendingRestoreIDs`.
+    func markRestoreFailed(_ ids: [String]) throws {
+        guard !ids.isEmpty else { return }
+        try ensureOpen()
+        try exec("BEGIN")
+        defer { try? exec("COMMIT") }
+        var stmt: OpaquePointer?
+        guard sqlite3_prepare_v2(db, "UPDATE restore_queue SET failed = 1 WHERE message_id = ?", -1, &stmt, nil) == SQLITE_OK else { throw err() }
+        defer { sqlite3_finalize(stmt) }
+        for id in ids {
+            sqlite3_bind_text(stmt, 1, id, -1, SQLITE_TRANSIENT)
+            sqlite3_step(stmt)
+            sqlite3_reset(stmt)
+        }
+    }
+
+    /// Ids still owed a restore — the progress bar's denominator.
+    func pendingRestoreCount() throws -> Int {
+        try restoreQueueCount(failed: false)
+    }
+
+    /// Ids parked as unrestorable — the end-of-job failure notice's count.
+    func failedRestoreCount() throws -> Int {
+        try restoreQueueCount(failed: true)
+    }
+
+    private func restoreQueueCount(failed: Bool) throws -> Int {
+        try ensureOpen()
+        var stmt: OpaquePointer?
+        let sql = "SELECT COUNT(*) FROM restore_queue WHERE failed = \(failed ? 1 : 0)"
+        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { throw err() }
+        defer { sqlite3_finalize(stmt) }
+        guard sqlite3_step(stmt) == SQLITE_ROW else { return 0 }
+        return Int(sqlite3_column_int64(stmt, 0))
+    }
+
+    /// Drop the parked failures once a job has reported them, so they don't
+    /// haunt the next launch's resume check. Deliberately NOT a whole-table
+    /// wipe: a job can end with failures AND unfinished work (Stop pressed
+    /// mid-run), and that pending work must survive.
+    func clearFailedRestores() throws {
+        try ensureOpen()
+        try exec("DELETE FROM restore_queue WHERE failed = 1")
     }
 
     // MARK: - helpers

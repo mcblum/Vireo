@@ -109,4 +109,73 @@ final class VaultStoreTests: XCTestCase {
         let mark = try await store.purgatoryWatermark()
         XCTAssertEqual(mark?.lastmod, 99)
     }
+
+    // MARK: - Restore queue (BACKUPS.md §2.4 — the resumable bulk restore)
+
+    func test_enqueueRestore_thenPendingIDs_roundTrips() async throws {
+        let store = VaultStore()
+        try await store.enqueueRestore(["a@x", "b@x", "c@x"])
+        let pending = try await store.pendingRestoreIDs(limit: 10)
+        XCTAssertEqual(Set(pending), ["a@x", "b@x", "c@x"])
+        let count = try await store.pendingRestoreCount()
+        XCTAssertEqual(count, 3)
+    }
+
+    /// The chunk limit is what makes a 100k restore tractable — it must
+    /// actually bound the read.
+    func test_pendingRestoreIDs_honorsTheChunkLimit() async throws {
+        let store = VaultStore()
+        try await store.enqueueRestore((0..<10).map { "m\($0)@x" })
+        let chunk = try await store.pendingRestoreIDs(limit: 4)
+        XCTAssertEqual(chunk.count, 4)
+    }
+
+    func test_finishRestore_dropsRows_leavingTheRestPending() async throws {
+        let store = VaultStore()
+        try await store.enqueueRestore(["a@x", "b@x", "c@x"])
+        try await store.finishRestore(["a@x", "b@x"])
+        let pending = try await store.pendingRestoreIDs(limit: 10)
+        XCTAssertEqual(pending, ["c@x"])
+    }
+
+    /// Parked failures must not come back from `pendingRestoreIDs` — otherwise
+    /// a message whose vault copy is genuinely gone spins the runner forever.
+    func test_markRestoreFailed_parksRows_outOfThePendingSet() async throws {
+        let store = VaultStore()
+        try await store.enqueueRestore(["a@x", "b@x"])
+        try await store.markRestoreFailed(["a@x"])
+        let pending = try await store.pendingRestoreIDs(limit: 10)
+        XCTAssertEqual(pending, ["b@x"])
+        let failed = try await store.failedRestoreCount()
+        XCTAssertEqual(failed, 1)
+        let stillPending = try await store.pendingRestoreCount()
+        XCTAssertEqual(stillPending, 1)
+    }
+
+    /// Clearing failures must NOT take pending work with it: a job can end with
+    /// both (Stop pressed after a failure), and the pending half has to survive
+    /// to be resumed.
+    func test_clearFailedRestores_leavesPendingWorkAlone() async throws {
+        let store = VaultStore()
+        try await store.enqueueRestore(["a@x", "b@x"])
+        try await store.markRestoreFailed(["a@x"])
+        try await store.clearFailedRestores()
+        let failed = try await store.failedRestoreCount()
+        XCTAssertEqual(failed, 0)
+        let pending = try await store.pendingRestoreIDs(limit: 10)
+        XCTAssertEqual(pending, ["b@x"], "pending work must survive a failure sweep")
+    }
+
+    func test_enqueueRestore_isIdempotent_andLeavesParkedFailuresParked() async throws {
+        let store = VaultStore()
+        try await store.enqueueRestore(["a@x"])
+        try await store.enqueueRestore(["a@x"])   // must not throw or duplicate
+        let count = try await store.pendingRestoreCount()
+        XCTAssertEqual(count, 1)
+
+        try await store.markRestoreFailed(["a@x"])
+        try await store.enqueueRestore(["a@x"])
+        let pending = try await store.pendingRestoreCount()
+        XCTAssertEqual(pending, 0, "re-enqueuing a parked failure must not reopen doomed work")
+    }
 }

@@ -302,7 +302,22 @@ actor NotmuchClient {
     /// `--body=false` keeps this cheap: headers only, no body parse.
     func firstFiles(forMessageIDs ids: [String],
                     lane: Lane = .interactive) async throws -> [(id: String, file: String)] {
-        var pairs: [(id: String, file: String)] = []
+        try await fileSets(forMessageIDs: ids, lane: lane).compactMap { pair in
+            pair.files.first.map { (id: pair.id, file: $0) }
+        }
+    }
+
+    /// EVERY backing file per message, keyed by the canonical id — the all-files
+    /// companion to `firstFiles`, and what `firstFiles` is built on. The
+    /// Purgatory restore needs the full set rather than the first: a message can
+    /// hold a vault file AND a live one at once, and "is any of these outside the
+    /// Vault root" is exactly the question that decides whether it still needs
+    /// restoring (`PurgatoryEngine.restoreChunk`). One subprocess per 200 ids,
+    /// not one per message — the difference between a minute and an afternoon on
+    /// a DR-scale restore.
+    func fileSets(forMessageIDs ids: [String],
+                  lane: Lane = .interactive) async throws -> [(id: String, files: [String])] {
+        var pairs: [(id: String, files: [String])] = []
         for start in stride(from: 0, to: ids.count, by: 200) {
             let batch = ids[start..<min(start + 200, ids.count)]
             let sel = "(" + batch.map { Self.idTerm($0) }.joined(separator: " or ") + ")"
@@ -310,9 +325,10 @@ actor NotmuchClient {
                                       "--entire-thread=false", sel], lane: lane)
             let forest = try JSONSerialization.jsonObject(with: data)
             for msg in Self.allMessages(forest) {
-                guard let id = msg["id"] as? String,
-                      let file = Self.filenames(msg["filename"]).first else { continue }
-                pairs.append((id: id, file: file))
+                guard let id = msg["id"] as? String else { continue }
+                let files = Self.filenames(msg["filename"])
+                guard !files.isEmpty else { continue }
+                pairs.append((id: id, files: files))
             }
         }
         return pairs

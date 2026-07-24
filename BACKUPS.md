@@ -1,8 +1,10 @@
 # Backups, the Vault, and Purgatory
 
-**Status:** Phase A implemented (uncommitted, 2026-07-23); Phases B/C not started.
-**Target release:** the next cut after 0.0.51 (Matt referred to this as "the .51 release,"
-but 0.0.51 — "updates that update" — was already cut; this doc assumes 0.0.52 for Phase A).
+**Status:** Phase A **SHIPPED in 0.0.52** ("Mail your server can't lose", 2026-07-23 —
+cut 61b5d2b, notarized + appcast live). Phase B **in progress for 0.0.53** — §2.4's
+chunked/resumable DR-scale restore is landed (see the deviations below); retention
+pruning and restore-to-original-folder are still open. Phase C not started. The B/C
+worklist is tracked in the deviations below and in BACKUPS-IMPL.md.
 
 ### Phase A as-built deviations
 
@@ -12,10 +14,28 @@ all deferred to a later phase per BACKUPS-IMPL.md's stage logs:
 - **Retention picker deferred to Phase B.** §2.5's "keep forever / prune after N
   years" control is not in the Settings ▸ Backups pane — nothing implements a pruning
   sweep yet, so the control would be dead. Add it alongside the Phase B sweep.
-- **Bulk restore is not yet chunked/resumable.** `restoreToInbox` processes its whole
-  id list in one unchunked pass. Fine at nest-sized (right-click selection) batches;
-  §2.4's 100k-message DR-scale restore needs the batching/progress-UI/resume work
-  before it's safe to advertise as the DR recovery flow.
+- **Bulk restore is chunked + resumable as of 0.0.53** (§2.4's DR-scale requirement).
+  `restoreToInbox` now enqueues into the sidecar's `restore_queue` table and drains it
+  `PurgatoryEngine.restoreChunkSize` (500) messages at a time. Three things are worth
+  knowing before touching it:
+  - **Order within a chunk is hardlink → index → tag flip, and that order is load-bearing.**
+    Until the hardlink is *indexed* the message still looks vault-only, and §2.2's
+    reconcile sweeps vault-only ids straight back into Purgatory — so a tag-flip-first
+    restore races the reconcile for the entire length of the job. Because the flip comes
+    last, a failure has nothing to roll back: the id is simply never tagged. This
+    replaced Phase A's UI-first-plus-rollback shape (one path now, not two).
+  - **Resume indexes before it processes anything.** An interrupted job can leave a file
+    hardlinked but unindexed; without that first pass the resume would link a *second*
+    copy and the next sync would push a duplicate to the server.
+  - **The per-chunk index pass is `AppState.reindexOnly()`, not `reconcileIndex()`** —
+    still the one indexer (never a private `notmuch new`), but without the hygiene /
+    inbox-adoption / assistant-review cascade, which a 200-chunk job would otherwise run
+    200 times and march the model across every restored message. One real
+    `reconcileIndex()` runs when the job finishes.
+
+  Progress and a Stop control live in the message-list footer (jobs of ≥25 messages).
+  Stop is exactly equivalent to quitting: the queue is durable, so either resumes at
+  the next launch.
 - **Restore to original folder is Phase B.** Only "Restore to Inbox" exists. The
   sidecar's `orig_folder` column is already populated (Stage 1) for Phase B to read.
 - **Drafts are excluded from vaulting.** `VaultKeeper` skips Drafts-role folders

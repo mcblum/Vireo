@@ -71,14 +71,25 @@ final class PurgatoryEngineTests: XCTestCase {
         _ = try await Subprocess.run(BundledTools.path(for: "notmuch"), ["new"], env: BundledTools.childEnvironment)
     }
 
+    /// `reindexOnly` (the per-chunk index pass) defaults to whatever
+    /// `reconcileIndex` is: in production they're two different weights of the
+    /// same single indexer, and in this fixture both are just `notmuch new`.
+    /// Tests that pass a `reconcileIndex` therefore exercise the REAL restore
+    /// ordering — hardlink → index → tag flip — rather than tagging against an
+    /// unindexed hardlink.
     private func engine(notmuch: NotmuchClient, store: VaultStore, accounts: [Account] = [],
                         reconcileIndex: @escaping () async -> Void = {},
-                        notifyOpFailed: @escaping (String) -> Void = { _ in }) -> PurgatoryEngine {
+                        reindexOnly: (() async -> Void)? = nil,
+                        notifyOpFailed: @escaping (String) -> Void = { _ in },
+                        restoreProgress: @escaping ((done: Int, total: Int)?) -> Void = { _ in }
+    ) -> PurgatoryEngine {
         PurgatoryEngine(notmuch: notmuch, vaultStore: store,
                         hooks: .init(accounts: { accounts.isEmpty ? [self.account] : accounts },
                                     bumpInboxVersion: {},
                                     reconcileIndex: reconcileIndex,
-                                    notifyOpFailed: notifyOpFailed))
+                                    reindexOnly: reindexOnly ?? reconcileIndex,
+                                    notifyOpFailed: notifyOpFailed,
+                                    restoreProgress: restoreProgress))
     }
 
     /// Drive one message all the way to purgatory-tagged, vault-only state
@@ -701,15 +712,19 @@ final class PurgatoryEngineTests: XCTestCase {
         XCTAssertFalse(untouchedLive.tags.contains(PurgatoryEngine.purgatoryTag))
     }
 
-    func test_restoreToInbox_unresolvableAccount_rollsBackTags_surfacesFailure() async throws {
+    /// The 0.0.53 ordering change (BACKUPS.md §2.4): restore hardlinks and
+    /// INDEXES before it flips any tag, so a failure has nothing to roll back —
+    /// the message is simply never tagged. Previously the tag flipped first and
+    /// a failure re-tagged it, which at DR scale meant racing `reconcile()` for
+    /// the whole length of the job.
+    func test_restoreToInbox_unresolvableAccount_neverTags_surfacesFailure() async throws {
         // The failure path exercised here is "no owning account resolves for
         // this vault path" — NOT a genuinely missing vault file: if the
         // vault file itself were gone with nothing hardlinked in its place,
         // the message would have zero backing files anywhere, and
         // `reconcileIndex()` (a real `notmuch new` in this fixture) would
-        // correctly PRUNE it from the index outright — there's nothing left
-        // to roll a tag back onto. This is the realistic failure shape:
-        // the vault copy survives; only the account lookup fails.
+        // correctly PRUNE it from the index outright. This is the realistic
+        // failure shape: the vault copy survives; only the account lookup fails.
         let id = "broken-vault@vireo.test"
         var failures: [String] = []
         let (notmuch, store, _) = try await purgatoriedMessage(id: id)
@@ -724,7 +739,7 @@ final class PurgatoryEngineTests: XCTestCase {
 
         let msg = try await notmuch.show(messageID: id)
         XCTAssertTrue(msg.tags.contains(PurgatoryEngine.purgatoryTag),
-                     "a failed restore must roll back to purgatory-tagged")
+                     "a failed restore must leave the message purgatory-tagged")
         XCTAssertFalse(msg.tags.contains("inbox"),
                       "a failed restore must never leave tag:inbox on a message with no file anywhere")
         XCTAssertEqual(failures.count, 1, "a hardlink failure must surface exactly one notice")
@@ -732,6 +747,176 @@ final class PurgatoryEngineTests: XCTestCase {
         // The vault copy itself must be untouched by a failed restore.
         let vaultPaths = try await store.vaultPaths(forMessageID: id)
         XCTAssertEqual(vaultPaths.count, 1)
+
+        // The parked failure must not haunt the next launch: a job clears its
+        // own failures once it has reported them, so the resume check sees an
+        // empty queue rather than re-running doomed work forever.
+        let pending = try await store.pendingRestoreCount()
+        let failed = try await store.failedRestoreCount()
+        XCTAssertEqual(pending, 0, "a reported failure leaves nothing pending")
+        XCTAssertEqual(failed, 0, "reported failures are cleared, not left to re-run every launch")
+    }
+
+    // MARK: - 0.0.53: chunked, resumable bulk restore (BACKUPS.md §2.4)
+
+    /// Drive N messages to purgatory-tagged, vault-only state in one pass —
+    /// the multi-message analogue of `purgatoriedMessage`, for the chunking
+    /// tests (which need more messages than one chunk holds).
+    private func purgatoriedMessages(ids: [String], notifyOpFailed: @escaping (String) -> Void = { _ in },
+                                     restoreProgress: @escaping ((done: Int, total: Int)?) -> Void = { _ in }
+    ) async throws -> (notmuch: NotmuchClient, store: VaultStore, engine: PurgatoryEngine) {
+        var origs: [String] = []
+        for id in ids { origs.append(try writeMessage(messageID: id)) }
+        try await notmuchNew()
+        let notmuch = NotmuchClient()
+        let store = VaultStore()
+        let vk = VaultKeeper(store: store, hooks: .init(vaultEnabled: { true }))
+        await vk.vault(accounts: [account])
+        try await notmuchNew()
+
+        let eng = engine(notmuch: notmuch, store: store,
+                         reconcileIndex: { try? await self.notmuchNew() },
+                         notifyOpFailed: notifyOpFailed, restoreProgress: restoreProgress)
+        await eng.reconcile()   // prime the watermark
+        for p in origs { try FileManager.default.removeItem(atPath: p) }
+        try await notmuchNew()
+        await eng.reconcile()   // sweeps them all into Purgatory
+        return (notmuch, store, eng)
+    }
+
+    private func inboxNewEntries() -> [String] {
+        let dir = tempMail.appendingPathComponent("acct/INBOX/new", isDirectory: true)
+        return (try? FileManager.default.contentsOfDirectory(atPath: dir.path)) ?? []
+    }
+
+    /// The DR case in miniature: more messages than one chunk holds must all
+    /// come back, and the queue must drain to empty.
+    func test_restore_spansMultipleChunks_restoresEveryMessage_andDrainsTheQueue() async throws {
+        PurgatoryEngine.restoreChunkSizeOverride = 2
+        defer { PurgatoryEngine.restoreChunkSizeOverride = nil }
+
+        let ids = (0..<5).map { "chunked-\($0)@vireo.test" }
+        let (notmuch, store, eng) = try await purgatoriedMessages(ids: ids)
+
+        await eng.restoreToInbox(ids: ids)
+
+        for id in ids {
+            let msg = try await notmuch.show(messageID: id)
+            XCTAssertTrue(msg.tags.contains("inbox"), "\(id) must be restored across the chunk boundary")
+            XCTAssertFalse(msg.tags.contains(PurgatoryEngine.purgatoryTag), "\(id) must lose the purgatory tag")
+        }
+        XCTAssertEqual(inboxNewEntries().count, 5, "one hardlinked file per message, no duplicates")
+        let pending = try await store.pendingRestoreCount()
+        XCTAssertEqual(pending, 0, "a completed job drains its queue")
+    }
+
+    /// Progress is reported per chunk and its denominator covers the whole job,
+    /// not just the chunk in hand — the footer bar must not restart at each chunk.
+    func test_restore_reportsProgressPerChunk_thenClears() async throws {
+        PurgatoryEngine.restoreChunkSizeOverride = 2
+        defer { PurgatoryEngine.restoreChunkSizeOverride = nil }
+
+        var reports: [(done: Int, total: Int)?] = []
+        let ids = (0..<4).map { "progress-\($0)@vireo.test" }
+        let (_, _, eng) = try await purgatoriedMessages(ids: ids, restoreProgress: { reports.append($0) })
+
+        await eng.restoreToInbox(ids: ids)
+
+        let updates = reports.compactMap { $0 }
+        XCTAssertEqual(updates.first?.total, 4, "the denominator is the whole job, not one chunk")
+        XCTAssertEqual(updates.map(\.done), [0, 2], "one report per chunk, counting messages already landed")
+        XCTAssertNil(reports.last ?? nil, "progress must clear when the job ends, or the footer bar sticks")
+    }
+
+    /// **The resume-idempotency test.** An interrupted job can leave a file
+    /// hardlinked but not yet indexed; until it IS indexed the message still
+    /// looks vault-only, so a naive resume would link a SECOND copy and the next
+    /// sync would push a duplicate to the server. Resume therefore indexes
+    /// before it processes anything.
+    func test_resume_afterHardlinkWithoutIndex_doesNotDuplicateTheFile() async throws {
+        let id = "interrupted@vireo.test"
+        let (notmuch, store, eng) = try await purgatoriedMessages(ids: [id])
+
+        // Reproduce the crash state exactly: the id is still owed a restore, and
+        // its vault file is ALREADY linked into INBOX/new but never indexed.
+        try await store.enqueueRestore([id])
+        let resolvedVault = try await currentVaultFile(notmuch: notmuch, id: id)
+        let vaultPath = try XCTUnwrap(resolvedVault)
+        let destDir = tempMail.appendingPathComponent("acct/INBOX/new", isDirectory: true).path
+        _ = try MaildirMessage.hardlink(from: vaultPath, intoDir: destDir)
+        XCTAssertEqual(inboxNewEntries().count, 1, "setup sanity: one unindexed file")
+
+        await eng.resumePendingRestore()
+
+        XCTAssertEqual(inboxNewEntries().count, 1,
+                       "resume must recognise the already-linked file, not link a second copy")
+        let msg = try await notmuch.show(messageID: id)
+        XCTAssertTrue(msg.tags.contains("inbox"), "resume must still finish the job — tag flipped")
+        XCTAssertFalse(msg.tags.contains(PurgatoryEngine.purgatoryTag))
+        let pending = try await store.pendingRestoreCount()
+        XCTAssertEqual(pending, 0, "resume drains the queue it inherited")
+    }
+
+    /// Stop is Quit: the current chunk finishes, everything else stays queued,
+    /// and a later resume picks up exactly where it left off.
+    func test_stop_leavesRemainingWorkQueued_andResumeFinishesIt() async throws {
+        PurgatoryEngine.restoreChunkSizeOverride = 1
+        defer { PurgatoryEngine.restoreChunkSizeOverride = nil }
+
+        let ids = (0..<3).map { "stopped-\($0)@vireo.test" }
+        var eng: PurgatoryEngine!
+        // Stop at the FIRST report only — arming it for every report would also
+        // stop the resume run below, which is the thing under test.
+        var armed = true
+        let (notmuch, store, built) = try await purgatoriedMessages(
+            ids: ids, restoreProgress: { _ in
+                guard armed else { return }
+                armed = false
+                eng?.stopRestore()
+            })
+        eng = built
+
+        await eng.restoreToInbox(ids: ids)
+
+        let pendingAfterStop = try await store.pendingRestoreCount()
+        XCTAssertEqual(pendingAfterStop, 2, "Stop must leave the untouched work queued, not drop it")
+        let restoredCount = try await notmuch.count(.tag("inbox"), lane: .background)
+        XCTAssertEqual(restoredCount, 1, "the chunk in flight when Stop landed still completes")
+
+        await eng.resumePendingRestore()
+
+        for id in ids {
+            let msg = try await notmuch.show(messageID: id)
+            XCTAssertTrue(msg.tags.contains("inbox"), "\(id) must be restored after resume")
+        }
+        let pendingAfterResume = try await store.pendingRestoreCount()
+        XCTAssertEqual(pendingAfterResume, 0)
+        XCTAssertEqual(inboxNewEntries().count, 3, "no duplicate files across the stop/resume seam")
+    }
+
+    /// A message that already has a live (non-vault) file but still carries the
+    /// tag — another client put it back, or an earlier pass did — is finished by
+    /// flipping the tag alone. It is neither a failure nor a second hardlink.
+    func test_restore_messageAlreadyHavingALiveFile_flipsTagOnly_noSecondHardlink() async throws {
+        let id = "already-live@vireo.test"
+        var failures: [String] = []
+        let (notmuch, _, eng) = try await purgatoriedMessages(ids: [id], notifyOpFailed: { failures.append($0) })
+
+        // Put a live copy back and INDEX it — now the message has a non-vault
+        // file while still wearing the purgatory tag.
+        let resolvedVault = try await currentVaultFile(notmuch: notmuch, id: id)
+        let vaultPath = try XCTUnwrap(resolvedVault)
+        let destDir = tempMail.appendingPathComponent("acct/INBOX/new", isDirectory: true).path
+        _ = try MaildirMessage.hardlink(from: vaultPath, intoDir: destDir)
+        try await notmuchNew()
+
+        await eng.restoreToInbox(ids: [id])
+
+        XCTAssertEqual(inboxNewEntries().count, 1, "must not hardlink a second copy of a live message")
+        XCTAssertTrue(failures.isEmpty, "an already-restored message is not a failure")
+        let msg = try await notmuch.show(messageID: id)
+        XCTAssertTrue(msg.tags.contains("inbox"))
+        XCTAssertFalse(msg.tags.contains(PurgatoryEngine.purgatoryTag))
     }
 
     // MARK: - Stage 3: Delete Forever (BACKUPS.md §2.3)

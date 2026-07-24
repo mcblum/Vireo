@@ -45,11 +45,22 @@ final class PurgatoryEngine {
         /// Inbox routes through it after hardlinking, never a private
         /// `notmuch new` (the 0.0.37 lesson). Defaulted to a no-op so the
         /// existing Stage-2 call sites (reconcile-only) don't need updating.
+        /// A bulk restore calls this ONCE, when the whole job finishes.
         var reconcileIndex: @MainActor () async -> Void = {}
+        /// The per-chunk index pass (`AppState.reindexOnly()`) — still the same
+        /// single indexer, minus the full cascade's hygiene / inbox-adoption /
+        /// assistant review, which a 200-chunk job would otherwise run 200
+        /// times. See `AppState.reindexOnly`'s doc for why that's safe.
+        var reindexOnly: @MainActor () async -> Void = {}
         /// Surface a restore failure (UndoModel.showNotice) — mirrors
         /// TriageEngine.Hooks.notifyOpFailed. Defaulted to a no-op for the
         /// same reason.
         var notifyOpFailed: @MainActor (String) -> Void = { _ in }
+        /// Bulk-restore progress for the list footer, `nil` when no job is
+        /// running. Reported once per chunk (not per message) — at chunk size
+        /// 500 that's ~200 updates across a 100k restore, the same order as a
+        /// big sync's progress ticks.
+        var restoreProgress: @MainActor ((done: Int, total: Int)?) -> Void = { _ in }
     }
 
     /// The tag Purgatory messages carry (BACKUPS.md §2.2). "Purgatory" is the
@@ -172,54 +183,187 @@ final class PurgatoryEngine {
 
     // MARK: - Restore to Inbox (BACKUPS.md §2.4)
 
-    /// Hardlink each id's vault file back into its owning account's
-    /// `INBOX/new/`, reindex through the one seam, then flip the tag —
-    /// batched (one OR'd selector for the tag write, per
-    /// `AppState.idSelector`'s shape), not a per-message notmuch loop.
-    ///
-    /// UI-first, matching the standing `TriageEngine` verb shape (CLAUDE.md
-    /// rule 2): the tag flips NOW so the row leaves Purgatory instantly; the
-    /// hardlink+reindex follows. A vault-only message has no live server
-    /// copy to fall back on, so a hardlink failure rolls the tag back
-    /// (re-tagging `vireo::purgatory`, dropping `inbox`) and surfaces a
-    /// failure notice rather than leaving a message silently untagged with
-    /// no file anywhere — worse than the trash path's silent-retry, since
-    /// there's no reconcile that will ever re-find it.
+    /// Messages per chunk. Each chunk costs exactly one `notmuch show` (batched
+    /// file resolution), one index pass, and one tag write, so this trades index
+    /// passes against selector size: at 500 a 100k-message DR restore is ~200
+    /// index passes and a ~100KB argv for the tag write — comfortably inside
+    /// `ARG_MAX`, where the old unchunked pass would have built a multi-megabyte
+    /// selector and simply failed.
+    static let restoreChunkSize = 500
+
+    /// Test seam (mirrors `massLossBannerHook` / `VaultStore.databaseURLOverride`):
+    /// shrink the chunk so multi-chunk behaviour — the boundary, resume, Stop —
+    /// is testable on a handful of fixture messages instead of 500+. nil in
+    /// production.
+    nonisolated(unsafe) static var restoreChunkSizeOverride: Int?
+    private static var effectiveRestoreChunkSize: Int { restoreChunkSizeOverride ?? restoreChunkSize }
+
+    /// A restore job is running — the single-runner guard. A second Restore
+    /// gesture mid-job enqueues and returns; the running loop picks the new
+    /// ids up on its next chunk.
+    private var restoreRunning = false
+    /// The footer's Stop was pressed. The loop finishes its current chunk and
+    /// exits; the queue survives, so Stop and quitting are the same thing.
+    private var restoreStopRequested = false
+
+    /// Restore ids to their owning accounts' inboxes. Enqueues durably, then
+    /// runs the chunked job (BACKUPS.md §2.4) — the same path whether it's one
+    /// right-clicked message or a 100k-message disaster recovery, so the DR flow
+    /// is never a second, less-tested code path.
     func restoreToInbox(ids: [String]) async {
         guard !ids.isEmpty else { return }
-        let selector = AppState.idSelector(ids)
-        try? await notmuch.tag(add: ["inbox"], remove: [Self.purgatoryTag], matching: selector, lane: .background)
-        hooks.bumpInboxVersion()
+        try? await vaultStore.enqueueRestore(ids)
+        await runRestoreQueue()
+    }
 
-        var failed: [String] = []
-        for id in ids where !(await hardlinkBackToInbox(id)) {
-            failed.append(id)
+    /// Launch hook: finish a restore the last session didn't. No-op when the
+    /// queue is empty, which is the overwhelmingly common case.
+    func resumePendingRestore() async {
+        let pending = (try? await vaultStore.pendingRestoreCount()) ?? 0
+        guard pending > 0 else {
+            // Failures parked by a finished job are reported at the time; don't
+            // let them linger and make every future launch look like it has work.
+            if (try? await vaultStore.failedRestoreCount()) ?? 0 > 0 {
+                try? await vaultStore.clearFailedRestores()
+            }
+            return
         }
-        await hooks.reconcileIndex()
+        DebugLog.log("purgatory restore: resuming \(pending) message(s) left from the last session")
+        await runRestoreQueue(isResume: true)
+    }
 
-        guard !failed.isEmpty else { return }
-        let rollback = AppState.idSelector(failed)
-        try? await notmuch.tag(add: [Self.purgatoryTag], remove: ["inbox"], matching: rollback, lane: .background)
-        hooks.bumpInboxVersion()
-        hooks.notifyOpFailed(failed.count > 1
-            ? "Couldn't restore \(failed.count) messages — their vault copy is missing."
+    /// Stop after the current chunk (the footer's Stop button). The queue is
+    /// untouched, so the next launch — or the next Restore gesture — picks up
+    /// exactly where this left off.
+    func stopRestore() {
+        guard restoreRunning else { return }
+        restoreStopRequested = true
+        DebugLog.log("purgatory restore: stop requested")
+    }
+
+    /// The chunked runner. Drains `restore_queue` a chunk at a time until it's
+    /// empty, Stop is pressed, or a chunk makes no progress at all.
+    private func runRestoreQueue(isResume: Bool = false) async {
+        guard !restoreRunning else { return }
+        restoreRunning = true
+        restoreStopRequested = false
+        defer {
+            restoreRunning = false
+            restoreStopRequested = false
+            hooks.restoreProgress(nil)
+        }
+
+        // Resuming: index first. An interrupted run may have hardlinked files it
+        // never got to index, and until they're indexed those messages still look
+        // vault-only — so without this pass the chunk below would link a SECOND
+        // copy and the next sync would push a duplicate to the server. One pass
+        // makes the whole job idempotent across a crash or a quit.
+        if isResume { await hooks.reindexOnly() }
+
+        var done = 0, failedCount = 0, indexedAny = false
+        while !restoreStopRequested {
+            let chunk = (try? await vaultStore.pendingRestoreIDs(limit: Self.effectiveRestoreChunkSize)) ?? []
+            guard !chunk.isEmpty else { break }
+            // Recomputed per chunk rather than latched at the start: a Restore
+            // gesture DURING a job adds to the queue, and the bar should grow
+            // rather than sail past 100%.
+            let remaining = (try? await vaultStore.pendingRestoreCount()) ?? chunk.count
+            hooks.restoreProgress((done: done, total: done + remaining))
+
+            let result = await restoreChunk(chunk)
+            try? await vaultStore.finishRestore(result.restored)
+            try? await vaultStore.markRestoreFailed(result.failed)
+            done += result.restored.count
+            failedCount += result.failed.count
+            indexedAny = indexedAny || result.indexed
+
+            // Belt and braces: a chunk that neither restored nor failed anything
+            // would loop forever on the same rows. Can't happen (every id lands
+            // in one bucket or the other), so treat it as a bug and bail loudly.
+            if result.restored.isEmpty && result.failed.isEmpty {
+                DebugLog.warn("purgatory restore: chunk of \(chunk.count) made no progress — stopping")
+                break
+            }
+        }
+        // One FULL cascade at the end (hygiene, inbox adoption, the assistant) —
+        // the per-chunk passes deliberately skipped it. Only when the job
+        // actually did work; a no-op run shouldn't churn the whole index.
+        if indexedAny || done > 0 { await hooks.reconcileIndex() }
+
+        if done > 0 || failedCount > 0 {
+            DebugLog.log("purgatory restore: \(done) restored, \(failedCount) failed" +
+                         (restoreStopRequested ? " (stopped early)" : ""))
+        }
+        guard failedCount > 0 else { return }
+        // Clears ONLY the parked failures — a Stop that left pending work must
+        // not lose it (that's what makes Stop equivalent to quitting).
+        try? await vaultStore.clearFailedRestores()
+        hooks.notifyOpFailed(failedCount > 1
+            ? "Couldn't restore \(failedCount) messages — their vault copy is missing."
             : "Couldn't restore — the message's vault copy is missing.")
     }
 
-    /// One id's hardlink-back: resolve its CURRENT vault file (never the
-    /// sidecar's stored `vault_path` verbatim — `[maildir]
-    /// synchronize_flags=true` renames a message's indexed files, vault copy
-    /// included, the moment notmuch reconciles its bare (no `:2,` suffix)
-    /// name against the message's tags, so the recorded path can go stale
-    /// before this code ever runs; notmuch itself is the one source of truth
-    /// for what a message's files are named RIGHT NOW — same discipline
-    /// `TriageEngine.capturedFiles` uses for live mail), the owning account
-    /// (from the vault path's own `<acctMaildir>` segment — the sidecar's
-    /// `orig_folder` names the SOURCE folder, not the account, and the vault
-    /// path prefix is already an unambiguous account key), then link into
-    /// `INBOX/new`. `false` on any resolution or filesystem failure.
-    private func hardlinkBackToInbox(_ id: String) async -> Bool {
-        guard let vaultPath = await currentVaultFile(forMessageID: id) else {
+    /// One chunk: resolve every id's CURRENT files in a single notmuch call,
+    /// hardlink the vault-only ones back into their owning accounts'
+    /// `INBOX/new/`, index that batch, and only THEN flip the tags.
+    ///
+    /// **The order is the point.** Until the hardlink is INDEXED the message is
+    /// still vault-only, and `reconcile()` sweeps lastmod-changed vault-only ids
+    /// straight back into Purgatory — so a tag-flip-first restore is racing the
+    /// reconcile for as long as the job runs. Linking and indexing before the
+    /// flip means that by the time a message leaves Purgatory it demonstrably
+    /// isn't vault-only any more, and there is nothing to roll back: an id whose
+    /// vault copy can't be resolved simply never gets tagged.
+    ///
+    /// Never trusts the sidecar's stored `vault_path`: `[maildir]
+    /// synchronize_flags=true` renames a message's indexed files — vault copy
+    /// included — the moment notmuch reconciles a bare (no `:2,` suffix) vault
+    /// filename against the message's tags, so the recorded path can go stale
+    /// before this code ever runs. notmuch is the one source of truth for what a
+    /// message's files are named RIGHT NOW, the same discipline
+    /// `TriageEngine.capturedFiles` uses for live mail. The owning account comes
+    /// from the vault path's own `<acctMaildir>` segment — the sidecar's
+    /// `orig_folder` names the SOURCE folder, not the account.
+    private func restoreChunk(_ ids: [String]) async -> (restored: [String], failed: [String], indexed: Bool) {
+        let sets = (try? await notmuch.fileSets(forMessageIDs: ids, lane: .background)) ?? []
+        let filesByID = Dictionary(sets.map { ($0.id, $0.files) }, uniquingKeysWith: { a, _ in a })
+
+        var linked: [String] = []      // hardlinked this pass
+        var alreadyLive: [String] = [] // already had a non-vault file — tag only
+        var failed: [String] = []
+        for id in ids {
+            guard let files = filesByID[id], !files.isEmpty else {
+                DebugLog.warn("purgatory restore: no current file for \(id)")
+                failed.append(id)
+                continue
+            }
+            // A non-vault file already exists: an interrupted run linked it, the
+            // server handed it back, or another client did. Restored either way —
+            // it just still needs its tag flipped. NOT a failure, and NOT a
+            // second hardlink (which would become a duplicate on the server).
+            guard Self.isVaultOnly(files) else { alreadyLive.append(id); continue }
+            if hardlinkBackToInbox(id, vaultFiles: Self.vaultFiles(among: files)) {
+                linked.append(id)
+            } else {
+                failed.append(id)
+            }
+        }
+
+        if !linked.isEmpty { await hooks.reindexOnly() }
+
+        let toTag = linked + alreadyLive
+        guard !toTag.isEmpty else { return ([], failed, !linked.isEmpty) }
+        try? await notmuch.tag(add: ["inbox"], remove: [Self.purgatoryTag],
+                               matching: AppState.idSelector(toTag), lane: .background)
+        hooks.bumpInboxVersion()
+        return (toTag, failed, !linked.isEmpty)
+    }
+
+    /// Link one id's vault file into its owning account's `INBOX/new`.
+    /// `false` on any resolution or filesystem failure. Synchronous — the
+    /// caller has already resolved the file set for the whole chunk.
+    private func hardlinkBackToInbox(_ id: String, vaultFiles: [String]) -> Bool {
+        guard let vaultPath = vaultFiles.first else {
             DebugLog.warn("purgatory restore: no current vault file for \(id)")
             return false
         }
@@ -236,18 +380,6 @@ final class PurgatoryEngine {
             DebugLog.warn("purgatory restore: hardlink failed for \(id): \(error.localizedDescription)")
             return false
         }
-    }
-
-    /// The first CURRENT file under the Vault root for `id`, resolved live
-    /// via notmuch (the unexcluded selector — a vault-only message still
-    /// carries `vireo::purgatory`/possibly `deleted`, both of which the
-    /// default query would otherwise hide). See `hardlinkBackToInbox`'s doc
-    /// for why this must never be the sidecar's stored path verbatim.
-    private func currentVaultFile(forMessageID id: String) async -> String? {
-        guard let files = try? await notmuch.files(matching: NotmuchClient.unexcludedSelector(forMessageID: id)) else {
-            return nil
-        }
-        return Self.vaultFiles(among: files).first
     }
 
     /// `files` narrowed to whichever live under the Vault root. Pure/testable.

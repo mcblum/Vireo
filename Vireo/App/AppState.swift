@@ -533,7 +533,11 @@ final class AppState: ObservableObject {
         hooks: .init(accounts: { [weak self] in self?.accounts ?? [] },
                      bumpInboxVersion: { [weak self] in self?.inboxVersion += 1 },
                      reconcileIndex: { [weak self] in await self?.reconcileIndex() },
-                     notifyOpFailed: { [weak self] in self?.undoModel.showNotice($0) }))
+                     reindexOnly: { [weak self] in await self?.reindexOnly() },
+                     notifyOpFailed: { [weak self] in self?.undoModel.showNotice($0) },
+                     restoreProgress: { [weak self] p in
+                         self?.syncActivity.restore = p.map { .init(done: $0.done, total: $0.total) }
+                     }))
 
     /// The most recent un-reviewed messages the assistant will ever work through after
     /// being enabled / reset. Older un-reviewed mail is watermarked without scanning, so
@@ -1157,6 +1161,10 @@ final class AppState: ObservableObject {
         // timer for the earliest next fire. Behind the same test/`--smoke`
         // guards above — tests never tick it.
         startWorkflowScheduler()
+        // Finish a bulk Purgatory restore the last session didn't (BACKUPS.md
+        // §2.4's "safe to quit mid-way"). Detached so a 100k-message DR restore
+        // can't hold up launch, and behind the same test/`--smoke` guards above.
+        Task { await purgatoryEngine.resumePendingRestore() }
         reminderCount = reminders.reminderMessageIDs.count
         reminders.$items
             .receive(on: DispatchQueue.main)
@@ -1295,6 +1303,25 @@ final class AppState: ObservableObject {
     /// splice, screening, notifications) — a private `notmuch new` in the reader would consume
     /// that one-shot detection and silently drop unrelated new mail.
     func reconcileIndex() async { await indexNewMail() }
+
+    /// The chunk-sized index pass for long bulk jobs (the Purgatory DR restore,
+    /// BACKUPS.md §2.4). Still THE single indexer — `sync.reindex()`, never a
+    /// private `notmuch new` (the 0.0.37 lesson: a second indexer steals the
+    /// one-shot change detection and silently drops unrelated new mail) — but
+    /// without `indexNewMail`'s cascade: no hygiene retag, no inbox adoption, no
+    /// thread re-query storm, and crucially no assistant review, which would
+    /// otherwise march the model across every restored message.
+    ///
+    /// Safe to skip those because each is idempotent and watermarked, so the
+    /// next sync tick covers anything this pass surfaced — and the bulk job ends
+    /// with one real `reconcileIndex()` regardless. Use `reconcileIndex()` for
+    /// anything that isn't a chunk of a long job.
+    func reindexOnly() async {
+        let changed = (try? await sync.reindex()) ?? true
+        guard changed else { return }
+        await notmuch.clearThreadCache()   // restored files join existing threads
+        inboxVersion += 1                  // the chunk's messages appear in the list
+    }
 
     /// Reload key for the message list: query + sync version.
     var reloadKey: String { "\(effectiveQuery.string)#\(inboxVersion)" }
@@ -2412,6 +2439,10 @@ final class AppState: ObservableObject {
             await self.purgatoryEngine.restoreToInbox(ids: ids)
         }
     }
+
+    /// The list footer's Stop, for a bulk restore in flight. The queue survives,
+    /// so this is exactly equivalent to quitting: the next launch resumes it.
+    func stopPurgatoryRestore() { purgatoryEngine.stopRestore() }
 
     func deleteForeverFromPurgatory(messageID id: String) {
         Task { await self.purgatoryEngine.deleteForever(ids: [id]) }

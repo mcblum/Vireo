@@ -100,7 +100,7 @@ enum SmokeTest {
         // Settings panes — structural check on the tab set (opening the window
         // headlessly is fiddly; the enum IS the source of truth for what renders).
         let tabs = Set(SettingsView.Tab.allCases.map(\.id))
-        for expected in ["Accounts", "Appearance", "Assistant", "MCP", "Diagnostics", "Advanced"] {
+        for expected in ["Accounts", "Appearance", "Assistant", "MCP", "Backups", "Diagnostics", "Advanced"] {
             assert("settings pane: \(expected)", tabs.contains(expected))
         }
 

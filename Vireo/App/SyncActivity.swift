@@ -14,4 +14,12 @@ final class SyncActivity: ObservableObject {
     /// mystery slowness — the daily whole-index contact scan, a big screening
     /// pass. Shown in the list footer so "it's crunching" reads as temporary.
     @Published var backgroundWork: String?
+
+    /// A bulk Purgatory restore in flight (BACKUPS.md §2.4), `nil` when idle.
+    /// Its OWN field rather than sharing `progress` or `backgroundWork`: a
+    /// DR-scale restore takes long enough that syncs land during it, and both
+    /// need to be legible at once — `backgroundWork` is hidden while syncing,
+    /// and `progress` belongs to the sync. Updated once per chunk.
+    struct Restore: Equatable { var done: Int; var total: Int }
+    @Published var restore: Restore?
 }

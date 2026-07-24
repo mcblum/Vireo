@@ -1530,25 +1530,46 @@ private struct SyncFooter: View {
     /// a quiet spinner, not a "Synced 1/1" flash the user doesn't care about.
     private static let syncProgressThreshold = 25
 
+    /// The same idea for bulk Purgatory restores (BACKUPS.md §2.4): a
+    /// right-clicked three-message restore is over before the eye reaches the
+    /// footer, so only a substantial job — the DR case this UI exists for —
+    /// takes over the row.
+    private static let restoreProgressThreshold = 25
+
+    /// A bulk restore big enough to show, if one is running.
+    private var activeRestore: SyncActivity.Restore? {
+        guard let r = syncActivity.restore, r.total >= Self.restoreProgressThreshold else { return nil }
+        return r
+    }
+
     var body: some View {
         VStack(spacing: 5) {
-            if syncEngine.status == .syncing, let p = syncActivity.progress, p.total >= Self.syncProgressThreshold {
+            // A bulk restore owns the bar slot while it runs: it's the longer,
+            // user-initiated job, and it's the one you'd quit the app over.
+            if let r = activeRestore {
+                ProgressView(value: Double(min(r.done, r.total)), total: Double(max(r.total, 1)))
+                    .progressViewStyle(.linear)
+            } else if syncEngine.status == .syncing, let p = syncActivity.progress, p.total >= Self.syncProgressThreshold {
                 ProgressView(value: Double(min(p.done, p.total)), total: Double(p.total))
                     .progressViewStyle(.linear)
             }
             HStack(spacing: 8) {
-                syncStatusLine
-                if syncEngine.status != .syncing, let work = syncActivity.backgroundWork {
-                    HStack(spacing: 5) {
-                        ProgressView().controlSize(.mini)
-                        Text(work)
+                if let r = activeRestore {
+                    restoreStatusLine(r)
+                } else {
+                    syncStatusLine
+                    if syncEngine.status != .syncing, let work = syncActivity.backgroundWork {
+                        HStack(spacing: 5) {
+                            ProgressView().controlSize(.mini)
+                            Text(work)
+                        }
+                        .foregroundStyle(.secondary)
                     }
-                    .foregroundStyle(.secondary)
                 }
                 Spacer(minLength: 8)
-                // Hide the count while syncing — the sync line owns this row then,
-                // and a partially-indexed count would just be misleading noise.
-                if messageCount > 0, syncEngine.status != .syncing {
+                // Hide the count while syncing or restoring — that line owns this
+                // row then, and a partially-indexed count is misleading noise.
+                if messageCount > 0, syncEngine.status != .syncing, activeRestore == nil {
                     Text("\(messageCount.formatted()) messages").monospacedDigit()
                 }
                 // Lift the newest-N cap for this view so the whole timeline is in context
@@ -1572,6 +1593,17 @@ private struct SyncFooter: View {
         // Taller by the sidebar's floating bottom inset so the top divider meets
         // the sidebar's Settings row (see Theme.sidebarBottomInset).
         .frame(height: Theme.bottomBarHeight + Theme.sidebarBottomInset)
+    }
+
+    /// "Restoring 12,340 of 100,000 · Stop" — a bulk Purgatory restore in
+    /// flight. Stop just ends the run; the work queue is durable, so stopping
+    /// and quitting are the same thing and either resumes on next launch.
+    @ViewBuilder private func restoreStatusLine(_ r: SyncActivity.Restore) -> some View {
+        HStack(spacing: 6) {
+            ProgressView().controlSize(.mini)
+            Text("Restoring \(r.done.formatted()) of \(r.total.formatted())").monospacedDigit()
+            TextPillButton(title: "Stop", tint: Theme.accent) { state.stopPurgatoryRestore() }
+        }
     }
 
     @ViewBuilder private var syncStatusLine: some View {
