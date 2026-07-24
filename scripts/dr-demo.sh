@@ -44,8 +44,11 @@ echo "▶ starting the Dovecot fixture"
 ./scripts/integration-test.sh --server
 
 # ── Test build (hosts the prep phase) ───────────────────────────────────────
-if [[ ! -d "$APP" ]]; then
-  echo "▶ no test build found — building"
+# The PlugIns check matters: a previous demo instance's Sparkle on-quit
+# update can replace the dev build with the RELEASE app (no test bundle),
+# which fails the prep phase with a confusing "bundle instance" error.
+if [[ ! -d "$APP/Contents/PlugIns/VireoTests.xctest" ]]; then
+  echo "▶ test build missing or overwritten — rebuilding"
   xcodegen generate >/dev/null
   xcodebuild -project Vireo.xcodeproj -scheme Vireo -derivedDataPath build/dd \
     build-for-testing 2>&1 | tail -1
@@ -68,8 +71,12 @@ if [[ ! -f "$DEMO_DIR/config.json" ]]; then
 fi
 
 # ── Launch the demo Vireo against the throwaway profile ─────────────────────
+# Argument-domain defaults keep Sparkle quiet for THIS process only: the demo
+# copy must never stage/install an update over the dev build it's running
+# from (Sparkle state is per bundle id — VIREO_DATA_DIR doesn't isolate it).
 echo "▶ launching Vireo against the demo profile"
-VIREO_DATA_DIR="$DEMO_DIR" "$APP/Contents/MacOS/Vireo" >/dev/null 2>&1 &
+VIREO_DATA_DIR="$DEMO_DIR" "$APP/Contents/MacOS/Vireo" \
+  -SUEnableAutomaticChecks NO -SUAutomaticallyUpdate NO >/dev/null 2>&1 &
 echo $! > "$DEMO_DIR/demo.pid"
 
 cat <<EOF

@@ -2502,6 +2502,22 @@ final class AppState: ObservableObject {
             await self.purgatoryEngine.deleteForever(ids: ids)
         }
     }
+    /// The nest row's bulk restore (BACKUPS.md §2.4): EVERYTHING currently
+    /// tagged, via the engine's own uncapped query — never the list
+    /// selection, whose ⌘A reach ends at the newest-2000 display cap (the
+    /// 2026-07-24 demo field find: a 3k restore-all left 1k "reappearing").
+    func restoreAllFromPurgatory(toOriginal: Bool) {
+        Task {
+            let ids = await self.purgatoryEngine.allPurgatoryIDs()
+            guard !ids.isEmpty else { return }
+            if toOriginal {
+                await self.purgatoryEngine.restoreToOriginalFolder(ids: ids)
+            } else {
+                await self.purgatoryEngine.restoreToInbox(ids: ids)
+            }
+        }
+    }
+
     /// "Clear Purgatory…" — the nest row's bulk escape hatch (BACKUPS.md
     /// §2.3): delete-forever everything currently tagged, after the caller's
     /// confirmation.

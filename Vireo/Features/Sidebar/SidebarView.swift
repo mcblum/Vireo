@@ -507,6 +507,15 @@ struct SidebarView: View {
                         state.sidebarSelection = "purgatory"
                     }
                     .contextMenu {
+                        // Nest-level bulk restore (BACKUPS.md §2.4) — EVERYTHING
+                        // in Purgatory via the engine's uncapped id query, not
+                        // the list selection: ⌘A only reaches the newest-2000
+                        // display cap, so at DR scale select-all-restore left
+                        // the rest "reappearing" (2026-07-24 demo field find).
+                        // No confirmation — restore isn't destructive.
+                        Button("Restore All to Inbox") { state.restoreAllFromPurgatory(toOriginal: false) }
+                        Button("Restore All to Original Folders") { state.restoreAllFromPurgatory(toOriginal: true) }
+                        Divider()
                         Button("Mark All as Read") { state.markAllRead(sidebarID: "purgatory") }
                         Divider()
                         // The bulk escape hatch (BACKUPS.md §2.3) — other-client
@@ -712,8 +721,17 @@ struct SidebarView: View {
                             onMove: { id, _, idx in
                                 state.moveFolder(accountID: account.id, folderID: id, toIndex: idx)
                             })
-                // Reveal/hide the hidden folders.
-                if let hiddenCount = folderStore.hiddenFolders[account.id]?.count, hiddenCount > 0 {
+                // Reveal/hide the hidden folders. Count hidden among the
+                // SCANNED folders, never the persisted set's raw size: stale
+                // entries — deleted folders, renamed paths, fixture debris in
+                // the shared defaults — otherwise advertise hidden folders the
+                // reveal can't show ("Show 24 hidden" revealing nothing, the
+                // 2026-07-24 demo field find; the reveal filters the scan, so
+                // the count must too).
+                let hiddenCount = all.filter {
+                    state.isFolderHidden(accountID: account.id, relativePath: $0.relativePath)
+                }.count
+                if hiddenCount > 0 {
                     SidebarRow(title: state.showHiddenFolders ? "Hide hidden folders" : "Show \(hiddenCount) hidden",
                                icon: state.showHiddenFolders ? "eye.slash" : "eye", selected: false) {
                         state.showHiddenFolders.toggle()
