@@ -5,7 +5,7 @@ import XCTest
 /// `AppState` construction, no live `notmuch` binary invocation (that would
 /// mean touching real config the way TESTING.md warns against for anything
 /// beyond the scratch-maildir tier). `realBytesOnDisk`/`messageCount` are
-/// pure/DB-only and testable directly; the Purgatory query's shape is pinned
+/// pure/DB-only and testable directly; the Fallen query's shape is pinned
 /// as a string, not by actually running it.
 final class VaultStatsTests: XCTestCase {
 
@@ -64,15 +64,15 @@ final class VaultStatsTests: XCTestCase {
         XCTAssertEqual(VaultStats.realBytesOnDisk(root: tempRoot.path), 0)
     }
 
-    // MARK: - Purgatory query names the tag explicitly
+    // MARK: - Fallen query names the tag explicitly
 
-    func test_purgatoryQuery_namesTheTagExplicitly() {
-        XCTAssertEqual(VaultStats.purgatoryQuery.string, "tag:\(PurgatoryEngine.purgatoryTag)")
+    func test_fallenQuery_namesTheTagExplicitly() {
+        XCTAssertEqual(VaultStats.fallenQuery.string, "tag:\(FallenEngine.fallenTag)")
         // Names the tag exactly — the ONE opt-in shape `NotmuchClient.excluding`
-        // recognizes (a substring match like `tag:vireo::purgatory-ish` would
+        // recognizes (a substring match like `tag:vireo::fallen-ish` would
         // NOT opt in, and this query must never regress into one).
-        XCTAssertTrue(VaultStats.purgatoryQuery.string.range(
-            of: "tag:vireo::purgatory(?![\\w-])", options: .regularExpression) != nil)
+        XCTAssertTrue(VaultStats.fallenQuery.string.range(
+            of: "tag:vireo::fallen(?![\\w-])", options: .regularExpression) != nil)
     }
 
     // MARK: - Vault message count matches sidecar rows

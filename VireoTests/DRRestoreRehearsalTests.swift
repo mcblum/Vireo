@@ -16,7 +16,7 @@ import XCTest
 /// test process; COUNT defaults to 100_000 and can be dialed down for a quick
 /// harness check.)
 ///
-/// Same tier-2 fixture as `PurgatoryEngineTests` — scratch maildir + the REAL
+/// Same tier-2 fixture as `FallenEngineTests` — scratch maildir + the REAL
 /// bundled notmuch, no Docker/IMAP. What this proves that the unit tests
 /// can't: chunk cost stays flat across ~200 chunks, the whole pipeline
 /// (vault → sweep → restore) completes at scale, and nothing duplicates.
@@ -91,14 +91,14 @@ final class DRRestoreRehearsalTests: XCTestCase {
         BundledTools.supportDirectoryOverride = tempSupport
         MbsyncConfig.maildirRootOverride = tempMail.path
         VaultStore.databaseURLOverride = tempSupport.appendingPathComponent("dr-rehearsal.sqlite")
-        PurgatoryEngine.massLossBannerHook = { _, _ in }   // no real banners from a rehearsal
+        FallenEngine.massLossBannerHook = { _, _ in }   // no real banners from a rehearsal
     }
 
     override func tearDown() {
         BundledTools.supportDirectoryOverride = nil
         MbsyncConfig.maildirRootOverride = nil
         VaultStore.databaseURLOverride = nil
-        PurgatoryEngine.massLossBannerHook = nil
+        FallenEngine.massLossBannerHook = nil
         if let tempSupport, !isPinned { try? FileManager.default.removeItem(at: tempSupport) }
         super.tearDown()
     }
@@ -122,13 +122,13 @@ final class DRRestoreRehearsalTests: XCTestCase {
         return result
     }
 
-    /// The shared arc up to "N messages purgatoried, ready to restore":
+    /// The shared arc up to "N messages fallen, ready to restore":
     /// generate → index → vault → prime → wipe → sweep. Returns the live
-    /// engine + the purgatoried ids.
+    /// engine + the fallen ids.
     private func buildWipedCorpus(
         n: Int,
         restoreProgress: @escaping @MainActor ((done: Int, total: Int)?) -> Void = { _ in }
-    ) async throws -> (notmuch: NotmuchClient, store: VaultStore, engine: PurgatoryEngine, ids: [String]) {
+    ) async throws -> (notmuch: NotmuchClient, store: VaultStore, engine: FallenEngine, ids: [String]) {
         let fm = FileManager.default
         let curDir = tempMail.appendingPathComponent("acct/INBOX/cur", isDirectory: true)
         try fm.createDirectory(at: curDir, withIntermediateDirectories: true)
@@ -175,12 +175,12 @@ final class DRRestoreRehearsalTests: XCTestCase {
             for p in origPaths { try fm.removeItem(atPath: p) }
         }
         try await phase("post-wipe notmuch new") { try await notmuchNew() }
-        await phase("purgatory sweep") { await eng.reconcile() }
+        await phase("fallen sweep") { await eng.reconcile() }
 
-        let purgatoried = try await notmuch.count(.tag(PurgatoryEngine.purgatoryTag), lane: .background)
-        XCTAssertEqual(purgatoried, n, "the sweep must purgatory the whole corpus")
+        let fallen = try await notmuch.count(.tag(FallenEngine.fallenTag), lane: .background)
+        XCTAssertEqual(fallen, n, "the sweep must fallen the whole corpus")
 
-        let ids = try await notmuch.messageIDs(matching: "tag:\(PurgatoryEngine.purgatoryTag)", lane: .background)
+        let ids = try await notmuch.messageIDs(matching: "tag:\(FallenEngine.fallenTag)", lane: .background)
         XCTAssertEqual(ids.count, n)
         return (notmuch, store, eng, ids)
     }
@@ -188,8 +188,8 @@ final class DRRestoreRehearsalTests: XCTestCase {
     private func makeEngine(
         notmuch: NotmuchClient, store: VaultStore,
         restoreProgress: @escaping @MainActor ((done: Int, total: Int)?) -> Void = { _ in }
-    ) -> PurgatoryEngine {
-        PurgatoryEngine(
+    ) -> FallenEngine {
+        FallenEngine(
             notmuch: notmuch, vaultStore: store,
             hooks: .init(accounts: { [self.account] },
                          bumpInboxVersion: {},
@@ -212,8 +212,8 @@ final class DRRestoreRehearsalTests: XCTestCase {
         await phase("bulk restore of \(n)") { await eng.restoreToInbox(ids: ids) }
 
         // ── Correctness (asserted hard) ─────────────────────────────────────
-        let stillPurgatoried = try await notmuch.count(.tag(PurgatoryEngine.purgatoryTag), lane: .background)
-        XCTAssertEqual(stillPurgatoried, 0, "no message may be left behind in Purgatory")
+        let stillFallen = try await notmuch.count(.tag(FallenEngine.fallenTag), lane: .background)
+        XCTAssertEqual(stillFallen, 0, "no message may be left behind in Fallen")
         let inInbox = try await notmuch.count(.tag("inbox"), lane: .background)
         XCTAssertEqual(inInbox, n, "every message must be back in the inbox")
 
@@ -260,14 +260,14 @@ final class DRRestoreRehearsalTests: XCTestCase {
     // MARK: - Interactive demo prep (scripts/dr-demo.sh)
 
     /// Phase "demo": build a COMPLETE app profile in the pinned dir — the
-    /// purgatoried corpus PLUS a config.json whose one account points at the
+    /// fallen corpus PLUS a config.json whose one account points at the
     /// Dovecot fixture, plus the password token file mbsync's PassCmd reads
     /// (pre-written, so `prepareCredentialFiles` never touches the Keychain —
     /// it only reads the Keychain to CREATE a missing file). The script then
     /// launches the real app with `VIREO_DATA_DIR=<pinned dir>` and the user
-    /// drives the restore by hand: Purgatory nest → select → Restore to
+    /// drives the restore by hand: Fallen nest → select → Restore to
     /// Inbox → watch the footer → ↻ pushes everything to the fixture.
-    func test_demoPrep_buildsPurgatoriedProfile_pointedAtTheFixture() async throws {
+    func test_demoPrep_buildsFallenProfile_pointedAtTheFixture() async throws {
         try XCTSkipUnless(Self.phase == "demo", "demo-prep phase only")
         XCTAssertNotNil(Self.pinnedDir, "demo phase requires VIREO_DR_REHEARSAL_DIR")
         let n = Self.messageCount
@@ -290,7 +290,7 @@ final class DRRestoreRehearsalTests: XCTestCase {
                                                 withIntermediateDirectories: true,
                                                 attributes: [.posixPermissions: 0o700])
         try "vireopass".write(to: tokenURL, atomically: true, encoding: .utf8)
-        print("[dr-rehearsal] DEMO-READY — \(n) messages in Purgatory, profile at \(tempSupport.path)")
+        print("[dr-rehearsal] DEMO-READY — \(n) messages in Fallen, profile at \(tempSupport.path)")
     }
 
     // MARK: - Crash rehearsal (scripts/dr-crash-rehearsal.sh)
@@ -329,8 +329,8 @@ final class DRRestoreRehearsalTests: XCTestCase {
 
         await phase("resume of interrupted restore") { await eng.resumePendingRestore() }
 
-        let stillPurgatoried = try await notmuch.count(.tag(PurgatoryEngine.purgatoryTag), lane: .background)
-        XCTAssertEqual(stillPurgatoried, 0, "resume must leave nothing behind in Purgatory")
+        let stillFallen = try await notmuch.count(.tag(FallenEngine.fallenTag), lane: .background)
+        XCTAssertEqual(stillFallen, 0, "resume must leave nothing behind in Fallen")
         let inInbox = try await notmuch.count(.tag("inbox"), lane: .background)
         XCTAssertEqual(inInbox, n, "every message must be back in the inbox after resume")
 

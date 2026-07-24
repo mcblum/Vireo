@@ -13,13 +13,13 @@ struct MailContextActions {
     let trash: () -> Void
     /// Un-delete — shown in place of `trash` when `liveState().isTrashed`.
     let restore: () -> Void
-    /// Purgatory's restore verb — shown INSTEAD of the whole standard cluster
-    /// when `liveState().isPurgatory` (owner ruling 2026-07-23: vault-only
+    /// Fallen's restore verb — shown INSTEAD of the whole standard cluster
+    /// when `liveState().isFallen` (owner ruling 2026-07-23: vault-only
     /// mail offers only Restore/Delete Forever, nowhere else in the menu).
-    let restoreFromPurgatory: () -> Void
+    let restoreFromFallen: () -> Void
     /// §2.4's second restore verb — back into the folder the message was
     /// vaulted from (see `MessageActions.restoreOriginalLabel`).
-    let restoreFromPurgatoryToOriginal: () -> Void
+    let restoreFromFallenToOriginal: () -> Void
     /// Delete Forever only reports the intent — the owning view confirms
     /// (one alert per node), same as every other destructive action here.
     let deleteForever: () -> Void
@@ -176,17 +176,17 @@ final class PMWebView: WKWebView {
             ]
         } else {
             let s = a.liveState()   // labels from the oracle, at open time
-            if s.isPurgatory {
-                // Purgatory collapses this menu to Restore/Delete Forever
+            if s.isFallen {
+                // Fallen collapses this menu to Restore/Delete Forever
                 // ONLY (owner ruling 2026-07-23) — no reply, no triage, no
                 // View Raw Source; every other verb assumes a live server
                 // copy. Reading itself (the body rendered under this menu)
                 // is unaffected.
                 items = [
-                    ClosureMenuItem(s.restorePurgatoryLabel, symbol: "arrow.uturn.backward",
-                                     handler: a.restoreFromPurgatory),
+                    ClosureMenuItem(s.restoreFallenLabel, symbol: "arrow.uturn.backward",
+                                     handler: a.restoreFromFallen),
                     ClosureMenuItem(s.restoreOriginalLabel, symbol: "folder",
-                                     handler: a.restoreFromPurgatoryToOriginal),
+                                     handler: a.restoreFromFallenToOriginal),
                     ClosureMenuItem(s.deleteForeverLabel, symbol: "trash.slash", handler: a.deleteForever),
                 ]
             } else {

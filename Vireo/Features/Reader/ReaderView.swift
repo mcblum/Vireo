@@ -70,7 +70,7 @@ struct ReaderView: View {
     // one item-based dialog for every reader discard path: the toolbar button,
     // the Delete key, and the web-view body menu.
     @State private var draftToDiscard: ParsedMessage?
-    // "Delete Forever" pending confirmation (Purgatory's escape hatch) — the
+    // "Delete Forever" pending confirmation (Fallen's escape hatch) — the
     // overflow menu and the toolbar cluster both report into this one item.
     @State private var deleteForeverTarget: [String]?
     // This reader's window + Delete-key monitor (see installDeleteMonitor).
@@ -247,8 +247,8 @@ struct ReaderView: View {
         // One dialog for every reader discard path (toolbar / Delete key /
         // web-view body menu) — its own node, per the one-alert-per-node rule.
         .modifier(DraftDiscardConfirm(item: $draftToDiscard, discard: { discardDraft($0) }))
-        .modifier(PurgatoryDeleteForeverConfirm(item: $deleteForeverTarget, count: { $0.count },
-                                                deleteForever: { state.deleteForeverFromPurgatory(messageIDs: $0) }))
+        .modifier(FallenDeleteForeverConfirm(item: $deleteForeverTarget, count: { $0.count },
+                                                deleteForever: { state.deleteForeverFromFallen(messageIDs: $0) }))
         // The hosting window, to scope the Delete-key monitor to THIS reader.
         .background(WindowReader { hostWindow = $0 })
         .onAppear { installDeleteMonitor() }
@@ -490,11 +490,11 @@ struct ReaderView: View {
             archive:      { state.archive(messageID: m.id); leaveView() },
             trash:        { state.trash(messageID: m.id); leaveView() },
             restore:      { state.restore(messageID: m.id); leaveView() },
-            // Purgatory (vault-only mail): hardlink-back, not an IMAP move —
-            // see `AppState.restoreFromPurgatory`. Delete Forever only
-            // reports the intent; PurgatoryDeleteForeverConfirm confirms.
-            restoreFromPurgatory: { state.restoreFromPurgatory(messageID: m.id); leaveView() },
-            restoreFromPurgatoryToOriginal: { state.restoreFromPurgatoryToOriginal(messageID: m.id); leaveView() },
+            // Fallen (vault-only mail): hardlink-back, not an IMAP move —
+            // see `AppState.restoreFromFallen`. Delete Forever only
+            // reports the intent; FallenDeleteForeverConfirm confirms.
+            restoreFromFallen: { state.restoreFromFallen(messageID: m.id); leaveView() },
+            restoreFromFallenToOriginal: { state.restoreFromFallenToOriginal(messageID: m.id); leaveView() },
             deleteForever: { deleteForeverTarget = [m.id] },
             spam:         { state.messageActions(for: m).spamAction.isRescue
                               ? state.markNotSpam(messageID: m.id)
@@ -599,7 +599,7 @@ struct ReaderView: View {
                 .tint(.red)
                 .fixedSize()   // labels never wrap/truncate (toolbar rule)
             } else if m.map({ state.messageActions(for: $0).showsReplyCluster }) ?? true {
-                // Purgatory suppresses Reply/Reply All/Forward too (owner ruling
+                // Fallen suppresses Reply/Reply All/Forward too (owner ruling
                 // 2026-07-23, strict reading) — `showsReplyCluster` is the one
                 // seam that flips both this and every other surface back on.
                 // `m == nil` (nothing loaded yet) still shows the cluster, disabled.
@@ -802,8 +802,8 @@ struct ReaderView: View {
     @ViewBuilder private func overflowTriageMenu(_ m: ParsedMessage) -> some View {
         let focused = actsOnSingleMessage
         let actions = state.messageActions(for: m)
-        if actions.isPurgatory {
-            // Purgatory collapses this menu to Restore/Delete Forever too —
+        if actions.isFallen {
+            // Fallen collapses this menu to Restore/Delete Forever too —
             // see `MessageActions.showsTriage`. "Open in New Window" stays:
             // it's reading, not an action that assumes a live server copy.
             TriageMenu(systemName: "ellipsis.circle", help: "More actions") {
@@ -813,12 +813,12 @@ struct ReaderView: View {
                     }
                     Divider()
                 }
-                Button(actions.restorePurgatoryLabel) {
-                    state.restoreFromPurgatory(messageID: m.id)
+                Button(actions.restoreFallenLabel) {
+                    state.restoreFromFallen(messageID: m.id)
                     advancePastCurrent()
                 }
                 Button(actions.restoreOriginalLabel) {
-                    state.restoreFromPurgatoryToOriginal(messageID: m.id)
+                    state.restoreFromFallenToOriginal(messageID: m.id)
                     advancePastCurrent()
                 }
                 Button(actions.deleteForeverLabel, role: .destructive) {
@@ -882,7 +882,7 @@ struct ReaderView: View {
                 if focused { state.archive(messageID: m.id) } else { state.archiveThread(messageID: m.id) }
                 advancePastCurrent()
             }
-            // isPurgatory never reaches here — `overflowTriageMenu` branches
+            // isFallen never reaches here — `overflowTriageMenu` branches
             // to its own collapsed menu before this function is ever called.
             if state.messageActions(for: m).isTrashed {
                 Button("Restore to Inbox") {
@@ -912,18 +912,18 @@ struct ReaderView: View {
     @ViewBuilder private func triageBar(_ m: ParsedMessage) -> some View {
         let focused = actsOnSingleMessage   // one message (collapsed focus or in-thread selection) vs whole thread
         let actions = state.messageActions(for: m)
-        if actions.isPurgatory {
-            // Purgatory collapses the ENTIRE cluster to Restore/Delete
+        if actions.isFallen {
+            // Fallen collapses the ENTIRE cluster to Restore/Delete
             // Forever (owner ruling 2026-07-23) — see `MessageActions
             // .showsTriage`. Always message-scoped, like the trash/restore
             // slot below: you restore/delete the copy you're looking at.
             HStack(spacing: 2) {
-                TriageButton(systemName: "arrow.uturn.backward", help: actions.restorePurgatoryLabel) {
-                    state.restoreFromPurgatory(messageID: m.id)
+                TriageButton(systemName: "arrow.uturn.backward", help: actions.restoreFallenLabel) {
+                    state.restoreFromFallen(messageID: m.id)
                     advancePastCurrent()
                 }
                 TriageButton(systemName: "folder", help: actions.restoreOriginalLabel) {
-                    state.restoreFromPurgatoryToOriginal(messageID: m.id)
+                    state.restoreFromFallenToOriginal(messageID: m.id)
                     advancePastCurrent()
                 }
                 TriageButton(systemName: "trash.slash", help: actions.deleteForeverLabel) {
@@ -993,7 +993,7 @@ struct ReaderView: View {
             // Already in Trash (the message's own state OR a Trash-folder view —
             // the oracle folds both) → the trash slot becomes Restore (un-delete).
             // Always message-scoped: you restore the copy you're looking at.
-            // isPurgatory never reaches here — `triageBar` branches to its own
+            // isFallen never reaches here — `triageBar` branches to its own
             // collapsed bar before this function is ever called.
             if state.messageActions(for: m).isTrashed {
                 TriageButton(systemName: "arrow.uturn.backward", help: "Restore to Inbox") {

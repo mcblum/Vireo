@@ -82,7 +82,7 @@ struct SidebarView: View {
     @State private var folderRenameText = ""
     @State private var emptyTarget: FolderConfirm?       // folder awaiting empty confirm (+count)
     @State private var deleteTarget: FolderConfirm?      // folder awaiting delete confirm (+count)
-    @State private var clearingPurgatory = false         // "Clear Purgatory…" pending confirm
+    @State private var clearingFallen = false         // "Clear Fallen…" pending confirm
 
     var body: some View {
         core
@@ -245,7 +245,7 @@ struct SidebarView: View {
         } message: { Text("Member accounts move back to the top level; the mail isn't affected.") }
         // Its own modifier (not a chained `.alert`) — the body's modifier
         // chain is already at the type-checker's limit (the SidebarView lesson).
-        .modifier(ClearPurgatoryConfirm(clearing: $clearingPurgatory, clear: state.clearPurgatory))
+        .modifier(ClearFallenConfirm(clearing: $clearingFallen, clear: state.clearFallen))
         // Folder rename/empty/delete confirmations — bundled in one modifier so the
         // body's modifier chain stays short enough for the SwiftUI type-checker.
         .modifier(FolderActionAlerts(
@@ -463,7 +463,7 @@ struct SidebarView: View {
     /// bottom area and vanishes whenever an account/group is selected).
     @ViewBuilder private func searchesSection(index: Int) -> some View {
         if !state.savedSearches.isEmpty || unreadCounter.snoozedCount > 0 || state.reminderCount > 0
-            || unreadCounter.purgatoryCount > 0 || state.sidebarSelection == "purgatory" {
+            || unreadCounter.fallenCount > 0 || state.sidebarSelection == "fallen" {
             collapsibleHeader("NESTS", section: "nests")
                 .modifier(SavedSearchAlerts(
                     state: state, renamingSearch: $renamingSearch,
@@ -496,33 +496,33 @@ struct SidebarView: View {
                         state.sidebarSelection = "reminders"
                     }
                 }
-                // Purgatory (BACKUPS.md §2.2): a built-in, undeletable/
+                // Fallen (BACKUPS.md §2.2): a built-in, undeletable/
                 // unrenamable nest — like Snoozed/Reminders, not a SavedSearch —
                 // shown only while non-empty (or currently open, so restoring
                 // the last message doesn't yank the row out from under you).
-                if unreadCounter.purgatoryCount > 0 || state.sidebarSelection == "purgatory" {
+                if unreadCounter.fallenCount > 0 || state.sidebarSelection == "fallen" {
                     SidebarRow(title: "Fallen", icon: "questionmark.folder",
-                               selected: state.sidebarSelection == "purgatory",
-                               badge: unreadCounter.purgatoryCount) {
-                        state.sidebarSelection = "purgatory"
+                               selected: state.sidebarSelection == "fallen",
+                               badge: unreadCounter.fallenCount) {
+                        state.sidebarSelection = "fallen"
                     }
                     .contextMenu {
                         // Nest-level bulk restore (BACKUPS.md §2.4) — EVERYTHING
-                        // in Purgatory via the engine's uncapped id query, not
+                        // in Fallen via the engine's uncapped id query, not
                         // the list selection: ⌘A only reaches the newest-2000
                         // display cap, so at DR scale select-all-restore left
                         // the rest "reappearing" (2026-07-24 demo field find).
                         // No confirmation — restore isn't destructive.
-                        Button("Restore All to Inbox") { state.restoreAllFromPurgatory(toOriginal: false) }
-                        Button("Restore All to Original Folders") { state.restoreAllFromPurgatory(toOriginal: true) }
+                        Button("Restore All to Inbox") { state.restoreAllFromFallen(toOriginal: false) }
+                        Button("Restore All to Original Folders") { state.restoreAllFromFallen(toOriginal: true) }
                         Divider()
-                        Button("Mark All as Read") { state.markAllRead(sidebarID: "purgatory") }
+                        Button("Mark All as Read") { state.markAllRead(sidebarID: "fallen") }
                         Divider()
                         // The bulk escape hatch (BACKUPS.md §2.3) — other-client
-                        // deletions that keep haunting Purgatory. Single-step
+                        // deletions that keep haunting Fallen. Single-step
                         // confirm (not the two-step account-delete pattern —
                         // that's reserved for account deletion specifically).
-                        Button("Clear Fallen…", role: .destructive) { clearingPurgatory = true }
+                        Button("Clear Fallen…", role: .destructive) { clearingFallen = true }
                     }
                 }
                 ForEach(Array(state.savedSearches.enumerated()), id: \.element.id) { i, saved in
@@ -888,10 +888,10 @@ private struct SavedSearchAlerts: ViewModifier {
     }
 }
 
-/// "Clear Purgatory…" (BACKUPS.md §2.3's bulk escape hatch) — its own tiny
+/// "Clear Fallen…" (BACKUPS.md §2.3's bulk escape hatch) — its own tiny
 /// modifier rather than one more chained `.alert` on `core` (the SidebarView
 /// lesson: that chain is already at the type-checker's limit).
-private struct ClearPurgatoryConfirm: ViewModifier {
+private struct ClearFallenConfirm: ViewModifier {
     @Binding var clearing: Bool
     let clear: () -> Void
 

@@ -2,7 +2,7 @@ import SQLite3
 import XCTest
 @testable import Vireo
 
-/// BACKUPS.md Phase A, Stage 2 — the sidecar's tombstone table + purgatory
+/// BACKUPS.md Phase A, Stage 2 — the sidecar's tombstone table + fallen
 /// watermark, in isolation from notmuch (pure SQLite round-trips).
 final class VaultStoreTests: XCTestCase {
 
@@ -87,27 +87,27 @@ final class VaultStoreTests: XCTestCase {
         XCTAssertEqual(rows, 1, "the other account's row must survive untouched")
     }
 
-    // MARK: - Purgatory watermark
+    // MARK: - Fallen watermark
 
-    func test_purgatoryWatermark_nilUntilSet() async throws {
+    func test_fallenWatermark_nilUntilSet() async throws {
         let store = VaultStore()
-        let mark = try await store.purgatoryWatermark()
+        let mark = try await store.fallenWatermark()
         XCTAssertNil(mark)
     }
 
-    func test_setPurgatoryWatermark_thenReadBack() async throws {
+    func test_setFallenWatermark_thenReadBack() async throws {
         let store = VaultStore()
-        try await store.setPurgatoryWatermark(dbUUID: "abc-123", lastmod: 42)
-        let mark = try await store.purgatoryWatermark()
+        try await store.setFallenWatermark(dbUUID: "abc-123", lastmod: 42)
+        let mark = try await store.fallenWatermark()
         XCTAssertEqual(mark?.dbUUID, "abc-123")
         XCTAssertEqual(mark?.lastmod, 42)
     }
 
-    func test_setPurgatoryWatermark_overwritesPreviousValue() async throws {
+    func test_setFallenWatermark_overwritesPreviousValue() async throws {
         let store = VaultStore()
-        try await store.setPurgatoryWatermark(dbUUID: "abc-123", lastmod: 42)
-        try await store.setPurgatoryWatermark(dbUUID: "abc-123", lastmod: 99)
-        let mark = try await store.purgatoryWatermark()
+        try await store.setFallenWatermark(dbUUID: "abc-123", lastmod: 42)
+        try await store.setFallenWatermark(dbUUID: "abc-123", lastmod: 99)
+        let mark = try await store.fallenWatermark()
         XCTAssertEqual(mark?.lastmod, 99)
     }
 

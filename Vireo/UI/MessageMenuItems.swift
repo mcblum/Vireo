@@ -28,23 +28,23 @@ struct MessageMenuItems: View {
 
     var body: some View {
         if message.isDraft { draftItems }
-        else if state.messageActions(for: message).isPurgatory { purgatoryItems }
+        else if state.messageActions(for: message).isFallen { fallenItems }
         else { standardItems }
     }
 
-    /// Purgatory collapses the whole menu to Restore to Inbox + Delete
+    /// Fallen collapses the whole menu to Restore to Inbox + Delete
     /// Forever (owner ruling 2026-07-23) — every other verb (reply/flag/
     /// read/snooze/move/archive/spam/etc.) assumes a live server copy and
     /// would no-op or corrupt state on vault-only mail. Reading is
     /// unaffected (the reader still renders the message normally); this is
     /// the ACTION menu only. Reply/Forward stay out here too for now — see
-    /// `MessageActions.purgatoryAllowsReplyForward` for the one-flag re-enable.
-    @ViewBuilder private var purgatoryItems: some View {
+    /// `MessageActions.fallenAllowsReplyForward` for the one-flag re-enable.
+    @ViewBuilder private var fallenItems: some View {
         let actions = state.messageActions(for: message)
-        Button { state.restoreFromPurgatory(messageID: message.id) } label: {
-            Label(actions.restorePurgatoryLabel, systemImage: "arrow.uturn.backward")
+        Button { state.restoreFromFallen(messageID: message.id) } label: {
+            Label(actions.restoreFallenLabel, systemImage: "arrow.uturn.backward")
         }
-        Button { state.restoreFromPurgatoryToOriginal(messageID: message.id) } label: {
+        Button { state.restoreFromFallenToOriginal(messageID: message.id) } label: {
             Label(actions.restoreOriginalLabel, systemImage: "folder")
         }
         Button(role: .destructive) { onDeleteForever() } label: {
@@ -149,8 +149,8 @@ struct MessageMenuItems: View {
                 Label("Restore to Inbox", systemImage: "arrow.uturn.backward")
             }
         } else {
-            // isPurgatory never reaches here — `body` branches to
-            // `purgatoryItems` before `standardItems` is ever built.
+            // isFallen never reaches here — `body` branches to
+            // `fallenItems` before `standardItems` is ever built.
             Button(role: .destructive) { state.trash(messageID: message.id) } label: {
                 Label("Trash", systemImage: "trash")
             }

@@ -307,7 +307,7 @@ final class FolderStore: ObservableObject {
             guard let (account, server, auth) = await folderTarget(folder) else { return }
             // Tombstone BEFORE the server expunge (BACKUPS.md §2.3): the actual
             // byte-removal is deferred to the NEXT mbsync's `Expunge Near`, so
-            // the Purgatory reconcile must already know this was intentional
+            // the Fallen reconcile must already know this was intentional
             // by the time that fires — resolve every id in the folder now,
             // while the files still exist to be queried.
             let ids = (try? await notmuch.messageIDs(

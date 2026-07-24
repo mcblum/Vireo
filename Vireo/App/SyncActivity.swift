@@ -15,7 +15,7 @@ final class SyncActivity: ObservableObject {
     /// pass. Shown in the list footer so "it's crunching" reads as temporary.
     @Published var backgroundWork: String?
 
-    /// A bulk Purgatory restore in flight (BACKUPS.md §2.4), `nil` when idle.
+    /// A bulk Fallen restore in flight (BACKUPS.md §2.4), `nil` when idle.
     /// Its OWN field rather than sharing `progress` or `backgroundWork`: a
     /// DR-scale restore takes long enough that syncs land during it, and both
     /// need to be legible at once — `backgroundWork` is hidden while syncing,

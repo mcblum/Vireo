@@ -1,6 +1,6 @@
 import SwiftUI
 
-/// The "Delete Forever" confirmation for Purgatory's escape hatch (BACKUPS.md
+/// The "Delete Forever" confirmation for Fallen's escape hatch (BACKUPS.md
 /// §2.3) — ONE copy shared by every surface that offers it (the list's
 /// context menu, the reader's message-scoped menu, the reader toolbar),
 /// mirroring `DraftDiscardConfirm`'s item-based, one-alert-per-node shape.
@@ -10,7 +10,7 @@ import SwiftUI
 /// Generic over the payload the surface acts on (a `[ThreadSummary]` from the
 /// list's batched selector, a bare `[String]` of message-ids from the
 /// message-scoped surfaces) — `count` reads whichever shape it is.
-struct PurgatoryDeleteForeverConfirm<Item>: ViewModifier {
+struct FallenDeleteForeverConfirm<Item>: ViewModifier {
     @Binding var item: Item?
     let count: (Item) -> Int
     let deleteForever: (Item) -> Void

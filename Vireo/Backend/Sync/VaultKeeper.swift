@@ -8,9 +8,9 @@ import CryptoKit
 /// this sync's expunges can't outrun it, wired in `SyncEngine.runOnce`
 /// alongside `SyncForensics.backUpTags()`) and once post-index (to catch
 /// files that arrived in the same tick, wired in `AppState`'s `afterSync`
-/// hook, before the — not-yet-built — Purgatory reconcile).
+/// hook, before the — not-yet-built — Fallen reconcile).
 ///
-/// Stage 1 scope only: no Purgatory reconcile, no tombstone wiring (Stage 2),
+/// Stage 1 scope only: no Fallen reconcile, no tombstone wiring (Stage 2),
 /// no UI (Stage 3). This is purely "make sure a durable copy exists."
 ///
 /// An `actor` (not `@MainActor`) — this is disk I/O + hashing across

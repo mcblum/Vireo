@@ -12,10 +12,10 @@ import SQLite3
 ///
 /// `tombstones` (BACKUPS.md §2.3) is read/written by Stage 2: intentional
 /// permanent deletes (Empty Folder, Delete Folder, Delete Account) write a
-/// row via the `MailEvent.purged` sink; the Purgatory reconcile reads it to
+/// row via the `MailEvent.purged` sink; the Fallen reconcile reads it to
 /// tell "the user deleted this" from "the server lost this," then drops the
-/// row once honored. `purgatory_state` is the reconcile's own lastmod
-/// watermark (see `PurgatoryEngine`). Lives in Application Support
+/// row once honored. `purgatory_state` (legacy on-disk name) is the reconcile's own lastmod
+/// watermark (see `FallenEngine`). Lives in Application Support
 /// (`BundledTools.supportDirectory`), NEVER inside `~/Mail` — BACKUPS.md §2.1
 /// is explicit that the sidecar is not part of the maildir tree.
 actor VaultStore {
@@ -52,11 +52,13 @@ actor VaultStore {
       created_at REAL NOT NULL
     );
 
-    -- Purgatory reconcile's lastmod watermark (BACKUPS-IMPL.md Stage 2 log —
+    -- Fallen reconcile's lastmod watermark (BACKUPS-IMPL.md Stage 2 log —
     -- the candidate sweep): a single row, everything at or before `lastmod` in
     -- database incarnation `db_uuid` has already been considered. Mirrors
     -- WorkflowStateStore's per-workflow Mark, but there's only ever one
-    -- Purgatory pass, so one row (not a table keyed by id) suffices.
+    -- Fallen pass, so one row (not a table keyed by id) suffices.
+    -- The TABLE keeps its 0.0.52 on-disk name through the Fallen rename —
+    -- renaming it would reset every existing store's watermark for nothing.
     CREATE TABLE IF NOT EXISTS purgatory_state (
       id      INTEGER PRIMARY KEY CHECK (id = 0),
       db_uuid TEXT NOT NULL,
@@ -366,10 +368,10 @@ actor VaultStore {
         return out
     }
 
-    // MARK: - Purgatory watermark (the candidate sweep's lastmod mark)
+    // MARK: - Fallen watermark (the candidate sweep's lastmod mark)
 
     /// The last-considered `(db_uuid, lastmod)` pair, if any pass has ever run.
-    func purgatoryWatermark() throws -> (dbUUID: String, lastmod: Int)? {
+    func fallenWatermark() throws -> (dbUUID: String, lastmod: Int)? {
         try ensureOpen()
         var stmt: OpaquePointer?
         guard sqlite3_prepare_v2(db, "SELECT db_uuid, lastmod FROM purgatory_state WHERE id = 0", -1, &stmt, nil) == SQLITE_OK else { throw err() }
@@ -380,7 +382,7 @@ actor VaultStore {
         return (uuid, lastmod)
     }
 
-    func setPurgatoryWatermark(dbUUID: String, lastmod: Int) throws {
+    func setFallenWatermark(dbUUID: String, lastmod: Int) throws {
         try ensureOpen()
         let sql = "INSERT OR REPLACE INTO purgatory_state (id, db_uuid, lastmod) VALUES (0, ?, ?)"
         var stmt: OpaquePointer?

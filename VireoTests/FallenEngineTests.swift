@@ -1,12 +1,12 @@
 import XCTest
 @testable import Vireo
 
-/// BACKUPS.md Phase A, Stage 2 — the §3 edge-case matrix for the Purgatory
+/// BACKUPS.md Phase A, Stage 2 — the §3 edge-case matrix for the Fallen
 /// reconcile: vault-only detection, moved-not-lost, tombstone honoring, and
 /// the mass-loss banner. Same tier-2 fixture as `VaultKeeperTests` (scratch
 /// maildir + the REAL bundled `notmuch`, no Docker/IMAP).
 @MainActor
-final class PurgatoryEngineTests: XCTestCase {
+final class FallenEngineTests: XCTestCase {
 
     private var tempSupport: URL!
     private var tempMail: URL!
@@ -24,21 +24,21 @@ final class PurgatoryEngineTests: XCTestCase {
             return String(cString: real)
         }()
         tempSupport = URL(fileURLWithPath: resolvedTmp, isDirectory: true)
-            .appendingPathComponent("vireo-purgatory-\(id)", isDirectory: true)
+            .appendingPathComponent("vireo-fallen-\(id)", isDirectory: true)
         tempMail = tempSupport.appendingPathComponent("Mail", isDirectory: true)
-        tempDB = tempSupport.appendingPathComponent("purgatory-test.sqlite")
+        tempDB = tempSupport.appendingPathComponent("fallen-test.sqlite")
         try? FileManager.default.createDirectory(at: tempMail, withIntermediateDirectories: true)
         BundledTools.supportDirectoryOverride = tempSupport
         MbsyncConfig.maildirRootOverride = tempMail.path
         VaultStore.databaseURLOverride = tempDB
-        PurgatoryEngine.massLossBannerHook = nil
+        FallenEngine.massLossBannerHook = nil
     }
 
     override func tearDown() {
         BundledTools.supportDirectoryOverride = nil
         MbsyncConfig.maildirRootOverride = nil
         VaultStore.databaseURLOverride = nil
-        PurgatoryEngine.massLossBannerHook = nil
+        FallenEngine.massLossBannerHook = nil
         if let tempSupport { try? FileManager.default.removeItem(at: tempSupport) }
         super.tearDown()
     }
@@ -83,8 +83,8 @@ final class PurgatoryEngineTests: XCTestCase {
                         notifyOpFailed: @escaping (String) -> Void = { _ in },
                         restoreProgress: @escaping ((done: Int, total: Int)?) -> Void = { _ in },
                         promptDestination: @escaping (Int) -> Void = { _ in }
-    ) -> PurgatoryEngine {
-        PurgatoryEngine(notmuch: notmuch, vaultStore: store,
+    ) -> FallenEngine {
+        FallenEngine(notmuch: notmuch, vaultStore: store,
                         hooks: .init(accounts: { accounts.isEmpty ? [self.account] : accounts },
                                     bumpInboxVersion: {},
                                     reconcileIndex: reconcileIndex,
@@ -94,15 +94,15 @@ final class PurgatoryEngineTests: XCTestCase {
                                     promptRestoreDestination: promptDestination))
     }
 
-    /// Drive one message all the way to purgatory-tagged, vault-only state
+    /// Drive one message all the way to fallen-tagged, vault-only state
     /// (write → vault → prime the watermark → expunge the original → sweep),
     /// returning the live `NotmuchClient`/`VaultStore` the restore/delete
     /// tests act on. Shared setup for the Stage-3 restore/delete-forever
     /// tests below — the Stage-2 tests above build this sequence inline
     /// since each pins a different intermediate step.
-    private func purgatoriedMessage(id: String, reconcileIndex: @escaping () async -> Void = {},
+    private func fallenMessage(id: String, reconcileIndex: @escaping () async -> Void = {},
                                     notifyOpFailed: @escaping (String) -> Void = { _ in }
-    ) async throws -> (notmuch: NotmuchClient, store: VaultStore, engine: PurgatoryEngine) {
+    ) async throws -> (notmuch: NotmuchClient, store: VaultStore, engine: FallenEngine) {
         let orig = try writeMessage(messageID: id)
         try await notmuchNew()
         let notmuch = NotmuchClient()
@@ -117,7 +117,7 @@ final class PurgatoryEngineTests: XCTestCase {
 
         try FileManager.default.removeItem(atPath: orig)
         try await notmuchNew()
-        await eng.reconcile()   // sweeps it into Purgatory
+        await eng.reconcile()   // sweeps it into Fallen
 
         return (notmuch, store, eng)
     }
@@ -127,16 +127,36 @@ final class PurgatoryEngineTests: XCTestCase {
     /// synchronize_flags=true` renames a message's indexed files (vault copy
     /// included) the moment notmuch reconciles the bare vault filename
     /// against the message's tags, so the recorded path can already be stale
-    /// by the time a test (or `PurgatoryEngine` itself) looks it up. Mirrors
-    /// `PurgatoryEngine.vaultFiles(among:)`'s own resolution.
+    /// by the time a test (or `FallenEngine` itself) looks it up. Mirrors
+    /// `FallenEngine.vaultFiles(among:)`'s own resolution.
     private func currentVaultFile(notmuch: NotmuchClient, id: String) async throws -> String? {
         let files = try await notmuch.files(matching: NotmuchClient.unexcludedSelector(forMessageID: id))
-        return PurgatoryEngine.vaultFiles(among: files).first
+        return FallenEngine.vaultFiles(among: files).first
     }
 
-    // MARK: - Rule 3: vault-only → Purgatory
+    // MARK: - Rule 3: vault-only → Fallen
 
-    func test_vaultOnlyMessage_getsTaggedPurgatory_inboxRemoved_otherTagsIntact() async throws {
+    /// The 0.0.52 → 0.0.53 tag rename: a store carrying the legacy
+    /// `vireo::purgatory` tag is retagged to `vireo::fallen` by the first
+    /// reconcile of the run, exactly once — the nest query, action lockdown,
+    /// and restore machinery all key on the new tag from then on.
+    func test_legacyPurgatoryTag_isMigratedToFallen_onFirstReconcile() async throws {
+        let id = "legacy-tagged@vireo.test"
+        _ = try writeMessage(messageID: id)
+        try await notmuchNew()
+        let notmuch = NotmuchClient()
+        // A 0.0.52 store: the message carries the OLD tag.
+        try await notmuch.tag(add: ["vireo::purgatory"], remove: ["inbox"], matching: "id:\(id)")
+
+        let eng = engine(notmuch: notmuch, store: VaultStore())
+        await eng.reconcile()
+
+        let msg = try await notmuch.show(messageID: id)
+        XCTAssertTrue(msg.tags.contains(FallenEngine.fallenTag), "legacy tag must migrate to vireo::fallen")
+        XCTAssertFalse(msg.tags.contains("vireo::purgatory"), "the legacy tag must be removed")
+    }
+
+    func test_vaultOnlyMessage_getsTaggedFallen_inboxRemoved_otherTagsIntact() async throws {
         let id = "vault-only@vireo.test"
         _ = try writeMessage(messageID: id)
         try await notmuchNew()
@@ -166,20 +186,20 @@ final class PurgatoryEngineTests: XCTestCase {
         await eng.reconcile()
 
         let msg = try await notmuch.show(messageID: id)
-        XCTAssertTrue(msg.tags.contains(PurgatoryEngine.purgatoryTag), "vault-only mail must be tagged purgatory")
-        XCTAssertFalse(msg.tags.contains("inbox"), "purgatory mail must lose the inbox tag")
+        XCTAssertTrue(msg.tags.contains(FallenEngine.fallenTag), "vault-only mail must be tagged fallen")
+        XCTAssertFalse(msg.tags.contains("inbox"), "fallen mail must lose the inbox tag")
         XCTAssertTrue(msg.tags.contains("flagged"), "unrelated tags must survive untouched")
     }
 
     /// Stage 4 cross-stage check (BACKUPS-IMPL.md): `vaultEnabled=false` must
     /// only gate `VaultKeeper`'s own link pass (already pinned by
     /// `VaultKeeperTests.test_vaultDisabled_passIsANoOp`) — it must NOT make
-    /// `PurgatoryEngine.reconcile()` unsafe against a vault that already has
-    /// content from before the toggle. `PurgatoryEngine` takes no
+    /// `FallenEngine.reconcile()` unsafe against a vault that already has
+    /// content from before the toggle. `FallenEngine` takes no
     /// `vaultEnabled` hook at all; this pins that its behavior is unaffected
     /// (no crash, correct — not spurious — tagging) regardless of the flag's
     /// current value.
-    func test_vaultDisabled_purgatoryReconcile_stillRunsSafelyAgainstExistingVault() async throws {
+    func test_vaultDisabled_fallenReconcile_stillRunsSafelyAgainstExistingVault() async throws {
         let id = "toggled-off-after-vaulting@vireo.test"
         let orig = try writeMessage(messageID: id)
         try await notmuchNew()
@@ -203,14 +223,14 @@ final class PurgatoryEngineTests: XCTestCase {
 
         // ...and the server-side expunge + reconcile must still work exactly
         // as if the flag had stayed on: no crash, and the message correctly
-        // (not spuriously) lands in Purgatory because it genuinely has no
+        // (not spuriously) lands in Fallen because it genuinely has no
         // non-vault file left.
         try FileManager.default.removeItem(atPath: orig)
         try await notmuchNew()
         await eng.reconcile()
 
         let msg = try await notmuch.show(messageID: id)
-        XCTAssertTrue(msg.tags.contains(PurgatoryEngine.purgatoryTag),
+        XCTAssertTrue(msg.tags.contains(FallenEngine.fallenTag),
                      "reconcile must still correctly detect vault-only mail while vaultEnabled=false")
         XCTAssertFalse(msg.tags.contains("inbox"))
 
@@ -245,8 +265,8 @@ final class PurgatoryEngineTests: XCTestCase {
         await eng.reconcile()
 
         let msg = try await notmuch.show(messageID: id)
-        XCTAssertFalse(msg.tags.contains(PurgatoryEngine.purgatoryTag),
-                       "a message with a surviving non-vault file must never be purgatoried")
+        XCTAssertFalse(msg.tags.contains(FallenEngine.fallenTag),
+                       "a message with a surviving non-vault file must never be fallen")
     }
 
     // MARK: - Trash/Spam-only mail (excluded tags) must not be mistaken for vault-only
@@ -270,12 +290,12 @@ final class PurgatoryEngineTests: XCTestCase {
         // exclusion, so a trashed message must be checked the same way the
         // engine itself does — via the unexcluded selector.
         let selector = NotmuchClient.unexcludedSelector(forMessageID: id)
-        let purgatoried = try await notmuch.count(.freeText("(\(selector)) and tag:vireo::purgatory"))
-        XCTAssertEqual(purgatoried, 0,
-                      "a message still physically in Trash — deleted-tagged though it is — must not be purgatoried")
+        let fallen = try await notmuch.count(.freeText("(\(selector)) and tag:vireo::fallen"))
+        XCTAssertEqual(fallen, 0,
+                      "a message still physically in Trash — deleted-tagged though it is — must not be fallen")
     }
 
-    // MARK: - Rule 2: tombstoned → honored, never purgatoried
+    // MARK: - Rule 2: tombstoned → honored, never fallen
 
     func test_tombstonedID_vaultFileAndSidecarRowsRemoved_notTagged_tombstoneDropped() async throws {
         let id = "tombstoned@vireo.test"
@@ -315,9 +335,9 @@ final class PurgatoryEngineTests: XCTestCase {
     /// whenever its lastmod is bumped for a reason OTHER than newly going
     /// vault-only (an unrelated tag write here stands in for the
     /// `synchronize_flags` rename the real storm traced to). Once a message
-    /// already carries `vireo::purgatory`, a second reconcile must be a
+    /// already carries `vireo::fallen`, a second reconcile must be a
     /// true no-op: no further hook call, no further tag write attempt.
-    func test_reconcile_reSweepOfAlreadyPurgatoriedMessage_isSilentNoOp() async throws {
+    func test_reconcile_reSweepOfAlreadyFallenMessage_isSilentNoOp() async throws {
         let id = "resweep@vireo.test"
         let orig = try writeMessage(messageID: id)
         try await notmuchNew()
@@ -329,38 +349,38 @@ final class PurgatoryEngineTests: XCTestCase {
         try await notmuchNew()
 
         var bumpCount = 0
-        let eng = PurgatoryEngine(notmuch: notmuch, vaultStore: store, hooks: .init(
+        let eng = FallenEngine(notmuch: notmuch, vaultStore: store, hooks: .init(
             accounts: { [self.account] }, bumpInboxVersion: { bumpCount += 1 }))
         await eng.reconcile()   // prime
 
         try FileManager.default.removeItem(atPath: orig)
         try await notmuchNew()
-        await eng.reconcile()   // genuinely sweeps it into Purgatory
+        await eng.reconcile()   // genuinely sweeps it into Fallen
         XCTAssertEqual(bumpCount, 1, "the real tagging pass must bump inbox version exactly once")
 
         let taggedAfterFirstSweep = try await notmuch.show(messageID: id)
-        XCTAssertTrue(taggedAfterFirstSweep.tags.contains(PurgatoryEngine.purgatoryTag))
+        XCTAssertTrue(taggedAfterFirstSweep.tags.contains(FallenEngine.fallenTag))
 
         // Bump this id's lastmod for an unrelated reason — it must re-enter
         // the candidate set (that's the watermark design working correctly)
-        // without re-triggering any purgatory-tagging side effect.
+        // without re-triggering any fallen-tagging side effect.
         try await notmuch.tag(add: ["flagged"], matching: NotmuchClient.idTerm(id))
         await eng.reconcile()
 
         XCTAssertEqual(bumpCount, 1,
-                      "a re-swept already-purgatoried id must not bump inbox version again")
+                      "a re-swept already-fallen id must not bump inbox version again")
         let msg = try await notmuch.show(messageID: id)
-        XCTAssertTrue(msg.tags.contains(PurgatoryEngine.purgatoryTag), "must remain purgatoried")
+        XCTAssertTrue(msg.tags.contains(FallenEngine.fallenTag), "must remain fallen")
         XCTAssertTrue(msg.tags.contains("flagged"), "the unrelated tag that bumped lastmod must be untouched")
     }
 
     /// The mass-loss-count-inflation shape the storm fix specifically
-    /// guards against: a pass that mixes re-swept already-purgatoried ids
+    /// guards against: a pass that mixes re-swept already-fallen ids
     /// (stale candidates from an incidental lastmod bump) with genuinely
     /// new ones must count ONLY the new ones toward the mass-loss
     /// threshold — otherwise stale re-sweeps can push a small genuine loss
     /// over the threshold and fire a false banner.
-    func test_massLoss_reSweptAlreadyPurgatoriedIDs_notCountedTowardThreshold() async throws {
+    func test_massLoss_reSweptAlreadyFallenIDs_notCountedTowardThreshold() async throws {
         // 30 total messages → threshold = min(50, 30/10) = 3.
         var paths: [String] = []
         for i in 0..<30 { paths.append(try writeMessage(messageID: "acct-msg-\(i)@vireo.test")) }
@@ -382,20 +402,20 @@ final class PurgatoryEngineTests: XCTestCase {
         try await notmuchNew()
 
         var calls: [(String, Int)] = []
-        PurgatoryEngine.massLossBannerHook = { account, count in calls.append((account, count)) }
+        FallenEngine.massLossBannerHook = { account, count in calls.append((account, count)) }
         await eng.reconcile()
         XCTAssertEqual(calls.count, 0, "2 under a threshold of 3 must not bank a banner")
 
         let firstIDs = (0..<2).map { "acct-msg-\($0)@vireo.test" }
         for id in firstIDs {
             let msg = try await notmuch.show(messageID: id)
-            XCTAssertTrue(msg.tags.contains(PurgatoryEngine.purgatoryTag))
+            XCTAssertTrue(msg.tags.contains(FallenEngine.fallenTag))
         }
 
-        // Bump the already-purgatoried pair's lastmod incidentally (stands
+        // Bump the already-fallen pair's lastmod incidentally (stands
         // in for the storm's synchronize_flags rename), AND cause 2 MORE
         // genuinely new messages to go vault-only in the SAME pass. Old
-        // (buggy) behavior recomputes toPurgatory as all 4 candidates
+        // (buggy) behavior recomputes toFallen as all 4 candidates
         // (2 stale + 2 new) → 4 > 3 → false mass-loss banner. Fixed
         // behavior must see only the 2 genuinely new arrivals.
         try await notmuch.tag(add: ["flagged"], matching: AppState.idSelector(firstIDs))
@@ -416,8 +436,8 @@ final class PurgatoryEngineTests: XCTestCase {
     /// expunged from the receiving account). Rule 1's file check is a bare
     /// `id:` query — global across the whole notmuch database, never
     /// scoped to one account's maildir path — so this must never be
-    /// purgatoried as long as ANY account still holds a non-vault file.
-    func test_selfSendShapedMessage_liveCopyInAnotherAccount_neverPurgatoried() async throws {
+    /// fallen as long as ANY account still holds a non-vault file.
+    func test_selfSendShapedMessage_liveCopyInAnotherAccount_neverFallen() async throws {
         let otherAccount = Account(displayName: "Other", address: "other@x.example", username: "other",
                                    server: "S", maildir: "other-acct", keychainService: "O",
                                    authMethod: .password)
@@ -464,14 +484,14 @@ final class PurgatoryEngineTests: XCTestCase {
         await eng.reconcile()
 
         let msg = try await notmuch.show(messageID: id)
-        XCTAssertFalse(msg.tags.contains(PurgatoryEngine.purgatoryTag),
-                       "a live copy in ANY account's maildir must block purgatory, not just the same account's")
+        XCTAssertFalse(msg.tags.contains(FallenEngine.fallenTag),
+                       "a live copy in ANY account's maildir must block fallen, not just the same account's")
     }
 
     func test_massLossThreshold_isMinOf50AndTenPercent() {
-        XCTAssertEqual(PurgatoryEngine.massLossThreshold(accountMessageCount: 10_000), 50)
-        XCTAssertEqual(PurgatoryEngine.massLossThreshold(accountMessageCount: 200), 20)
-        XCTAssertEqual(PurgatoryEngine.massLossThreshold(accountMessageCount: 0), 0)
+        XCTAssertEqual(FallenEngine.massLossThreshold(accountMessageCount: 10_000), 50)
+        XCTAssertEqual(FallenEngine.massLossThreshold(accountMessageCount: 200), 20)
+        XCTAssertEqual(FallenEngine.massLossThreshold(accountMessageCount: 0), 0)
     }
 
     func test_massLoss_overThreshold_requestsBannerOnce() async throws {
@@ -495,7 +515,7 @@ final class PurgatoryEngineTests: XCTestCase {
         try await notmuchNew()
 
         var calls: [(String, Int)] = []
-        PurgatoryEngine.massLossBannerHook = { account, count in calls.append((account, count)) }
+        FallenEngine.massLossBannerHook = { account, count in calls.append((account, count)) }
 
         await eng.reconcile()
 
@@ -526,7 +546,7 @@ final class PurgatoryEngineTests: XCTestCase {
         try await notmuchNew()
 
         var calls = 0
-        PurgatoryEngine.massLossBannerHook = { _, _ in calls += 1 }
+        FallenEngine.massLossBannerHook = { _, _ in calls += 1 }
         await eng.reconcile()
 
         XCTAssertEqual(calls, 0, "a loss under the per-account threshold must not post the banner")
@@ -552,7 +572,7 @@ final class PurgatoryEngineTests: XCTestCase {
         try await notmuchNew()
 
         var calls = 0
-        PurgatoryEngine.massLossBannerHook = { _, _ in calls += 1 }
+        FallenEngine.massLossBannerHook = { _, _ in calls += 1 }
         await eng.reconcile()
         XCTAssertEqual(calls, 1)
 
@@ -566,17 +586,17 @@ final class PurgatoryEngineTests: XCTestCase {
 
     func test_restoreToInbox_roundTrip_hardlinksIntoInboxNew_flipsTags_keepsVaultCopy() async throws {
         let id = "restore-me@vireo.test"
-        let (notmuch, store, eng) = try await purgatoriedMessage(
+        let (notmuch, store, eng) = try await fallenMessage(
             id: id, reconcileIndex: { try? await self.notmuchNew() })
 
         let before = try await notmuch.show(messageID: id)
-        XCTAssertTrue(before.tags.contains(PurgatoryEngine.purgatoryTag), "setup sanity: must start purgatoried")
+        XCTAssertTrue(before.tags.contains(FallenEngine.fallenTag), "setup sanity: must start fallen")
 
         await eng.restoreToInbox(ids: [id])
 
         let after = try await notmuch.show(messageID: id)
         XCTAssertTrue(after.tags.contains("inbox"), "restore must add tag:inbox")
-        XCTAssertFalse(after.tags.contains(PurgatoryEngine.purgatoryTag), "restore must drop the purgatory tag")
+        XCTAssertFalse(after.tags.contains(FallenEngine.fallenTag), "restore must drop the fallen tag")
 
         let inboxNew = tempMail.appendingPathComponent("acct/INBOX/new", isDirectory: true)
         let entries = (try? FileManager.default.contentsOfDirectory(atPath: inboxNew.path)) ?? []
@@ -603,7 +623,7 @@ final class PurgatoryEngineTests: XCTestCase {
     /// under the vault tree.
     func test_restoreToInbox_thenVaultKeeperPass_doesNotDoubleVault() async throws {
         let id = "restore-then-revault@vireo.test"
-        let (notmuch, store, eng) = try await purgatoriedMessage(
+        let (notmuch, store, eng) = try await fallenMessage(
             id: id, reconcileIndex: { try? await self.notmuchNew() })
 
         let vaultPathsBefore = try await store.vaultPaths(forMessageID: id)
@@ -658,7 +678,7 @@ final class PurgatoryEngineTests: XCTestCase {
         await eng.reconcile()   // prime
         for p in origPaths { try FileManager.default.removeItem(atPath: p) }
         try await notmuchNew()
-        await eng.reconcile()   // sweeps all three into Purgatory
+        await eng.reconcile()   // sweeps all three into Fallen
 
         // One batched call, not a per-message loop — assert the FINAL state
         // for every id (the practical fallback the recon calls out when the
@@ -668,50 +688,50 @@ final class PurgatoryEngineTests: XCTestCase {
         for id in ids {
             let msg = try await notmuch.show(messageID: id)
             XCTAssertTrue(msg.tags.contains("inbox"), "\(id) must be restored")
-            XCTAssertFalse(msg.tags.contains(PurgatoryEngine.purgatoryTag), "\(id) must lose the purgatory tag")
+            XCTAssertFalse(msg.tags.contains(FallenEngine.fallenTag), "\(id) must lose the fallen tag")
         }
         let inboxNew = tempMail.appendingPathComponent("acct/INBOX/new", isDirectory: true)
         let entries = (try? FileManager.default.contentsOfDirectory(atPath: inboxNew.path)) ?? []
         XCTAssertEqual(entries.count, 3, "every message in the batch must get its own hardlinked file")
     }
 
-    /// Mixed-selection rule (Purgatory action lockdown, 2026-07-23): the list's
+    /// Mixed-selection rule (Fallen action lockdown, 2026-07-23): the list's
     /// context menu decides which verbs to offer off the CLICKED thread + view
     /// context (the existing `isTrashed`/`spamAction` precedent), then applies
     /// the verb to the WHOLE multi-select `targets` array — never a filtered
     /// subset. That's safe here specifically because
-    /// `AppState.restoreFromPurgatory(_ threads:)`/`deleteForeverFromPurgatory
+    /// `AppState.restoreFromFallen(_ threads:)`/`deleteForeverFromFallen
     /// (_ threads:)` AND the selection's thread selector with
-    /// `tag:vireo::purgatory` before resolving message-ids (mirrored exactly
+    /// `tag:vireo::fallen` before resolving message-ids (mirrored exactly
     /// below); a live thread swept into a mixed selection contributes ZERO
     /// ids and is never touched by the restore/delete-forever pass.
-    func test_mixedSelection_threadSelectorAndPurgatoryTag_touchesOnlyTaggedMessages() async throws {
-        let purgatoryID = "mixed-purgatory@vireo.test"
+    func test_mixedSelection_threadSelectorAndFallenTag_touchesOnlyTaggedMessages() async throws {
+        let fallenID = "mixed-fallen@vireo.test"
         let liveID = "mixed-live@vireo.test"
-        let (notmuch, _, eng) = try await purgatoriedMessage(id: purgatoryID)
-        // An ordinary live message, never vaulted or purgatoried at all —
+        let (notmuch, _, eng) = try await fallenMessage(id: fallenID)
+        // An ordinary live message, never vaulted or fallen at all —
         // stands in for a live reply mixed into the same multi-select.
         _ = try writeMessage(messageID: liveID)
         try await notmuchNew()
 
-        // AppState.restoreFromPurgatory(_ threads:)'s exact selector shape:
-        // "(<thread selector>) and tag:vireo::purgatory".
-        let mixedSelector = "(id:\(purgatoryID) or id:\(liveID)) and tag:\(PurgatoryEngine.purgatoryTag)"
+        // AppState.restoreFromFallen(_ threads:)'s exact selector shape:
+        // "(<thread selector>) and tag:vireo::fallen".
+        let mixedSelector = "(id:\(fallenID) or id:\(liveID)) and tag:\(FallenEngine.fallenTag)"
         let ids = try await notmuch.messageIDs(matching: mixedSelector)
-        XCTAssertEqual(ids, [purgatoryID], "the live thread must contribute zero ids")
+        XCTAssertEqual(ids, [fallenID], "the live thread must contribute zero ids")
 
         await eng.restoreToInbox(ids: ids)
 
-        let restored = try await notmuch.show(messageID: purgatoryID)
-        XCTAssertTrue(restored.tags.contains("inbox"), "the purgatory message must be restored")
-        XCTAssertFalse(restored.tags.contains(PurgatoryEngine.purgatoryTag))
+        let restored = try await notmuch.show(messageID: fallenID)
+        XCTAssertTrue(restored.tags.contains("inbox"), "the fallen message must be restored")
+        XCTAssertFalse(restored.tags.contains(FallenEngine.fallenTag))
 
         // The live message keeps its normal `[new] tags=unread;inbox` state
-        // exactly as written — never purgatory-tagged, never touched by the
+        // exactly as written — never fallen-tagged, never touched by the
         // restore machinery meant for the OTHER message in the selection.
         let untouchedLive = try await notmuch.show(messageID: liveID)
         XCTAssertTrue(untouchedLive.tags.contains("inbox"), "unchanged — was never in the restore batch")
-        XCTAssertFalse(untouchedLive.tags.contains(PurgatoryEngine.purgatoryTag))
+        XCTAssertFalse(untouchedLive.tags.contains(FallenEngine.fallenTag))
     }
 
     /// The 0.0.53 ordering change (BACKUPS.md §2.4): restore hardlinks and
@@ -730,7 +750,7 @@ final class PurgatoryEngineTests: XCTestCase {
         let id = "broken-vault@vireo.test"
         var failures: [String] = []
         var prompts: [Int] = []
-        let (notmuch, store, _) = try await purgatoriedMessage(id: id)
+        let (notmuch, store, _) = try await fallenMessage(id: id)
         let otherAccount = Account(displayName: "Other", address: "o@x.example", username: "o",
                                    server: "S", maildir: "other-acct", keychainService: "O",
                                    authMethod: .password)
@@ -742,8 +762,8 @@ final class PurgatoryEngineTests: XCTestCase {
         await brokenEngine.restoreToInbox(ids: [id])
 
         let msg = try await notmuch.show(messageID: id)
-        XCTAssertTrue(msg.tags.contains(PurgatoryEngine.purgatoryTag),
-                     "a failed restore must leave the message purgatory-tagged")
+        XCTAssertTrue(msg.tags.contains(FallenEngine.fallenTag),
+                     "a failed restore must leave the message fallen-tagged")
         XCTAssertFalse(msg.tags.contains("inbox"),
                       "a failed restore must never leave tag:inbox on a message with no file anywhere")
         XCTAssertEqual(prompts, [1], "an orphaned failure raises the destination picker, once, with the count")
@@ -764,7 +784,7 @@ final class PurgatoryEngineTests: XCTestCase {
         await brokenEngine.retryOrphanedRestores(destMaildir: otherAccount.maildir)
         let restored = try await notmuch.show(messageID: id)
         XCTAssertTrue(restored.tags.contains("inbox"))
-        XCTAssertFalse(restored.tags.contains(PurgatoryEngine.purgatoryTag))
+        XCTAssertFalse(restored.tags.contains(FallenEngine.fallenTag))
         let destNew = tempMail.appendingPathComponent("other-acct/INBOX/new", isDirectory: true)
         let entries = (try? FileManager.default.contentsOfDirectory(atPath: destNew.path)) ?? []
         XCTAssertEqual(entries.count, 1, "the chosen account's INBOX must receive the hardlink")
@@ -773,11 +793,11 @@ final class PurgatoryEngineTests: XCTestCase {
     }
 
     /// The picker's Cancel: parked rows are dropped, the messages stay safely
-    /// purgatoried, and the next launch does NOT re-prompt.
-    func test_orphanedRestore_cancel_dropsParkedRows_staysInPurgatory() async throws {
+    /// fallen, and the next launch does NOT re-prompt.
+    func test_orphanedRestore_cancel_dropsParkedRows_staysInFallen() async throws {
         let id = "cancel-orphan@vireo.test"
         var prompts: [Int] = []
-        let (notmuch, store, _) = try await purgatoriedMessage(id: id)
+        let (notmuch, store, _) = try await fallenMessage(id: id)
         let otherAccount = Account(displayName: "Other", address: "o@x.example", username: "o",
                                    server: "S", maildir: "other-acct", keychainService: "O",
                                    authMethod: .password)
@@ -790,7 +810,7 @@ final class PurgatoryEngineTests: XCTestCase {
         await eng.cancelOrphanedRestores()
 
         let msg = try await notmuch.show(messageID: id)
-        XCTAssertTrue(msg.tags.contains(PurgatoryEngine.purgatoryTag), "cancel declines the restore; the mail stays put")
+        XCTAssertTrue(msg.tags.contains(FallenEngine.fallenTag), "cancel declines the restore; the mail stays put")
         let orphaned = try await store.orphanedRestoreIDs()
         XCTAssertTrue(orphaned.isEmpty)
         await eng.resumePendingRestore()
@@ -818,7 +838,7 @@ final class PurgatoryEngineTests: XCTestCase {
         await eng.restoreToOriginalFolder(ids: [id])
 
         let msg = try await notmuch.show(messageID: id)
-        XCTAssertFalse(msg.tags.contains(PurgatoryEngine.purgatoryTag), "restored — must leave Purgatory")
+        XCTAssertFalse(msg.tags.contains(FallenEngine.fallenTag), "restored — must leave Fallen")
         XCTAssertFalse(msg.tags.contains("inbox"), "an Archive restore must NOT gain tag:inbox")
         let archiveNew = tempMail.appendingPathComponent("acct/Archive/new", isDirectory: true)
         let entries = (try? FileManager.default.contentsOfDirectory(atPath: archiveNew.path)) ?? []
@@ -865,7 +885,7 @@ final class PurgatoryEngineTests: XCTestCase {
         for id in [id1, id2] {
             let msg = try await notmuch.show(messageID: id)
             XCTAssertTrue(msg.tags.contains("inbox"), "\(id) must be restored")
-            XCTAssertFalse(msg.tags.contains(PurgatoryEngine.purgatoryTag))
+            XCTAssertFalse(msg.tags.contains(FallenEngine.fallenTag))
         }
         let new1 = (try? FileManager.default.contentsOfDirectory(
             atPath: tempMail.appendingPathComponent("acct/INBOX/new").path)) ?? []
@@ -877,12 +897,12 @@ final class PurgatoryEngineTests: XCTestCase {
 
     // MARK: - 0.0.53: chunked, resumable bulk restore (BACKUPS.md §2.4)
 
-    /// Drive N messages to purgatory-tagged, vault-only state in one pass —
-    /// the multi-message analogue of `purgatoriedMessage`, for the chunking
+    /// Drive N messages to fallen-tagged, vault-only state in one pass —
+    /// the multi-message analogue of `fallenMessage`, for the chunking
     /// tests (which need more messages than one chunk holds).
-    private func purgatoriedMessages(ids: [String], notifyOpFailed: @escaping (String) -> Void = { _ in },
+    private func fallenMessages(ids: [String], notifyOpFailed: @escaping (String) -> Void = { _ in },
                                      restoreProgress: @escaping ((done: Int, total: Int)?) -> Void = { _ in }
-    ) async throws -> (notmuch: NotmuchClient, store: VaultStore, engine: PurgatoryEngine) {
+    ) async throws -> (notmuch: NotmuchClient, store: VaultStore, engine: FallenEngine) {
         var origs: [String] = []
         for id in ids { origs.append(try writeMessage(messageID: id)) }
         try await notmuchNew()
@@ -898,7 +918,7 @@ final class PurgatoryEngineTests: XCTestCase {
         await eng.reconcile()   // prime the watermark
         for p in origs { try FileManager.default.removeItem(atPath: p) }
         try await notmuchNew()
-        await eng.reconcile()   // sweeps them all into Purgatory
+        await eng.reconcile()   // sweeps them all into Fallen
         return (notmuch, store, eng)
     }
 
@@ -910,18 +930,18 @@ final class PurgatoryEngineTests: XCTestCase {
     /// The DR case in miniature: more messages than one chunk holds must all
     /// come back, and the queue must drain to empty.
     func test_restore_spansMultipleChunks_restoresEveryMessage_andDrainsTheQueue() async throws {
-        PurgatoryEngine.restoreChunkSizeOverride = 2
-        defer { PurgatoryEngine.restoreChunkSizeOverride = nil }
+        FallenEngine.restoreChunkSizeOverride = 2
+        defer { FallenEngine.restoreChunkSizeOverride = nil }
 
         let ids = (0..<5).map { "chunked-\($0)@vireo.test" }
-        let (notmuch, store, eng) = try await purgatoriedMessages(ids: ids)
+        let (notmuch, store, eng) = try await fallenMessages(ids: ids)
 
         await eng.restoreToInbox(ids: ids)
 
         for id in ids {
             let msg = try await notmuch.show(messageID: id)
             XCTAssertTrue(msg.tags.contains("inbox"), "\(id) must be restored across the chunk boundary")
-            XCTAssertFalse(msg.tags.contains(PurgatoryEngine.purgatoryTag), "\(id) must lose the purgatory tag")
+            XCTAssertFalse(msg.tags.contains(FallenEngine.fallenTag), "\(id) must lose the fallen tag")
         }
         XCTAssertEqual(inboxNewEntries().count, 5, "one hardlinked file per message, no duplicates")
         let pending = try await store.pendingRestoreCount()
@@ -931,12 +951,12 @@ final class PurgatoryEngineTests: XCTestCase {
     /// Progress is reported per chunk and its denominator covers the whole job,
     /// not just the chunk in hand — the footer bar must not restart at each chunk.
     func test_restore_reportsProgressPerChunk_thenClears() async throws {
-        PurgatoryEngine.restoreChunkSizeOverride = 2
-        defer { PurgatoryEngine.restoreChunkSizeOverride = nil }
+        FallenEngine.restoreChunkSizeOverride = 2
+        defer { FallenEngine.restoreChunkSizeOverride = nil }
 
         var reports: [(done: Int, total: Int)?] = []
         let ids = (0..<4).map { "progress-\($0)@vireo.test" }
-        let (_, _, eng) = try await purgatoriedMessages(ids: ids, restoreProgress: { reports.append($0) })
+        let (_, _, eng) = try await fallenMessages(ids: ids, restoreProgress: { reports.append($0) })
 
         await eng.restoreToInbox(ids: ids)
 
@@ -953,7 +973,7 @@ final class PurgatoryEngineTests: XCTestCase {
     /// before it processes anything.
     func test_resume_afterHardlinkWithoutIndex_doesNotDuplicateTheFile() async throws {
         let id = "interrupted@vireo.test"
-        let (notmuch, store, eng) = try await purgatoriedMessages(ids: [id])
+        let (notmuch, store, eng) = try await fallenMessages(ids: [id])
 
         // Reproduce the crash state exactly: the id is still owed a restore, and
         // its vault file is ALREADY linked into INBOX/new but never indexed.
@@ -970,7 +990,7 @@ final class PurgatoryEngineTests: XCTestCase {
                        "resume must recognise the already-linked file, not link a second copy")
         let msg = try await notmuch.show(messageID: id)
         XCTAssertTrue(msg.tags.contains("inbox"), "resume must still finish the job — tag flipped")
-        XCTAssertFalse(msg.tags.contains(PurgatoryEngine.purgatoryTag))
+        XCTAssertFalse(msg.tags.contains(FallenEngine.fallenTag))
         let pending = try await store.pendingRestoreCount()
         XCTAssertEqual(pending, 0, "resume drains the queue it inherited")
     }
@@ -978,15 +998,15 @@ final class PurgatoryEngineTests: XCTestCase {
     /// Stop is Quit: the current chunk finishes, everything else stays queued,
     /// and a later resume picks up exactly where it left off.
     func test_stop_leavesRemainingWorkQueued_andResumeFinishesIt() async throws {
-        PurgatoryEngine.restoreChunkSizeOverride = 1
-        defer { PurgatoryEngine.restoreChunkSizeOverride = nil }
+        FallenEngine.restoreChunkSizeOverride = 1
+        defer { FallenEngine.restoreChunkSizeOverride = nil }
 
         let ids = (0..<3).map { "stopped-\($0)@vireo.test" }
-        var eng: PurgatoryEngine!
+        var eng: FallenEngine!
         // Stop at the FIRST report only — arming it for every report would also
         // stop the resume run below, which is the thing under test.
         var armed = true
-        let (notmuch, store, built) = try await purgatoriedMessages(
+        let (notmuch, store, built) = try await fallenMessages(
             ids: ids, restoreProgress: { _ in
                 guard armed else { return }
                 armed = false
@@ -1018,10 +1038,10 @@ final class PurgatoryEngineTests: XCTestCase {
     func test_restore_messageAlreadyHavingALiveFile_flipsTagOnly_noSecondHardlink() async throws {
         let id = "already-live@vireo.test"
         var failures: [String] = []
-        let (notmuch, _, eng) = try await purgatoriedMessages(ids: [id], notifyOpFailed: { failures.append($0) })
+        let (notmuch, _, eng) = try await fallenMessages(ids: [id], notifyOpFailed: { failures.append($0) })
 
         // Put a live copy back and INDEX it — now the message has a non-vault
-        // file while still wearing the purgatory tag.
+        // file while still wearing the fallen tag.
         let resolvedVault = try await currentVaultFile(notmuch: notmuch, id: id)
         let vaultPath = try XCTUnwrap(resolvedVault)
         let destDir = tempMail.appendingPathComponent("acct/INBOX/new", isDirectory: true).path
@@ -1034,14 +1054,14 @@ final class PurgatoryEngineTests: XCTestCase {
         XCTAssertTrue(failures.isEmpty, "an already-restored message is not a failure")
         let msg = try await notmuch.show(messageID: id)
         XCTAssertTrue(msg.tags.contains("inbox"))
-        XCTAssertFalse(msg.tags.contains(PurgatoryEngine.purgatoryTag))
+        XCTAssertFalse(msg.tags.contains(FallenEngine.fallenTag))
     }
 
     // MARK: - Stage 3: Delete Forever (BACKUPS.md §2.3)
 
     func test_deleteForever_removesVaultFileAndSidecarRows_dropsTag() async throws {
         let id = "gone-forever@vireo.test"
-        let (notmuch, store, eng) = try await purgatoriedMessage(
+        let (notmuch, store, eng) = try await fallenMessage(
             id: id, reconcileIndex: { try? await self.notmuchNew() })
 
         let currentVault = try await currentVaultFile(notmuch: notmuch, id: id)
@@ -1057,7 +1077,7 @@ final class PurgatoryEngineTests: XCTestCase {
         XCTAssertTrue(files.isEmpty, "no files must remain anywhere for a fully deleted message")
     }
 
-    func test_allPurgatoryIDs_returnsEveryTaggedID_forClearPurgatory() async throws {
+    func test_allFallenIDs_returnsEveryTaggedID_forClearFallen() async throws {
         let idA = "clear-a@vireo.test"
         let idB = "clear-b@vireo.test"
         var paths: [String] = [try writeMessage(messageID: idA)]
@@ -1076,7 +1096,7 @@ final class PurgatoryEngineTests: XCTestCase {
         try await notmuchNew()
         await eng.reconcile()
 
-        let ids = Set(await eng.allPurgatoryIDs())
+        let ids = Set(await eng.allFallenIDs())
         XCTAssertEqual(ids, Set([idA, idB]))
     }
 }

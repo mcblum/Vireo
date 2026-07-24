@@ -54,11 +54,11 @@ enum MailEvent {
     case undone(messageIDs: [String])
     /// A PERMANENT delete (BACKUPS.md §2.3) — mail is gone forever, not just
     /// moved to Trash (`.outcome(.trashed)` is reversible and must NOT tombstone,
-    /// or Purgatory would be blind to a message still sitting safely in Trash).
+    /// or Fallen would be blind to a message still sitting safely in Trash).
     /// Fired at the point of IRREVERSIBLE intent (Empty Folder, Delete Folder,
     /// Delete Account), `messageIDs` captured BEFORE the server call/file
     /// removal that makes them ungettable, so the tombstone writer can record
-    /// "the user deleted this on purpose" before the Purgatory reconcile ever
+    /// "the user deleted this on purpose" before the Fallen reconcile ever
     /// has to guess.
     case purged(messageIDs: [String], reason: String, source: MailEventSource)
 
@@ -198,7 +198,7 @@ final class AppState: ObservableObject {
             // Runs LAST (BACKUPS.md §2.2): a message mid-transit between
             // Trash/Spam/Inbox this same sync must resolve via the four
             // reconciles above FIRST, so it isn't falsely flagged vault-only.
-            await self.purgatoryEngine.reconcile()
+            await self.fallenEngine.reconcile()
         }))
     var syncActivity: SyncActivity { syncEngine.activity }
 
@@ -236,8 +236,12 @@ final class AppState: ObservableObject {
     // deleted folder or nest — falls back to inbox via query(forSidebarID:)).
     // Selecting a saved search loads its definition into the search bar
     // (Datadog "current view" model); leaving one clears the bar.
-    @Published var sidebarSelection: String? =
-        UserDefaults.standard.string(forKey: "sidebarSelection") ?? "inbox" {
+    @Published var sidebarSelection: String? = {
+        let stored = UserDefaults.standard.string(forKey: "sidebarSelection") ?? "inbox"
+        // 0.0.53 rename: a store that was sitting in the nest when it was
+        // still called "purgatory" relaunches into the same nest, not inbox.
+        return stored == "purgatory" ? "fallen" : stored
+    }() {
         didSet {
             UserDefaults.standard.set(sidebarSelection, forKey: "sidebarSelection")
             guard oldValue != sidebarSelection else { return }
@@ -514,8 +518,8 @@ final class AppState: ObservableObject {
         store: vaultStore,
         hooks: .init(vaultEnabled: { [weak self] in self?.vaultEnabled ?? true }))
 
-    /// Reconcile → Purgatory (BACKUPS.md §2.2/§2.3/§2.4, Phase A / Stage 2+3):
-    /// the candidate-sweep pass that tags vault-only mail `vireo::purgatory`
+    /// Reconcile → Fallen (BACKUPS.md §2.2/§2.3/§2.4, Phase A / Stage 2+3):
+    /// the candidate-sweep pass that tags vault-only mail `vireo::fallen`
     /// (or honors a tombstone), run at the end of `afterSync` below, plus the
     /// Stage-3 Restore to Inbox / Delete Forever verbs the sidebar nest and
     /// message-action surfaces call.
@@ -528,7 +532,7 @@ final class AppState: ObservableObject {
         notmuch: notmuch,
         hooks: .init(inboxFolderClause: { [weak self] in self?.folderStore.inboxFolderClause() ?? "" }))
 
-    private(set) lazy var purgatoryEngine = PurgatoryEngine(
+    private(set) lazy var fallenEngine = FallenEngine(
         notmuch: notmuch, vaultStore: vaultStore,
         hooks: .init(accounts: { [weak self] in self?.accounts ?? [] },
                      bumpInboxVersion: { [weak self] in self?.inboxVersion += 1 },
@@ -539,31 +543,31 @@ final class AppState: ObservableObject {
                          self?.syncActivity.restore = p.map { .init(done: $0.done, total: $0.total) }
                      },
                      promptRestoreDestination: { [weak self] count in
-                         self?.purgatoryDestinationPrompt = .init(count: count)
+                         self?.fallenDestinationPrompt = .init(count: count)
                      }))
 
     /// The orphaned-restore destination picker's payload (BACKUPS.md §2.4,
-    /// ruled 2026-07-24): N purgatoried messages belong to accounts no longer
+    /// ruled 2026-07-24): N fallen messages belong to accounts no longer
     /// configured and the user must choose which account adopts them. UI
     /// presentation state in the `presentAddAccount`/`showOnboarding` mold —
     /// justified as @Published because a confirmationDialog somewhere in the
     /// window must observe it; the durable truth (WHICH ids) stays in the
     /// vault sidecar's restore_queue, so this is display-only.
-    struct PurgatoryDestinationPrompt: Identifiable, Equatable {
+    struct FallenDestinationPrompt: Identifiable, Equatable {
         let id = UUID()
         let count: Int
     }
-    @Published var purgatoryDestinationPrompt: PurgatoryDestinationPrompt?
+    @Published var fallenDestinationPrompt: FallenDestinationPrompt?
 
-    /// The picker's answer/cancel (see PurgatoryEngine.retryOrphanedRestores /
+    /// The picker's answer/cancel (see FallenEngine.retryOrphanedRestores /
     /// cancelOrphanedRestores for semantics).
     func retryOrphanedRestores(into account: Account) {
-        purgatoryDestinationPrompt = nil
-        Task { await self.purgatoryEngine.retryOrphanedRestores(destMaildir: account.maildir) }
+        fallenDestinationPrompt = nil
+        Task { await self.fallenEngine.retryOrphanedRestores(destMaildir: account.maildir) }
     }
     func cancelOrphanedRestores() {
-        purgatoryDestinationPrompt = nil
-        Task { await self.purgatoryEngine.cancelOrphanedRestores() }
+        fallenDestinationPrompt = nil
+        Task { await self.fallenEngine.cancelOrphanedRestores() }
     }
 
     /// The most recent un-reviewed messages the assistant will ever work through after
@@ -804,7 +808,7 @@ final class AppState: ObservableObject {
         }.store(in: &eventCancellables)
 
         // Tombstones (BACKUPS.md §2.3): a PERMANENT delete writes an intent
-        // record so the Purgatory reconcile can tell "the user deleted this"
+        // record so the Fallen reconcile can tell "the user deleted this"
         // from "the server lost this" — just another sink, never called
         // directly from the operation that publishes.
         mailEvents.sink { [weak self] event in
@@ -1188,10 +1192,10 @@ final class AppState: ObservableObject {
         // timer for the earliest next fire. Behind the same test/`--smoke`
         // guards above — tests never tick it.
         startWorkflowScheduler()
-        // Finish a bulk Purgatory restore the last session didn't (BACKUPS.md
+        // Finish a bulk Fallen restore the last session didn't (BACKUPS.md
         // §2.4's "safe to quit mid-way"). Detached so a 100k-message DR restore
         // can't hold up launch, and behind the same test/`--smoke` guards above.
-        Task { await purgatoryEngine.resumePendingRestore() }
+        Task { await fallenEngine.resumePendingRestore() }
         reminderCount = reminders.reminderMessageIDs.count
         reminders.$items
             .receive(on: DispatchQueue.main)
@@ -1331,7 +1335,7 @@ final class AppState: ObservableObject {
     /// that one-shot detection and silently drop unrelated new mail.
     func reconcileIndex() async { await indexNewMail() }
 
-    /// The chunk-sized index pass for long bulk jobs (the Purgatory DR restore,
+    /// The chunk-sized index pass for long bulk jobs (the Fallen DR restore,
     /// BACKUPS.md §2.4). Still THE single indexer — `sync.reindex()`, never a
     /// private `notmuch new` (the 0.0.37 lesson: a second indexer steals the
     /// one-shot change detection and silently drops unrelated new mail) — but
@@ -1529,7 +1533,7 @@ final class AppState: ObservableObject {
     /// remove its downloaded mail, and purge it from the index. Also purges
     /// the account's Vault mirror + sidecar rows + tombstones (BACKUPS.md
     /// §2.3): the account and every message-id under it are about to be gone
-    /// for good, so nothing should linger to haunt a future Purgatory
+    /// for good, so nothing should linger to haunt a future Fallen
     /// reconcile as a false "the server lost this" positive.
     func deleteAccount(_ address: String) {
         guard let account = accounts.first(where: { $0.id == address }) else { return }
@@ -2442,90 +2446,90 @@ final class AppState: ObservableObject {
         QueryBuilder.trashSideClause(trashPaths: trashFolderPaths())
     }
 
-    // MARK: - Purgatory Restore / Delete Forever (BACKUPS.md §2.4/§2.3)
+    // MARK: - Fallen Restore / Delete Forever (BACKUPS.md §2.4/§2.3)
     //
     // NOT `restoreWithMove`/`.restoreFromTrash` — that path issues an IMAP
     // MOVE assuming a live server copy in Trash, which a vault-only message
-    // never has (see PurgatoryEngine.restoreToInbox's doc). No op-queue entry
+    // never has (see FallenEngine.restoreToInbox's doc). No op-queue entry
     // either: the next sync's `Push New` uploads the hardlinked INBOX file on
     // its own schedule.
 
-    func restoreFromPurgatory(messageID id: String) {
-        Task { await self.purgatoryEngine.restoreToInbox(ids: [id]) }
+    func restoreFromFallen(messageID id: String) {
+        Task { await self.fallenEngine.restoreToInbox(ids: [id]) }
     }
     /// Thread-level, batched: only the messages ACTUALLY tagged
-    /// `vireo::purgatory` within the selection (a thread can mix a
+    /// `vireo::fallen` within the selection (a thread can mix a
     /// vault-only message with a live reply) — one selector, resolved to ids
     /// once, then one restore pass. Not a per-thread loop.
-    func restoreFromPurgatory(_ threads: [ThreadSummary]) {
+    func restoreFromFallen(_ threads: [ThreadSummary]) {
         guard !threads.isEmpty else { return }
-        let sel = "(\(selector(threads: threads))) and tag:\(PurgatoryEngine.purgatoryTag)"
+        let sel = "(\(selector(threads: threads))) and tag:\(FallenEngine.fallenTag)"
         Task {
             let ids = (try? await self.notmuch.messageIDs(matching: sel)) ?? []
             guard !ids.isEmpty else { return }
-            await self.purgatoryEngine.restoreToInbox(ids: ids)
+            await self.fallenEngine.restoreToInbox(ids: ids)
         }
     }
 
     /// §2.4's second verb: back into the folder each message was vaulted
     /// from. Same shapes as the inbox pair above.
-    func restoreFromPurgatoryToOriginal(messageID id: String) {
-        Task { await self.purgatoryEngine.restoreToOriginalFolder(ids: [id]) }
+    func restoreFromFallenToOriginal(messageID id: String) {
+        Task { await self.fallenEngine.restoreToOriginalFolder(ids: [id]) }
     }
-    func restoreFromPurgatoryToOriginal(_ threads: [ThreadSummary]) {
+    func restoreFromFallenToOriginal(_ threads: [ThreadSummary]) {
         guard !threads.isEmpty else { return }
-        let sel = "(\(selector(threads: threads))) and tag:\(PurgatoryEngine.purgatoryTag)"
+        let sel = "(\(selector(threads: threads))) and tag:\(FallenEngine.fallenTag)"
         Task {
             let ids = (try? await self.notmuch.messageIDs(matching: sel)) ?? []
             guard !ids.isEmpty else { return }
-            await self.purgatoryEngine.restoreToOriginalFolder(ids: ids)
+            await self.fallenEngine.restoreToOriginalFolder(ids: ids)
         }
     }
 
     /// The list footer's Stop, for a bulk restore in flight. The queue survives,
     /// so this is exactly equivalent to quitting: the next launch resumes it.
-    func stopPurgatoryRestore() { purgatoryEngine.stopRestore() }
+    func stopFallenRestore() { fallenEngine.stopRestore() }
 
-    func deleteForeverFromPurgatory(messageID id: String) {
-        Task { await self.purgatoryEngine.deleteForever(ids: [id]) }
+    func deleteForeverFromFallen(messageID id: String) {
+        Task { await self.fallenEngine.deleteForever(ids: [id]) }
     }
-    func deleteForeverFromPurgatory(messageIDs ids: [String]) {
+    func deleteForeverFromFallen(messageIDs ids: [String]) {
         guard !ids.isEmpty else { return }
-        Task { await self.purgatoryEngine.deleteForever(ids: ids) }
+        Task { await self.fallenEngine.deleteForever(ids: ids) }
     }
-    func deleteForeverFromPurgatory(_ threads: [ThreadSummary]) {
+    func deleteForeverFromFallen(_ threads: [ThreadSummary]) {
         guard !threads.isEmpty else { return }
-        let sel = "(\(selector(threads: threads))) and tag:\(PurgatoryEngine.purgatoryTag)"
+        let sel = "(\(selector(threads: threads))) and tag:\(FallenEngine.fallenTag)"
         Task {
             let ids = (try? await self.notmuch.messageIDs(matching: sel)) ?? []
             guard !ids.isEmpty else { return }
-            await self.purgatoryEngine.deleteForever(ids: ids)
+            await self.fallenEngine.deleteForever(ids: ids)
         }
     }
     /// The nest row's bulk restore (BACKUPS.md §2.4): EVERYTHING currently
     /// tagged, via the engine's own uncapped query — never the list
     /// selection, whose ⌘A reach ends at the newest-2000 display cap (the
     /// 2026-07-24 demo field find: a 3k restore-all left 1k "reappearing").
-    func restoreAllFromPurgatory(toOriginal: Bool) {
+    func restoreAllFromFallen(toOriginal: Bool) {
         Task {
-            let ids = await self.purgatoryEngine.allPurgatoryIDs()
+            let ids = await self.fallenEngine.allFallenIDs()
             guard !ids.isEmpty else { return }
             if toOriginal {
-                await self.purgatoryEngine.restoreToOriginalFolder(ids: ids)
+                await self.fallenEngine.restoreToOriginalFolder(ids: ids)
             } else {
-                await self.purgatoryEngine.restoreToInbox(ids: ids)
+                await self.fallenEngine.restoreToInbox(ids: ids)
             }
         }
     }
 
-    /// "Clear Purgatory…" — the nest row's bulk escape hatch (BACKUPS.md
+    /// "Clear Fallen…" — the nest row's bulk escape hatch (BACKUPS.md
     /// §2.3): delete-forever everything currently tagged, after the caller's
     /// confirmation.
-    func clearPurgatory() {
+    func clearFallen() {
         Task {
-            let ids = await self.purgatoryEngine.allPurgatoryIDs()
+            let ids = await self.fallenEngine.allFallenIDs()
             guard !ids.isEmpty else { return }
-            await self.purgatoryEngine.deleteForever(ids: ids)
+            await self.fallenEngine.deleteForever(ids: ids)
         }
     }
     func move(messageID id: String, to folder: MailFolder, source: MailEventSource = .user) {
@@ -2809,9 +2813,9 @@ final class AppState: ObservableObject {
     func reconcileTrashRouting() async { await triage.reconcileTrashRouting() }
     func reconcileRestoreRouting() async { await triage.reconcileRestoreRouting() }
     func reconcileNotSpamRouting() async { await triage.reconcileNotSpamRouting() }
-    // The Purgatory reconcile lives on its own engine (BACKUPS.md §2.2);
+    // The Fallen reconcile lives on its own engine (BACKUPS.md §2.2);
     // forwarded for the sync engine's afterSync hook and tests.
-    func reconcilePurgatory() async { await purgatoryEngine.reconcile() }
+    func reconcileFallen() async { await fallenEngine.reconcile() }
 
     // The `stranded*Selector` / `externalRescueSelector` query builders live on
     // TriageEngine (their only consumer); the junk-folder file filter lives on
@@ -2933,7 +2937,7 @@ final class AppState: ObservableObject {
                        // Message state OR view context: a Trash-folder view shows
                        // externally-trashed mail with no local `deleted` tag.
                        isTrashed: m.isTrashed || isTrashContext(sidebarSelection),
-                       isPurgatory: m.tags.contains(PurgatoryEngine.purgatoryTag) || sidebarSelection == "purgatory",
+                       isFallen: m.tags.contains(FallenEngine.fallenTag) || sidebarSelection == "fallen",
                        scope: scope,
                        hasKnownSubscription: sub != nil,
                        isUnsubscribed: sub?.unsubscribed == true,
@@ -2954,7 +2958,7 @@ final class AppState: ObservableObject {
                        inSpamContext: isSpamContext(sidebarSelection),
                        inSnoozedContext: sidebarSelection == "snoozed",
                        isTrashed: t.tags.contains("deleted") || isTrashContext(sidebarSelection),
-                       isPurgatory: t.tags.contains(PurgatoryEngine.purgatoryTag) || sidebarSelection == "purgatory",
+                       isFallen: t.tags.contains(FallenEngine.fallenTag) || sidebarSelection == "fallen",
                        scope: .thread,
                        count: count,
                        hasKnownSubscription: sub != nil,

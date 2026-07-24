@@ -1,7 +1,7 @@
 import Foundation
 import UserNotifications
 
-/// Reconcile → Purgatory (BACKUPS.md §2.2), the last step of the post-sync
+/// Reconcile → Fallen (BACKUPS.md §2.2), the last step of the post-sync
 /// `afterSync` cascade — after the Vault's post-index catch-up pass and the
 /// four routing reconciles, so a message mid-transit between Trash/Spam/Inbox
 /// this same sync resolves via those first and isn't falsely flagged
@@ -17,7 +17,7 @@ import UserNotifications
 /// the candidate set "went vault-only this sync" needs, at the cost of a
 /// `files()` check per candidate (a tag-only change from an unrelated
 /// reconcile also bumps lastmod and gets swept in as a cheap, harmless
-/// no-op). The watermark is a single row in `VaultStore.purgatory_state`,
+/// no-op). The watermark is a single row in `VaultStore.fallen_state`,
 /// keyed by the database's own incarnation uuid so a `notmuch` rebuild resets
 /// cleanly instead of comparing revisions across two different databases.
 ///
@@ -25,8 +25,8 @@ import UserNotifications
 /// engine just made, once `synchronize_flags` renames the vault file to
 /// match it) also bumps lastmod and sweeps the same id back in as a
 /// candidate — cheap to re-check, but `settle(ids:accountMaildir:)` filters
-/// out anything already carrying `vireo::purgatory` before logging or
-/// mass-loss-counting it, so a re-swept already-purgatoried id is a true
+/// out anything already carrying `vireo::fallen` before logging or
+/// mass-loss-counting it, so a re-swept already-fallen id is a true
 /// no-op: no repeat log line, no repeat count (2026-07-23 storm fix).
 ///
 /// Priming (no watermark yet, or the uuid changed): record the current
@@ -36,7 +36,7 @@ import UserNotifications
 /// before this feature existed; going forward every pass is correctly
 /// incremental.
 @MainActor
-final class PurgatoryEngine {
+final class FallenEngine {
 
     struct Hooks {
         var accounts: @MainActor () -> [Account]
@@ -70,13 +70,12 @@ final class PurgatoryEngine {
         var promptRestoreDestination: @MainActor (Int) -> Void = { _ in }
     }
 
-    /// The tag Fallen messages carry (BACKUPS.md §2.2). The USER-FACING name
-    /// is "Fallen" (owner ruling 2026-07-24 — nestlings fallen from the nest);
-    /// the tag and every internal identifier deliberately stay "purgatory":
-    /// renaming the tag would orphan already-tagged mail in existing stores
-    /// (0.0.52 shipped it) for zero user-visible gain. Power users who search
-    /// the raw tag will see the old name — priced in.
-    nonisolated static let purgatoryTag = "vireo::purgatory"
+    /// The tag Fallen messages carry (BACKUPS.md §2.2). Renamed OUTRIGHT from
+    /// 0.0.52's `vireo::purgatory` (owner ruling 2026-07-24 — nestlings fallen
+    /// from the nest, and "just rename the whole thing"); `migrateLegacyTag`
+    /// retags pre-rename stores once per run, and `NotmuchClient.excluding`
+    /// keeps the legacy tag hidden until that has happened.
+    nonisolated static let fallenTag = "vireo::fallen"
 
     /// "More than 50 or 10% of the account, whichever is smaller" (BACKUPS.md §2.2).
     static func massLossThreshold(accountMessageCount: Int) -> Int {
@@ -98,16 +97,41 @@ final class PurgatoryEngine {
         self.hooks = hooks
     }
 
+    // MARK: - Legacy tag migration (0.0.52 → 0.0.53 rename)
+
+    /// The tag shipped in 0.0.52 as `vireo::purgatory`; 0.0.53 renamed it to
+    /// `vireo::fallen` outright (owner ruling 2026-07-24 — "just rename the
+    /// whole thing"). This one-shot retag brings any pre-rename store along.
+    /// Checked once per app run (a count query, ~ms), a real write only when
+    /// legacy-tagged mail exists — so post-migration stores pay one count per
+    /// launch and nothing more. `NotmuchClient.excluding` keeps hiding the
+    /// legacy tag as belt-and-braces until this has run.
+    private var legacyTagChecked = false
+    private static let legacyTag = "vireo::purgatory"
+
+    func migrateLegacyTag() async {
+        guard !legacyTagChecked else { return }
+        legacyTagChecked = true
+        let legacySelector = "tag:\(Self.legacyTag)"
+        let n = (try? await notmuch.count(.freeText(legacySelector), lane: .background)) ?? 0
+        guard n > 0 else { return }
+        try? await notmuch.tag(add: [Self.fallenTag], remove: [Self.legacyTag],
+                               matching: legacySelector, lane: .background)
+        DebugLog.log("fallen: migrated \(n) message(s) from the legacy \(Self.legacyTag) tag")
+        hooks.bumpInboxVersion()
+    }
+
     /// One reconcile pass.
     func reconcile() async {
+        await migrateLegacyTag()
         guard let rev = (try? await notmuch.databaseRevision()) ?? nil else { return }
-        guard let stored = try? await vaultStore.purgatoryWatermark(), stored.dbUUID == rev.uuid else {
-            try? await vaultStore.setPurgatoryWatermark(dbUUID: rev.uuid, lastmod: rev.revision)
+        guard let stored = try? await vaultStore.fallenWatermark(), stored.dbUUID == rev.uuid else {
+            try? await vaultStore.setFallenWatermark(dbUUID: rev.uuid, lastmod: rev.revision)
             return
         }
         guard rev.revision > stored.lastmod else { return }
         let candidates = (try? await notmuch.changedMessageIDs(from: stored.lastmod + 1, to: rev.revision)) ?? []
-        try? await vaultStore.setPurgatoryWatermark(dbUUID: rev.uuid, lastmod: rev.revision)
+        try? await vaultStore.setFallenWatermark(dbUUID: rev.uuid, lastmod: rev.revision)
         guard !candidates.isEmpty else { return }
 
         // Rule 1 (moved, not lost): any non-vault file anywhere → do nothing.
@@ -137,58 +161,58 @@ final class PurgatoryEngine {
         }
     }
 
-    /// Rule 2 (tombstoned → honor) / Rule 3 (otherwise → Purgatory), then the
+    /// Rule 2 (tombstoned → honor) / Rule 3 (otherwise → Fallen), then the
     /// mass-loss banner check, for one account's vault-only candidates.
     private func settle(ids: [String], accountMaildir: String) async {
         let tombstoned = (try? await vaultStore.tombstonedIDs(among: ids)) ?? []
-        var toPurgatory: [String] = []
+        var toFallen: [String] = []
         for id in ids {
             if tombstoned.contains(id) {
                 await honorTombstone(id)
             } else {
-                toPurgatory.append(id)
+                toFallen.append(id)
             }
         }
-        guard !toPurgatory.isEmpty else { return }
+        guard !toFallen.isEmpty else { return }
 
         // Idempotency: a candidate re-surfaces here whenever ITS lastmod is
         // bumped for any reason OTHER than newly going vault-only — most
         // commonly `[maildir] synchronize_flags=true` renaming the vault
         // file to match the tag write THIS method just made, which is itself
         // a lastmod-bumping event notmuch picks up on the very next pass. A
-        // message already carrying `vireo::purgatory` is a no-op to re-tag
+        // message already carrying `vireo::fallen` is a no-op to re-tag
         // (its tags don't change), but logging and mass-loss-counting it
         // again on every incidental bump would spam the log and could feed
         // a stale, inflated count into the mass-loss threshold check below —
         // exactly the "storm" symptom this filter exists to prevent. Filter
         // to genuinely new arrivals before doing anything observable.
         let alreadyTagged = (try? await notmuch.messageIDs(
-            matching: "\(AppState.idSelector(toPurgatory)) and tag:\(Self.purgatoryTag)",
+            matching: "\(AppState.idSelector(toFallen)) and tag:\(Self.fallenTag)",
             lane: .background)) ?? []
-        let newlyPurgatoried = alreadyTagged.isEmpty ? toPurgatory : toPurgatory.filter { !alreadyTagged.contains($0) }
-        guard !newlyPurgatoried.isEmpty else { return }
+        let newlyFallen = alreadyTagged.isEmpty ? toFallen : toFallen.filter { !alreadyTagged.contains($0) }
+        guard !newlyFallen.isEmpty else { return }
 
-        for start in stride(from: 0, to: newlyPurgatoried.count, by: 200) {
-            let chunk = Array(newlyPurgatoried[start..<min(start + 200, newlyPurgatoried.count)])
+        for start in stride(from: 0, to: newlyFallen.count, by: 200) {
+            let chunk = Array(newlyFallen[start..<min(start + 200, newlyFallen.count)])
             let selector = AppState.idSelector(chunk)
             // Named tag lifts no exclusion we need here (the message is
             // vault-only, so a bare id term already resolves it) — background
             // per CLAUDE.md rule #1: this reconcile runs with no user gesture.
-            try? await notmuch.tag(add: [Self.purgatoryTag], remove: ["inbox"], matching: selector, lane: .background)
+            try? await notmuch.tag(add: [Self.fallenTag], remove: ["inbox"], matching: selector, lane: .background)
         }
         hooks.bumpInboxVersion()
-        DebugLog.log("purgatory: \(newlyPurgatoried.count) message(s) in \(accountMaildir) went vault-only — tagged")
+        DebugLog.log("fallen: \(newlyFallen.count) message(s) in \(accountMaildir) went vault-only — tagged")
 
         guard let account = hooks.accounts().first(where: { $0.maildir == accountMaildir }) else { return }
         let total = (try? await notmuch.count(.path(accountMaildir), lane: .background)) ?? 0
         let threshold = Self.massLossThreshold(accountMessageCount: total)
-        guard newlyPurgatoried.count > threshold, !bannerPostedThisRun.contains(account.address) else { return }
+        guard newlyFallen.count > threshold, !bannerPostedThisRun.contains(account.address) else { return }
         bannerPostedThisRun.insert(account.address)
-        await Self.postMassLossBanner(account: account.address, count: newlyPurgatoried.count)
+        await Self.postMassLossBanner(account: account.address, count: newlyFallen.count)
     }
 
     /// Rule 2: the deletion was Vireo-intended — delete the vault copy(ies)
-    /// too and drop the tombstone. Never tag `vireo::purgatory`.
+    /// too and drop the tombstone. Never tag `vireo::fallen`.
     private func honorTombstone(_ id: String) async {
         // Current on-disk paths, not the sidecar's stored value (see
         // `hardlinkBackToInbox`'s doc on `synchronize_flags` staleness —
@@ -198,7 +222,7 @@ final class PurgatoryEngine {
         }
         try? await vaultStore.deleteVaultRows(forMessageID: id)
         try? await vaultStore.dropTombstones([id])
-        DebugLog.log("purgatory: honored tombstone for \(id) — vault copy removed, not purgatoried")
+        DebugLog.log("fallen: honored tombstone for \(id) — vault copy removed, not fallen")
     }
 
     // MARK: - Restore to Inbox (BACKUPS.md §2.4)
@@ -254,12 +278,12 @@ final class PurgatoryEngine {
         let ids = (try? await vaultStore.orphanedRestoreIDs()) ?? []
         guard !ids.isEmpty else { return }
         try? await vaultStore.assignDestinationAndRequeue(ids, destMaildir: destMaildir)
-        DebugLog.log("purgatory restore: retrying \(ids.count) orphaned message(s) into \(destMaildir)")
+        DebugLog.log("fallen restore: retrying \(ids.count) orphaned message(s) into \(destMaildir)")
         await runRestoreQueue()
     }
 
     /// The picker's Cancel: drop the parked rows. The messages stay safely in
-    /// Purgatory (still tagged, vault copies untouched) — cancelling declines
+    /// Fallen (still tagged, vault copies untouched) — cancelling declines
     /// the restore, it doesn't discard anything.
     func cancelOrphanedRestores() async {
         try? await vaultStore.clearFailedRestores(reason: .orphanedAccount)
@@ -271,13 +295,13 @@ final class PurgatoryEngine {
     func resumePendingRestore() async {
         let pending = (try? await vaultStore.pendingRestoreCount()) ?? 0
         if pending > 0 {
-            DebugLog.log("purgatory restore: resuming \(pending) message(s) left from the last session")
+            DebugLog.log("fallen restore: resuming \(pending) message(s) left from the last session")
             await runRestoreQueue(isResume: true)
             return   // the run itself re-prompts for any orphaned rows
         }
         let orphaned = (try? await vaultStore.orphanedRestoreIDs())?.count ?? 0
         if orphaned > 0 {
-            DebugLog.log("purgatory restore: \(orphaned) orphaned message(s) still await a destination")
+            DebugLog.log("fallen restore: \(orphaned) orphaned message(s) still await a destination")
             hooks.promptRestoreDestination(orphaned)
         }
     }
@@ -288,7 +312,7 @@ final class PurgatoryEngine {
     func stopRestore() {
         guard restoreRunning else { return }
         restoreStopRequested = true
-        DebugLog.log("purgatory restore: stop requested")
+        DebugLog.log("fallen restore: stop requested")
     }
 
     /// The chunked runner. Drains `restore_queue` a chunk at a time until it's
@@ -334,7 +358,7 @@ final class PurgatoryEngine {
             // would loop forever on the same rows. Can't happen (every id lands
             // in one bucket or the other), so treat it as a bug and bail loudly.
             if result.restored.isEmpty && result.missing.isEmpty && result.orphaned.isEmpty {
-                DebugLog.warn("purgatory restore: chunk of \(chunk.count) made no progress — stopping")
+                DebugLog.warn("fallen restore: chunk of \(chunk.count) made no progress — stopping")
                 break
             }
         }
@@ -344,7 +368,7 @@ final class PurgatoryEngine {
         if indexedAny || done > 0 { await hooks.reconcileIndex() }
 
         if done > 0 || missingCount > 0 || orphanedCount > 0 {
-            DebugLog.log("purgatory restore: \(done) restored, \(missingCount) missing-vault, " +
+            DebugLog.log("fallen restore: \(done) restored, \(missingCount) missing-vault, " +
                          "\(orphanedCount) orphaned-account" + (restoreStopRequested ? " (stopped early)" : ""))
         }
         // Missing vault copies are a dead end: report and clear. Orphaned rows
@@ -374,9 +398,9 @@ final class PurgatoryEngine {
     ///
     /// **The order is the point.** Until the hardlink is INDEXED the message is
     /// still vault-only, and `reconcile()` sweeps lastmod-changed vault-only ids
-    /// straight back into Purgatory — so a tag-flip-first restore is racing the
+    /// straight back into Fallen — so a tag-flip-first restore is racing the
     /// reconcile for as long as the job runs. Linking and indexing before the
-    /// flip means that by the time a message leaves Purgatory it demonstrably
+    /// flip means that by the time a message leaves Fallen it demonstrably
     /// isn't vault-only any more, and there is nothing to roll back: an id whose
     /// vault copy can't be resolved simply never gets tagged.
     ///
@@ -407,7 +431,7 @@ final class PurgatoryEngine {
         for row in rows {
             let id = row.messageID
             guard let files = filesByID[id], !files.isEmpty else {
-                DebugLog.warn("purgatory restore: no current file for \(id)")
+                DebugLog.warn("fallen restore: no current file for \(id)")
                 missing.append(id)
                 continue
             }
@@ -437,11 +461,11 @@ final class PurgatoryEngine {
         // cases), and hygiene corrects any edge on the next sync tick.
         let inboxSet = linkedInbox + alreadyLive
         if !inboxSet.isEmpty {
-            try? await notmuch.tag(add: ["inbox"], remove: [Self.purgatoryTag],
+            try? await notmuch.tag(add: ["inbox"], remove: [Self.fallenTag],
                                    matching: AppState.idSelector(inboxSet), lane: .background)
         }
         if !linkedElsewhere.isEmpty {
-            try? await notmuch.tag(remove: [Self.purgatoryTag],
+            try? await notmuch.tag(remove: [Self.fallenTag],
                                    matching: AppState.idSelector(linkedElsewhere), lane: .background)
         }
         let restored = inboxSet + linkedElsewhere
@@ -464,7 +488,7 @@ final class PurgatoryEngine {
     private func hardlinkBack(_ id: String, vaultFiles: [String],
                               folder: String, destMaildir: String?) -> HardlinkOutcome {
         guard let vaultPath = vaultFiles.first else {
-            DebugLog.warn("purgatory restore: no current vault file for \(id)")
+            DebugLog.warn("fallen restore: no current vault file for \(id)")
             return .missingVaultCopy
         }
         let owner = Self.accountMaildir(fromVaultPath: vaultPath)
@@ -474,7 +498,7 @@ final class PurgatoryEngine {
         // orphaned rather than hardlinking into a dead maildir.
         let fallback = destMaildir.flatMap { m in hooks.accounts().first { $0.maildir == m } }
         guard let account = owner ?? fallback else {
-            DebugLog.warn("purgatory restore: no configured account owns \(id) (vault path \(vaultPath))")
+            DebugLog.warn("fallen restore: no configured account owns \(id) (vault path \(vaultPath))")
             return .orphanedAccount
         }
         let destDir = "\(MbsyncConfig.maildirRoot)/\(account.maildir)/\(folder)/new"
@@ -482,7 +506,7 @@ final class PurgatoryEngine {
             _ = try MaildirMessage.hardlink(from: vaultPath, intoDir: destDir)
             return .linked
         } catch {
-            DebugLog.warn("purgatory restore: hardlink failed for \(id): \(error.localizedDescription)")
+            DebugLog.warn("fallen restore: hardlink failed for \(id): \(error.localizedDescription)")
             return .missingVaultCopy
         }
     }
@@ -495,7 +519,7 @@ final class PurgatoryEngine {
 
     // MARK: - Delete Forever (BACKUPS.md §2.3's escape hatch)
 
-    /// The permanent-delete action FROM Purgatory: removes the vault file(s)
+    /// The permanent-delete action FROM Fallen: removes the vault file(s)
     /// + sidecar rows for each id and drops the tag. The standard
     /// confirmation (DESIGN.md) happens at the UI layer before this is
     /// called — this method performs the delete unconditionally. Reindexes
@@ -512,15 +536,15 @@ final class PurgatoryEngine {
             }
             try? await vaultStore.deleteVaultRows(forMessageID: id)
         }
-        try? await notmuch.tag(remove: [Self.purgatoryTag], matching: AppState.idSelector(ids), lane: .background)
+        try? await notmuch.tag(remove: [Self.fallenTag], matching: AppState.idSelector(ids), lane: .background)
         hooks.bumpInboxVersion()
         await hooks.reconcileIndex()
-        DebugLog.log("purgatory: deleted forever — \(ids.count) message(s)")
+        DebugLog.log("fallen: deleted forever — \(ids.count) message(s)")
     }
 
-    /// Every id currently in Purgatory — the nest row's "Clear Purgatory…" bulk action.
-    func allPurgatoryIDs() async -> [String] {
-        (try? await notmuch.messageIDs(matching: "tag:\(Self.purgatoryTag)", lane: .background)) ?? []
+    /// Every id currently in Fallen — the nest row's "Clear Fallen…" bulk action.
+    func allFallenIDs() async -> [String] {
+        (try? await notmuch.messageIDs(matching: "tag:\(Self.fallenTag)", lane: .background)) ?? []
     }
 
     // MARK: - Pure helpers (nonisolated — no actor state needed, testable directly)
@@ -556,7 +580,7 @@ final class PurgatoryEngine {
                        "Vireo preserved them in Fallen — nothing was deleted locally."
         content.interruptionLevel = .active
         content.sound = .default
-        let request = UNNotificationRequest(identifier: "purgatory-wipe-\(UUID().uuidString)",
+        let request = UNNotificationRequest(identifier: "fallen-wipe-\(UUID().uuidString)",
                                             content: content, trigger: nil)
         try? await UNUserNotificationCenter.current().add(request)
     }

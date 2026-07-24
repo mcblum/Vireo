@@ -22,7 +22,7 @@ struct BackupsSettings: View {
                 Tip("Vireo keeps a hardlinked copy of every message locally, at no extra disk cost until the server's copy is gone. Turn this off and Vireo stops preserving mail the server deletes.", icon: "externaldrive.badge.checkmark")
                 LabeledContent("Vault size", value: loaded ? byteString : "Calculating…")
                 LabeledContent("Messages preserved", value: loaded ? "\(stats.messageCount)" : "—")
-                LabeledContent("In Fallen", value: loaded ? "\(stats.purgatoryCount)" : "—")
+                LabeledContent("In Fallen", value: loaded ? "\(stats.fallenCount)" : "—")
             }
             Section {
                 Text("Vireo keeps a zero-cost local copy of every message. If a server ever loses mail, it appears in the Fallen nest instead of disappearing.")

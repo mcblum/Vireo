@@ -15,7 +15,7 @@ import Foundation
 /// This pass adopts such arrivals: a message that gained a FRESH file
 /// physically inside an account's INBOX folder gets `inbox` (+`unread` when
 /// the copy carries no Seen flag). Candidate discovery is the same
-/// lastmod-watermark sweep as `PurgatoryEngine` (a new file rewrites the
+/// lastmod-watermark sweep as `FallenEngine` (a new file rewrites the
 /// message's file list, which bumps its lastmod like a tag write does), with
 /// the same priming rule: no watermark / uuid changed → record and sweep
 /// nothing, so a fresh clone (every file's birthtime = now) can't
@@ -167,11 +167,11 @@ final class InboxAdoptionEngine {
     /// The candidate selector: messages notmuch touched inside the revision
     /// window that have an inbox-folder file but no `inbox` tag. Deliberately
     /// does NOT name `deleted`/`spam` (so the config's `exclude_tags` keeps
-    /// hiding them); snoozed/purgatory/marked are excluded explicitly.
+    /// hiding them); snoozed/fallen/marked are excluded explicitly.
     nonisolated static func candidateQuery(inboxClause: String, from: Int, to: Int) -> String {
         "lastmod:\(from)..\(to) and (\(inboxClause)) and not tag:inbox"
             + " and not tag:snoozed and not tag:\(unboxedTag)"
-            + " and not tag:\(PurgatoryEngine.purgatoryTag)"
+            + " and not tag:\(FallenEngine.fallenTag)"
     }
 
     /// `files` narrowed to fresh, physically-in-an-INBOX-folder copies

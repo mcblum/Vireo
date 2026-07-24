@@ -61,7 +61,7 @@ final class DRRestoreIntegrationTests: XCTestCase {
         BundledTools.supportDirectoryOverride = support
         MbsyncConfig.maildirRootOverride = mail.path
         VaultStore.databaseURLOverride = support.appendingPathComponent("dr-roundtrip.sqlite")
-        PurgatoryEngine.massLossBannerHook = { _, _ in }   // no real banners from a test
+        FallenEngine.massLossBannerHook = { _, _ in }   // no real banners from a test
 
         let tokenURL = MbsyncConfig.tokenURL(for: account)
         try FileManager.default.createDirectory(at: tokenURL.deletingLastPathComponent(),
@@ -75,7 +75,7 @@ final class DRRestoreIntegrationTests: XCTestCase {
         BundledTools.supportDirectoryOverride = nil
         MbsyncConfig.maildirRootOverride = nil
         VaultStore.databaseURLOverride = nil
-        PurgatoryEngine.massLossBannerHook = nil
+        FallenEngine.massLossBannerHook = nil
         if let tempRoot { try? FileManager.default.removeItem(at: tempRoot) }
         super.tearDown()
     }
@@ -100,7 +100,7 @@ final class DRRestoreIntegrationTests: XCTestCase {
     func test_drRoundTrip_serverWipe_bulkRestore_pushNewReuploadsExactlyOnce() async throws {
         let n = Self.messageCount
         let store = VaultStore()
-        let eng = PurgatoryEngine(
+        let eng = FallenEngine(
             notmuch: notmuch, vaultStore: store,
             hooks: .init(accounts: { [self.account] },
                          bumpInboxVersion: {},
@@ -134,16 +134,16 @@ final class DRRestoreIntegrationTests: XCTestCase {
         try await syncAndIndex()   // Expunge Near deletes the local files
         await eng.reconcile()      // the sweep
 
-        let purgatoried = try await notmuch.count(.tag(PurgatoryEngine.purgatoryTag), lane: .background)
-        XCTAssertEqual(purgatoried, n, "every wiped message must land in Purgatory")
+        let fallen = try await notmuch.count(.tag(FallenEngine.fallenTag), lane: .background)
+        XCTAssertEqual(fallen, n, "every wiped message must land in Fallen")
 
         // ── Bulk restore ────────────────────────────────────────────────────
-        let ids = try await notmuch.messageIDs(matching: "tag:\(PurgatoryEngine.purgatoryTag)", lane: .background)
+        let ids = try await notmuch.messageIDs(matching: "tag:\(FallenEngine.fallenTag)", lane: .background)
         XCTAssertEqual(ids.count, n)
         await eng.restoreToInbox(ids: ids)
 
-        let stillPurgatoried = try await notmuch.count(.tag(PurgatoryEngine.purgatoryTag), lane: .background)
-        XCTAssertEqual(stillPurgatoried, 0)
+        let stillFallen = try await notmuch.count(.tag(FallenEngine.fallenTag), lane: .background)
+        XCTAssertEqual(stillFallen, 0)
         XCTAssertEqual(localInboxFileCount(), inboxBaseline,
                        "one restored file per message before the upload sync (relative to the seed baseline)")
 
@@ -162,12 +162,12 @@ final class DRRestoreIntegrationTests: XCTestCase {
         XCTAssertEqual(serverCountAfter, String(n), "a follow-up sync must not re-upload")
         XCTAssertEqual(localInboxFileCount(), inboxBaseline, "…and must not duplicate local files")
 
-        // And the reconcile must not sweep restored mail BACK into Purgatory —
+        // And the reconcile must not sweep restored mail BACK into Fallen —
         // the exact race the hardlink-first ordering exists to prevent, now
         // proven against a real server round-trip.
         await eng.reconcile()
-        let reswept = try await notmuch.count(.tag(PurgatoryEngine.purgatoryTag), lane: .background)
-        XCTAssertEqual(reswept, 0, "restored-and-reuploaded mail must never be re-purgatoried")
+        let reswept = try await notmuch.count(.tag(FallenEngine.fallenTag), lane: .background)
+        XCTAssertEqual(reswept, 0, "restored-and-reuploaded mail must never be re-fallen")
 
         await store.closeForTesting()
     }

@@ -1,7 +1,7 @@
 import Foundation
 
 /// Stats for Settings ▸ Backups (BACKUPS.md §2.5): vault size on disk, message
-/// count, and Purgatory count. Async and cheap enough to run once on the
+/// count, and Fallen count. Async and cheap enough to run once on the
 /// pane's `onAppear` — never on a hot path (sync tick, list render).
 ///
 /// **"Real bytes on disk" deliberately does NOT reuse
@@ -18,24 +18,24 @@ enum VaultStats {
     struct Snapshot {
         var messageCount = 0
         var vaultBytes: Int64 = 0
-        var purgatoryCount = 0
+        var fallenCount = 0
     }
 
-    /// The Purgatory count's query — naming `tag:vireo::purgatory` explicitly
+    /// The Fallen count's query — naming `tag:vireo::fallen` explicitly
     /// is the ONE opt-in clause `NotmuchClient.excluding` recognizes; every
-    /// other query silently strips Purgatory mail by design (BACKUPS.md §2.2),
+    /// other query silently strips Fallen mail by design (BACKUPS.md §2.2),
     /// so this must never be rewritten as a bare tag string elsewhere.
-    static let purgatoryQuery = NotmuchQuery.tag(PurgatoryEngine.purgatoryTag)
+    static let fallenQuery = NotmuchQuery.tag(FallenEngine.fallenTag)
 
     /// One full pass: sidecar row count, a stat-walk of the vault directory,
-    /// and an explicit Purgatory count — run concurrently since none depend
+    /// and an explicit Fallen count — run concurrently since none depend
     /// on each other. Failures degrade to 0 rather than throwing (a stats
     /// panel is not worth surfacing an error alert over).
     static func snapshot(store: VaultStore, notmuch: NotmuchClient) async -> Snapshot {
         async let messages = messageCount(store: store)
         async let bytes = Int64(realBytesOnDisk())
-        async let purgatory = purgatoryCount(notmuch: notmuch)
-        return await Snapshot(messageCount: messages, vaultBytes: bytes, purgatoryCount: purgatory)
+        async let fallen = fallenCount(notmuch: notmuch)
+        return await Snapshot(messageCount: messages, vaultBytes: bytes, fallenCount: fallen)
     }
 
     static func messageCount(store: VaultStore) async -> Int {
@@ -44,8 +44,8 @@ enum VaultStats {
 
     /// `lane: .background` — this is pane-appear work, not a user gesture on
     /// the interactive path (ARCHITECTURE.md rule #1).
-    static func purgatoryCount(notmuch: NotmuchClient) async -> Int {
-        (try? await notmuch.count(purgatoryQuery, lane: .background)) ?? 0
+    static func fallenCount(notmuch: NotmuchClient) async -> Int {
+        (try? await notmuch.count(fallenQuery, lane: .background)) ?? 0
     }
 
     /// Vault root: sibling of account maildirs under the maildir root

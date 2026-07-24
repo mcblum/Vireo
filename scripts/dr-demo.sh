@@ -4,7 +4,7 @@
 #   scripts/dr-demo.sh [count]     default 3000
 #
 # What you get: a real Vireo (dev build) running against a THROWAWAY profile
-# whose <count> messages all sit in Purgatory, wired to a local Dovecot the
+# whose <count> messages all sit in Fallen, wired to a local Dovecot the
 # messages are missing from. You click restore; Vireo hardlinks them back,
 # shows the footer progress bar, and the next sync uploads every one to the
 # server. Your real Vireo and real mail store are untouched (isolated
@@ -12,7 +12,7 @@
 # under /private/tmp/vireo-dr-demo).
 #
 # Try it:
-#   1. Click the "Purgatory" nest in the sidebar.
+#   1. Click the "Fallen" nest in the sidebar.
 #   2. Select all (⌘A) → right-click → Restore to Inbox.
 #   3. Watch the footer: "Restoring N of M · Stop".
 #   4. Hit ↻ (or wait for auto-sync) — Push New uploads everything to Dovecot.
@@ -54,15 +54,15 @@ if [[ ! -d "$APP/Contents/PlugIns/VireoTests.xctest" ]]; then
     build-for-testing 2>&1 | tail -1
 fi
 
-# ── Build the disaster: corpus → vault → wipe → Purgatory + demo profile ────
-echo "▶ preparing $COUNT purgatoried messages (takes ~a minute at 3k)"
+# ── Build the disaster: corpus → vault → wipe → Fallen + demo profile ────
+echo "▶ preparing $COUNT fallen messages (takes ~a minute at 3k)"
 TEST_RUNNER_VIREO_DR_REHEARSAL=1 \
 TEST_RUNNER_VIREO_DR_REHEARSAL_PHASE=demo \
 TEST_RUNNER_VIREO_DR_REHEARSAL_DIR="$DEMO_DIR" \
 TEST_RUNNER_VIREO_DR_REHEARSAL_COUNT="$COUNT" \
 xcodebuild -project Vireo.xcodeproj -scheme Vireo -derivedDataPath build/dd \
   test-without-building \
-  -only-testing:VireoTests/DRRestoreRehearsalTests/test_demoPrep_buildsPurgatoriedProfile_pointedAtTheFixture \
+  -only-testing:VireoTests/DRRestoreRehearsalTests/test_demoPrep_buildsFallenProfile_pointedAtTheFixture \
   2>&1 | grep -E "dr-rehearsal|Test Case.*(passed|failed)" || true
 
 if [[ ! -f "$DEMO_DIR/config.json" ]]; then
@@ -83,10 +83,10 @@ cat <<EOF
 
 ✔ demo is up — a separate Vireo window is opening (your real Vireo is untouched)
 
-   $COUNT messages are waiting in the Purgatory nest, and the local Dovecot
+   $COUNT messages are waiting in the Fallen nest, and the local Dovecot
    server has none of them. To watch the recovery:
 
-     1. Click "Purgatory" in the sidebar
+     1. Click "Fallen" in the sidebar
      2. ⌘A → right-click → Restore to Inbox
      3. Watch the footer bar (Stop works — quit works too; both resume)
      4. Hit ↻ — every message uploads to the server

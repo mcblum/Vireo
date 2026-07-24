@@ -107,10 +107,10 @@ struct QueryBuilder {
         case "flagged": return .tag("flagged")
         case "spam":    return .tag("spam")
         case "snoozed": return .tag("snoozed")
-        // The built-in Purgatory nest (BACKUPS.md §2.2) — not a SavedSearch
+        // The built-in Fallen nest (BACKUPS.md §2.2) — not a SavedSearch
         // entry (it's not user-deletable/renamable and has no chip/text
         // definition), so it gets a `switch` arm like the other built-ins.
-        case "purgatory": return .tag(PurgatoryEngine.purgatoryTag)
+        case "fallen": return .tag(FallenEngine.fallenTag)
         case "reminders":
             // Plain reminders touch no tags (by design), so the smart mailbox is
             // an id-list query straight from the store. Empty list → a term that

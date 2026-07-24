@@ -6,7 +6,7 @@ import XCTest
 /// behavior (the actual empty/delete + `publishPurge` wiring) needs a live
 /// mailbox and is exercised by the Docker integration fixture, not the unit
 /// suite — this pins the query-building contract in isolation.
-final class FolderStorePurgatoryTests: XCTestCase {
+final class FolderStoreFallenTests: XCTestCase {
 
     func test_unexcludedFolderSelector_namesBothExcludeTags() {
         let folder = MailFolder(accountMaildir: "acct", relativePath: "Trash",

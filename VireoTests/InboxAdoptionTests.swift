@@ -7,7 +7,7 @@ import XCTest
 /// inbox. These pin the pure pieces (candidate query, unseen detection, the
 /// fresh-INBOX-copy filter) and drive the whole pass against a scratch maildir
 /// + the REAL bundled `notmuch` — the same tier-2 fixture as
-/// `VaultKeeperTests`/`PurgatoryEngineTests`.
+/// `VaultKeeperTests`/`FallenEngineTests`.
 @MainActor
 final class InboxAdoptionTests: XCTestCase {
 
@@ -101,7 +101,7 @@ final class InboxAdoptionTests: XCTestCase {
         XCTAssertTrue(q.hasPrefix("lastmod:5..9 and (folder:\"acct/INBOX\") and not tag:inbox"))
         XCTAssertTrue(q.contains("not tag:snoozed"))
         XCTAssertTrue(q.contains("not tag:vireo::unboxed"))
-        XCTAssertTrue(q.contains("not tag:vireo::purgatory"))
+        XCTAssertTrue(q.contains("not tag:vireo::fallen"))
         // Deliberately UNNAMED so the config's exclude_tags keeps hiding them:
         // adopting a trashed or spam-filed message would resurrect it.
         XCTAssertFalse(q.contains("tag:deleted"))
@@ -266,7 +266,7 @@ final class InboxAdoptionTests: XCTestCase {
         // moveToFolder's optimistic strip: marker on, inbox off; then the
         // drain relocates the file out of INBOX. The INBOX path is resolved
         // LIVE — the tag write's synchronize_flags rename already moved it
-        // (the same staleness PurgatoryEngine's docs pin).
+        // (the same staleness FallenEngine's docs pin).
         try? await notmuch.tag(add: [InboxAdoptionEngine.unboxedTag], remove: ["inbox", "unread"],
                                matching: NotmuchClient.idTerm(id))
         try writeMessage(folder: "Receipts", messageID: id)

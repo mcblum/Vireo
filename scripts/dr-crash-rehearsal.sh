@@ -1,12 +1,12 @@
 #!/usr/bin/env bash
-# DR crash rehearsal — kill -9 a bulk Purgatory restore mid-job, then prove a
+# DR crash rehearsal — kill -9 a bulk Fallen restore mid-job, then prove a
 # fresh process resumes it to a perfect finish (BACKUPS.md §2.4's "safe to
 # quit mid-way", tested against a REAL crash, not a polite Stop).
 #
 #   scripts/dr-crash-rehearsal.sh [count]     default 10000
 #
 # Phase 1 (setup): a test process generates <count> messages, vaults them,
-#   wipes the "server", sweeps them into Purgatory, and starts the chunked
+#   wipes the "server", sweeps them into Fallen, and starts the chunked
 #   restore. This script watches the pinned fixture dir for restore progress
 #   and kill -9's the TEST HOST (never a real Vireo — matched by the
 #   build/dd DerivedData path) mid-job.

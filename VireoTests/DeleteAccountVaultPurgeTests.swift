@@ -3,7 +3,7 @@ import XCTest
 
 /// BACKUPS.md §2.3 — `deleteAccount` must purge that account's Vault subtree
 /// + sidecar rows (not just the live maildir), so a deleted account never
-/// haunts a future Purgatory reconcile as a false "the server lost this."
+/// haunts a future Fallen reconcile as a false "the server lost this."
 ///
 /// Isolated via `supportDirectoryOverride`/`maildirRootOverride` (TESTING.md —
 /// a bare `AppState()` would touch the maintainer's real config/mail).

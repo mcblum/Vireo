@@ -63,12 +63,20 @@ actor NotmuchClient {
         // its wake restores it.
         let mentionsSnoozed = base.range(of: "tag:snoozed(?![\\w-])", options: .regularExpression) != nil
         if !mentionsSnoozed && !includeSnoozed { q += " and not tag:snoozed" }
-        // Purgatory (BACKUPS.md §2.2): a vault-only message is tagged
-        // `vireo::purgatory` and must vanish from All Mail/badges/counts
-        // everywhere EXCEPT the Purgatory nest's own query, which names the
+        // Fallen (BACKUPS.md §2.2): a vault-only message is tagged
+        // `vireo::fallen` and must vanish from All Mail/badges/counts
+        // everywhere EXCEPT the Fallen nest's own query, which names the
         // tag explicitly — same opt-in contract as spam/deleted/snoozed above.
-        let mentionsPurgatory = base.range(of: "tag:vireo::purgatory(?![\\w-])", options: .regularExpression) != nil
-        if !mentionsPurgatory { q += " and not tag:vireo::purgatory" }
+        let mentionsFallen = base.range(of: "tag:vireo::fallen(?![\\w-])", options: .regularExpression) != nil
+        if !mentionsFallen { q += " and not tag:vireo::fallen" }
+        // Legacy Fallen tag (0.0.52 shipped it as `vireo::purgatory`): keep it
+        // excluded too, so mail in a not-yet-migrated store can't flash into
+        // the inbox between launch and the first reconcile's retag pass
+        // (FallenEngine.migrateLegacyTag). Safe to remove once no pre-0.0.53
+        // stores remain in the wild.
+        if base.range(of: "tag:vireo::purgatory(?![\\w-])", options: .regularExpression) == nil {
+            q += " and not tag:vireo::purgatory"
+        }
         return q
     }
 
@@ -247,8 +255,8 @@ actor NotmuchClient {
     }
 
     /// Message-ids with a change inside the revision window — INCLUDING
-    /// excluded (spam/deleted/purgatory) messages, at MESSAGE granularity
-    /// (`changedThreadIDs` above is thread-level). This is the Purgatory
+    /// excluded (spam/deleted/fallen) messages, at MESSAGE granularity
+    /// (`changedThreadIDs` above is thread-level). This is the Fallen
     /// reconcile's candidate sweep (BACKUPS-IMPL.md Stage 2 log): `Expunge
     /// Near` removing a message's last non-vault file rewrites that message's
     /// file list in the index, which bumps its lastmod exactly like a tag
@@ -309,10 +317,10 @@ actor NotmuchClient {
 
     /// EVERY backing file per message, keyed by the canonical id — the all-files
     /// companion to `firstFiles`, and what `firstFiles` is built on. The
-    /// Purgatory restore needs the full set rather than the first: a message can
+    /// Fallen restore needs the full set rather than the first: a message can
     /// hold a vault file AND a live one at once, and "is any of these outside the
     /// Vault root" is exactly the question that decides whether it still needs
-    /// restoring (`PurgatoryEngine.restoreChunk`). One subprocess per 200 ids,
+    /// restoring (`FallenEngine.restoreChunk`). One subprocess per 200 ids,
     /// not one per message — the difference between a minute and an afternoon on
     /// a DR-scale restore.
     func fileSets(forMessageIDs ids: [String],

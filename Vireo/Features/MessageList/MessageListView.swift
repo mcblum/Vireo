@@ -24,7 +24,7 @@ struct MessageListView: View {
     @State private var threadsByQuery: [String: [ThreadSummary]] = [:]  // last results per folder/search (instant switch-back)
     @State private var scrollTarget: String?                       // row to scroll into view (query change / keyboard nav)
     @State private var draftToDiscard: DraftDiscardTarget?          // pending Discard Draft confirmation (menus / Delete key)
-    @State private var deleteForeverTarget: PurgatoryDeleteTarget?  // pending Delete Forever confirmation (Purgatory)
+    @State private var deleteForeverTarget: FallenDeleteTarget?  // pending Delete Forever confirmation (Fallen)
     @State private var optimisticallyHidden: Set<String> = []      // trashed/archived/moved rows, dropped instantly; cleared on reload
     @State private var dirty: [ThreadSummary] = []                 // threads touched by triage → reconcile just these, not the whole mailbox
     @State private var lastMailArrived = 0                         // mirrors state.mailArrived to tell new mail from triage
@@ -247,8 +247,8 @@ struct MessageListView: View {
         // dead toolbar items collapse the titlebar). The strip row gates itself.
         .modifier(ComposeCoveredGate())
         // Orphaned-restore destination picker — its own modifier/node (the
-        // ClearPurgatoryConfirm pattern; rule: one alert per view node).
-        .modifier(PurgatoryDestinationPicker(state: state))
+        // ClearFallenConfirm pattern; rule: one alert per view node).
+        .modifier(FallenDestinationPicker(state: state))
         // The system split divider to the reader is hidden (its color was too dark);
         // draw our own trailing hairline in the standard separator color so it matches
         // every other divider in the app.
@@ -298,9 +298,9 @@ struct MessageListView: View {
         .modifier(ChildBadgeRefresh(expanded: expanded, previews: previews, refresh: rebuildVerdicts))
         // "Discard Draft…" (context menu / Delete key) confirmation.
         .modifier(DraftDiscardConfirm(item: $draftToDiscard, discard: discardDraft))
-        // "Delete Forever…" (Purgatory's escape hatch, both zoom levels).
-        .modifier(PurgatoryDeleteForeverConfirm(item: $deleteForeverTarget,
-                                                count: purgatoryDeleteTargetCount,
+        // "Delete Forever…" (Fallen's escape hatch, both zoom levels).
+        .modifier(FallenDeleteForeverConfirm(item: $deleteForeverTarget,
+                                                count: fallenDeleteTargetCount,
                                                 deleteForever: deleteForeverConfirmed))
         // Trusting/untrusting a sender ("Not Spam", Settings) re-badges rows right away,
         // so the list's pill always agrees with the activity pane's "Trusted". The Task
@@ -973,7 +973,7 @@ struct MessageListView: View {
 
     // MARK: - Triage actions
 
-    private enum Action { case archive, trash, restore, restoreFromPurgatory, restoreFromPurgatoryToOriginal, move(MailFolder), markSpam, notSpam, toggleFlag, toggleUnread, reply, replyAll, forward, snooze(Date), remind(Date) }
+    private enum Action { case archive, trash, restore, restoreFromFallen, restoreFromFallenToOriginal, move(MailFolder), markSpam, notSpam, toggleFlag, toggleUnread, reply, replyAll, forward, snooze(Date), remind(Date) }
 
     /// Run a triage verb on one or more threads (a single row, the whole
     /// selection, or a right-click target set). For actions that remove threads
@@ -999,13 +999,13 @@ struct MessageListView: View {
             // Un-delete: the thread leaves the Trash view for the Inbox.
             dismiss(targets)
             state.restore(targets)
-        case .restoreFromPurgatory:
-            // Hardlink-back, not an IMAP move — see AppState.restoreFromPurgatory.
+        case .restoreFromFallen:
+            // Hardlink-back, not an IMAP move — see AppState.restoreFromFallen.
             dismiss(targets)
-            state.restoreFromPurgatory(targets)
-        case .restoreFromPurgatoryToOriginal:
+            state.restoreFromFallen(targets)
+        case .restoreFromFallenToOriginal:
             dismiss(targets)
-            state.restoreFromPurgatoryToOriginal(targets)
+            state.restoreFromFallenToOriginal(targets)
         case .move(let folder):
             dismiss(targets)
             state.move(targets, to: folder)
@@ -1092,31 +1092,31 @@ struct MessageListView: View {
         // Labels come from the shared oracle (live state + one wording),
         // rebuilt fresh on right-click via the eager-menu rebuild seam.
         let actions = state.messageActions(for: thread, count: n)
-        if actions.isPurgatory {
-            purgatoryContextMenu(actions: actions, targets: targets)
+        if actions.isFallen {
+            fallenContextMenu(actions: actions, targets: targets)
         } else {
             standardContextMenuLive(for: thread, targets: targets, n: n, actions: actions)
         }
     }
 
-    /// Purgatory collapses the WHOLE context menu to Restore to Inbox +
+    /// Fallen collapses the WHOLE context menu to Restore to Inbox +
     /// Delete Forever (owner ruling 2026-07-23) — every other verb assumes a
     /// live server copy. Mixed selections: gated by the CLICKED thread +
     /// view context, same precedent `isTrashed`/`spamAction` already use
     /// above (decide off the clicked row, apply to the whole `targets`) — safe
-    /// here because `AppState.restoreFromPurgatory`/`deleteForeverFromPurgatory`
-    /// already resolve to just the purgatory-tagged message-ids WITHIN
-    /// `targets` (Stage 3a's `thread:… and tag:vireo::purgatory` selector), so
-    /// an incidental non-purgatory thread caught in a mixed selection is a
-    /// no-op, never touched. (A mixed purgatory/live selection is already an
-    /// edge case in this app: purgatory-tagged mail is excluded from every
-    /// view except the Purgatory nest itself, whose query is exactly
-    /// `tag:vireo::purgatory` — reachable only via a raw tag-naming search.)
-    @ViewBuilder private func purgatoryContextMenu(actions: MessageActions, targets: [ThreadSummary]) -> some View {
-        Button { perform(.restoreFromPurgatory, on: targets) } label: {
-            Label(actions.restorePurgatoryLabel, systemImage: "arrow.uturn.backward")
+    /// here because `AppState.restoreFromFallen`/`deleteForeverFromFallen`
+    /// already resolve to just the fallen-tagged message-ids WITHIN
+    /// `targets` (Stage 3a's `thread:… and tag:vireo::fallen` selector), so
+    /// an incidental non-fallen thread caught in a mixed selection is a
+    /// no-op, never touched. (A mixed fallen/live selection is already an
+    /// edge case in this app: fallen-tagged mail is excluded from every
+    /// view except the Fallen nest itself, whose query is exactly
+    /// `tag:vireo::fallen` — reachable only via a raw tag-naming search.)
+    @ViewBuilder private func fallenContextMenu(actions: MessageActions, targets: [ThreadSummary]) -> some View {
+        Button { perform(.restoreFromFallen, on: targets) } label: {
+            Label(actions.restoreFallenLabel, systemImage: "arrow.uturn.backward")
         }
-        Button { perform(.restoreFromPurgatoryToOriginal, on: targets) } label: {
+        Button { perform(.restoreFromFallenToOriginal, on: targets) } label: {
             Label(actions.restoreOriginalLabel, systemImage: "folder")
         }
         Button(role: .destructive) { deleteForeverTarget = .threads(targets) } label: {
@@ -1282,8 +1282,8 @@ struct MessageListView: View {
                 }
             }
         }
-        // isPurgatory never reaches here — `standardContextMenu` branches to
-        // `purgatoryContextMenu` before this function is ever called.
+        // isFallen never reaches here — `standardContextMenu` branches to
+        // `fallenContextMenu` before this function is ever called.
         if actions.isTrashed {
             // In a Trash view the destructive slot flips to rescue: trashing
             // what's already trashed is meaningless — Restore un-deletes.
@@ -1376,10 +1376,10 @@ struct MessageListView: View {
     private func deleteKeyPressed() {
         let t = selectedThreads
         guard !t.isEmpty else { return }
-        // Purgatory: Delete Forever is destructive and menu-only (it always
+        // Fallen: Delete Forever is destructive and menu-only (it always
         // confirms) — the bare key must not silently Trash vault-only mail,
         // which has no live copy for Trash to act on (owner ruling 2026-07-23).
-        if state.sidebarSelection == "purgatory" { return }
+        if state.sidebarSelection == "fallen" { return }
         if t.count == 1, let only = t.first, only.isDraftOnly {
             draftToDiscard = .thread(only)
             return
@@ -1395,14 +1395,14 @@ struct MessageListView: View {
     }
 
     /// What a pending Delete Forever acts on: a batched thread selection (the
-    /// list's own selector, right-click on a Purgatory row) or specific
+    /// list's own selector, right-click on a Fallen row) or specific
     /// message-ids (the sub-message child-row menu, one zoom level down —
     /// same shape as `DraftDiscardTarget`).
-    private enum PurgatoryDeleteTarget {
+    private enum FallenDeleteTarget {
         case threads([ThreadSummary])
         case messageIDs([String])
     }
-    private func purgatoryDeleteTargetCount(_ target: PurgatoryDeleteTarget) -> Int {
+    private func fallenDeleteTargetCount(_ target: FallenDeleteTarget) -> Int {
         switch target {
         case .threads(let t):    return t.count
         case .messageIDs(let i): return i.count
@@ -1411,14 +1411,14 @@ struct MessageListView: View {
     /// Delete Forever, CONFIRMED: hide the row(s) now (thread targets only —
     /// a sub-message delete doesn't remove the parent row) and hand off to
     /// the engine.
-    private func deleteForeverConfirmed(_ target: PurgatoryDeleteTarget) {
+    private func deleteForeverConfirmed(_ target: FallenDeleteTarget) {
         switch target {
         case .threads(let threads):
             dismiss(threads)
             dirty.append(contentsOf: threads)
-            state.deleteForeverFromPurgatory(threads)
+            state.deleteForeverFromFallen(threads)
         case .messageIDs(let ids):
-            state.deleteForeverFromPurgatory(messageIDs: ids)
+            state.deleteForeverFromFallen(messageIDs: ids)
         }
     }
 
@@ -1500,12 +1500,12 @@ struct MessageListView: View {
     private func handleTriageChar(_ ch: Character) -> Bool {
         let targets = selectedThreads
         guard !targets.isEmpty else { return false }
-        // Purgatory suppresses every one of these keys — vault-only mail has
+        // Fallen suppresses every one of these keys — vault-only mail has
         // no live server copy for any of them to act on (owner ruling
         // 2026-07-23). Restore/Delete Forever stay mouse-only (context
         // menu), matching this view's existing keyboard scope (Trash's own
         // Restore has no key either).
-        if state.sidebarSelection == "purgatory" { return false }
+        if state.sidebarSelection == "fallen" { return false }
         switch ch {
         case "e": perform(.archive, on: targets);      return true
         case "#": perform(.trash, on: targets);        return true
@@ -1522,27 +1522,27 @@ struct MessageListView: View {
 /// Bottom bar: a determinate sync bar (while pulling) over a row with the sync
 /// status on the left and the message total on the right. Split out of
 /// The orphaned-restore destination picker (BACKUPS.md §2.4, ruled
-/// 2026-07-24): N purgatoried messages belong to accounts no longer in
+/// 2026-07-24): N fallen messages belong to accounts no longer in
 /// Vireo — one button per configured account, Cancel leaves them safely in
-/// Purgatory. A confirmationDialog (not a custom sheet): the choice is a
+/// Fallen. A confirmationDialog (not a custom sheet): the choice is a
 /// short flat list of accounts made once, exactly the shape the system
 /// control renders natively — and one decision AT RESTORE TIME was the
 /// ruling, no persistent mapping to go stale. Its own ViewModifier so the
-/// dialog gets its own node (ClearPurgatoryConfirm's pattern; stacked
+/// dialog gets its own node (ClearFallenConfirm's pattern; stacked
 /// presenters on one node silently drop all but the last on macOS).
-private struct PurgatoryDestinationPicker: ViewModifier {
+private struct FallenDestinationPicker: ViewModifier {
     @ObservedObject var state: AppState
 
     func body(content: Content) -> some View {
         content.confirmationDialog(
             title,
             isPresented: Binding(
-                get: { state.purgatoryDestinationPrompt != nil },
+                get: { state.fallenDestinationPrompt != nil },
                 // The (.cancel) button and outside-dismiss both land here —
                 // both mean "not now": rows stay parked for a later launch's
                 // re-offer rather than being dropped. Explicit Cancel is the
                 // drop; see the button below.
-                set: { if !$0 { state.purgatoryDestinationPrompt = nil } }
+                set: { if !$0 { state.fallenDestinationPrompt = nil } }
             ),
             titleVisibility: .visible
         ) {
@@ -1558,7 +1558,7 @@ private struct PurgatoryDestinationPicker: ViewModifier {
     }
 
     private var title: String {
-        let n = state.purgatoryDestinationPrompt?.count ?? 0
+        let n = state.fallenDestinationPrompt?.count ?? 0
         return n == 1
             ? "1 message belongs to an account that's no longer in Vireo."
             : "\(n) messages belong to accounts that are no longer in Vireo."
@@ -1583,7 +1583,7 @@ private struct SyncFooter: View {
     /// a quiet spinner, not a "Synced 1/1" flash the user doesn't care about.
     private static let syncProgressThreshold = 25
 
-    /// The same idea for bulk Purgatory restores (BACKUPS.md §2.4): a
+    /// The same idea for bulk Fallen restores (BACKUPS.md §2.4): a
     /// right-clicked three-message restore is over before the eye reaches the
     /// footer, so only a substantial job — the DR case this UI exists for —
     /// takes over the row.
@@ -1648,14 +1648,14 @@ private struct SyncFooter: View {
         .frame(height: Theme.bottomBarHeight + Theme.sidebarBottomInset)
     }
 
-    /// "Restoring 12,340 of 100,000 · Stop" — a bulk Purgatory restore in
+    /// "Restoring 12,340 of 100,000 · Stop" — a bulk Fallen restore in
     /// flight. Stop just ends the run; the work queue is durable, so stopping
     /// and quitting are the same thing and either resumes on next launch.
     @ViewBuilder private func restoreStatusLine(_ r: SyncActivity.Restore) -> some View {
         HStack(spacing: 6) {
             ProgressView().controlSize(.mini)
             Text("Restoring \(r.done.formatted()) of \(r.total.formatted())").monospacedDigit()
-            TextPillButton(title: "Stop", tint: Theme.accent) { state.stopPurgatoryRestore() }
+            TextPillButton(title: "Stop", tint: Theme.accent) { state.stopFallenRestore() }
         }
     }
 

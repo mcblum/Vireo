@@ -137,7 +137,7 @@ private struct MessageBlock: View {
     @State private var hovering = false
     // "Discard Draft…" pending confirmation (destructive → always confirm).
     @State private var draftToDiscard: ParsedMessage?
-    // "Delete Forever…" pending confirmation (Purgatory's escape hatch).
+    // "Delete Forever…" pending confirmation (Fallen's escape hatch).
     @State private var deleteForeverTarget: [String]?
 
     private static let railWidth: CGFloat = 30
@@ -221,8 +221,8 @@ private struct MessageBlock: View {
         // extras silently).
         .modifier(DraftDiscardConfirm(item: $draftToDiscard,
                                       discard: { state.discardDraftMessage($0) }))
-        .modifier(PurgatoryDeleteForeverConfirm(item: $deleteForeverTarget, count: { $0.count },
-                                                deleteForever: { state.deleteForeverFromPurgatory(messageIDs: $0) }))
+        .modifier(FallenDeleteForeverConfirm(item: $deleteForeverTarget, count: { $0.count },
+                                                deleteForever: { state.deleteForeverFromFallen(messageIDs: $0) }))
         // A little breathing room between messages. It's outside the highlight (so the
         // selection stays tight) and inside the block (so the rail spans it and the
         // timeline line stays continuous).

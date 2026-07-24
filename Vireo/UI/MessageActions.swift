@@ -28,12 +28,12 @@ struct MessageActions {
     /// Restore (un-delete) in place of Trash. Thread-row surfaces don't know a
     /// per-message deleted state, so they leave this false.
     var isTrashed: Bool = false
-    /// The message is vault-only (BACKUPS.md §2.2 — tagged `vireo::purgatory`)
-    /// or the view itself is the Purgatory nest: the triage surface offers
+    /// The message is vault-only (BACKUPS.md §2.2 — tagged `vireo::fallen`)
+    /// or the view itself is the Fallen nest: the triage surface offers
     /// Restore to Inbox + Delete Forever instead of Trash. Mutually exclusive
     /// with `isTrashed` by construction — a message can't simultaneously have
-    /// a live Trash file (isTrashed) and no live file anywhere (isPurgatory).
-    var isPurgatory: Bool = false
+    /// a live Trash file (isTrashed) and no live file anywhere (isFallen).
+    var isFallen: Bool = false
     let scope: Scope
     /// Selection size (list multi-select); 1 everywhere else.
     var count: Int = 1
@@ -57,19 +57,19 @@ struct MessageActions {
     /// Drafts collapse to Edit / Discard + inspection: reply and triage verbs
     /// are meaningless or misleading on unsent mail.
     var showsDraftVerbs: Bool { isDraft }
-    /// Reply/Forward from Purgatory: suppressed for now (owner ruling
+    /// Reply/Forward from Fallen: suppressed for now (owner ruling
     /// 2026-07-23 — strict reading of "the only actions offered are Restore
     /// to Inbox and Delete Forever"). Flip this ONE flag to `true` to bring
-    /// Reply/Forward back for vault-only mail (e.g. forward-from-purgatory);
+    /// Reply/Forward back for vault-only mail (e.g. forward-from-fallen);
     /// no other code needs to change.
-    static let purgatoryAllowsReplyForward = false
-    var showsReplyCluster: Bool { !isDraft && (!isPurgatory || Self.purgatoryAllowsReplyForward) }
-    /// Purgatory collapses the ENTIRE triage cluster to Restore to Inbox +
+    static let fallenAllowsReplyForward = false
+    var showsReplyCluster: Bool { !isDraft && (!isFallen || Self.fallenAllowsReplyForward) }
+    /// Fallen collapses the ENTIRE triage cluster to Restore to Inbox +
     /// Delete Forever (owner ruling 2026-07-23): archive/move/spam/trash/
     /// snooze/reminders/workflows/mark-read-unread all assume a live server
     /// copy and would no-op or corrupt state on vault-only mail. Reading is
     /// unaffected — this governs the ACTION surfaces only.
-    var showsTriage: Bool { !isDraft && !isPurgatory }
+    var showsTriage: Bool { !isDraft && !isFallen }
 
     // MARK: - State-toggling verbs
 
@@ -138,16 +138,16 @@ struct MessageActions {
     var moveLabel: String { count > 1 ? "Move \(count) to Folder" : "Move to Folder" }
     /// Un-delete: shown in place of Trash when the message is already trashed.
     var restoreLabel: String { count > 1 ? "Restore \(count)" : "Restore" }
-    /// Purgatory's restore verb — a hardlink-back, not an IMAP move (see
-    /// `AppState.restoreFromPurgatory`), but the same wording as the Trash
+    /// Fallen's restore verb — a hardlink-back, not an IMAP move (see
+    /// `AppState.restoreFromFallen`), but the same wording as the Trash
     /// restore reads correctly in its own (disjoint) context.
-    var restorePurgatoryLabel: String { count > 1 ? "Restore \(count) to Inbox" : "Restore to Inbox" }
+    var restoreFallenLabel: String { count > 1 ? "Restore \(count) to Inbox" : "Restore to Inbox" }
     /// §2.4's second restore verb — back into the folder the message was
     /// vaulted from (the sidecar's `orig_folder`; falls back to Inbox when
-    /// none is recorded). Same availability as `restorePurgatoryLabel`.
+    /// none is recorded). Same availability as `restoreFallenLabel`.
     var restoreOriginalLabel: String { count > 1 ? "Restore \(count) to Original Folder" : "Restore to Original Folder" }
     /// The permanent-delete escape hatch for other-client deletions haunting
-    /// Purgatory (BACKUPS.md §2.3): removes the vault copy + sidecar rows too.
+    /// Fallen (BACKUPS.md §2.3): removes the vault copy + sidecar rows too.
     var deleteForeverLabel: String { count > 1 ? "Delete \(count) Forever" : "Delete Forever" }
 
     /// Toolbar tooltips — scope names what the verb acts on.
