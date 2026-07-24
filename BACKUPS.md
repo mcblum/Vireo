@@ -67,13 +67,16 @@ all deferred to a later phase per BACKUPS-IMPL.md's stage logs:
   is a stronger, zero-cost variant of §2.4's "restored file... will itself get
   vaulted": the inode-keyed dedup (Stage 1's primary key) already recognizes it as
   known, so no re-vaulting occurs.
-- **"Purgatory" vs "Fallen" — RULED: "Fallen" (0.0.53, owner ruling 2026-07-24).**
-  USER-FACING name only: the nest, Clear Fallen…, the Settings ▸ Backups stat, the
-  mass-loss banner, and the destination picker all say Fallen; the tag
-  (`vireo::purgatory`) and every internal identifier (PurgatoryEngine, isPurgatory,
-  sidebar id "purgatory") deliberately keep the old name — renaming the tag would
-  orphan already-tagged mail in 0.0.52 stores for zero user-visible gain. This doc
-  keeps "Purgatory" in its internal/design prose for the same reason.
+- **"Purgatory" vs "Fallen" — RULED: "Fallen", the whole thing (0.0.53, owner ruling
+  2026-07-24).** The tag is now `vireo::fallen` and every identifier follows
+  (FallenEngine, fallenTag, the "fallen" sidebar id). Pre-rename stores migrate
+  automatically: `FallenEngine.migrateLegacyTag` retags `vireo::purgatory` →
+  `vireo::fallen` on the first reconcile of each run, `NotmuchClient.excluding`
+  keeps the legacy tag hidden until that lands, and a persisted "purgatory"
+  sidebar selection remaps at load. The ONE deliberate survivor is the vault
+  sidecar's `purgatory_state` TABLE — its 0.0.52 on-disk name stays, because
+  renaming it would reset every existing store's sweep watermark. This doc's
+  older design prose says "Purgatory" where it's describing that history.
 **Origin:** user report — a family IMAP server lost data across FreeBSD upgrades; when
 clients re-synced, IMAP semantics deleted a decade of mail from every device. The user
 wants (a) the local delete to not happen, (b) an automatic local archive they can dig
