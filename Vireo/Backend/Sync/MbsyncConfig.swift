@@ -25,8 +25,19 @@ enum MbsyncConfig {
 
     /// Maildir root = the notmuch database path (dev: ~/Mail). Productionizing
     /// this to app-support requires regenerating the notmuch config to match.
+    ///
+    /// Honors `VIREO_DATA_DIR` (→ `<dir>/Mail`): that override's contract is
+    /// "relocate ALL app data" (BundledTools.supportDirectory), and until
+    /// 0.0.53 the maildir silently ignored it — so a QA/demo profile launched
+    /// with VIREO_DATA_DIR ran a second Vireo against the REAL ~/Mail, with no
+    /// SingleInstanceLock protection either (the lock file lives in the
+    /// relocated support dir). Exactly the two-instances-one-store corruption
+    /// the lock exists to prevent, one env var away. Unset → ~/Mail, unchanged.
     static var maildirRoot: String {
         if let maildirRootOverride { return maildirRootOverride }
+        if let dataDir = ProcessInfo.processInfo.environment["VIREO_DATA_DIR"], !dataDir.isEmpty {
+            return ((dataDir as NSString).expandingTildeInPath as NSString).appendingPathComponent("Mail")
+        }
         return (NSHomeDirectory() as NSString).appendingPathComponent("Mail")
     }
 

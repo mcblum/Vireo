@@ -743,6 +743,9 @@ final class PurgatoryEngineTests: XCTestCase {
         XCTAssertFalse(msg.tags.contains("inbox"),
                       "a failed restore must never leave tag:inbox on a message with no file anywhere")
         XCTAssertEqual(failures.count, 1, "a hardlink failure must surface exactly one notice")
+        XCTAssertTrue(failures[0].contains("no longer in Vireo"),
+                      "the notice must name the REAL reason — an orphaned account, not a " +
+                      "'missing vault copy' (the pre-0.0.53 message pointed users at the wrong fix): \(failures[0])")
 
         // The vault copy itself must be untouched by a failed restore.
         let vaultPaths = try await store.vaultPaths(forMessageID: id)
@@ -755,6 +758,53 @@ final class PurgatoryEngineTests: XCTestCase {
         let failed = try await store.failedRestoreCount()
         XCTAssertEqual(pending, 0, "a reported failure leaves nothing pending")
         XCTAssertEqual(failed, 0, "reported failures are cleared, not left to re-run every launch")
+    }
+
+    /// One restore batch spanning TWO accounts: each message must hardlink
+    /// into ITS OWN account's `INBOX/new` — the owning account is resolved
+    /// per-message from the vault path's account segment, never assumed
+    /// batch-wide. (The DR rehearsals are single-account; this pins the
+    /// multi-account permutation at unit scale.)
+    func test_restore_batchSpanningTwoAccounts_routesEachMessageToItsOwnInbox() async throws {
+        let acct2 = Account(displayName: "T2", address: "t2@x.example", username: "t2",
+                            server: "S", maildir: "acct2", keychainService: "T2", authMethod: .password)
+        let id1 = "two-acct-a@vireo.test", id2 = "two-acct-b@vireo.test"
+        let orig1 = try writeMessage(messageID: id1)
+        // writeMessage targets "acct/" — write the second account's file directly.
+        let dir2 = tempMail.appendingPathComponent("acct2/INBOX/cur", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir2, withIntermediateDirectories: true)
+        let orig2 = dir2.appendingPathComponent(MaildirMessage.uniqueFilename()).path
+        try "From: s@example.com\nSubject: T\nMessage-ID: <\(id2)>\n\nBody 2.".write(
+            toFile: orig2, atomically: true, encoding: .utf8)
+        try await notmuchNew()
+
+        let notmuch = NotmuchClient()
+        let store = VaultStore()
+        let vk = VaultKeeper(store: store, hooks: .init(vaultEnabled: { true }))
+        await vk.vault(accounts: [account, acct2])
+        try await notmuchNew()
+
+        let eng = engine(notmuch: notmuch, store: store, accounts: [account, acct2],
+                         reconcileIndex: { try? await self.notmuchNew() })
+        await eng.reconcile()   // prime
+        try FileManager.default.removeItem(atPath: orig1)
+        try FileManager.default.removeItem(atPath: orig2)
+        try await notmuchNew()
+        await eng.reconcile()   // sweeps both
+
+        await eng.restoreToInbox(ids: [id1, id2])
+
+        for id in [id1, id2] {
+            let msg = try await notmuch.show(messageID: id)
+            XCTAssertTrue(msg.tags.contains("inbox"), "\(id) must be restored")
+            XCTAssertFalse(msg.tags.contains(PurgatoryEngine.purgatoryTag))
+        }
+        let new1 = (try? FileManager.default.contentsOfDirectory(
+            atPath: tempMail.appendingPathComponent("acct/INBOX/new").path)) ?? []
+        let new2 = (try? FileManager.default.contentsOfDirectory(
+            atPath: tempMail.appendingPathComponent("acct2/INBOX/new").path)) ?? []
+        XCTAssertEqual(new1.count, 1, "account 1's message must land in account 1's INBOX")
+        XCTAssertEqual(new2.count, 1, "account 2's message must land in account 2's INBOX")
     }
 
     // MARK: - 0.0.53: chunked, resumable bulk restore (BACKUPS.md §2.4)

@@ -36,6 +36,15 @@ all deferred to a later phase per BACKUPS-IMPL.md's stage logs:
   Progress and a Stop control live in the message-list footer (jobs of ≥25 messages).
   Stop is exactly equivalent to quitting: the queue is durable, so either resumes at
   the next launch.
+- **Orphaned-account restore is detected but not yet solvable in-app (Phase B).** A
+  purgatoried message whose owning account (the vault path's account segment) no longer
+  matches any configured account is parked with an honest notice ("belongs to an
+  account that's no longer in Vireo") — the vault copy is safe, Vireo just has nowhere
+  to put it. Phase B design (ruled 2026-07-24): a **restore-destination picker** on the
+  failure notice / Purgatory nest — "Restore N messages to: [account ▾]" — NOT a
+  persistent old-account→new-account mapping table (one decision at restore time, no
+  stored mapping to go stale; multi-account batches with LIVE owners keep routing
+  per-message automatically and never see the picker).
 - **Restore to original folder is Phase B.** Only "Restore to Inbox" exists. The
   sidecar's `orig_folder` column is already populated (Stage 1) for Phase B to read.
 - **Drafts are excluded from vaulting.** `VaultKeeper` skips Drafts-role folders

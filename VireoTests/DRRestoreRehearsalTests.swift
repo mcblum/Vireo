@@ -257,6 +257,42 @@ final class DRRestoreRehearsalTests: XCTestCase {
         await store.closeForTesting()
     }
 
+    // MARK: - Interactive demo prep (scripts/dr-demo.sh)
+
+    /// Phase "demo": build a COMPLETE app profile in the pinned dir — the
+    /// purgatoried corpus PLUS a config.json whose one account points at the
+    /// Dovecot fixture, plus the password token file mbsync's PassCmd reads
+    /// (pre-written, so `prepareCredentialFiles` never touches the Keychain —
+    /// it only reads the Keychain to CREATE a missing file). The script then
+    /// launches the real app with `VIREO_DATA_DIR=<pinned dir>` and the user
+    /// drives the restore by hand: Purgatory nest → select → Restore to
+    /// Inbox → watch the footer → ↻ pushes everything to the fixture.
+    func test_demoPrep_buildsPurgatoriedProfile_pointedAtTheFixture() async throws {
+        try XCTSkipUnless(Self.phase == "demo", "demo-prep phase only")
+        XCTAssertNotNil(Self.pinnedDir, "demo phase requires VIREO_DR_REHEARSAL_DIR")
+        let n = Self.messageCount
+        print("[dr-rehearsal] corpus size: \(n)")
+        _ = try await buildWipedCorpus(n: n)
+
+        let port = Int(ProcessInfo.processInfo.environment["VIREO_DEMO_FIXTURE_PORT"] ?? "") ?? 10143
+        let server = MailServer(name: "Demo Dovecot",
+                                imapHost: "127.0.0.1", imapPort: port,
+                                smtpHost: "127.0.0.1", smtpPort: 1587,
+                                imapTLSType: "None")
+        let demoAccount = Account(displayName: "DR Demo", address: "vireo@vireo.test",
+                                  username: "vireo", server: server.name,
+                                  maildir: "acct",   // matches the corpus account dir
+                                  keychainService: "VireoDemo-fixture", authMethod: .password)
+        ConfigFile.save(MailConfig(servers: [server], accounts: [demoAccount]))
+
+        let tokenURL = MbsyncConfig.tokenURL(for: demoAccount)
+        try FileManager.default.createDirectory(at: tokenURL.deletingLastPathComponent(),
+                                                withIntermediateDirectories: true,
+                                                attributes: [.posixPermissions: 0o700])
+        try "vireopass".write(to: tokenURL, atomically: true, encoding: .utf8)
+        print("[dr-rehearsal] DEMO-READY — \(n) messages in Purgatory, profile at \(tempSupport.path)")
+    }
+
     // MARK: - Crash rehearsal (scripts/dr-crash-rehearsal.sh)
 
     /// Phase 1: build the corpus and start restoring — this process is

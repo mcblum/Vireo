@@ -269,7 +269,8 @@ final class PurgatoryEngine {
         // makes the whole job idempotent across a crash or a quit.
         if isResume { await hooks.reindexOnly() }
 
-        var done = 0, failedCount = 0, indexedAny = false
+        var done = 0, indexedAny = false
+        var missingCount = 0, orphanedCount = 0
         while !restoreStopRequested {
             let chunk = (try? await vaultStore.pendingRestoreIDs(limit: Self.effectiveRestoreChunkSize)) ?? []
             guard !chunk.isEmpty else { break }
@@ -281,15 +282,16 @@ final class PurgatoryEngine {
 
             let result = await restoreChunk(chunk)
             try? await vaultStore.finishRestore(result.restored)
-            try? await vaultStore.markRestoreFailed(result.failed)
+            try? await vaultStore.markRestoreFailed(result.missing + result.orphaned)
             done += result.restored.count
-            failedCount += result.failed.count
+            missingCount += result.missing.count
+            orphanedCount += result.orphaned.count
             indexedAny = indexedAny || result.indexed
 
             // Belt and braces: a chunk that neither restored nor failed anything
             // would loop forever on the same rows. Can't happen (every id lands
             // in one bucket or the other), so treat it as a bug and bail loudly.
-            if result.restored.isEmpty && result.failed.isEmpty {
+            if result.restored.isEmpty && result.missing.isEmpty && result.orphaned.isEmpty {
                 DebugLog.warn("purgatory restore: chunk of \(chunk.count) made no progress — stopping")
                 break
             }
@@ -299,17 +301,39 @@ final class PurgatoryEngine {
         // actually did work; a no-op run shouldn't churn the whole index.
         if indexedAny || done > 0 { await hooks.reconcileIndex() }
 
+        let failedCount = missingCount + orphanedCount
         if done > 0 || failedCount > 0 {
-            DebugLog.log("purgatory restore: \(done) restored, \(failedCount) failed" +
-                         (restoreStopRequested ? " (stopped early)" : ""))
+            DebugLog.log("purgatory restore: \(done) restored, \(missingCount) missing-vault, " +
+                         "\(orphanedCount) orphaned-account" + (restoreStopRequested ? " (stopped early)" : ""))
         }
         guard failedCount > 0 else { return }
         // Clears ONLY the parked failures — a Stop that left pending work must
         // not lose it (that's what makes Stop equivalent to quitting).
         try? await vaultStore.clearFailedRestores()
-        hooks.notifyOpFailed(failedCount > 1
-            ? "Couldn't restore \(failedCount) messages — their vault copy is missing."
-            : "Couldn't restore — the message's vault copy is missing.")
+        hooks.notifyOpFailed(Self.failureNotice(missing: missingCount, orphaned: orphanedCount))
+    }
+
+    /// The end-of-job failure notice, honest about WHY (ops never end in
+    /// silence — and the message must not lie: the pre-0.0.53 text blamed a
+    /// "missing vault copy" even when the real problem was the owning account
+    /// having been removed from Vireo, which points the user at exactly the
+    /// wrong fix). Pure/testable. When Phase B grows a "restore to a chosen
+    /// account" picker (BACKUPS.md §2.4), the orphaned branch should offer it.
+    nonisolated static func failureNotice(missing: Int, orphaned: Int) -> String {
+        let total = missing + orphaned
+        switch (missing > 0, orphaned > 0) {
+        case (true, false):
+            return total > 1
+                ? "Couldn't restore \(total) messages — their vault copy is missing."
+                : "Couldn't restore — the message's vault copy is missing."
+        case (false, true):
+            return total > 1
+                ? "Couldn't restore \(total) messages — they belong to an account that's no longer in Vireo."
+                : "Couldn't restore — the message belongs to an account that's no longer in Vireo."
+        default:
+            return "Couldn't restore \(total) messages — some vault copies are missing, " +
+                   "others belong to an account that's no longer in Vireo."
+        }
     }
 
     /// One chunk: resolve every id's CURRENT files in a single notmuch call,
@@ -333,17 +357,18 @@ final class PurgatoryEngine {
     /// `TriageEngine.capturedFiles` uses for live mail. The owning account comes
     /// from the vault path's own `<acctMaildir>` segment — the sidecar's
     /// `orig_folder` names the SOURCE folder, not the account.
-    private func restoreChunk(_ ids: [String]) async -> (restored: [String], failed: [String], indexed: Bool) {
+    private func restoreChunk(_ ids: [String]) async -> (restored: [String], missing: [String], orphaned: [String], indexed: Bool) {
         let sets = (try? await notmuch.fileSets(forMessageIDs: ids, lane: .background)) ?? []
         let filesByID = Dictionary(sets.map { ($0.id, $0.files) }, uniquingKeysWith: { a, _ in a })
 
         var linked: [String] = []      // hardlinked this pass
         var alreadyLive: [String] = [] // already had a non-vault file — tag only
-        var failed: [String] = []
+        var missing: [String] = []     // no vault file to restore from
+        var orphaned: [String] = []    // vault file exists; owning account is gone
         for id in ids {
             guard let files = filesByID[id], !files.isEmpty else {
                 DebugLog.warn("purgatory restore: no current file for \(id)")
-                failed.append(id)
+                missing.append(id)
                 continue
             }
             // A non-vault file already exists: an interrupted run linked it, the
@@ -351,43 +376,52 @@ final class PurgatoryEngine {
             // it just still needs its tag flipped. NOT a failure, and NOT a
             // second hardlink (which would become a duplicate on the server).
             guard Self.isVaultOnly(files) else { alreadyLive.append(id); continue }
-            if hardlinkBackToInbox(id, vaultFiles: Self.vaultFiles(among: files)) {
-                linked.append(id)
-            } else {
-                failed.append(id)
+            switch hardlinkBackToInbox(id, vaultFiles: Self.vaultFiles(among: files)) {
+            case .linked: linked.append(id)
+            case .missingVaultCopy: missing.append(id)
+            case .orphanedAccount: orphaned.append(id)
             }
         }
 
         if !linked.isEmpty { await hooks.reindexOnly() }
 
         let toTag = linked + alreadyLive
-        guard !toTag.isEmpty else { return ([], failed, !linked.isEmpty) }
+        guard !toTag.isEmpty else { return ([], missing, orphaned, !linked.isEmpty) }
         try? await notmuch.tag(add: ["inbox"], remove: [Self.purgatoryTag],
                                matching: AppState.idSelector(toTag), lane: .background)
         hooks.bumpInboxVersion()
-        return (toTag, failed, !linked.isEmpty)
+        return (toTag, missing, orphaned, !linked.isEmpty)
     }
 
+    /// Why one id's hardlink-back didn't happen (or that it did) — kept as
+    /// distinct reasons so the end-of-job notice can tell the user the truth
+    /// (`failureNotice`). `orphanedAccount` = the vault path names an account
+    /// maildir no configured account claims: the mail is SAFE in the vault,
+    /// Vireo just has nowhere to put it (deleted account, or a maildir
+    /// renamed outside Vireo). Phase B's restore-destination picker is the
+    /// real fix for that case.
+    private enum HardlinkOutcome { case linked, missingVaultCopy, orphanedAccount }
+
     /// Link one id's vault file into its owning account's `INBOX/new`.
-    /// `false` on any resolution or filesystem failure. Synchronous — the
-    /// caller has already resolved the file set for the whole chunk.
-    private func hardlinkBackToInbox(_ id: String, vaultFiles: [String]) -> Bool {
+    /// Synchronous — the caller has already resolved the file set for the
+    /// whole chunk.
+    private func hardlinkBackToInbox(_ id: String, vaultFiles: [String]) -> HardlinkOutcome {
         guard let vaultPath = vaultFiles.first else {
             DebugLog.warn("purgatory restore: no current vault file for \(id)")
-            return false
+            return .missingVaultCopy
         }
         guard let acctMaildir = Self.accountMaildir(fromVaultPath: vaultPath),
               let account = hooks.accounts().first(where: { $0.maildir == acctMaildir }) else {
-            DebugLog.warn("purgatory restore: could not resolve owning account for \(id) (vault path \(vaultPath))")
-            return false
+            DebugLog.warn("purgatory restore: no configured account owns \(id) (vault path \(vaultPath))")
+            return .orphanedAccount
         }
         let destDir = "\(MbsyncConfig.maildirRoot)/\(account.maildir)/INBOX/new"
         do {
             _ = try MaildirMessage.hardlink(from: vaultPath, intoDir: destDir)
-            return true
+            return .linked
         } catch {
             DebugLog.warn("purgatory restore: hardlink failed for \(id): \(error.localizedDescription)")
-            return false
+            return .missingVaultCopy
         }
     }
 
