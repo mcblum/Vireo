@@ -17,6 +17,8 @@ Commands (all print plain text, exit non-zero on failure):
   flags <mailbox> <message-id>          IMAP flags of the first match
   body <mailbox> <message-id>           RFC822 text of the first match
   append <mailbox> <message-id> <subject> [--body TEXT] [--flags FLAGS] [--attachment]
+  bulk <mailbox> <prefix> <count>         append N messages over one connection
+  count-id <mailbox> <substring>          count messages whose Message-ID contains this
   store <mailbox> <message-id> <+FLAGS|-FLAGS> <flag>
 """
 import argparse
@@ -224,6 +226,40 @@ def cmd_append(args):
     print("appended")
 
 
+def cmd_bulk(args):
+    # Append N messages over ONE connection — the DR round-trip test seeds
+    # thousands, and one connect/login per message (cmd_append) would dominate
+    # its runtime. Message-IDs are <prefix>-<i>@vireo.test so cmd_purge's
+    # substring match can wipe exactly this corpus later.
+    conn = connect()
+    conn.create(f'"{args.mailbox}"')
+    for i in range(args.count):
+        mid = f"{args.prefix}-{i}@vireo.test"
+        typ, _ = conn.append(f'"{args.mailbox}"', None, None,
+                             rfc822(mid, f"DR round-trip {i}", f"Body {i}.\n"))
+        if typ != "OK":
+            conn.logout()
+            raise SystemExit(f"APPEND {i} failed")
+    conn.logout()
+    print(args.count)
+
+
+def cmd_count_id(args):
+    # How many messages carry a Message-ID CONTAINING the substring — the DR
+    # round-trip's server-side assertion ("exactly N came back, no dupes").
+    conn = connect()
+    typ, _ = conn.select(f'"{args.mailbox}"', readonly=True)
+    if typ != "OK":
+        conn.logout()
+        print("0")
+        return
+    typ, data = conn.uid("SEARCH", "HEADER", "Message-ID", f'"{args.substring}"')
+    conn.logout()
+    if typ != "OK":
+        raise SystemExit(f"UID SEARCH failed in {args.mailbox}")
+    print(len(data[0].split()) if data and data[0] else 0)
+
+
 def cmd_purge(args):
     # Delete every message whose Message-ID CONTAINS the substring (IMAP HEADER
     # search is substring match). The E2E harness runs this at startup so one
@@ -289,6 +325,15 @@ def main():
     s.add_argument("--date", default=None,
                    help='Date header; "now" = current time (the assistant only scans recent mail)')
     s.set_defaults(fn=cmd_append)
+    s = sub.add_parser("bulk")
+    s.add_argument("mailbox")
+    s.add_argument("prefix", help="Message-IDs become <prefix>-<i>@vireo.test")
+    s.add_argument("count", type=int)
+    s.set_defaults(fn=cmd_bulk)
+    s = sub.add_parser("count-id")
+    s.add_argument("mailbox")
+    s.add_argument("substring", help="count messages whose Message-ID contains this")
+    s.set_defaults(fn=cmd_count_id)
     s = sub.add_parser("purge")
     s.add_argument("mailbox")
     s.add_argument("substring", help="delete messages whose Message-ID contains this")

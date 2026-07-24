@@ -102,14 +102,23 @@ actor VaultKeeper {
     /// mid-delivery) beneath one account's maildir root. One recursive
     /// enumerator per account — the "single dir walk" the design calls for at
     /// 100k-file scale, not a query per file.
+    ///
+    /// The cur/new/tmp checks run on components BELOW the account root, never
+    /// on the root's own prefix: a maildir that happens to live under a path
+    /// containing a literal `tmp` component (found the hard way — the 0.0.53
+    /// crash rehearsal pins its fixture under `/private/tmp` and every file
+    /// silently failed the old whole-path check, i.e. a user with such a
+    /// maildir path had an EMPTY vault and no warning) must vault normally,
+    /// and a root containing `cur`/`new` must not sweep in non-maildir files.
     private nonisolated static func candidateFiles(underAccountRoot root: String) -> [String] {
         let rootURL = URL(fileURLWithPath: root, isDirectory: true)
+        let rootDepth = rootURL.pathComponents.count
         guard let enumerator = FileManager.default.enumerator(
             at: rootURL, includingPropertiesForKeys: [.isRegularFileKey],
             options: [.skipsHiddenFiles]) else { return [] }
         var out: [String] = []
         for case let url as URL in enumerator {
-            let comps = url.pathComponents
+            let comps = url.pathComponents.dropFirst(rootDepth)
             guard comps.contains("cur") || comps.contains("new"), !comps.contains("tmp") else { continue }
             guard (try? url.resourceValues(forKeys: [.isRegularFileKey]))?.isRegularFile == true else { continue }
             out.append(url.path)

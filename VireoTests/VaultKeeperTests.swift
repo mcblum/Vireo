@@ -210,4 +210,39 @@ final class VaultKeeperTests: XCTestCase {
         let out = String(data: result.stdout, encoding: .utf8) ?? ""
         XCTAssertTrue(out.contains("/Vault/"), "notmuch must index the message via its Vault-only copy: \(out)")
     }
+
+    // MARK: - Root-prefix independence (0.0.53 regression)
+
+    /// A maildir ROOT whose own path contains a literal `tmp` component must
+    /// vault normally — the cur/new/tmp classification applies only BELOW the
+    /// account root. Found by the DR crash rehearsal, whose fixture pins
+    /// itself under `/private/tmp`: the old whole-path `contains("tmp")`
+    /// check skipped every candidate, i.e. a user with such a maildir path
+    /// had a silently EMPTY vault. The maildir's own `tmp/` (mid-delivery)
+    /// subdirs must still be excluded.
+    func test_maildirRootContainingTmpComponent_stillVaults_ownTmpSubdirStillExcluded() async throws {
+        // Rebuild the fixture under <tempSupport>/tmp/Mail — a root with a
+        // real `tmp` path component above the account dirs.
+        let tmpMail = tempSupport.appendingPathComponent("tmp/Mail", isDirectory: true)
+        try FileManager.default.createDirectory(at: tmpMail, withIntermediateDirectories: true)
+        MbsyncConfig.maildirRootOverride = tmpMail.path
+        tempMail = tmpMail
+
+        try writeMessage(messageID: "under-tmp-root@vireo.test")
+        // A mid-delivery file in the maildir's OWN tmp/ — must stay excluded.
+        let midDelivery = tmpMail.appendingPathComponent("acct/INBOX/tmp", isDirectory: true)
+        try FileManager.default.createDirectory(at: midDelivery, withIntermediateDirectories: true)
+        try "From: x\nMessage-ID: <mid-delivery@vireo.test>\n\nBody.".write(
+            to: midDelivery.appendingPathComponent(MaildirMessage.uniqueFilename()),
+            atomically: true, encoding: .utf8)
+
+        let store = VaultStore()
+        let vk = VaultKeeper(store: store, hooks: .init(vaultEnabled: { true }))
+        await vk.vault(accounts: [account])
+
+        XCTAssertEqual(vaultFileCount(), 1,
+                       "a tmp component in the ROOT path must not suppress vaulting")
+        let rows = try await store.rowCount()
+        XCTAssertEqual(rows, 1, "…and the maildir's own tmp/ must still be excluded")
+    }
 }
