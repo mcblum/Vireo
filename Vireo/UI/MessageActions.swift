@@ -142,6 +142,10 @@ struct MessageActions {
     /// `AppState.restoreFromPurgatory`), but the same wording as the Trash
     /// restore reads correctly in its own (disjoint) context.
     var restorePurgatoryLabel: String { count > 1 ? "Restore \(count) to Inbox" : "Restore to Inbox" }
+    /// §2.4's second restore verb — back into the folder the message was
+    /// vaulted from (the sidecar's `orig_folder`; falls back to Inbox when
+    /// none is recorded). Same availability as `restorePurgatoryLabel`.
+    var restoreOriginalLabel: String { count > 1 ? "Restore \(count) to Original Folder" : "Restore to Original Folder" }
     /// The permanent-delete escape hatch for other-client deletions haunting
     /// Purgatory (BACKUPS.md §2.3): removes the vault copy + sidecar rows too.
     var deleteForeverLabel: String { count > 1 ? "Delete \(count) Forever" : "Delete Forever" }

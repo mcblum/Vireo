@@ -17,6 +17,9 @@ struct MailContextActions {
     /// when `liveState().isPurgatory` (owner ruling 2026-07-23: vault-only
     /// mail offers only Restore/Delete Forever, nowhere else in the menu).
     let restoreFromPurgatory: () -> Void
+    /// §2.4's second restore verb — back into the folder the message was
+    /// vaulted from (see `MessageActions.restoreOriginalLabel`).
+    let restoreFromPurgatoryToOriginal: () -> Void
     /// Delete Forever only reports the intent — the owning view confirms
     /// (one alert per node), same as every other destructive action here.
     let deleteForever: () -> Void
@@ -182,6 +185,8 @@ final class PMWebView: WKWebView {
                 items = [
                     ClosureMenuItem(s.restorePurgatoryLabel, symbol: "arrow.uturn.backward",
                                      handler: a.restoreFromPurgatory),
+                    ClosureMenuItem(s.restoreOriginalLabel, symbol: "folder",
+                                     handler: a.restoreFromPurgatoryToOriginal),
                     ClosureMenuItem(s.deleteForeverLabel, symbol: "trash.slash", handler: a.deleteForever),
                 ]
             } else {

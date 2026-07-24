@@ -44,6 +44,9 @@ struct MessageMenuItems: View {
         Button { state.restoreFromPurgatory(messageID: message.id) } label: {
             Label(actions.restorePurgatoryLabel, systemImage: "arrow.uturn.backward")
         }
+        Button { state.restoreFromPurgatoryToOriginal(messageID: message.id) } label: {
+            Label(actions.restoreOriginalLabel, systemImage: "folder")
+        }
         Button(role: .destructive) { onDeleteForever() } label: {
             Label(actions.deleteForeverLabel, systemImage: "trash.slash")
         }

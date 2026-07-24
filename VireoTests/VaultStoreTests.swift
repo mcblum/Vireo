@@ -1,3 +1,4 @@
+import SQLite3
 import XCTest
 @testable import Vireo
 
@@ -143,7 +144,7 @@ final class VaultStoreTests: XCTestCase {
     func test_markRestoreFailed_parksRows_outOfThePendingSet() async throws {
         let store = VaultStore()
         try await store.enqueueRestore(["a@x", "b@x"])
-        try await store.markRestoreFailed(["a@x"])
+        try await store.markRestoreFailed(["a@x"], reason: .missingVaultCopy)
         let pending = try await store.pendingRestoreIDs(limit: 10)
         XCTAssertEqual(pending, ["b@x"])
         let failed = try await store.failedRestoreCount()
@@ -154,16 +155,20 @@ final class VaultStoreTests: XCTestCase {
 
     /// Clearing failures must NOT take pending work with it: a job can end with
     /// both (Stop pressed after a failure), and the pending half has to survive
-    /// to be resumed.
-    func test_clearFailedRestores_leavesPendingWorkAlone() async throws {
+    /// to be resumed. Nor may one reason's sweep take the OTHER reason's rows —
+    /// orphaned rows outlive the run behind the destination picker.
+    func test_clearFailedRestores_isReasonScoped_leavesPendingAndOtherReasonAlone() async throws {
         let store = VaultStore()
-        try await store.enqueueRestore(["a@x", "b@x"])
-        try await store.markRestoreFailed(["a@x"])
-        try await store.clearFailedRestores()
+        try await store.enqueueRestore(["a@x", "b@x", "c@x"])
+        try await store.markRestoreFailed(["a@x"], reason: .missingVaultCopy)
+        try await store.markRestoreFailed(["b@x"], reason: .orphanedAccount)
+        try await store.clearFailedRestores(reason: .missingVaultCopy)
         let failed = try await store.failedRestoreCount()
-        XCTAssertEqual(failed, 0)
+        XCTAssertEqual(failed, 1, "the orphaned row must survive the missing-vault sweep")
+        let orphaned = try await store.orphanedRestoreIDs()
+        XCTAssertEqual(orphaned, ["b@x"])
         let pending = try await store.pendingRestoreIDs(limit: 10)
-        XCTAssertEqual(pending, ["b@x"], "pending work must survive a failure sweep")
+        XCTAssertEqual(pending, ["c@x"], "pending work must survive a failure sweep")
     }
 
     func test_enqueueRestore_isIdempotent_andLeavesParkedFailuresParked() async throws {
@@ -173,9 +178,80 @@ final class VaultStoreTests: XCTestCase {
         let count = try await store.pendingRestoreCount()
         XCTAssertEqual(count, 1)
 
-        try await store.markRestoreFailed(["a@x"])
+        try await store.markRestoreFailed(["a@x"], reason: .missingVaultCopy)
         try await store.enqueueRestore(["a@x"])
         let pending = try await store.pendingRestoreCount()
         XCTAssertEqual(pending, 0, "re-enqueuing a parked failure must not reopen doomed work")
+    }
+
+    /// The restore MODE rides the row: an original-folder restore that
+    /// survives a quit must resume as an original-folder restore.
+    func test_enqueueRestore_toOriginal_roundTripsTheMode() async throws {
+        let store = VaultStore()
+        try await store.enqueueRestore(["orig@x"], toOriginal: true)
+        try await store.enqueueRestore(["inbox@x"], toOriginal: false)
+        let rows = try await store.pendingRestores(limit: 10)
+        XCTAssertEqual(rows.first { $0.messageID == "orig@x" }?.toOriginal, true)
+        XCTAssertEqual(rows.first { $0.messageID == "inbox@x" }?.toOriginal, false)
+        XCTAssertNil(rows.first?.destMaildir, "no destination until the picker assigns one")
+    }
+
+    /// The destination picker's storage half: orphaned rows re-queue with the
+    /// chosen account and KEEP their own restore mode.
+    func test_assignDestinationAndRequeue_unparksOrphaned_keepsMode() async throws {
+        let store = VaultStore()
+        try await store.enqueueRestore(["o1@x"], toOriginal: true)
+        try await store.markRestoreFailed(["o1@x"], reason: .orphanedAccount)
+        let pendingWhileParked = try await store.pendingRestoreCount()
+        XCTAssertEqual(pendingWhileParked, 0)
+
+        try await store.assignDestinationAndRequeue(["o1@x"], destMaildir: "new-acct")
+        let rows = try await store.pendingRestores(limit: 10)
+        XCTAssertEqual(rows.count, 1)
+        XCTAssertEqual(rows[0].destMaildir, "new-acct")
+        XCTAssertEqual(rows[0].toOriginal, true, "the mode must survive the re-queue")
+        let orphaned = try await store.orphanedRestoreIDs()
+        XCTAssertTrue(orphaned.isEmpty)
+    }
+
+    /// A dev-cycle database created before `to_original`/`dest_maildir`
+    /// existed must be widened in place — otherwise every INSERT fails and
+    /// the silent `try?` call sites make restore do nothing, quietly.
+    func test_restoreQueue_narrowLegacyTable_isMigratedInPlace() async throws {
+        // Build the narrow shape directly, as a mid-cycle dev build would have.
+        var raw: OpaquePointer?
+        XCTAssertEqual(sqlite3_open(tempDB.path, &raw), SQLITE_OK)
+        XCTAssertEqual(sqlite3_exec(raw, """
+            CREATE TABLE restore_queue (
+              message_id  TEXT PRIMARY KEY,
+              failed      INTEGER NOT NULL DEFAULT 0,
+              enqueued_at REAL NOT NULL
+            );
+            INSERT INTO restore_queue VALUES ('legacy@x', 0, 1.0);
+            """, nil, nil, nil), SQLITE_OK)
+        sqlite3_close(raw)
+
+        let store = VaultStore()
+        try await store.enqueueRestore(["fresh@x"], toOriginal: true)   // needs the new columns
+        let rows = try await store.pendingRestores(limit: 10)
+        XCTAssertEqual(Set(rows.map(\.messageID)), ["legacy@x", "fresh@x"])
+        XCTAssertEqual(rows.first { $0.messageID == "legacy@x" }?.toOriginal, false,
+                       "legacy rows default to the inbox mode")
+    }
+
+    // MARK: - orig_folder lookup (the restore-to-original read path)
+
+    func test_origFolders_returnsRecordedFolderPerMessage() async throws {
+        let store = VaultStore()
+        try await store.recordBatch([
+            .init(inode: 1, vaultPath: "/v/a1", messageID: "m1@x", contentSHA: "s1",
+                  origFolder: "Archive", origFilename: "f1", vaultedAt: Date()),
+            .init(inode: 2, vaultPath: "/v/a2", messageID: "m2@x", contentSHA: "s2",
+                  origFolder: "Lists/News", origFilename: "f2", vaultedAt: Date()),
+        ])
+        let folders = try await store.origFolders(forMessageIDs: ["m1@x", "m2@x", "missing@x"])
+        XCTAssertEqual(folders["m1@x"], "Archive")
+        XCTAssertEqual(folders["m2@x"], "Lists/News")
+        XCTAssertNil(folders["missing@x"], "unknown ids are absent — the caller falls back to INBOX")
     }
 }

@@ -36,17 +36,22 @@ all deferred to a later phase per BACKUPS-IMPL.md's stage logs:
   Progress and a Stop control live in the message-list footer (jobs of ≥25 messages).
   Stop is exactly equivalent to quitting: the queue is durable, so either resumes at
   the next launch.
-- **Orphaned-account restore is detected but not yet solvable in-app (Phase B).** A
-  purgatoried message whose owning account (the vault path's account segment) no longer
-  matches any configured account is parked with an honest notice ("belongs to an
-  account that's no longer in Vireo") — the vault copy is safe, Vireo just has nowhere
-  to put it. Phase B design (ruled 2026-07-24): a **restore-destination picker** on the
-  failure notice / Purgatory nest — "Restore N messages to: [account ▾]" — NOT a
-  persistent old-account→new-account mapping table (one decision at restore time, no
-  stored mapping to go stale; multi-account batches with LIVE owners keep routing
-  per-message automatically and never see the picker).
-- **Restore to original folder is Phase B.** Only "Restore to Inbox" exists. The
-  sidecar's `orig_folder` column is already populated (Stage 1) for Phase B to read.
+- **Orphaned-account restore → the destination picker, SHIPPED in 0.0.53** (ruled +
+  ratified 2026-07-24). A purgatoried message whose owning account (the vault path's
+  account segment) no longer matches any configured account parks durably in the queue
+  (`failed = 2`) and raises a confirmationDialog — one button per configured account,
+  "Leave in Purgatory" to decline. Deliberately NOT a persistent old→new account
+  mapping table: one decision at restore time, no stored mapping to go stale.
+  Multi-account batches with LIVE owners route per-message automatically and never see
+  the picker; the chosen account is a per-row FALLBACK, and rows keep their own restore
+  mode through the retry. An unanswered picker re-offers at the next launch (the rows
+  are the state); Cancel drops them and the mail stays safely purgatoried.
+- **Restore to original folder SHIPPED in 0.0.53** (§2.4's second verb, all five
+  purgatory action surfaces via the `MessageActions` oracle). Rides the same durable
+  queue — each row carries its restore MODE (`to_original`), so a quit mid-job resumes
+  with the right semantics. Non-inbox destinations do NOT gain `tag:inbox` (Archive
+  returns to Archive without surfacing in the inbox); an id with no recorded
+  `orig_folder` falls back to Inbox rather than failing.
 - **Drafts are excluded from vaulting.** `VaultKeeper` skips Drafts-role folders
   entirely (folder-role override, or a bare "Drafts" path-component fallback) — a
   draft can never become vault-only, so it needs no tombstone or Purgatory handling.

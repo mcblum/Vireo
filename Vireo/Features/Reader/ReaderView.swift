@@ -494,6 +494,7 @@ struct ReaderView: View {
             // see `AppState.restoreFromPurgatory`. Delete Forever only
             // reports the intent; PurgatoryDeleteForeverConfirm confirms.
             restoreFromPurgatory: { state.restoreFromPurgatory(messageID: m.id); leaveView() },
+            restoreFromPurgatoryToOriginal: { state.restoreFromPurgatoryToOriginal(messageID: m.id); leaveView() },
             deleteForever: { deleteForeverTarget = [m.id] },
             spam:         { state.messageActions(for: m).spamAction.isRescue
                               ? state.markNotSpam(messageID: m.id)
@@ -816,6 +817,10 @@ struct ReaderView: View {
                     state.restoreFromPurgatory(messageID: m.id)
                     advancePastCurrent()
                 }
+                Button(actions.restoreOriginalLabel) {
+                    state.restoreFromPurgatoryToOriginal(messageID: m.id)
+                    advancePastCurrent()
+                }
                 Button(actions.deleteForeverLabel, role: .destructive) {
                     deleteForeverTarget = [m.id]
                 }
@@ -915,6 +920,10 @@ struct ReaderView: View {
             HStack(spacing: 2) {
                 TriageButton(systemName: "arrow.uturn.backward", help: actions.restorePurgatoryLabel) {
                     state.restoreFromPurgatory(messageID: m.id)
+                    advancePastCurrent()
+                }
+                TriageButton(systemName: "folder", help: actions.restoreOriginalLabel) {
+                    state.restoreFromPurgatoryToOriginal(messageID: m.id)
                     advancePastCurrent()
                 }
                 TriageButton(systemName: "trash.slash", help: actions.deleteForeverLabel) {

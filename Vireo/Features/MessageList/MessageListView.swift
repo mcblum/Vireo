@@ -246,6 +246,9 @@ struct MessageListView: View {
         // must stay OUTSIDE the hit-test-dead region (see ComposeCoveredGate —
         // dead toolbar items collapse the titlebar). The strip row gates itself.
         .modifier(ComposeCoveredGate())
+        // Orphaned-restore destination picker — its own modifier/node (the
+        // ClearPurgatoryConfirm pattern; rule: one alert per view node).
+        .modifier(PurgatoryDestinationPicker(state: state))
         // The system split divider to the reader is hidden (its color was too dark);
         // draw our own trailing hairline in the standard separator color so it matches
         // every other divider in the app.
@@ -970,7 +973,7 @@ struct MessageListView: View {
 
     // MARK: - Triage actions
 
-    private enum Action { case archive, trash, restore, restoreFromPurgatory, move(MailFolder), markSpam, notSpam, toggleFlag, toggleUnread, reply, replyAll, forward, snooze(Date), remind(Date) }
+    private enum Action { case archive, trash, restore, restoreFromPurgatory, restoreFromPurgatoryToOriginal, move(MailFolder), markSpam, notSpam, toggleFlag, toggleUnread, reply, replyAll, forward, snooze(Date), remind(Date) }
 
     /// Run a triage verb on one or more threads (a single row, the whole
     /// selection, or a right-click target set). For actions that remove threads
@@ -1000,6 +1003,9 @@ struct MessageListView: View {
             // Hardlink-back, not an IMAP move — see AppState.restoreFromPurgatory.
             dismiss(targets)
             state.restoreFromPurgatory(targets)
+        case .restoreFromPurgatoryToOriginal:
+            dismiss(targets)
+            state.restoreFromPurgatoryToOriginal(targets)
         case .move(let folder):
             dismiss(targets)
             state.move(targets, to: folder)
@@ -1109,6 +1115,9 @@ struct MessageListView: View {
     @ViewBuilder private func purgatoryContextMenu(actions: MessageActions, targets: [ThreadSummary]) -> some View {
         Button { perform(.restoreFromPurgatory, on: targets) } label: {
             Label(actions.restorePurgatoryLabel, systemImage: "arrow.uturn.backward")
+        }
+        Button { perform(.restoreFromPurgatoryToOriginal, on: targets) } label: {
+            Label(actions.restoreOriginalLabel, systemImage: "folder")
         }
         Button(role: .destructive) { deleteForeverTarget = .threads(targets) } label: {
             Label(actions.deleteForeverLabel, systemImage: "trash.slash")
@@ -1512,6 +1521,50 @@ struct MessageListView: View {
 
 /// Bottom bar: a determinate sync bar (while pulling) over a row with the sync
 /// status on the left and the message total on the right. Split out of
+/// The orphaned-restore destination picker (BACKUPS.md §2.4, ruled
+/// 2026-07-24): N purgatoried messages belong to accounts no longer in
+/// Vireo — one button per configured account, Cancel leaves them safely in
+/// Purgatory. A confirmationDialog (not a custom sheet): the choice is a
+/// short flat list of accounts made once, exactly the shape the system
+/// control renders natively — and one decision AT RESTORE TIME was the
+/// ruling, no persistent mapping to go stale. Its own ViewModifier so the
+/// dialog gets its own node (ClearPurgatoryConfirm's pattern; stacked
+/// presenters on one node silently drop all but the last on macOS).
+private struct PurgatoryDestinationPicker: ViewModifier {
+    @ObservedObject var state: AppState
+
+    func body(content: Content) -> some View {
+        content.confirmationDialog(
+            title,
+            isPresented: Binding(
+                get: { state.purgatoryDestinationPrompt != nil },
+                // The (.cancel) button and outside-dismiss both land here —
+                // both mean "not now": rows stay parked for a later launch's
+                // re-offer rather than being dropped. Explicit Cancel is the
+                // drop; see the button below.
+                set: { if !$0 { state.purgatoryDestinationPrompt = nil } }
+            ),
+            titleVisibility: .visible
+        ) {
+            ForEach(state.accounts) { account in
+                Button(account.displayName.isEmpty ? account.address : account.displayName) {
+                    state.retryOrphanedRestores(into: account)
+                }
+            }
+            Button("Leave in Purgatory", role: .cancel) { state.cancelOrphanedRestores() }
+        } message: {
+            Text("Their vault copies are intact. Pick an account to restore them into, or leave them in Purgatory.")
+        }
+    }
+
+    private var title: String {
+        let n = state.purgatoryDestinationPrompt?.count ?? 0
+        return n == 1
+            ? "1 message belongs to an account that's no longer in Vireo."
+            : "\(n) messages belong to accounts that are no longer in Vireo."
+    }
+}
+
 /// MessageListView so the high-frequency SyncActivity progress ticks (~100 per
 /// big pull) re-render only this small view — the list body never reads them.
 private struct SyncFooter: View {

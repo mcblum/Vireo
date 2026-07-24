@@ -81,7 +81,8 @@ final class PurgatoryEngineTests: XCTestCase {
                         reconcileIndex: @escaping () async -> Void = {},
                         reindexOnly: (() async -> Void)? = nil,
                         notifyOpFailed: @escaping (String) -> Void = { _ in },
-                        restoreProgress: @escaping ((done: Int, total: Int)?) -> Void = { _ in }
+                        restoreProgress: @escaping ((done: Int, total: Int)?) -> Void = { _ in },
+                        promptDestination: @escaping (Int) -> Void = { _ in }
     ) -> PurgatoryEngine {
         PurgatoryEngine(notmuch: notmuch, vaultStore: store,
                         hooks: .init(accounts: { accounts.isEmpty ? [self.account] : accounts },
@@ -89,7 +90,8 @@ final class PurgatoryEngineTests: XCTestCase {
                                     reconcileIndex: reconcileIndex,
                                     reindexOnly: reindexOnly ?? reconcileIndex,
                                     notifyOpFailed: notifyOpFailed,
-                                    restoreProgress: restoreProgress))
+                                    restoreProgress: restoreProgress,
+                                    promptRestoreDestination: promptDestination))
     }
 
     /// Drive one message all the way to purgatory-tagged, vault-only state
@@ -714,10 +716,10 @@ final class PurgatoryEngineTests: XCTestCase {
 
     /// The 0.0.53 ordering change (BACKUPS.md §2.4): restore hardlinks and
     /// INDEXES before it flips any tag, so a failure has nothing to roll back —
-    /// the message is simply never tagged. Previously the tag flipped first and
-    /// a failure re-tagged it, which at DR scale meant racing `reconcile()` for
-    /// the whole length of the job.
-    func test_restoreToInbox_unresolvableAccount_neverTags_surfacesFailure() async throws {
+    /// the message is simply never tagged. And an orphaned-account failure is
+    /// not a dead end any more: it raises the destination-picker prompt
+    /// (ratified 2026-07-24) with the rows durably parked behind it.
+    func test_restoreToInbox_unresolvableAccount_neverTags_promptsForDestination() async throws {
         // The failure path exercised here is "no owning account resolves for
         // this vault path" — NOT a genuinely missing vault file: if the
         // vault file itself were gone with nothing hardlinked in its place,
@@ -727,13 +729,15 @@ final class PurgatoryEngineTests: XCTestCase {
         // failure shape: the vault copy survives; only the account lookup fails.
         let id = "broken-vault@vireo.test"
         var failures: [String] = []
+        var prompts: [Int] = []
         let (notmuch, store, _) = try await purgatoriedMessage(id: id)
         let otherAccount = Account(displayName: "Other", address: "o@x.example", username: "o",
                                    server: "S", maildir: "other-acct", keychainService: "O",
                                    authMethod: .password)
         let brokenEngine = engine(notmuch: notmuch, store: store, accounts: [otherAccount],
                                   reconcileIndex: { try? await self.notmuchNew() },
-                                  notifyOpFailed: { failures.append($0) })
+                                  notifyOpFailed: { failures.append($0) },
+                                  promptDestination: { prompts.append($0) })
 
         await brokenEngine.restoreToInbox(ids: [id])
 
@@ -742,22 +746,86 @@ final class PurgatoryEngineTests: XCTestCase {
                      "a failed restore must leave the message purgatory-tagged")
         XCTAssertFalse(msg.tags.contains("inbox"),
                       "a failed restore must never leave tag:inbox on a message with no file anywhere")
-        XCTAssertEqual(failures.count, 1, "a hardlink failure must surface exactly one notice")
-        XCTAssertTrue(failures[0].contains("no longer in Vireo"),
-                      "the notice must name the REAL reason — an orphaned account, not a " +
-                      "'missing vault copy' (the pre-0.0.53 message pointed users at the wrong fix): \(failures[0])")
+        XCTAssertEqual(prompts, [1], "an orphaned failure raises the destination picker, once, with the count")
+        XCTAssertTrue(failures.isEmpty, "orphaned mail gets the picker, not a dead-end notice")
 
-        // The vault copy itself must be untouched by a failed restore.
+        // The vault copy itself must be untouched by a failed restore, and the
+        // parked row must survive (durably) behind the unanswered picker.
         let vaultPaths = try await store.vaultPaths(forMessageID: id)
         XCTAssertEqual(vaultPaths.count, 1)
+        let orphaned = try await store.orphanedRestoreIDs()
+        XCTAssertEqual(orphaned, [id])
 
-        // The parked failure must not haunt the next launch: a job clears its
-        // own failures once it has reported them, so the resume check sees an
-        // empty queue rather than re-running doomed work forever.
-        let pending = try await store.pendingRestoreCount()
+        // A fresh launch with the picker still unanswered re-offers it.
+        await brokenEngine.resumePendingRestore()
+        XCTAssertEqual(prompts, [1, 1], "an unanswered picker must re-offer at the next launch")
+
+        // The picker's answer: the chosen account adopts the message.
+        await brokenEngine.retryOrphanedRestores(destMaildir: otherAccount.maildir)
+        let restored = try await notmuch.show(messageID: id)
+        XCTAssertTrue(restored.tags.contains("inbox"))
+        XCTAssertFalse(restored.tags.contains(PurgatoryEngine.purgatoryTag))
+        let destNew = tempMail.appendingPathComponent("other-acct/INBOX/new", isDirectory: true)
+        let entries = (try? FileManager.default.contentsOfDirectory(atPath: destNew.path)) ?? []
+        XCTAssertEqual(entries.count, 1, "the chosen account's INBOX must receive the hardlink")
         let failed = try await store.failedRestoreCount()
-        XCTAssertEqual(pending, 0, "a reported failure leaves nothing pending")
-        XCTAssertEqual(failed, 0, "reported failures are cleared, not left to re-run every launch")
+        XCTAssertEqual(failed, 0, "answering the picker drains the parked rows")
+    }
+
+    /// The picker's Cancel: parked rows are dropped, the messages stay safely
+    /// purgatoried, and the next launch does NOT re-prompt.
+    func test_orphanedRestore_cancel_dropsParkedRows_staysInPurgatory() async throws {
+        let id = "cancel-orphan@vireo.test"
+        var prompts: [Int] = []
+        let (notmuch, store, _) = try await purgatoriedMessage(id: id)
+        let otherAccount = Account(displayName: "Other", address: "o@x.example", username: "o",
+                                   server: "S", maildir: "other-acct", keychainService: "O",
+                                   authMethod: .password)
+        let eng = engine(notmuch: notmuch, store: store, accounts: [otherAccount],
+                         reconcileIndex: { try? await self.notmuchNew() },
+                         promptDestination: { prompts.append($0) })
+
+        await eng.restoreToInbox(ids: [id])
+        XCTAssertEqual(prompts, [1])
+        await eng.cancelOrphanedRestores()
+
+        let msg = try await notmuch.show(messageID: id)
+        XCTAssertTrue(msg.tags.contains(PurgatoryEngine.purgatoryTag), "cancel declines the restore; the mail stays put")
+        let orphaned = try await store.orphanedRestoreIDs()
+        XCTAssertTrue(orphaned.isEmpty)
+        await eng.resumePendingRestore()
+        XCTAssertEqual(prompts, [1], "a cancelled picker must not haunt the next launch")
+    }
+
+    /// §2.4's second verb: back into the folder the message was vaulted FROM.
+    /// An Archive message returns to Archive — with NO inbox tag (restoring an
+    /// archived message must not surface it in the inbox).
+    func test_restoreToOriginalFolder_hardlinksIntoRecordedFolder_noInboxTag() async throws {
+        let id = "orig-archive@vireo.test"
+        let orig = try writeMessage(folder: "Archive", messageID: id)
+        try await notmuchNew()
+        let notmuch = NotmuchClient()
+        let store = VaultStore()
+        let vk = VaultKeeper(store: store, hooks: .init(vaultEnabled: { true }))
+        await vk.vault(accounts: [account])
+        try await notmuchNew()
+        let eng = engine(notmuch: notmuch, store: store, reconcileIndex: { try? await self.notmuchNew() })
+        await eng.reconcile()   // prime
+        try FileManager.default.removeItem(atPath: orig)
+        try await notmuchNew()
+        await eng.reconcile()   // sweep
+
+        await eng.restoreToOriginalFolder(ids: [id])
+
+        let msg = try await notmuch.show(messageID: id)
+        XCTAssertFalse(msg.tags.contains(PurgatoryEngine.purgatoryTag), "restored — must leave Purgatory")
+        XCTAssertFalse(msg.tags.contains("inbox"), "an Archive restore must NOT gain tag:inbox")
+        let archiveNew = tempMail.appendingPathComponent("acct/Archive/new", isDirectory: true)
+        let entries = (try? FileManager.default.contentsOfDirectory(atPath: archiveNew.path)) ?? []
+        XCTAssertEqual(entries.count, 1, "the file must return to the folder it was vaulted from")
+        let inboxNew = tempMail.appendingPathComponent("acct/INBOX/new", isDirectory: true)
+        let inboxEntries = (try? FileManager.default.contentsOfDirectory(atPath: inboxNew.path)) ?? []
+        XCTAssertTrue(inboxEntries.isEmpty, "nothing may leak into INBOX on an original-folder restore")
     }
 
     /// One restore batch spanning TWO accounts: each message must hardlink

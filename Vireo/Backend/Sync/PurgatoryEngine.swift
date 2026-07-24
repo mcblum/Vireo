@@ -61,6 +61,13 @@ final class PurgatoryEngine {
         /// 500 that's ~200 updates across a 100k restore, the same order as a
         /// big sync's progress ticks.
         var restoreProgress: @MainActor ((done: Int, total: Int)?) -> Void = { _ in }
+        /// N restorable messages belong to accounts no longer configured —
+        /// ask the user which account should adopt them (the ruled Phase B
+        /// destination picker; ratified 2026-07-24). The ids stay durably
+        /// parked in `restore_queue` until `retryOrphanedRestores(destMaildir:)`
+        /// or `cancelOrphanedRestores()` answers — so an unanswered prompt
+        /// re-offers at the next launch instead of evaporating.
+        var promptRestoreDestination: @MainActor (Int) -> Void = { _ in }
     }
 
     /// The tag Purgatory messages carry (BACKUPS.md §2.2). "Purgatory" is the
@@ -221,24 +228,54 @@ final class PurgatoryEngine {
     /// is never a second, less-tested code path.
     func restoreToInbox(ids: [String]) async {
         guard !ids.isEmpty else { return }
-        try? await vaultStore.enqueueRestore(ids)
+        try? await vaultStore.enqueueRestore(ids, toOriginal: false)
         await runRestoreQueue()
     }
 
-    /// Launch hook: finish a restore the last session didn't. No-op when the
-    /// queue is empty, which is the overwhelmingly common case.
+    /// Restore ids into the folder each was vaulted FROM (the sidecar's
+    /// `orig_folder`, recorded by Stage 1 for exactly this) — BACKUPS.md
+    /// §2.4's second verb. Same queue, same chunking, same resume; only the
+    /// per-row hardlink target differs. An id with no recorded folder falls
+    /// back to INBOX rather than failing — a restored-somewhere message beats
+    /// a parked one.
+    func restoreToOriginalFolder(ids: [String]) async {
+        guard !ids.isEmpty else { return }
+        try? await vaultStore.enqueueRestore(ids, toOriginal: true)
+        await runRestoreQueue()
+    }
+
+    /// The destination picker's answer: un-park the orphaned rows onto
+    /// `destMaildir` and run them. Each row keeps its own restore MODE.
+    func retryOrphanedRestores(destMaildir: String) async {
+        let ids = (try? await vaultStore.orphanedRestoreIDs()) ?? []
+        guard !ids.isEmpty else { return }
+        try? await vaultStore.assignDestinationAndRequeue(ids, destMaildir: destMaildir)
+        DebugLog.log("purgatory restore: retrying \(ids.count) orphaned message(s) into \(destMaildir)")
+        await runRestoreQueue()
+    }
+
+    /// The picker's Cancel: drop the parked rows. The messages stay safely in
+    /// Purgatory (still tagged, vault copies untouched) — cancelling declines
+    /// the restore, it doesn't discard anything.
+    func cancelOrphanedRestores() async {
+        try? await vaultStore.clearFailedRestores(reason: .orphanedAccount)
+    }
+
+    /// Launch hook: finish a restore the last session didn't — and re-offer
+    /// the destination picker for orphaned rows a previous session parked but
+    /// never answered. No-op when the queue is empty (the common case).
     func resumePendingRestore() async {
         let pending = (try? await vaultStore.pendingRestoreCount()) ?? 0
-        guard pending > 0 else {
-            // Failures parked by a finished job are reported at the time; don't
-            // let them linger and make every future launch look like it has work.
-            if (try? await vaultStore.failedRestoreCount()) ?? 0 > 0 {
-                try? await vaultStore.clearFailedRestores()
-            }
-            return
+        if pending > 0 {
+            DebugLog.log("purgatory restore: resuming \(pending) message(s) left from the last session")
+            await runRestoreQueue(isResume: true)
+            return   // the run itself re-prompts for any orphaned rows
         }
-        DebugLog.log("purgatory restore: resuming \(pending) message(s) left from the last session")
-        await runRestoreQueue(isResume: true)
+        let orphaned = (try? await vaultStore.orphanedRestoreIDs())?.count ?? 0
+        if orphaned > 0 {
+            DebugLog.log("purgatory restore: \(orphaned) orphaned message(s) still await a destination")
+            hooks.promptRestoreDestination(orphaned)
+        }
     }
 
     /// Stop after the current chunk (the footer's Stop button). The queue is
@@ -272,7 +309,7 @@ final class PurgatoryEngine {
         var done = 0, indexedAny = false
         var missingCount = 0, orphanedCount = 0
         while !restoreStopRequested {
-            let chunk = (try? await vaultStore.pendingRestoreIDs(limit: Self.effectiveRestoreChunkSize)) ?? []
+            let chunk = (try? await vaultStore.pendingRestores(limit: Self.effectiveRestoreChunkSize)) ?? []
             guard !chunk.isEmpty else { break }
             // Recomputed per chunk rather than latched at the start: a Restore
             // gesture DURING a job adds to the queue, and the bar should grow
@@ -282,7 +319,8 @@ final class PurgatoryEngine {
 
             let result = await restoreChunk(chunk)
             try? await vaultStore.finishRestore(result.restored)
-            try? await vaultStore.markRestoreFailed(result.missing + result.orphaned)
+            try? await vaultStore.markRestoreFailed(result.missing, reason: .missingVaultCopy)
+            try? await vaultStore.markRestoreFailed(result.orphaned, reason: .orphanedAccount)
             done += result.restored.count
             missingCount += result.missing.count
             orphanedCount += result.orphaned.count
@@ -301,39 +339,29 @@ final class PurgatoryEngine {
         // actually did work; a no-op run shouldn't churn the whole index.
         if indexedAny || done > 0 { await hooks.reconcileIndex() }
 
-        let failedCount = missingCount + orphanedCount
-        if done > 0 || failedCount > 0 {
+        if done > 0 || missingCount > 0 || orphanedCount > 0 {
             DebugLog.log("purgatory restore: \(done) restored, \(missingCount) missing-vault, " +
                          "\(orphanedCount) orphaned-account" + (restoreStopRequested ? " (stopped early)" : ""))
         }
-        guard failedCount > 0 else { return }
-        // Clears ONLY the parked failures — a Stop that left pending work must
-        // not lose it (that's what makes Stop equivalent to quitting).
-        try? await vaultStore.clearFailedRestores()
-        hooks.notifyOpFailed(Self.failureNotice(missing: missingCount, orphaned: orphanedCount))
+        // Missing vault copies are a dead end: report and clear. Orphaned rows
+        // are NOT cleared — they stay parked (durably) behind the destination
+        // picker the prompt hook raises; retry/cancel resolves them.
+        if missingCount > 0 {
+            try? await vaultStore.clearFailedRestores(reason: .missingVaultCopy)
+            hooks.notifyOpFailed(Self.missingVaultNotice(count: missingCount))
+        }
+        if orphanedCount > 0 {
+            hooks.promptRestoreDestination(orphanedCount)
+        }
     }
 
-    /// The end-of-job failure notice, honest about WHY (ops never end in
-    /// silence — and the message must not lie: the pre-0.0.53 text blamed a
-    /// "missing vault copy" even when the real problem was the owning account
-    /// having been removed from Vireo, which points the user at exactly the
-    /// wrong fix). Pure/testable. When Phase B grows a "restore to a chosen
-    /// account" picker (BACKUPS.md §2.4), the orphaned branch should offer it.
-    nonisolated static func failureNotice(missing: Int, orphaned: Int) -> String {
-        let total = missing + orphaned
-        switch (missing > 0, orphaned > 0) {
-        case (true, false):
-            return total > 1
-                ? "Couldn't restore \(total) messages — their vault copy is missing."
-                : "Couldn't restore — the message's vault copy is missing."
-        case (false, true):
-            return total > 1
-                ? "Couldn't restore \(total) messages — they belong to an account that's no longer in Vireo."
-                : "Couldn't restore — the message belongs to an account that's no longer in Vireo."
-        default:
-            return "Couldn't restore \(total) messages — some vault copies are missing, " +
-                   "others belong to an account that's no longer in Vireo."
-        }
+    /// The dead-end failure notice (ops never end in silence). Orphaned-account
+    /// failures don't get a notice — they get the destination picker, an
+    /// actionable flip instead of a dead label (the `spamAction` principle).
+    nonisolated static func missingVaultNotice(count: Int) -> String {
+        count > 1
+            ? "Couldn't restore \(count) messages — their vault copy is missing."
+            : "Couldn't restore — the message's vault copy is missing."
     }
 
     /// One chunk: resolve every id's CURRENT files in a single notmuch call,
@@ -357,15 +385,23 @@ final class PurgatoryEngine {
     /// `TriageEngine.capturedFiles` uses for live mail. The owning account comes
     /// from the vault path's own `<acctMaildir>` segment — the sidecar's
     /// `orig_folder` names the SOURCE folder, not the account.
-    private func restoreChunk(_ ids: [String]) async -> (restored: [String], missing: [String], orphaned: [String], indexed: Bool) {
+    private func restoreChunk(_ rows: [VaultStore.PendingRestore]) async -> (restored: [String], missing: [String], orphaned: [String], indexed: Bool) {
+        let ids = rows.map(\.messageID)
         let sets = (try? await notmuch.fileSets(forMessageIDs: ids, lane: .background)) ?? []
         let filesByID = Dictionary(sets.map { ($0.id, $0.files) }, uniquingKeysWith: { a, _ in a })
+        // Original-folder rows need the sidecar's recorded source folder; one
+        // batched read per chunk, missing entries fall back to INBOX below.
+        let wantsOriginal = rows.filter(\.toOriginal).map(\.messageID)
+        let origFolders = wantsOriginal.isEmpty
+            ? [:] : ((try? await vaultStore.origFolders(forMessageIDs: wantsOriginal)) ?? [:])
 
-        var linked: [String] = []      // hardlinked this pass
-        var alreadyLive: [String] = [] // already had a non-vault file — tag only
-        var missing: [String] = []     // no vault file to restore from
-        var orphaned: [String] = []    // vault file exists; owning account is gone
-        for id in ids {
+        var linkedInbox: [String] = []     // hardlinked, destined for an INBOX
+        var linkedElsewhere: [String] = [] // hardlinked into a non-inbox folder
+        var alreadyLive: [String] = []     // already had a non-vault file — tag only
+        var missing: [String] = []         // no vault file to restore from
+        var orphaned: [String] = []        // vault file exists; owning account gone, no dest
+        for row in rows {
+            let id = row.messageID
             guard let files = filesByID[id], !files.isEmpty else {
                 DebugLog.warn("purgatory restore: no current file for \(id)")
                 missing.append(id)
@@ -376,46 +412,68 @@ final class PurgatoryEngine {
             // it just still needs its tag flipped. NOT a failure, and NOT a
             // second hardlink (which would become a duplicate on the server).
             guard Self.isVaultOnly(files) else { alreadyLive.append(id); continue }
-            switch hardlinkBackToInbox(id, vaultFiles: Self.vaultFiles(among: files)) {
-            case .linked: linked.append(id)
+            let folder = row.toOriginal ? (origFolders[id] ?? "INBOX") : "INBOX"
+            switch hardlinkBack(id, vaultFiles: Self.vaultFiles(among: files),
+                                folder: folder, destMaildir: row.destMaildir) {
+            case .linked:
+                if folder == "INBOX" { linkedInbox.append(id) } else { linkedElsewhere.append(id) }
             case .missingVaultCopy: missing.append(id)
             case .orphanedAccount: orphaned.append(id)
             }
         }
 
-        if !linked.isEmpty { await hooks.reindexOnly() }
+        if !(linkedInbox.isEmpty && linkedElsewhere.isEmpty) { await hooks.reindexOnly() }
+        let indexed = !(linkedInbox.isEmpty && linkedElsewhere.isEmpty)
 
-        let toTag = linked + alreadyLive
-        guard !toTag.isEmpty else { return ([], missing, orphaned, !linked.isEmpty) }
-        try? await notmuch.tag(add: ["inbox"], remove: [Self.purgatoryTag],
-                               matching: AppState.idSelector(toTag), lane: .background)
-        hooks.bumpInboxVersion()
-        return (toTag, missing, orphaned, !linked.isEmpty)
+        // Two tag flips: inbox-destined mail gains `inbox`; mail restored to
+        // its original non-inbox folder must NOT (Archive back to Archive
+        // doesn't reappear in the inbox — and inbox hygiene would fight the
+        // tag on the next pass anyway). `alreadyLive` rides the inbox write:
+        // it only occurs on the inbox path in practice (resume/other-client
+        // cases), and hygiene corrects any edge on the next sync tick.
+        let inboxSet = linkedInbox + alreadyLive
+        if !inboxSet.isEmpty {
+            try? await notmuch.tag(add: ["inbox"], remove: [Self.purgatoryTag],
+                                   matching: AppState.idSelector(inboxSet), lane: .background)
+        }
+        if !linkedElsewhere.isEmpty {
+            try? await notmuch.tag(remove: [Self.purgatoryTag],
+                                   matching: AppState.idSelector(linkedElsewhere), lane: .background)
+        }
+        let restored = inboxSet + linkedElsewhere
+        if !restored.isEmpty { hooks.bumpInboxVersion() }
+        return (restored, missing, orphaned, indexed)
     }
 
-    /// Why one id's hardlink-back didn't happen (or that it did) — kept as
-    /// distinct reasons so the end-of-job notice can tell the user the truth
-    /// (`failureNotice`). `orphanedAccount` = the vault path names an account
-    /// maildir no configured account claims: the mail is SAFE in the vault,
-    /// Vireo just has nowhere to put it (deleted account, or a maildir
-    /// renamed outside Vireo). Phase B's restore-destination picker is the
-    /// real fix for that case.
+    /// Why one id's hardlink-back didn't happen (or that it did).
+    /// `orphanedAccount` = the vault path names an account maildir no
+    /// configured account claims (deleted account, or a maildir renamed
+    /// outside Vireo) AND the row carries no user-chosen destination: the
+    /// mail is SAFE in the vault, Vireo just has nowhere to put it — the
+    /// destination picker resolves it.
     private enum HardlinkOutcome { case linked, missingVaultCopy, orphanedAccount }
 
-    /// Link one id's vault file into its owning account's `INBOX/new`.
-    /// Synchronous — the caller has already resolved the file set for the
-    /// whole chunk.
-    private func hardlinkBackToInbox(_ id: String, vaultFiles: [String]) -> HardlinkOutcome {
+    /// Link one id's vault file into `<account>/<folder>/new`, where the
+    /// account is the vault path's owner, or the row's `destMaildir` fallback
+    /// when no configured account claims it. Synchronous — the caller has
+    /// already resolved the file set for the whole chunk.
+    private func hardlinkBack(_ id: String, vaultFiles: [String],
+                              folder: String, destMaildir: String?) -> HardlinkOutcome {
         guard let vaultPath = vaultFiles.first else {
             DebugLog.warn("purgatory restore: no current vault file for \(id)")
             return .missingVaultCopy
         }
-        guard let acctMaildir = Self.accountMaildir(fromVaultPath: vaultPath),
-              let account = hooks.accounts().first(where: { $0.maildir == acctMaildir }) else {
+        let owner = Self.accountMaildir(fromVaultPath: vaultPath)
+            .flatMap { m in hooks.accounts().first { $0.maildir == m } }
+        // The fallback must itself resolve to a CONFIGURED account — a stale
+        // destination (picked, then that account deleted too) re-parks as
+        // orphaned rather than hardlinking into a dead maildir.
+        let fallback = destMaildir.flatMap { m in hooks.accounts().first { $0.maildir == m } }
+        guard let account = owner ?? fallback else {
             DebugLog.warn("purgatory restore: no configured account owns \(id) (vault path \(vaultPath))")
             return .orphanedAccount
         }
-        let destDir = "\(MbsyncConfig.maildirRoot)/\(account.maildir)/INBOX/new"
+        let destDir = "\(MbsyncConfig.maildirRoot)/\(account.maildir)/\(folder)/new"
         do {
             _ = try MaildirMessage.hardlink(from: vaultPath, intoDir: destDir)
             return .linked

@@ -537,7 +537,34 @@ final class AppState: ObservableObject {
                      notifyOpFailed: { [weak self] in self?.undoModel.showNotice($0) },
                      restoreProgress: { [weak self] p in
                          self?.syncActivity.restore = p.map { .init(done: $0.done, total: $0.total) }
+                     },
+                     promptRestoreDestination: { [weak self] count in
+                         self?.purgatoryDestinationPrompt = .init(count: count)
                      }))
+
+    /// The orphaned-restore destination picker's payload (BACKUPS.md §2.4,
+    /// ruled 2026-07-24): N purgatoried messages belong to accounts no longer
+    /// configured and the user must choose which account adopts them. UI
+    /// presentation state in the `presentAddAccount`/`showOnboarding` mold —
+    /// justified as @Published because a confirmationDialog somewhere in the
+    /// window must observe it; the durable truth (WHICH ids) stays in the
+    /// vault sidecar's restore_queue, so this is display-only.
+    struct PurgatoryDestinationPrompt: Identifiable, Equatable {
+        let id = UUID()
+        let count: Int
+    }
+    @Published var purgatoryDestinationPrompt: PurgatoryDestinationPrompt?
+
+    /// The picker's answer/cancel (see PurgatoryEngine.retryOrphanedRestores /
+    /// cancelOrphanedRestores for semantics).
+    func retryOrphanedRestores(into account: Account) {
+        purgatoryDestinationPrompt = nil
+        Task { await self.purgatoryEngine.retryOrphanedRestores(destMaildir: account.maildir) }
+    }
+    func cancelOrphanedRestores() {
+        purgatoryDestinationPrompt = nil
+        Task { await self.purgatoryEngine.cancelOrphanedRestores() }
+    }
 
     /// The most recent un-reviewed messages the assistant will ever work through after
     /// being enabled / reset. Older un-reviewed mail is watermarked without scanning, so
@@ -2437,6 +2464,21 @@ final class AppState: ObservableObject {
             let ids = (try? await self.notmuch.messageIDs(matching: sel)) ?? []
             guard !ids.isEmpty else { return }
             await self.purgatoryEngine.restoreToInbox(ids: ids)
+        }
+    }
+
+    /// §2.4's second verb: back into the folder each message was vaulted
+    /// from. Same shapes as the inbox pair above.
+    func restoreFromPurgatoryToOriginal(messageID id: String) {
+        Task { await self.purgatoryEngine.restoreToOriginalFolder(ids: [id]) }
+    }
+    func restoreFromPurgatoryToOriginal(_ threads: [ThreadSummary]) {
+        guard !threads.isEmpty else { return }
+        let sel = "(\(selector(threads: threads))) and tag:\(PurgatoryEngine.purgatoryTag)"
+        Task {
+            let ids = (try? await self.notmuch.messageIDs(matching: sel)) ?? []
+            guard !ids.isEmpty else { return }
+            await self.purgatoryEngine.restoreToOriginalFolder(ids: ids)
         }
     }
 

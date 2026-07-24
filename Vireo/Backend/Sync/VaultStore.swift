@@ -67,13 +67,22 @@ actor VaultStore {
     -- mid-way"): one row per message-id still OWED a restore. Rows are deleted
     -- as each chunk lands, so the table always *is* the remaining work — an
     -- interrupted 100k-message DR restore resumes by reading it at launch,
-    -- with no separate cursor to keep honest. `failed` parks an id whose vault
-    -- copy couldn't be resolved so a permanently unrestorable message can't
-    -- spin the runner forever; the job reports and clears those at the end.
+    -- with no separate cursor to keep honest.
+    --
+    -- `to_original` carries the restore MODE (0 = Inbox, 1 = the sidecar's
+    -- orig_folder) and `dest_maildir` a user-chosen fallback account for
+    -- orphaned mail — both IN the row, because a restore that survives
+    -- quit/relaunch must survive with its semantics, not just its ids.
+    -- `failed` parks unrestorable ids by REASON (RestoreFailureReason:
+    -- 1 = vault copy missing, 2 = owning account no longer configured) so a
+    -- doomed message can't spin the runner forever — and so the orphaned kind
+    -- can outlive the run and be re-queued once the user picks a destination.
     CREATE TABLE IF NOT EXISTS restore_queue (
-      message_id  TEXT PRIMARY KEY,
-      failed      INTEGER NOT NULL DEFAULT 0,
-      enqueued_at REAL NOT NULL
+      message_id   TEXT PRIMARY KEY,
+      failed       INTEGER NOT NULL DEFAULT 0,
+      to_original  INTEGER NOT NULL DEFAULT 0,
+      dest_maildir TEXT,
+      enqueued_at  REAL NOT NULL
     );
     CREATE INDEX IF NOT EXISTS idx_restore_queue_failed ON restore_queue(failed);
     """
@@ -92,6 +101,28 @@ actor VaultStore {
         guard db == nil else { return }
         guard sqlite3_open(Self.databaseURL.path, &db) == SQLITE_OK else { throw err() }
         try exec(schema)
+        try migrateRestoreQueueIfNeeded()
+    }
+
+    /// `restore_queue` grew `to_original`/`dest_maildir` during 0.0.53's own
+    /// development — no RELEASED build ever wrote the narrow shape, but a dev
+    /// build from mid-cycle may have, and `CREATE TABLE IF NOT EXISTS` keeps
+    /// whatever exists. Without this, every INSERT would then fail and the
+    /// silent `try?` at the call sites would make restore do NOTHING quietly.
+    private func migrateRestoreQueueIfNeeded() throws {
+        var stmt: OpaquePointer?
+        guard sqlite3_prepare_v2(db, "PRAGMA table_info(restore_queue)", -1, &stmt, nil) == SQLITE_OK else { throw err() }
+        var columns: Set<String> = []
+        while sqlite3_step(stmt) == SQLITE_ROW {
+            if let c = sqlite3_column_text(stmt, 1) { columns.insert(String(cString: c)) }
+        }
+        sqlite3_finalize(stmt)
+        if !columns.contains("to_original") {
+            try exec("ALTER TABLE restore_queue ADD COLUMN to_original INTEGER NOT NULL DEFAULT 0")
+        }
+        if !columns.contains("dest_maildir") {
+            try exec("ALTER TABLE restore_queue ADD COLUMN dest_maildir TEXT")
+        }
     }
 
     /// Every inode already vaulted, loaded once per VaultKeeper pass so a
@@ -306,6 +337,35 @@ actor VaultStore {
         return out
     }
 
+    /// The recorded source folder per message-id (Stage 1 wrote `orig_folder`
+    /// on every vaulted row precisely so Phase B could read it) — batched for
+    /// the restore chunk, chunked like `tombstonedIDs` for the same
+    /// bound-parameter reason. A message vaulted from several folders keeps
+    /// its FIRST row's folder (MIN() for determinism); missing ids simply
+    /// aren't in the result and the caller falls back to INBOX.
+    func origFolders(forMessageIDs ids: [String]) throws -> [String: String] {
+        guard !ids.isEmpty else { return [:] }
+        try ensureOpen()
+        var out: [String: String] = [:]
+        for start in stride(from: 0, to: ids.count, by: 200) {
+            let chunk = Array(ids[start..<min(start + 200, ids.count)])
+            let placeholders = chunk.map { _ in "?" }.joined(separator: ",")
+            var stmt: OpaquePointer?
+            let sql = "SELECT message_id, MIN(orig_folder) FROM vaulted WHERE message_id IN (\(placeholders)) GROUP BY message_id"
+            guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { throw err() }
+            defer { sqlite3_finalize(stmt) }
+            for (i, id) in chunk.enumerated() {
+                sqlite3_bind_text(stmt, Int32(i + 1), id, -1, SQLITE_TRANSIENT)
+            }
+            while sqlite3_step(stmt) == SQLITE_ROW {
+                guard let idC = sqlite3_column_text(stmt, 0),
+                      let folderC = sqlite3_column_text(stmt, 1) else { continue }
+                out[String(cString: idC)] = String(cString: folderC)
+            }
+        }
+        return out
+    }
+
     // MARK: - Purgatory watermark (the candidate sweep's lastmod mark)
 
     /// The last-considered `(db_uuid, lastmod)` pair, if any pass has ever run.
@@ -333,46 +393,107 @@ actor VaultStore {
 
     // MARK: - Restore queue (BACKUPS.md §2.4 — the resumable bulk restore)
 
+    /// Why a queue row is parked. Raw values are the `failed` column.
+    enum RestoreFailureReason: Int {
+        case missingVaultCopy = 1
+        case orphanedAccount = 2
+    }
+
+    /// One unit of owed restore work, semantics included (see the schema doc).
+    struct PendingRestore {
+        let messageID: String
+        let toOriginal: Bool
+        let destMaildir: String?
+    }
+
     /// Enqueue ids owed a restore. `INSERT OR IGNORE`, so re-enqueuing an id
-    /// already pending is a no-op (it keeps its original position) and
-    /// re-enqueuing one parked as `failed` leaves it parked — a user who
-    /// re-runs Restore on a message whose vault copy is genuinely gone
-    /// shouldn't reopen the same doomed work. `clearRestoreQueue` is the
-    /// deliberate reset.
-    func enqueueRestore(_ ids: [String]) throws {
+    /// already pending is a no-op (it keeps its original position AND its
+    /// original mode) and re-enqueuing one parked as `failed` leaves it
+    /// parked — a user who re-runs Restore on a message whose vault copy is
+    /// genuinely gone shouldn't reopen the same doomed work.
+    /// (`assignDestinationAndRequeue` is the deliberate un-parking path.)
+    func enqueueRestore(_ ids: [String], toOriginal: Bool = false) throws {
         guard !ids.isEmpty else { return }
         try ensureOpen()
         try exec("BEGIN")
         defer { try? exec("COMMIT") }
-        let sql = "INSERT OR IGNORE INTO restore_queue (message_id, failed, enqueued_at) VALUES (?, 0, ?)"
+        let sql = "INSERT OR IGNORE INTO restore_queue (message_id, failed, to_original, enqueued_at) VALUES (?, 0, ?, ?)"
         var stmt: OpaquePointer?
         guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { throw err() }
         defer { sqlite3_finalize(stmt) }
         let now = Date().timeIntervalSince1970
         for id in ids {
             sqlite3_bind_text(stmt, 1, id, -1, SQLITE_TRANSIENT)
-            sqlite3_bind_double(stmt, 2, now)
+            sqlite3_bind_int(stmt, 2, toOriginal ? 1 : 0)
+            sqlite3_bind_double(stmt, 3, now)
             sqlite3_step(stmt)
             sqlite3_reset(stmt)
         }
     }
 
-    /// The next chunk of ids still owed a restore, oldest enqueue first (FIFO —
-    /// a restore requested before the app quit finishes before one requested
+    /// The next chunk of work still owed, oldest enqueue first (FIFO — a
+    /// restore requested before the app quit finishes before one requested
     /// after it resumed). Parked failures are excluded, so the runner's
     /// "chunk came back empty" is a true end-of-work signal.
-    func pendingRestoreIDs(limit: Int) throws -> [String] {
+    func pendingRestores(limit: Int) throws -> [PendingRestore] {
         try ensureOpen()
         var stmt: OpaquePointer?
-        let sql = "SELECT message_id FROM restore_queue WHERE failed = 0 ORDER BY enqueued_at, message_id LIMIT ?"
+        let sql = """
+        SELECT message_id, to_original, dest_maildir FROM restore_queue
+        WHERE failed = 0 ORDER BY enqueued_at, message_id LIMIT ?
+        """
         guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { throw err() }
         defer { sqlite3_finalize(stmt) }
         sqlite3_bind_int(stmt, 1, Int32(limit))
+        var out: [PendingRestore] = []
+        while sqlite3_step(stmt) == SQLITE_ROW {
+            guard let c = sqlite3_column_text(stmt, 0) else { continue }
+            out.append(.init(messageID: String(cString: c),
+                             toOriginal: sqlite3_column_int(stmt, 1) != 0,
+                             destMaildir: sqlite3_column_text(stmt, 2).map { String(cString: $0) }))
+        }
+        return out
+    }
+
+    /// Ids-only convenience (tests, counts).
+    func pendingRestoreIDs(limit: Int) throws -> [String] {
+        try pendingRestores(limit: limit).map(\.messageID)
+    }
+
+    /// The parked orphaned-account ids — the destination picker's work list,
+    /// durable across quit (an unanswered picker re-offers at next launch).
+    func orphanedRestoreIDs() throws -> [String] {
+        try ensureOpen()
+        var stmt: OpaquePointer?
+        let sql = "SELECT message_id FROM restore_queue WHERE failed = \(RestoreFailureReason.orphanedAccount.rawValue)"
+        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { throw err() }
+        defer { sqlite3_finalize(stmt) }
         var out: [String] = []
         while sqlite3_step(stmt) == SQLITE_ROW {
             if let c = sqlite3_column_text(stmt, 0) { out.append(String(cString: c)) }
         }
         return out
+    }
+
+    /// Un-park the orphaned rows with a user-chosen destination account —
+    /// they rejoin the pending set and the runner routes them to `destMaildir`
+    /// (keeping each row's own restore MODE: an original-folder restore stays
+    /// an original-folder restore, just inside the new account).
+    func assignDestinationAndRequeue(_ ids: [String], destMaildir: String) throws {
+        guard !ids.isEmpty else { return }
+        try ensureOpen()
+        try exec("BEGIN")
+        defer { try? exec("COMMIT") }
+        var stmt: OpaquePointer?
+        let sql = "UPDATE restore_queue SET failed = 0, dest_maildir = ? WHERE message_id = ?"
+        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { throw err() }
+        defer { sqlite3_finalize(stmt) }
+        for id in ids {
+            sqlite3_bind_text(stmt, 1, destMaildir, -1, SQLITE_TRANSIENT)
+            sqlite3_bind_text(stmt, 2, id, -1, SQLITE_TRANSIENT)
+            sqlite3_step(stmt)
+            sqlite3_reset(stmt)
+        }
     }
 
     /// Drop rows for ids that landed — the chunk's commit point.
@@ -391,16 +512,17 @@ actor VaultStore {
         }
     }
 
-    /// Park ids whose vault copy couldn't be resolved. They stay on the table
-    /// (so the count is reportable) but never come back from
-    /// `pendingRestoreIDs`.
-    func markRestoreFailed(_ ids: [String]) throws {
+    /// Park ids that couldn't restore, by reason. They stay on the table (so
+    /// counts are reportable, and orphaned rows can be re-queued via the
+    /// destination picker) but never come back from `pendingRestores`.
+    func markRestoreFailed(_ ids: [String], reason: RestoreFailureReason) throws {
         guard !ids.isEmpty else { return }
         try ensureOpen()
         try exec("BEGIN")
         defer { try? exec("COMMIT") }
         var stmt: OpaquePointer?
-        guard sqlite3_prepare_v2(db, "UPDATE restore_queue SET failed = 1 WHERE message_id = ?", -1, &stmt, nil) == SQLITE_OK else { throw err() }
+        let sql = "UPDATE restore_queue SET failed = \(reason.rawValue) WHERE message_id = ?"
+        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { throw err() }
         defer { sqlite3_finalize(stmt) }
         for id in ids {
             sqlite3_bind_text(stmt, 1, id, -1, SQLITE_TRANSIENT)
@@ -411,31 +533,33 @@ actor VaultStore {
 
     /// Ids still owed a restore — the progress bar's denominator.
     func pendingRestoreCount() throws -> Int {
-        try restoreQueueCount(failed: false)
+        try restoreQueueCount(where: "failed = 0")
     }
 
-    /// Ids parked as unrestorable — the end-of-job failure notice's count.
+    /// Ids parked as unrestorable, ANY reason — diagnostics/tests.
     func failedRestoreCount() throws -> Int {
-        try restoreQueueCount(failed: true)
+        try restoreQueueCount(where: "failed != 0")
     }
 
-    private func restoreQueueCount(failed: Bool) throws -> Int {
+    private func restoreQueueCount(where clause: String) throws -> Int {
         try ensureOpen()
         var stmt: OpaquePointer?
-        let sql = "SELECT COUNT(*) FROM restore_queue WHERE failed = \(failed ? 1 : 0)"
+        let sql = "SELECT COUNT(*) FROM restore_queue WHERE \(clause)"
         guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { throw err() }
         defer { sqlite3_finalize(stmt) }
         guard sqlite3_step(stmt) == SQLITE_ROW else { return 0 }
         return Int(sqlite3_column_int64(stmt, 0))
     }
 
-    /// Drop the parked failures once a job has reported them, so they don't
-    /// haunt the next launch's resume check. Deliberately NOT a whole-table
-    /// wipe: a job can end with failures AND unfinished work (Stop pressed
-    /// mid-run), and that pending work must survive.
-    func clearFailedRestores() throws {
+    /// Drop parked failures of ONE reason once handled (missing-vault after
+    /// the notice; orphaned after the picker is answered or cancelled).
+    /// Deliberately NOT a whole-table wipe: a job can end with failures AND
+    /// unfinished work (Stop pressed mid-run), and pending rows must survive —
+    /// as must the OTHER reason's parked rows (orphaned rows outlive the run
+    /// while the destination picker is on screen).
+    func clearFailedRestores(reason: RestoreFailureReason) throws {
         try ensureOpen()
-        try exec("DELETE FROM restore_queue WHERE failed = 1")
+        try exec("DELETE FROM restore_queue WHERE failed = \(reason.rawValue)")
     }
 
     // MARK: - helpers
