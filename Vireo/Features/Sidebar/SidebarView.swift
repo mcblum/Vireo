@@ -501,7 +501,7 @@ struct SidebarView: View {
                 // shown only while non-empty (or currently open, so restoring
                 // the last message doesn't yank the row out from under you).
                 if unreadCounter.purgatoryCount > 0 || state.sidebarSelection == "purgatory" {
-                    SidebarRow(title: "Purgatory", icon: "questionmark.folder",
+                    SidebarRow(title: "Fallen", icon: "questionmark.folder",
                                selected: state.sidebarSelection == "purgatory",
                                badge: unreadCounter.purgatoryCount) {
                         state.sidebarSelection = "purgatory"
@@ -522,7 +522,7 @@ struct SidebarView: View {
                         // deletions that keep haunting Purgatory. Single-step
                         // confirm (not the two-step account-delete pattern —
                         // that's reserved for account deletion specifically).
-                        Button("Clear Purgatory…", role: .destructive) { clearingPurgatory = true }
+                        Button("Clear Fallen…", role: .destructive) { clearingPurgatory = true }
                     }
                 }
                 ForEach(Array(state.savedSearches.enumerated()), id: \.element.id) { i, saved in
@@ -896,11 +896,11 @@ private struct ClearPurgatoryConfirm: ViewModifier {
     let clear: () -> Void
 
     func body(content: Content) -> some View {
-        content.alert("Clear Purgatory?", isPresented: $clearing) {
+        content.alert("Clear Fallen?", isPresented: $clearing) {
             Button("Delete Forever", role: .destructive) { clear() }
             Button("Cancel", role: .cancel) {}
         } message: {
-            Text("Permanently deletes every message in Purgatory — their vault copies are removed too. This can't be undone.")
+            Text("Permanently deletes every message in Fallen — their vault copies are removed too. This can't be undone.")
         }
     }
 }

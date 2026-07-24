@@ -70,8 +70,12 @@ final class PurgatoryEngine {
         var promptRestoreDestination: @MainActor (Int) -> Void = { _ in }
     }
 
-    /// The tag Purgatory messages carry (BACKUPS.md §2.2). "Purgatory" is the
-    /// working name; a "Fallen" rename is one string away if ever wanted.
+    /// The tag Fallen messages carry (BACKUPS.md §2.2). The USER-FACING name
+    /// is "Fallen" (owner ruling 2026-07-24 — nestlings fallen from the nest);
+    /// the tag and every internal identifier deliberately stay "purgatory":
+    /// renaming the tag would orphan already-tagged mail in existing stores
+    /// (0.0.52 shipped it) for zero user-visible gain. Power users who search
+    /// the raw tag will see the old name — priced in.
     nonisolated static let purgatoryTag = "vireo::purgatory"
 
     /// "More than 50 or 10% of the account, whichever is smaller" (BACKUPS.md §2.2).
@@ -547,9 +551,9 @@ final class PurgatoryEngine {
         if let hook = massLossBannerHook { hook(account, count); return }
         guard await ReminderStore.ensureAuthorized() else { return }
         let content = UNMutableNotificationContent()
-        content.title = "Mail preserved in Purgatory"
+        content.title = "Mail preserved in Fallen"
         content.body = "The server for \(account) no longer has \(count) messages. " +
-                       "Vireo preserved them in Purgatory — nothing was deleted locally."
+                       "Vireo preserved them in Fallen — nothing was deleted locally."
         content.interruptionLevel = .active
         content.sound = .default
         let request = UNNotificationRequest(identifier: "purgatory-wipe-\(UUID().uuidString)",

@@ -20,6 +20,18 @@ struct ReleaseNote: Identifiable {
 enum ReleaseNotes {
     static let all: [ReleaseNote] = [
         ReleaseNote(
+            version: "0.0.53",
+            date: "July 2026",
+            headline: "Recovery, rehearsed",
+            changes: [
+                "Purgatory has a new name: Fallen \u{2014} the nest for mail that fell out of the nest. Same recovery room, same protections; only the name changed.",
+                "Getting mail back now works at disaster scale. Restoring runs in batches with a progress bar and a Stop button in the footer, and it is safe to quit \u{2014} or crash \u{2014} in the middle: Vireo picks up exactly where it left off at the next launch, without duplicating a single message. We rehearsed the real thing before writing this sentence: a 100,000-message server wipe swept into Fallen in about two minutes and fully restored in about three, force-killed mid-restore and resumed clean, and round-tripped against a real IMAP server with every message re-uploaded exactly once.",
+                "Restore to Original Folder. Fallen mail remembers where it lived, and the new second restore action puts it back there \u{2014} archived mail returns to Archive without flooding your inbox. Restore to Inbox is still there when you want everything somewhere visible.",
+                "Right-click the Fallen nest itself for Restore All to Inbox or Restore All to Original Folders \u{2014} one gesture for everything, no matter how many messages there are or how many the list happens to be showing.",
+                "If recovered mail belongs to an account you have since removed from Vireo, restoring now asks which account should adopt it \u{2014} pick one, or leave the mail safely in Fallen. Mail whose account still exists always goes back to its own account automatically.",
+                "The sidebar\u{2019}s \u{201C}Show N hidden\u{201D} folders count now reflects folders that actually exist \u{2014} it could previously advertise hidden folders that revealing showed nothing of.",
+            ]),
+        ReleaseNote(
             version: "0.0.52",
             date: "July 2026",
             headline: "Mail your server can\u{2019}t lose",

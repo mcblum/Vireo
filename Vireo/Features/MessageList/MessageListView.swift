@@ -1551,9 +1551,9 @@ private struct PurgatoryDestinationPicker: ViewModifier {
                     state.retryOrphanedRestores(into: account)
                 }
             }
-            Button("Leave in Purgatory", role: .cancel) { state.cancelOrphanedRestores() }
+            Button("Leave in Fallen", role: .cancel) { state.cancelOrphanedRestores() }
         } message: {
-            Text("Their vault copies are intact. Pick an account to restore them into, or leave them in Purgatory.")
+            Text("Their vault copies are intact. Pick an account to restore them into, or leave them in Fallen.")
         }
     }
 
