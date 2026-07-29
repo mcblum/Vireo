@@ -189,10 +189,10 @@ struct ReaderView: View {
             // message of a session seeds from the default either way — "keep the
             // choice" carries a choice the user actually made, not `mode`'s
             // arbitrary initial value.
-            if !didSeedMode || !keepModeAcrossMessages {
-                didSeedMode = true
-                if mode != defaultMode { mode = defaultMode }
-            }
+            // Mode/images seeding happens INSIDE load(), in one shot with the
+            // thread publish — seeding here first rendered the default and
+            // then flipped to the saved sender view a beat later ("it
+            // shouldn't flash" — owner, 2026-07-29).
             await load()
             // Summarize-on-view: a conversation you actually settle on gets a
             // summary if it has none. The 2s dwell + task cancellation (keyed on
@@ -235,7 +235,7 @@ struct ReaderView: View {
         // them, so the bar closes rather than showing stale results.
         // dismiss() equality-guards, so these are free when the bar is closed.
         .onChange(of: loadedID) { dismissFindOnDisplayChange() }
-        .onChange(of: mode) { dismissFindOnDisplayChange() }
+        .onChange(of: mode) { dismissFindOnDisplayChange(); rememberViewChoice() }
         // Changing the default in Settings retargets the OPEN message too — when
         // the choice isn't sticky, nothing else would show the new default until
         // the next message, which reads as the setting doing nothing.
@@ -404,7 +404,30 @@ struct ReaderView: View {
         guard let id = sourceID, !messages.isEmpty else { return }
         guard let thread = try? await state.notmuch.showThread(messageID: id),
               !thread.isEmpty else { return }
-        messages = scopedToSolo(thread)
+        messages = await resolveInlineImages(scopedToSolo(thread))
+    }
+
+    /// Fetch the bytes of every inline part a message's HTML actually
+    /// references (cid:), so ReaderHTML can rewrite them to data: URIs —
+    /// WebKit can't resolve the cid: scheme, and without this every embedded
+    /// image rendered as the broken-image "?". Runs on the reader's own load
+    /// (a user gesture); parts the body never cites are not fetched.
+    private func resolveInlineImages(_ thread: [ParsedMessage]) async -> [ParsedMessage] {
+        var out = thread
+        for i in out.indices {
+            let m = out[i]
+            guard m.isHTML, !m.inlineParts.isEmpty, m.inlineData.isEmpty,
+                  m.body.contains("cid:") else { continue }
+            var resolved: [String: Data] = [:]
+            for part in m.inlineParts where m.body.contains("cid:\(part.contentID)") {
+                guard let bytes = try? await state.notmuch.attachmentData(messageID: m.id,
+                                                                          partID: part.partID),
+                      !bytes.isEmpty else { continue }
+                resolved[part.contentID] = bytes
+            }
+            out[i].inlineData = resolved
+        }
+        return out
     }
 
     /// A standalone window opened on ONE message ("Open Message in New Window"
@@ -432,12 +455,14 @@ struct ReaderView: View {
                 MailWebView(html: doc, readerCSS: Self.readerCSS,
                             themeVars: Theme.cssVariables(for: colorScheme, textSize: textSize),
                             prefersDark: colorScheme == .dark, allowRemote: loadRemote,
+                            inlineImages: single.inlineImageResources,
                             onExternalLink: { state.handleUnsubscribeClick($0, in: single) },
                             contextActions: contextActions(for: single),
                             printTarget: true,
                             findIndex: isWindow ? nil : 0)
             case .original:
                 MailWebView(html: doc, allowRemote: loadRemote,
+                            inlineImages: single.inlineImageResources,
                             onExternalLink: { state.handleUnsubscribeClick($0, in: single) },
                             contextActions: contextActions(for: single),
                             printTarget: true,
@@ -651,12 +676,9 @@ struct ReaderView: View {
                 // it broke the cluster's spacing) — the header link and the
                 // menus carry the verb.
             }
-            if m != nil, !loadRemote {
-                // Icon-only from the compact stage down — at stage-1 widths the
-                // labeled pill was the first thing to truncate (field screenshot).
-                loadImagesButton(iconOnly: compactActions)
-                    .padding(.leading, overflowActions ? 4 : 10)   // separation from the triage icons
-            }
+            // Load Images moved OUT of this bar and next to the Reader/Original
+            // picker (owner ruling 2026-07-29): the three controls all govern
+            // how the message is rendered, and the triage bar was crowded.
             // Assistant/inspector toggle — pops the right-side drawer. Shown regardless of
             // whether the AI assistant is enabled, because the drawer also hosts Logs and
             // the assistant setup (the AI tabs prompt you to enable it). Hidden only in the
@@ -704,10 +726,23 @@ struct ReaderView: View {
                     }
                 }
                 Spacer()
-                Picker("", selection: $mode) {
-                    ForEach(Mode.allCases, id: \.self) { Text($0.rawValue).tag($0) }
+                // The view-rendering cluster: Load Images beside the mode
+                // toggle it belongs with (both decide what this message looks
+                // like), plus the saved-view-per-sender menu. One controlSize
+                // across the cluster so the three read as a unit — the pill
+                // was .small next to a .regular segmented control, and the pin
+                // floated at its own 24pt (field screenshot 2026-07-29).
+                HStack(spacing: 10) {
+                    if !loadRemote {
+                        loadImagesButton(iconOnly: false)
+                    }
+                    Picker("", selection: $mode) {
+                        ForEach(Mode.allCases, id: \.self) { Text($0.rawValue).tag($0) }
+                    }
+                    .pickerStyle(.segmented).fixedSize()
+                    senderViewMenu(m)
                 }
-                .pickerStyle(.segmented).fixedSize()
+                .controlSize(.regular)
             }
             HStack(alignment: .top, spacing: 12) {
                 VStack(alignment: .leading, spacing: 5) {
@@ -777,8 +812,73 @@ struct ReaderView: View {
     /// The prominent (brand-pink) remote-images action. Icon-only in the
     /// compact reader (stage 1 and below), full label otherwise; `.fixedSize()`
     /// so the label can never truncate mid-word — it folds instead.
+    /// Record the current view (mode + images) for this thread, session-scoped.
+    /// Guarded on a settled load so the reset inside `load()` can't record a
+    /// stale choice against the wrong thread.
+    private func rememberViewChoice() {
+        guard let id = loadedID, id == sourceID else { return }
+        state.readerViewMemory.rememberSession(
+            threadID: id,
+            choice: .init(original: mode == .original, loadImages: loadRemote))
+    }
+
+    /// Re-render trigger for the pin — the memory store isn't observed by
+    /// this view, so rule changes made from the menu bump this instead.
+    @State private var pinTick = 0
+
+    /// The standing per-sender view rule (Gmail's "always display images
+    /// from…" shape, extended to the view mode). Saving is explicit — nothing
+    /// is inferred from reading habits.
+    ///
+    /// Pin states (owner feedback 2026-07-29 — the state was illegible):
+    /// outline = no rule for this sender; filled + ACCENT = rule saved and the
+    /// current view IS it; filled + AMBER (Theme.flag, the app's "needs your
+    /// attention" color) = rule saved but you've flipped away from it — the
+    /// unsaved-changes signal, with the menu offering the save. All saved
+    /// rules are listed in Settings ▸ Appearance ▸ Saved sender views.
+    @ViewBuilder private func senderViewMenu(_ m: ParsedMessage?) -> some View {
+        if let m {
+            let sender = m.from.address
+            let saved = state.readerViewMemory.senderPref(for: sender)
+            let current = ReaderViewMemoryStore.ViewChoice(original: mode == .original,
+                                                           loadImages: loadRemote)
+            let drifted = saved != nil && saved != current
+            TriageMenu(systemName: saved == nil ? "pin" : "pin.fill",
+                       help: saved == nil
+                           ? "Save this view for \(sender)"
+                           : "Saved view for \(sender): \(saved!.summary)"
+                             + (drifted ? " — current view differs" : ""),
+                       side: 28,                                  // flush with the cluster's
+                       iconFont: .system(size: 13, weight: .medium),   // .regular controls
+                       activeTint: saved == nil ? nil : (drifted ? Theme.flag : Theme.accent)) {
+                if let saved {
+                    // State first, verbs after — the menu answers "what's
+                    // saved?" before offering to change it.
+                    Text("Saved: \(saved.summary)")
+                    if drifted { Text("Current: \(current.summary)") }
+                    Divider()
+                    if drifted {
+                        Button("Save Current View for This Sender") {
+                            state.readerViewMemory.setSenderPref(current, for: sender)
+                            pinTick += 1
+                        }
+                    }
+                    Button("Stop Saving View for This Sender") {
+                        state.readerViewMemory.setSenderPref(nil, for: sender)
+                        pinTick += 1
+                    }
+                } else {
+                    Button("Always Show \(sender) Like This") {
+                        state.readerViewMemory.setSenderPref(current, for: sender)
+                        pinTick += 1
+                    }
+                }
+            }
+        }
+    }
+
     private func loadImagesButton(iconOnly: Bool) -> some View {
-        Button { loadRemote = true } label: {
+        Button { loadRemote = true; rememberViewChoice() } label: {
             if iconOnly {
                 Label("Load Images", systemImage: "photo").labelStyle(.iconOnly)
             } else {
@@ -786,9 +886,9 @@ struct ReaderView: View {
             }
         }
         .buttonStyle(.borderedProminent)
-        .controlSize(.small)
+        // No local controlSize/font — the pill inherits the view-rendering
+        // cluster's, so it always matches the mode toggle beside it.
         .tint(Theme.accent)
-        .font(.callout)
         .fixedSize()
         .help("Load Images")
     }
@@ -1207,10 +1307,10 @@ struct ReaderView: View {
     }
 
     private func load() async {
-        loadRemote = false
         selectedInThread = nil   // a different thread is opening — drop the in-thread selection
         guard let id = sourceID else {
             DebugLog.log("reader: selection cleared (nil)")
+            loadRemote = false
             messages = []
             loadedID = nil
             return
@@ -1227,19 +1327,33 @@ struct ReaderView: View {
         DebugLog.log("reader: load thread for id=\(id)")
         loadFailed = false
         do {
-            let thread = scopedToSolo(try await loadThreadResilient(id))
+            let thread = await resolveInlineImages(scopedToSolo(try await loadThreadResilient(id)))
             // The awaits above can run for SECONDS on a stale-path reconcile; if the selection
             // moved meanwhile, don't clobber the reader (or mark the wrong thread read).
             guard sourceID == id else { return }
             guard let newest = thread.last else {   // empty even after reconcile — error, not a silent blank
+                loadRemote = false
                 messages = []; loadedID = nil; loadFailed = true; return
             }
             DebugLog.log("reader: thread OK \(thread.count) message(s), subject=\(newest.subject)")
+            // Decide the view BEFORE anything renders — session memory (the
+            // view you left this thread in) → saved sender rule → the global
+            // default. One shot with the thread publish below; seeding in two
+            // stages rendered the default and flipped a beat later ("it
+            // shouldn't flash" — owner, 2026-07-29).
+            let seeded = state.readerViewMemory.seedChoice(threadID: id,
+                                                           senderAddress: newest.from.address)
+            let carriedMode = didSeedMode && keepModeAcrossMessages ? mode : defaultMode
+            let newMode = seeded.map { $0.original ? Mode.original : .reader } ?? carriedMode
+            let newRemote = seeded?.loadImages ?? false
+            didSeedMode = true
+            if mode != newMode { mode = newMode }
+            if loadRemote != newRemote { loadRemote = newRemote }
             // Pre-build every message's HTML OFF the main actor before publishing
             // the thread: sanitize+linkify on a heavy marketing email blocks for
             // 100s of ms, and doing it during render made held-arrow navigation
             // stutter (2026-07-07). After this, the render path is cache hits.
-            let reader = mode == .reader, remote = loadRemote
+            let reader = newMode == .reader, remote = newRemote
             let strip = thread.count == 1 ? reader : true
             let t0 = Date()
             await Task.detached(priority: .userInitiated) {
@@ -1262,6 +1376,7 @@ struct ReaderView: View {
         } catch {
             DebugLog.log("reader: thread load FAILED: \(error)")
             guard sourceID == id else { return }   // a newer selection is loading; don't flag the old one
+            loadRemote = false
             messages = []
             loadedID = nil
             loadFailed = true                       // show a visible error + Retry, never a silent blank
@@ -1420,6 +1535,11 @@ enum ReaderHTML {
 
     private nonisolated static func build(_ m: ParsedMessage, reader: Bool,
                                           stripQuotes: Bool, loadRemote: Bool) -> String {
+        // cid: image references pass through untouched — MailWebView speaks the
+        // cid: scheme natively (CIDSchemeHandler serves the part bytes), so the
+        // HTML stays small. An early data:-URI rewrite here pushed multi-MB
+        // base64 strings through TWO SwiftSoup parses per message (field report:
+        // "a very long time to load").
         if reader {
             guard m.isHTML else {
                 let text = stripQuotes ? HTMLSanitizer.stripQuotesPlaintext(m.body) : m.body

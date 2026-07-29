@@ -30,6 +30,12 @@ struct ParsedMessage: Identifiable, Hashable {
     /// embedded images ride the outgoing message (see ForwardedOriginal).
     var inlineParts: [InlinePart] = []
 
+    /// Bytes of the inline parts the body actually references, keyed by bare
+    /// Content-ID — fetched by the reader at load time so `cid:` images can
+    /// render (WebKit has no handler for the cid: scheme; ReaderHTML rewrites
+    /// them to data: URIs). Empty until a reader loads the message.
+    var inlineData: [String: Data] = [:]
+
     /// One inline part: the notmuch part number to fetch its bytes, plus the
     /// Content-ID (bare, no angle brackets — the form `cid:` URLs reference).
     struct InlinePart: Hashable {

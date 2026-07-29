@@ -44,6 +44,16 @@ final class FromOptionsTests: XCTestCase {
         XCTAssertEqual(options[2].display, "matt+news@mattblum.com")
     }
 
+    func test_display_nameEqualToAddress_rendersOnce() {
+        // Accounts whose display name IS their address rendered
+        // "addr  <addr>" — every picker row doubled (field screenshot
+        // 2026-07-29). Case-insensitive: the config may differ in case.
+        let doubled = account("matt@mattblum.com", name: "matt@mattblum.com")
+        XCTAssertEqual(FromOptions.options(for: doubled)[0].display, "matt@mattblum.com")
+        let cased = account("matt@mattblum.com", name: "MATT@MattBlum.com")
+        XCTAssertEqual(FromOptions.options(for: cased)[0].display, "matt@mattblum.com")
+    }
+
     func test_selected_exactMatch_isCaseInsensitive() {
         let options = FromOptions.options(for: [personal, work])
         let picked = FromOptions.selected(in: options,

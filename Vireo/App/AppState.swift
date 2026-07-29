@@ -511,6 +511,9 @@ final class AppState: ObservableObject {
             refreshMail: { [weak self] in self?.refreshMail() }))
     var spamFilter: SpamFilter { spamPipeline.spamFilter }
     let senderOverrides = SenderOverrideStore()
+    /// Reader view-state memory: per-thread within the session, per-sender as
+    /// an explicit standing rule (see ReaderViewMemoryStore).
+    let readerViewMemory = ReaderViewMemoryStore()
     @Published var spamFilteringEnabled = (UserDefaults.standard.object(forKey: "spamFilteringEnabled") as? Bool ?? true) {
         didSet { UserDefaults.standard.set(spamFilteringEnabled, forKey: "spamFilteringEnabled") }
     }
@@ -746,6 +749,15 @@ final class AppState: ObservableObject {
         BundledTools.ensureNotmuchConfig()
         loadConfig(); loadContacts(); rebuildSpamFilter()   // folder order/hidden load in FolderStore.init
         subscribeToMailEvents()
+
+        // Launch lands on the unified view, not the persisted selection (Matt's
+        // ruling, 2026-07-29): restoring a nest or account row the user can't
+        // immediately spot reads as "I'm seeing everything" when they're not.
+        // Mid-session persistence stays — the didSet still writes, so in-app
+        // navigation state survives everything short of a relaunch.
+        sidebarSelection = accounts.count > 1
+            ? "gfolder:\(CommonFolder.inbox.rawValue):\(Self.allAccountsName)"
+            : "inbox"
 
         // First-run wizard: fresh installs (no accounts, never completed) get the
         // guided setup. Existing users are backfilled so the wizard never appears

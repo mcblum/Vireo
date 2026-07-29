@@ -27,6 +27,19 @@ extension EnvironmentValues {
     }
 }
 
+extension ParsedMessage {
+    /// This message's fetched embedded images in the shape the web view's cid:
+    /// handler serves (mime looked up from the part inventory).
+    var inlineImageResources: [String: CIDSchemeHandler.Resource] {
+        var out: [String: CIDSchemeHandler.Resource] = [:]
+        for (cid, data) in inlineData {
+            let mime = inlineParts.first { $0.contentID == cid }?.mimeType ?? "image/png"
+            out[cid] = CIDSchemeHandler.Resource(mimeType: mime, data: data)
+        }
+        return out
+    }
+}
+
 struct MailWebView: NSViewRepresentable {
     let html: String
     var readerCSS: String? = nil          // nil = Original mode (sender's own styling)
@@ -35,6 +48,10 @@ struct MailWebView: NSViewRepresentable {
     /// mode ignores this — sender markup is designed for white and always stays light.
     var prefersDark: Bool = false
     var allowRemote: Bool = false
+    /// Embedded (`cid:`) images for the rendered document, bare Content-ID →
+    /// bytes. Served by the view's CIDSchemeHandler; always allowed — these
+    /// are the message's OWN parts, already on disk, no network involved.
+    var inlineImages: [String: CIDSchemeHandler.Resource] = [:]
     /// Called with a message id when the user clicks a message header in the thread
     /// timeline (a `pmfocus:` link). JS is disabled in the web view, so selection rides
     /// on link navigation, not a script bridge.
@@ -130,6 +147,9 @@ struct MailWebView: NSViewRepresentable {
         (view as? PMWebView)?.contextActions = contextActions  // right-click menu reflects the current message
         // Compose panel up → snapshot-swap (cursor-IPC off-switch); down → live again.
         (view as? PMWebView)?.setCoveredByOverlay(context.environment.readerCoveredByCompose)
+        // Embedded-image bytes for this document — must be in place BEFORE the
+        // load below fires the cid: subresource requests.
+        (view as? PMWebView)?.cidHandler?.images = inlineImages
         let document = wrap(html)
         // SwiftUI calls updateNSView on EVERY re-render (selection change, hover,
         // any observed state). Reloading the web view each time is a heavy,
@@ -224,9 +244,13 @@ struct MailWebView: NSViewRepresentable {
 
     // MARK: - Remote-content blocking
 
-    /// Compile-once rule list that blocks every network load.
-    private static let blockAllRules = """
-    [{"trigger":{"url-filter":".*"},"action":{"type":"block"}}]
+    /// Compile-once rule list that blocks every network load. The `cid:`
+    /// exception lets the view's own scheme handler serve a message's embedded
+    /// images — those are local MIME parts, not network fetches, so blocking
+    /// them protects nothing and broke every inline image.
+    static let blockAllRules = """
+    [{"trigger":{"url-filter":".*"},"action":{"type":"block"}},
+     {"trigger":{"url-filter":"^cid:"},"action":{"type":"ignore-previous-rules"}}]
     """
 
     /// Compiled block-all rule list, compiled once and reused. Compiling a
@@ -248,7 +272,8 @@ struct MailWebView: NSViewRepresentable {
             return
         }
         WKContentRuleListStore.default().compileContentRuleList(
-            forIdentifier: "block-remote", encodedContentRuleList: Self.blockAllRules
+            forIdentifier: "block-remote-v2",   // v2: cid: exception; new id so a store-cached v1 can't serve
+            encodedContentRuleList: Self.blockAllRules
         ) { list, _ in
             if let list { Self.cachedRuleList = list }
             controller.removeAllContentRuleLists()

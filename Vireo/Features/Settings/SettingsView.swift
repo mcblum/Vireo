@@ -44,7 +44,7 @@ struct SettingsView: View {
             ("Privacy & Advanced",      [.diagnostics, .advanced]),
         ]
     }
-    @State private var tab: Tab = .accounts
+    @State private var tab: Tab = .appearance   // first in the sidebar (owner, 2026-07-29)
     @EnvironmentObject var state: AppState
 
     var body: some View {
@@ -87,7 +87,7 @@ struct SettingsView: View {
         case .accounts:  AccountsSettings()
         case .servers:   ServersSettings()
         case .signatures: SignaturesSettings()
-        case .appearance: AppearanceSettings()
+        case .appearance: AppearanceSettings(viewMemory: state.readerViewMemory)
         case .updates:    UpdatesSettings()
         case .spam:      SpamSettings(openAssistant: { tab = .assistant })
         case .subscriptions: SubscriptionsSettings()

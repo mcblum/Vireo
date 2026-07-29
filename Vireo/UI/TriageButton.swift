@@ -64,6 +64,9 @@ struct TriageMenu<Content: View>: View {
     let help: String
     var side: CGFloat = 24                                   // square hit box
     var iconFont: Font = .system(size: 12, weight: .medium)  // strip variants pass .caption2
+    /// Icon color when the menu represents an ACTIVE state (e.g. the reader's
+    /// pin when the sender's saved view is in effect). nil = standard secondary.
+    var activeTint: Color? = nil
     @ViewBuilder var content: () -> Content
 
     @State private var hovering = false
@@ -76,13 +79,17 @@ struct TriageMenu<Content: View>: View {
             Image(systemName: systemName)
                 .font(iconFont)
                 .frame(width: side, height: side)
-                .foregroundStyle(Color.secondary)
+                .foregroundStyle(activeTint ?? Color.secondary)
                 .background(RoundedRectangle(cornerRadius: Theme.controlRadius)
                     .fill(hovering ? Color.secondary.opacity(0.18) : Color.secondary.opacity(0.06)))
                 .contentShape(Rectangle())
         }
         .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
-        .tint(Color.secondary)
+        // The borderless-button menu style renders the label from the TINT,
+        // not the label's foregroundStyle — activeTint must be set on both or
+        // the accent silently flattens back to secondary (the pin looked grey
+        // even when the saved view was live, 2026-07-29).
+        .tint(activeTint ?? Color.secondary)
         .help(help)
         // `.onHover` doesn't fire on a Menu label — track hover with an AppKit
         // tracking area instead so this icon deepens + shows the hand like its siblings.

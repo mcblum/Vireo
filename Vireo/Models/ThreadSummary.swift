@@ -59,6 +59,18 @@ struct ThreadSummary: Identifiable, Hashable {
                       tags: tags, matched: matched, total: total)
     }
 
+    /// `dateRelative` as the list should SHOW it. Most rows carry notmuch's own
+    /// rendering, which says "0 mins. ago" / "1 mins. ago" for fresh mail —
+    /// normalized to "Just now" here so notmuch-rendered and client-bumped rows
+    /// agree (owner, 2026-07-29).
+    var dateRelativeDisplay: String {
+        Self.displayNormalized(dateRelative)
+    }
+
+    static func displayNormalized(_ raw: String) -> String {
+        raw == "0 mins. ago" || raw == "1 mins. ago" ? "Just now" : raw
+    }
+
     /// A relative date in notmuch's own style ("35 mins. ago", "Today 14:02",
     /// "Yest. 17:47", "Mon. 09:12", "June 22", "2025-01-05") — so a client-side
     /// bumped row reads exactly like its notmuch-rendered neighbors.
@@ -66,8 +78,9 @@ struct ThreadSummary: Identifiable, Hashable {
         let cal = Calendar.current
         let interval = now.timeIntervalSince(date)
         if interval < 0 { return Self.format(date, "MMMM d") }   // future (clock skew) — just the date
+        if interval < 120 { return "Just now" }   // "0 mins. ago" is weird (owner, 2026-07-29)
         if interval < 3600 {
-            let mins = max(1, Int(interval / 60))
+            let mins = Int(interval / 60)
             return "\(mins) mins. ago"
         }
         if cal.isDate(date, inSameDayAs: now) { return "Today " + Self.format(date, "HH:mm") }

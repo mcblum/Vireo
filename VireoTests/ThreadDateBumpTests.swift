@@ -27,9 +27,24 @@ final class ThreadDateBumpTests: XCTestCase {
                        "35 mins. ago")
     }
 
-    func testSubMinuteClampsToOneMinute() {
+    func testUnderTwoMinutesIsJustNow() {
+        // "0 mins. ago" / "1 mins. ago" read weird (owner, 2026-07-29).
         XCTAssertEqual(ThreadSummary.relativeString(for: now.addingTimeInterval(-10), now: now),
-                       "1 mins. ago")
+                       "Just now")
+        XCTAssertEqual(ThreadSummary.relativeString(for: now.addingTimeInterval(-119), now: now),
+                       "Just now")
+        XCTAssertEqual(ThreadSummary.relativeString(for: now.addingTimeInterval(-121), now: now),
+                       "2 mins. ago")
+    }
+
+    func testNotmuchRenderedFreshDatesNormalizeToJustNow() {
+        // Most rows carry notmuch's own rendering — the display accessor must
+        // agree with the client-side strings above.
+        XCTAssertEqual(ThreadSummary.displayNormalized("0 mins. ago"), "Just now")
+        XCTAssertEqual(ThreadSummary.displayNormalized("1 mins. ago"), "Just now")
+        XCTAssertEqual(ThreadSummary.displayNormalized("2 mins. ago"), "2 mins. ago")
+        XCTAssertEqual(ThreadSummary.displayNormalized("Yest. 17:47"), "Yest. 17:47")
+        XCTAssertEqual(summary(date: now).dateRelativeDisplay, "orig")
     }
 
     func testTodayShowsTime() {

@@ -2641,7 +2641,7 @@ struct ThreadRow: View, Equatable {
                         .foregroundStyle(senderColor)
                         .lineLimit(1)
                     Spacer(minLength: 6)
-                    Text(thread.dateRelative)
+                    Text(thread.dateRelativeDisplay)
                         .font(Theme.listCaption(textSize)).foregroundStyle(secondary)
                 }
                 HStack(spacing: 6) {

@@ -8,6 +8,13 @@ import SwiftUI
 /// AppState to re-arm its timer.
 struct AppearanceSettings: View {
     @EnvironmentObject var state: AppState
+    /// Observed directly (not via AppState) so deleting a rule updates the
+    /// list live — the store publishes, AppState doesn't re-publish it.
+    @ObservedObject private var viewMemory: ReaderViewMemoryStore
+
+    init(viewMemory: ReaderViewMemoryStore) {
+        self.viewMemory = viewMemory
+    }
     @AppStorage(AppearanceMode.storageKey) private var appearanceRaw = AppearanceMode.system.rawValue
     @AppStorage(TextSize.storageKey) private var textSizeRaw = TextSize.standard.rawValue
     @AppStorage(AppState.composeNewInWindowKey) private var composeNewInWindow = false
@@ -27,6 +34,15 @@ struct AppearanceSettings: View {
     private var otherReaderMode: String {
         (ReaderView.Mode(rawValue: readerDefaultMode) ?? .reader) == .reader
             ? ReaderView.Mode.original.rawValue : ReaderView.Mode.reader.rawValue
+    }
+
+    // Saved sender views (list narrowing, Sender-rules convention).
+    @State private var senderPrefSearch = ""
+    @FocusState private var senderPrefSearchFocused: Bool
+    private var filteredSenderPrefs: [(key: String, value: ReaderViewMemoryStore.ViewChoice)] {
+        let all = viewMemory.senderPrefs.sorted { $0.key < $1.key }
+        let q = senderPrefSearch.trimmingCharacters(in: .whitespaces).lowercased()
+        return q.isEmpty ? all : all.filter { $0.key.contains(q) }
     }
 
     // Default-app row state (see DefaultMailClient).
@@ -134,6 +150,68 @@ struct AppearanceSettings: View {
                     let clamped = SyncInterval.clamp(syncMinutes)
                     if clamped != syncMinutes { syncMinutes = clamped; return }
                     state.rescheduleAutoSync()
+                }
+            }
+
+            // The standing per-sender view rules saved from the reader's pin
+            // menu. Section appears only once at least one exists — an empty
+            // management list is noise (owner: "where do those show up?",
+            // 2026-07-29 — this is where). Same search + count + fixed-height
+            // boxed list as Sender rules, so a long list never balloons the form.
+            if !viewMemory.senderPrefs.isEmpty {
+                Section("Saved sender views") {
+                    Text("Messages from these senders open in the saved view. Save one from the pin beside the reader's Reader/Original toggle.")
+                        .font(.caption).foregroundStyle(.secondary)
+                    // Boxed like a real search field: in a grouped Form a bare
+                    // TextField renders its TITLE as a left-hand label ("Search"
+                    // sat beside the input, which read as two unrelated things)
+                    // and the input area was invisible until clicked. Empty
+                    // title + a visible box + whole-row click-to-focus.
+                    HStack(spacing: 6) {
+                        Image(systemName: "magnifyingglass").font(.caption).foregroundStyle(.secondary)
+                        TextField("", text: $senderPrefSearch, prompt: Text("Search saved views"))
+                            .textFieldStyle(.plain)
+                            .focused($senderPrefSearchFocused)
+                        if !senderPrefSearch.isEmpty {
+                            Button { senderPrefSearch = "" } label: {
+                                Image(systemName: "xmark.circle.fill").foregroundStyle(.secondary)
+                            }
+                            .buttonStyle(.plain)
+                        }
+                        Spacer(minLength: 8)
+                        Text("\(viewMemory.senderPrefs.count)")
+                            .font(.caption).foregroundStyle(.tertiary).monospacedDigit()
+                    }
+                    .padding(.horizontal, 8).padding(.vertical, 5)
+                    .background(RoundedRectangle(cornerRadius: Theme.controlRadius)
+                        .fill(Color.secondary.opacity(0.08)))
+                    .contentShape(Rectangle())
+                    .onTapGesture { senderPrefSearchFocused = true }
+                    ScrollView {
+                        LazyVStack(alignment: .leading, spacing: 0) {
+                            ForEach(filteredSenderPrefs, id: \.key) { sender, choice in
+                                HStack(spacing: 12) {
+                                    Text(sender)
+                                    Text(choice.summary).font(.caption).foregroundStyle(.secondary)
+                                    Spacer(minLength: 12)
+                                    HoverIconButton(size: CGSize(width: 26, height: 24),
+                                                    action: { viewMemory.setSenderPref(nil, for: sender) }) {
+                                        Image(systemName: "trash").font(.system(size: 12))
+                                    }
+                                    .help("Stop saving a view for \(sender)")
+                                }
+                                .padding(.vertical, 4).padding(.horizontal, 8)
+                                Divider()
+                            }
+                            if filteredSenderPrefs.isEmpty {
+                                Text("No matches").font(.caption).foregroundStyle(.tertiary)
+                                    .padding(.vertical, 6).padding(.horizontal, 8)
+                            }
+                        }
+                    }
+                    .frame(height: 160)
+                    .background(RoundedRectangle(cornerRadius: 6).fill(Color.secondary.opacity(0.06)))
+                    .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(Color.secondary.opacity(0.20)))
                 }
             }
 

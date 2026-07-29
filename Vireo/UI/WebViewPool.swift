@@ -55,8 +55,45 @@ final class ClosureMenuItem: NSMenuItem {
 /// self-sized message block in a conversation is laid out at its full content height, so
 /// it has nothing to scroll itself — without this, hovering over a message body would
 /// trap the wheel and the whole-thread ScrollView wouldn't move.
+/// Serves `cid:` image loads from the rendered message's own MIME parts — the
+/// reader "speaks cid natively" (owner's phrase, 2026-07-29) instead of
+/// rewriting to data: URIs, which pushed multi-MB base64 strings through the
+/// sanitizer's parses and made big images take seconds to open. One handler
+/// per pooled web view, registered at configuration time (WebKit requires
+/// registration before the view exists); `images` is swapped per render.
+final class CIDSchemeHandler: NSObject, WKURLSchemeHandler {
+    struct Resource {
+        let mimeType: String
+        let data: Data
+    }
+
+    /// Bare Content-ID → bytes for the document currently rendered.
+    var images: [String: Resource] = [:]
+
+    func webView(_ webView: WKWebView, start task: WKURLSchemeTask) {
+        guard let url = task.request.url else { return }
+        // A cid URL is opaque: everything after the scheme, percent-decoded.
+        let raw = String(url.absoluteString.dropFirst("cid:".count))
+        let cid = raw.removingPercentEncoding ?? raw
+        guard let resource = images[cid] else {
+            task.didFailWithError(URLError(.fileDoesNotExist))
+            return
+        }
+        task.didReceive(URLResponse(url: url, mimeType: resource.mimeType,
+                                    expectedContentLength: resource.data.count,
+                                    textEncodingName: nil))
+        task.didReceive(resource.data)
+        task.didFinish()
+    }
+
+    func webView(_ webView: WKWebView, stop task: WKURLSchemeTask) {}
+}
+
 final class PMWebView: WKWebView {
     var passesScrollToParent = false
+    /// The cid: resolver registered on this view's configuration. Set per
+    /// render by `MailWebView`, cleared when the view returns to the pool.
+    weak var cidHandler: CIDSchemeHandler?
     /// Reply/triage actions for the open message — set per-render by `MailWebView`,
     /// cleared when the view returns to the pool.
     var contextActions: MailContextActions?
@@ -236,13 +273,20 @@ final class WebViewPool {
         (view as? PMWebView)?.contextActions = nil                  // drop the prior message's menu actions
         (view as? PMWebView)?.setCoveredByOverlay(false)            // never pool a hidden/snapshotted view
         (view as? PMWebView)?.findRegistrationIndex = nil           // a pooled view is never a ⌘F target
+        (view as? PMWebView)?.cidHandler?.images = [:]              // drop the prior message's image bytes
         if available.count < warmCount { available.append(view) }
     }
 
     private func makeView() -> WKWebView {
         let config = WKWebViewConfiguration()
         config.defaultWebpagePreferences.allowsContentJavaScript = false
+        // cid: images resolve from the message's own MIME parts. Registration
+        // must precede view creation; the CONFIG retains the handler, the view
+        // keeps a weak convenience reference for per-render image swaps.
+        let cidHandler = CIDSchemeHandler()
+        config.setURLSchemeHandler(cidHandler, forURLScheme: "cid")
         let view = PMWebView(frame: .zero, configuration: config)
+        view.cidHandler = cidHandler
         view.setValue(false, forKey: "drawsBackground")  // transparent → themed
         return view
     }

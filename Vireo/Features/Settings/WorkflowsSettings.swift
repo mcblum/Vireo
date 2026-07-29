@@ -560,7 +560,7 @@ struct WorkflowsSettings: View {
                             Text(item.thread.subject.isEmpty ? "(no subject)" : item.thread.subject)
                                 .font(.callout).lineLimit(1)
                             Spacer()
-                            Text(item.thread.dateRelative)
+                            Text(item.thread.dateRelativeDisplay)
                                 .font(.caption).foregroundStyle(.tertiary)
                         }
                         Text(item.thread.authors)

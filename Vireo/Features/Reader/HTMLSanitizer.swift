@@ -38,6 +38,11 @@ enum HTMLSanitizer {
                     .addTags("hr", "u", "s", "strike", "del", "span", "div", "br")
                     .addAttributes("a", "href")
                     .addAttributes("img", "src", "alt")
+                    // relaxed() limits img src to http/https: data: carries the
+                    // resolved inline (cid:) images ReaderHTML embeds, and bare
+                    // cid: survives so an unresolvable part shows a broken
+                    // image rather than silently vanishing.
+                    .addProtocols("img", "src", "data", "cid")
                 let cleaned = try SwiftSoup.clean(source, allow) ?? ""
                 return Result(html: cleaned, blockedRemoteImageCount: remoteImages)
             }
