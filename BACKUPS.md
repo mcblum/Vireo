@@ -163,6 +163,28 @@ Three layers, shipped in three phases:
 Runs after each sync + index, from the same code path as the existing post-sync
 reconcile work. For each message-id whose **file set has become vault-only** this pass:
 
+0. **Already condemned?** If the id was sitting in a **Trash- or Spam-role folder** at
+   the last pre-sync snapshot → the server's own retention sweep collecting it is
+   expected housekeeping, not loss. Skip it silently: no tag, no log line, no
+   mass-loss count. **Keep the vault copy** — it costs ~48KB and is by then the only
+   copy in existence; when it ages out is the §2.5 retention picker's decision, not a
+   hardcoded delete on the sync path. (Owner ruling 2026-07-27, after Gmail's 30-day
+   Trash purge put 22 auto-screened promos into Fallen: *"we don't want to annoy the
+   user by showing them things that they let sit for 30 days in the trash / spam"*.)
+
+   §2.3's tombstones were meant to cover this and can't: they only record
+   **Vireo-initiated** deletions, whereas this is the *server* expiring mail on its own
+   schedule with no local action to hook.
+
+   **The folder must be captured BEFORE mbsync runs** (wired beside the pre-sync vault
+   pass, into the `condemned` sidecar table). By reconcile time the only file left is
+   the vault copy, and neither surviving signal can stand in: the vault path records
+   where a message was **first** vaulted — an inbox message trashed later keeps its
+   `INBOX` path — and the `deleted` tag is written only by Vireo's own trash action, so
+   mail filed by the server, the screener, or another client carries none (measured
+   2026-07-27: 32 of 60 live Trash messages). The snapshot is rewritten wholesale each
+   pass, so a message rescued *out* of Trash stops being condemned on the next tick.
+
 1. **Moved, not lost?** If the id still has any non-vault file *anywhere* (another
    folder, Trash, Spam, All Mail, another account) → do nothing. This is Matt's rule 2:
    the server said it lives elsewhere now; believe it. (With notmuch this is one
@@ -179,7 +201,9 @@ only when non-empty — like a system smart mailbox, not a permanent fixture. Na
 Matt called it Purgatory; if a bird-themed name is wanted, "Fallen" (out of the nest)
 is the obvious candidate — decide at build time, it's one string.
 
-**Mass-loss alarm:** if a single reconcile sends more than a threshold to Purgatory
+**Mass-loss alarm:** (condemned ids are excluded before this count — 60 promos aging
+out of Trash on the same night is routine, not a headline) if a single reconcile sends
+more than a threshold to Purgatory
 (suggest: >50 messages or >10% of the account, whichever is smaller), post a banner:
 *"The server for <account> no longer has N messages. Vireo preserved them in
 Purgatory — nothing was deleted locally."* This turns the user's disaster scenario

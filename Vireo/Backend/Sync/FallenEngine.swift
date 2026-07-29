@@ -121,6 +121,76 @@ final class FallenEngine {
         hooks.bumpInboxVersion()
     }
 
+    // MARK: - Condemned snapshot (BACKUPS.md §2.2 — Trash/Spam residents)
+
+    /// Build the "already thrown away" selector from the accounts' trash- and
+    /// junk-role folder paths. nil when neither role is configured — then
+    /// nothing is condemned and every loss is a real one. Pure/testable.
+    nonisolated static func condemnedSelector(trashPaths: [String], junkPaths: [String]) -> String? {
+        let paths = trashPaths + junkPaths
+        guard !paths.isEmpty else { return nil }
+        return paths.map { "folder:\"\($0)\"" }.joined(separator: " or ")
+    }
+
+    /// Snapshot which messages are sitting in Trash/Spam RIGHT NOW. Must run
+    /// BEFORE mbsync (wired next to the pre-sync vault pass): once the server's
+    /// own retention sweep has expunged the local file, the folder is
+    /// unknowable — the vault path records where a message was FIRST vaulted,
+    /// not where it died, and the `deleted` tag only exists for mail Vireo
+    /// itself trashed (measured 2026-07-27: 32 of 60 live Trash messages).
+    ///
+    /// Named tag exclusions must be LIFTED here — the standard query strips
+    /// `deleted`/`spam`, which is precisely the mail this is trying to find
+    /// (the same exclusion lift the Junk/Trash views use, QueryBuilder §76).
+    func snapshotCondemned(trashPaths: [String], junkPaths: [String]) async {
+        guard let selector = Self.condemnedSelector(trashPaths: trashPaths, junkPaths: junkPaths) else {
+            try? await vaultStore.setCondemned([])
+            return
+        }
+        // No user gesture — background lane, per CLAUDE.md rule #1.
+        guard let ids = try? await notmuch.unexcludedMessageIDs(matching: selector) else { return }
+        try? await vaultStore.setCondemned(ids)
+    }
+
+    // MARK: - Retiring pre-rule Fallen entries (one-shot)
+
+    /// Before the condemned rule (2026-07-27) a Trash/Spam message the server
+    /// purged on schedule landed in Fallen like any other loss — Matt's store
+    /// had 22 such entries, every one an auto-screened promo Gmail collected 30
+    /// days after it hit Trash. Those are noise under the new rule, so they're
+    /// untagged once per run.
+    ///
+    /// Identified by the VAULT PATH's folder segment rather than the condemned
+    /// snapshot: these were vaulted while already in Trash, so their recorded
+    /// folder is right — and the snapshot can't help retroactively, having not
+    /// existed when they died. That the vault path records the FIRST-seen
+    /// folder is the reason this can't be the live rule, but it's exactly right
+    /// for a backfill over mail that was condemned from the moment Vireo met it.
+    ///
+    /// Untags only — the vault copies stay, per the same reasoning as `settle`.
+    private var retiredCondemnedFallen = false
+
+    func retireCondemnedFallen(trashPaths: [String], junkPaths: [String]) async {
+        guard !retiredCondemnedFallen else { return }
+        retiredCondemnedFallen = true
+        let folders = Set((trashPaths + junkPaths).map { "/\($0)/" })
+        guard !folders.isEmpty else { return }
+        let ids = await allFallenIDs()
+        guard !ids.isEmpty else { return }
+        let sets = (try? await notmuch.fileSets(forMessageIDs: ids, lane: .background)) ?? []
+        let stale = sets.filter { _, files in
+            files.allSatisfy { path in folders.contains(where: path.contains) }
+        }.map(\.id)
+        guard !stale.isEmpty else { return }
+        for start in stride(from: 0, to: stale.count, by: 200) {
+            let chunk = Array(stale[start..<min(start + 200, stale.count)])
+            try? await notmuch.tag(remove: [Self.fallenTag],
+                                   matching: AppState.idSelector(chunk), lane: .background)
+        }
+        hooks.bumpInboxVersion()
+        DebugLog.log("fallen: retired \(stale.count) pre-rule Trash/Spam entr(ies) — vault copies kept")
+    }
+
     /// One reconcile pass.
     func reconcile() async {
         await migrateLegacyTag()
@@ -164,9 +234,25 @@ final class FallenEngine {
     /// Rule 2 (tombstoned → honor) / Rule 3 (otherwise → Fallen), then the
     /// mass-loss banner check, for one account's vault-only candidates.
     private func settle(ids: [String], accountMaildir: String) async {
-        let tombstoned = (try? await vaultStore.tombstonedIDs(among: ids)) ?? []
+        // Rule 0 (condemned → expected): the message was sitting in Trash/Spam
+        // at the last pre-sync tick, so the server's own retention sweep
+        // collecting it is routine housekeeping, not loss. Skipped SILENTLY —
+        // no tag, no log line, no mass-loss count (owner ruling 2026-07-27:
+        // "we don't want to annoy the user by showing them things that they
+        // let sit for 30 days in the trash / spam").
+        //
+        // The vault copy is deliberately LEFT IN PLACE rather than honored like
+        // a tombstone: it costs ~48KB, it is by then the only copy in
+        // existence, and deciding when it ages out belongs to the Phase B
+        // retention picker (BACKUPS.md §2.5), not to a hardcoded delete on the
+        // sync path.
+        let condemned = (try? await vaultStore.condemnedIDs(among: ids)) ?? []
+        let live = condemned.isEmpty ? ids : ids.filter { !condemned.contains($0) }
+        guard !live.isEmpty else { return }
+
+        let tombstoned = (try? await vaultStore.tombstonedIDs(among: live)) ?? []
         var toFallen: [String] = []
-        for id in ids {
+        for id in live {
             if tombstoned.contains(id) {
                 await honorTombstone(id)
             } else {

@@ -268,6 +268,16 @@ actor NotmuchClient {
         return try JSONDecoder().decode([String].self, from: data)
     }
 
+    /// Message-ids matching `selector`, with `search.exclude_tags` LIFTED — the
+    /// config excludes `deleted`/`spam`, so any query whose whole point is to
+    /// enumerate condemned mail (the Fallen reconcile's Trash/Spam snapshot)
+    /// must opt out or silently see a partial folder.
+    func unexcludedMessageIDs(matching selector: String, lane: Lane = .background) async throws -> [String] {
+        let data = try await run(["search", "--output=messages", "--format=json",
+                                  "--exclude=false", selector], lane: lane)
+        return try JSONDecoder().decode([String].self, from: data)
+    }
+
     /// "thread:<id>" lines → bare ids. Pure for tests.
     static func parseThreadIDs(_ output: String) -> [String] {
         output.split(whereSeparator: \.isNewline).compactMap { line in

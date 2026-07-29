@@ -172,7 +172,20 @@ final class AppState: ObservableObject {
         prepareCredentials: { [weak self] servers, accounts in
             try await self?.prepareCredentialFiles(accounts: accounts, servers: servers)
         },
-        vaultPass: { [weak self] accounts in await self?.vaultKeeper.vault(accounts: accounts) },
+        vaultPass: { [weak self] accounts in
+            guard let self else { return }
+            await self.vaultKeeper.vault(accounts: accounts)
+            // Same pre-mbsync window, same reason: capture what's condemned
+            // (sitting in Trash/Spam) BEFORE this pass's expunges make the
+            // folder unknowable. See FallenEngine.snapshotCondemned.
+            await self.fallenEngine.snapshotCondemned(trashPaths: self.folderStore.trashFolderPaths(),
+                                                      junkPaths: self.folderStore.junkFolderPaths())
+            // One-shot backfill: clear Fallen entries the pre-2026-07-27 rule
+            // logged for routine Trash/Spam purges. Self-guards after the first
+            // call, so this is a no-op on every later pass.
+            await self.fallenEngine.retireCondemnedFallen(trashPaths: self.folderStore.trashFolderPaths(),
+                                                          junkPaths: self.folderStore.junkFolderPaths())
+        },
         indexNewMail: { [weak self] in await self?.indexNewMail() },
         afterSync: { [weak self] scopedPass in
             guard let self else { return }

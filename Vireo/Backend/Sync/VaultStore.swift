@@ -87,6 +87,23 @@ actor VaultStore {
       enqueued_at  REAL NOT NULL
     );
     CREATE INDEX IF NOT EXISTS idx_restore_queue_failed ON restore_queue(failed);
+
+    -- "Which messages were sitting in a Trash/Spam folder at the last pre-sync
+    -- tick" (BACKUPS.md §2.2, condemned-mail rule). Mail the user already threw
+    -- away and left for the server's own retention sweep to collect is EXPECTED
+    -- loss, not a mass-loss event — but by the time the Fallen reconcile runs,
+    -- the only file left is the vault copy, so the folder has to be captured
+    -- BEFORE mbsync expunges it. Neither existing signal can substitute: the
+    -- vault path records where a message was FIRST vaulted (an inbox message
+    -- trashed later keeps its INBOX path), and the `deleted` tag is only
+    -- written by Vireo's own trash action, so mail filed by the server, the
+    -- screener, or another client carries none.
+    --
+    -- Rewritten wholesale each pre-sync pass (it is a snapshot, not a log), so
+    -- a message rescued OUT of Trash stops being condemned on the next tick.
+    CREATE TABLE IF NOT EXISTS condemned (
+      message_id TEXT PRIMARY KEY
+    );
     """
 
     /// Test seam mirroring `BundledTools.supportDirectoryOverride` /
@@ -269,6 +286,62 @@ actor VaultStore {
             sqlite3_step(stmt)
             sqlite3_reset(stmt)
         }
+    }
+
+    // MARK: - Condemned snapshot (BACKUPS.md §2.2 — Trash/Spam residents)
+
+    /// Replace the snapshot with the ids currently sitting in a Trash/Spam
+    /// folder. Wholesale, in one transaction: a partial snapshot would read as
+    /// "these were rescued", and wrongly re-arm the Fallen banner for mail the
+    /// user threw away weeks ago.
+    func setCondemned(_ messageIDs: [String]) throws {
+        try ensureOpen()
+        try exec("BEGIN")
+        defer { try? exec("COMMIT") }
+        try exec("DELETE FROM condemned")
+        guard !messageIDs.isEmpty else { return }
+        var stmt: OpaquePointer?
+        guard sqlite3_prepare_v2(db, "INSERT OR IGNORE INTO condemned (message_id) VALUES (?)",
+                                 -1, &stmt, nil) == SQLITE_OK else { throw err() }
+        defer { sqlite3_finalize(stmt) }
+        for id in messageIDs {
+            sqlite3_bind_text(stmt, 1, id, -1, SQLITE_TRANSIENT)
+            sqlite3_step(stmt)
+            sqlite3_reset(stmt)
+        }
+    }
+
+    /// Which of `ids` were condemned at the last pre-sync tick. Chunked like
+    /// `tombstonedIDs`, for the same bound-parameter reason.
+    func condemnedIDs(among ids: [String]) throws -> Set<String> {
+        guard !ids.isEmpty else { return [] }
+        try ensureOpen()
+        var out: Set<String> = []
+        for start in stride(from: 0, to: ids.count, by: 200) {
+            let chunk = Array(ids[start..<min(start + 200, ids.count)])
+            let placeholders = chunk.map { _ in "?" }.joined(separator: ",")
+            var stmt: OpaquePointer?
+            let sql = "SELECT message_id FROM condemned WHERE message_id IN (\(placeholders))"
+            guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { throw err() }
+            defer { sqlite3_finalize(stmt) }
+            for (i, id) in chunk.enumerated() {
+                sqlite3_bind_text(stmt, Int32(i + 1), id, -1, SQLITE_TRANSIENT)
+            }
+            while sqlite3_step(stmt) == SQLITE_ROW {
+                if let c = sqlite3_column_text(stmt, 0) { out.insert(String(cString: c)) }
+            }
+        }
+        return out
+    }
+
+    /// Test/diagnostic convenience: rows in the condemned snapshot.
+    func condemnedCount() throws -> Int {
+        try ensureOpen()
+        var stmt: OpaquePointer?
+        guard sqlite3_prepare_v2(db, "SELECT COUNT(*) FROM condemned", -1, &stmt, nil) == SQLITE_OK else { throw err() }
+        defer { sqlite3_finalize(stmt) }
+        guard sqlite3_step(stmt) == SQLITE_ROW else { return 0 }
+        return Int(sqlite3_column_int64(stmt, 0))
     }
 
     /// Test/diagnostic convenience: total open tombstone count.
