@@ -1,9 +1,28 @@
 import SwiftUI
+import AppKit
+
+/// The empty-input backspace state machine: first press arms (selects) the
+/// last pill, second press deletes the armed one. Pure — the field feeds it
+/// state and applies the action, tests exercise it directly.
+enum RecipientBackspace {
+    enum Action: Equatable {
+        case none            // let the event through (text editing, empty field…)
+        case select(Int)     // arm this pill
+        case delete(Int)     // remove this pill
+    }
+
+    static func action(inputEmpty: Bool, selectedPill: Int?, pillCount: Int) -> Action {
+        guard inputEmpty else { return .none }
+        if let sel = selectedPill, sel < pillCount { return .delete(sel) }
+        guard pillCount > 0 else { return .none }
+        return .select(pillCount - 1)
+    }
+}
 
 /// Recipient field with pills + autocomplete. Added addresses show as removable
 /// pills; typing fuzzy-matches contacts in a dropdown navigable by ↑/↓ (Enter or
 /// click to accept). Keyboard highlight and mouse hover share one highlighted
-/// index. Backspace on empty input removes the last pill.
+/// index. Backspace on empty input arms the last pill; a second press removes it.
 struct RecipientTokenField: View {
     @EnvironmentObject var contactStore: ContactStore
     @EnvironmentObject var state: AppState
@@ -19,6 +38,13 @@ struct RecipientTokenField: View {
     @State private var highlighted = 0
     @State private var selectedPill: Int?   // pill highlighted for deletion
     @State private var rowHeight: CGFloat = 0   // field height, to drop the suggestions below it
+    /// AppKit-level backspace hook, installed only while this field is focused.
+    /// SwiftUI's `.onKeyPress(.delete)` on a TextField is at the mercy of the
+    /// field editor's event handling (it stopped firing for the empty-field
+    /// case — field report 2026-07-29), so the two-step chip delete listens to
+    /// the raw event stream instead. The monitor swallows what it handles, so
+    /// the onKeyPress fallback below can never double-fire.
+    @State private var backspaceMonitor: Any?
 
     var body: some View {
         HStack(alignment: .top, spacing: 8) {
@@ -32,11 +58,10 @@ struct RecipientTokenField: View {
                     inputField
                 }
             }
-            // Fill the row and make the whole line a focus target, so a click
-            // anywhere on it (not just the narrow text field) starts typing.
+            // The whole ROW (label, padding, trailing space) is the focus target
+            // — the composer wraps each row in `fieldRowHitArea`, which also
+            // carries the row-wide I-beam. No inner tap target needed.
             .frame(maxWidth: .infinity, alignment: .leading)
-            .contentShape(Rectangle())
-            .onTapGesture { focus.wrappedValue = field }
             // Measure the field row so we can drop the suggestions just below it.
             .background(GeometryReader { g in
                 Color.clear
@@ -62,11 +87,16 @@ struct RecipientTokenField: View {
             .focused(focus, equals: field)
             .onChange(of: input) { _, new in selectedPill = nil; recompute(new) }
             .onChange(of: focus.wrappedValue) { _, f in
-                if f != field {
+                if f == field {
+                    installBackspaceMonitor()
+                } else {
+                    removeBackspaceMonitor()
                     commitTyped()                      // leaving the field chips the typed address
                     suggestions = []; selectedPill = nil
                 }
             }
+            .onAppear { if focus.wrappedValue == field { installBackspaceMonitor() } }
+            .onDisappear { removeBackspaceMonitor() }
             .onKeyPress(.downArrow) {
                 guard !suggestions.isEmpty else { return .ignored }
                 highlighted = min(highlighted + 1, suggestions.count - 1); return .handled
@@ -78,19 +108,49 @@ struct RecipientTokenField: View {
             .onKeyPress(.return) { acceptCurrent() ? .handled : .ignored }
             .onKeyPress(",") { commitTyped() ? .handled : .ignored }
             .onKeyPress(.escape) {
-                guard !suggestions.isEmpty else { return .ignored }
-                suggestions = []; return .handled
+                guard !suggestions.isEmpty || selectedPill != nil else { return .ignored }
+                suggestions = []; selectedPill = nil; return .handled
             }
-            .onKeyPress(.delete) {
-                guard input.isEmpty else { return .ignored }
-                if let sel = selectedPill, recipients.indices.contains(sel) {
-                    recipients.remove(at: sel); selectedPill = nil; return .handled   // 2nd press: delete
-                }
-                if !recipients.isEmpty {
-                    selectedPill = recipients.count - 1; return .handled               // 1st press: select last
-                }
-                return .ignored
-            }
+            // Fallback only — the AppKit monitor above handles (and swallows)
+            // the empty-field backspace when installed.
+            .onKeyPress(.delete) { handleBackspace() ? .handled : .ignored }
+    }
+
+    /// Apply the two-step delete state machine. Returns true when the event
+    /// was consumed (a pill was armed or removed).
+    private func handleBackspace() -> Bool {
+        switch RecipientBackspace.action(inputEmpty: input.isEmpty,
+                                         selectedPill: selectedPill,
+                                         pillCount: recipients.count) {
+        case .none:
+            return false
+        case .select(let index):
+            selectedPill = index
+            return true
+        case .delete(let index):
+            recipients.remove(at: index)
+            selectedPill = nil
+            return true
+        }
+    }
+
+    private func installBackspaceMonitor() {
+        guard backspaceMonitor == nil else { return }
+        backspaceMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { event in
+            // keyCode 51 = ⌫. Plain presses only — ⌥⌫/⌘⌫ are text-editing
+            // gestures that belong to the field editor.
+            guard event.keyCode == 51,
+                  event.modifierFlags.intersection([.command, .option, .control]).isEmpty,
+                  focus.wrappedValue == field else { return event }
+            return handleBackspace() ? nil : event
+        }
+    }
+
+    private func removeBackspaceMonitor() {
+        if let monitor = backspaceMonitor {
+            NSEvent.removeMonitor(monitor)
+            backspaceMonitor = nil
+        }
     }
 
     private func pill(_ recipient: EmailAddress, index: Int) -> some View {
@@ -109,6 +169,14 @@ struct RecipientTokenField: View {
         .overlay(Capsule().stroke(Theme.accent.opacity(selected ? 0 : 0.35)))
         .contentShape(Capsule())
         .onTapGesture { selectedPill = index }   // click selects; the × deletes
+        // A pill is a clickable object inside an I-beam row — pointing hand
+        // over it (STYLEGUIDE Rule #0). set() not push/pop: hover can move
+        // pill→pill without a clean exit/enter ordering, which desyncs a
+        // stack; exiting a pill is by construction still inside the row, so
+        // restoring the row's I-beam directly is always right.
+        .onContinuousHover { phase in
+            if case .active = phase { NSCursor.pointingHand.set() } else { NSCursor.iBeam.set() }
+        }
     }
 
     private func remove(at index: Int) {

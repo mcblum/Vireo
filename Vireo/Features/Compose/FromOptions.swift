@@ -57,6 +57,11 @@ enum FromOptions {
 
     private static func display(name: String, address: String) -> String {
         let trimmed = name.trimmingCharacters(in: .whitespaces)
-        return trimmed.isEmpty ? address : "\(trimmed)  <\(address)>"
+        // A display name that IS the address rendered "addr  <addr>" — every
+        // row doubled (field screenshot 2026-07-29). Bare address in that case.
+        if trimmed.isEmpty || trimmed.caseInsensitiveCompare(address) == .orderedSame {
+            return address
+        }
+        return "\(trimmed)  <\(address)>"
     }
 }

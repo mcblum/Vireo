@@ -10,13 +10,20 @@ enum RichTextSerializer {
     private static let brandLinkColor = "#7c4585"
 
     /// Collects inline images discovered while serializing.
-    final class InlineCollector { var images: [PMInlineImage] = [] }
+    final class InlineCollector {
+        var images: [PMInlineImage] = []
+        /// Ship images with their metadata intact (the draft's "Keep Metadata"
+        /// choice) instead of the default strip.
+        var preservesMetadata = false
+    }
 
     static func html(from attr: NSAttributedString) -> String { htmlWithInline(from: attr).html }
 
     /// HTML plus any inline images (as `cid:` references) embedded in the body.
-    static func htmlWithInline(from attr: NSAttributedString) -> (html: String, inline: [PMInlineImage]) {
+    static func htmlWithInline(from attr: NSAttributedString,
+                               preservingImageMetadata: Bool = false) -> (html: String, inline: [PMInlineImage]) {
         let collector = InlineCollector()
+        collector.preservesMetadata = preservingImageMetadata
         let html = render(attr, collector: collector)
         return (html, collector.images)
     }
@@ -135,15 +142,38 @@ enum RichTextSerializer {
         var out = ""
         let full = NSRange(location: 0, length: s.length)
         s.enumerateAttributes(in: full) { attrs, range, _ in
-            // Inline image run → cid reference + collect the bytes.
-            if let img = attrs[.pmInlineImage] as? PMInlineImage {
-                collector.images.append(img)
-                out += "<img src=\"cid:\(img.cid)\" width=\"\(img.displayWidth)\" style=\"max-width:100%; height:auto;\">"
+            // Inline image run → cid reference + collect the bytes. The bytes are
+            // scaled to the size the user actually left the image at, so a 4MB
+            // screenshot dragged small ships as a small part.
+            //
+            // Guarded on the run actually containing the attachment character:
+            // .pmInlineImage historically leaked into typingAttributes (AppKit
+            // strips .attachment but not custom keys), so ordinary text typed
+            // after an image carried the payload and serialized as a SECOND
+            // <img> — every sent inline image arrived doubled. The leak is
+            // fixed at the source (refresh() strips it), but drafts saved by
+            // older builds still carry polluted runs; those render here as the
+            // text they are. Parts dedupe by cid — two genuine copies of one
+            // image ship one part.
+            let rawText = (s.string as NSString).substring(with: range)
+            if let img = attrs[.pmInlineImage] as? PMInlineImage, rawText.contains("\u{FFFC}") {
+                let sent = InlineImageSizing.scaledForSend(
+                    img, preserveMetadata: collector.preservesMetadata)
+                if !collector.images.contains(where: { $0.cid == sent.cid }) {
+                    collector.images.append(sent)
+                }
+                let tag = "<img src=\"cid:\(sent.cid)\" width=\"\(sent.displayWidth)\" style=\"max-width:100%; height:auto;\">"
+                out += escape(rawText)
+                    .replacingOccurrences(of: "\u{2028}", with: "<br>")
+                    .replacingOccurrences(of: "\u{FFFC}", with: tag)
                 return
             }
             // U+2028 soft line breaks (Shift+Return) → <br> within the paragraph.
-            var text = escape((s.string as NSString).substring(with: range))
+            // U+FFFC with no payload is an attachment we couldn't adopt (not an
+            // image) — drop it rather than shipping an invisible junk character.
+            var text = escape(rawText)
                 .replacingOccurrences(of: "\u{2028}", with: "<br>")
+                .replacingOccurrences(of: "\u{FFFC}", with: "")
             if text.isEmpty { return }
             if (attrs[.pmCode] as? Bool) ?? false { text = "<code>\(text)</code>" }
             if let font = attrs[.font] as? NSFont {

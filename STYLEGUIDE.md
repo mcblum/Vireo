@@ -159,6 +159,7 @@ pointer cursor.
 
 | Component | File | Use it for |
 |-----------|------|-----------|
+| **`FieldRowHitArea`** (`.fieldRowHitArea`) | `UI/FieldRowHitArea.swift` | Wrap any label-left text-input ROW (compose To/Cc/Bcc/Subject): the whole band — label, padding, trailing space — focuses the field on click, with a row-wide I-beam so the target reads before the click. Apply AFTER the row's padding. Clickable children (pills, buttons) keep precedence and show their own pointing hand. |
 | **`LabeledField`** | `UI/LabeledField.swift` | Every form text/secure field. Label-left, input right-justified in a rounded box. |
 | **`LabeledPicker`** | `UI/LabeledField.swift` | The dropdown row, matching `LabeledField`'s layout (optional `help:` ⓘ, like `LabeledField`). |
 | `RecipientTokenField` | `Features/Compose/RecipientTokenField.swift` | Compose To/Cc recipient pills + entry. Compose-local. |

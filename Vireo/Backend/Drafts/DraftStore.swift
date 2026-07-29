@@ -36,6 +36,10 @@ struct DraftStore {
         /// bytes ride the record — a restored forward must still send the real
         /// message, not a husk with dangling cid: references.
         var forwarded: ForwardedOriginal?
+        /// The metadata band's "Keep Metadata" choice (optional: predates the
+        /// band). A privacy choice that silently reverted on reopen would be
+        /// worse than no choice at all.
+        var preserveImageMetadata: Bool?
     }
 
     func save(_ draft: ComposeDraft) {
@@ -45,7 +49,8 @@ struct DraftStore {
                          inReplyTo: draft.inReplyTo,
                          references: draft.references, bodyRTF: nil,
                          bodyArchive: Self.encodeBody(draft.body),
-                         forwarded: draft.forwardedOriginal)
+                         forwarded: draft.forwardedOriginal,
+                         preserveImageMetadata: draft.preserveImageMetadata)
         if let data = try? JSONEncoder().encode(rec) {
             try? data.write(to: url(draft.id), options: .atomic)
         }
@@ -68,6 +73,7 @@ struct DraftStore {
                                      fromIdentity: rec.fromIdentity,
                                      inReplyTo: rec.inReplyTo, references: rec.references)
             draft.forwardedOriginal = rec.forwarded
+            draft.preserveImageMetadata = rec.preserveImageMetadata ?? false
             return draft
         }
     }

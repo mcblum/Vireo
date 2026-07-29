@@ -105,10 +105,11 @@ enum RichTextDeserializer {
             case "img":
                 let src = (try? el.attr("src")) ?? ""
                 if src.hasPrefix("cid:"), let image = inlineImage(String(src.dropFirst(4))) {
-                    let run = NSMutableAttributedString(string: "\u{FFFC}")
-                    run.addAttribute(.pmInlineImage, value: image,
-                                     range: NSRange(location: 0, length: run.length))
-                    paragraph.append(run)
+                    // Honor the authored width when the HTML carries one, so a
+                    // resized image reopens at the size it was left at.
+                    let authored = (try? el.attr("width")).flatMap { Int($0) }.map { max($0, 1) }
+                    let payload = authored.map(image.withDisplayWidth) ?? image
+                    paragraph.append(InlineImageAdoption.run(for: payload))
                     paragraphHasContent = true
                 }
                 return

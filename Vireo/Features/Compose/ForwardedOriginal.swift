@@ -51,7 +51,8 @@ struct ForwardedOriginal: Codable, Hashable {
 /// the saved draft and the sent message can never disagree.
 enum OutgoingContent {
     static func assemble(from draft: ComposeDraft) -> (html: String, plain: String, inline: [Mailer.Outgoing.Inline]) {
-        let (editorHTML, editorInline) = RichTextSerializer.htmlWithInline(from: draft.body)
+        let (editorHTML, editorInline) = RichTextSerializer.htmlWithInline(
+            from: draft.body, preservingImageMetadata: draft.preserveImageMetadata)
         var inline = editorInline.map { Mailer.Outgoing.Inline(cid: $0.cid, mimeType: $0.mimeType, data: $0.data) }
         guard let fwd = draft.forwardedOriginal else {
             return (editorHTML, RichTextSerializer.plain(from: draft.body), inline)

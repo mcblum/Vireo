@@ -11,20 +11,20 @@ final class ComposeDraft: ObservableObject, Identifiable {
     @Published var bcc: [EmailAddress]
     @Published var showCc: Bool
     @Published var showBcc: Bool
-    @Published var subject: String
-    @Published var body: NSAttributedString
+    @Published var subject: String { didSet { refreshAttachmentReminder() } }
+    @Published var body: NSAttributedString { didSet { refreshAttachmentReminder() } }
     @Published var fromAddress: String?   // sending account (nil = default)
     /// The send-as identity address when the From picker chose one of the
     /// account's identities (see `Account.Identity`); nil = the account's own
     /// address. A stale value (identity deleted since the draft was saved)
     /// falls back to the account's own address at send (`outgoingFrom(as:)`).
     @Published var fromIdentity: String?
-    @Published var attachments: [ComposeAttachment] = []
+    @Published var attachments: [ComposeAttachment] = [] { didSet { refreshAttachmentReminder() } }
     /// A forwarded HTML original, carried opaquely — appended verbatim below
     /// the user's text at send, never flattened into the editor. Published so
     /// the composer's "forwarding the original" band tracks it. See
     /// ForwardedOriginal for the why.
-    @Published var forwardedOriginal: ForwardedOriginal?
+    @Published var forwardedOriginal: ForwardedOriginal? { didSet { refreshAttachmentReminder() } }
     var inReplyTo: String?
     var references: [String]
     /// The server/maildir draft this session was opened from, when its
@@ -70,7 +70,7 @@ final class ComposeDraft: ObservableObject, Identifiable {
     /// and (reply/forward) the attribution + quoted history — captured at draft
     /// creation. The blank-send check compares against this. Nil = unknown
     /// (a draft resumed from disk): only a genuinely empty body reads as blank.
-    var prefillFurniturePlain: String?
+    var prefillFurniturePlain: String? { didSet { refreshAttachmentReminder() } }
     /// Attachments staged by the prefill (a forward's carried files). Not "new"
     /// to the blank-send check — only user-added files rescue a textless send.
     var prefillAttachmentIDs: Set<UUID> = []
@@ -82,6 +82,76 @@ final class ComposeDraft: ObservableObject, Identifiable {
     /// Deliberately-empty sends (the unsubscribe-by-mail compose) skip the
     /// blank-send confirmation.
     var allowsBlankSend = false
+
+    // MARK: - Forgotten attachment (AttachmentIntent)
+
+    /// The phrase in the user's own words that promised a file, while no file
+    /// is staged — nil the moment one is, or when nothing promised. Drives BOTH
+    /// the composer's reminder band and the send confirmation. Stored rather
+    /// than computed: `body` republishes on every keystroke, and the view reads
+    /// this on every render, so the scan runs once per edit instead of once per
+    /// render. Kept current by the `didSet`s on every input it depends on.
+    @Published private(set) var missingAttachmentPhrase: String?
+
+    /// The user waved the reminder past at Send — don't ask twice for the same
+    /// draft. Reset when the promise is newly kept and re-broken, so a second
+    /// forgotten file in a long editing session still warns.
+    var attachmentWarningAcknowledged = false
+
+    // MARK: - Inline image metadata (privacy band)
+
+    /// Ship inline images with their metadata intact instead of the default
+    /// strip — the "Keep Metadata" choice on the composer's metadata band.
+    /// Per-draft and off by default; threaded into OutgoingContent.assemble.
+    @Published var preserveImageMetadata = false
+
+    /// Union of the identifying-metadata labels ("location", "camera details",
+    /// "capture date") across the body's inline images — non-empty shows the
+    /// band. Stored, not computed, for the same reason as
+    /// `missingAttachmentPhrase`; per-cid cache so each image is inspected once,
+    /// not once per keystroke.
+    @Published private(set) var imageMetadataSummary: [String] = []
+    private var metadataScanCache: [String: [String]] = [:]
+
+    private func refreshImageMetadataSummary() {
+        var labels: [String] = []
+        body.enumerateAttribute(.pmInlineImage, in: NSRange(location: 0, length: body.length)) { value, _, _ in
+            guard let img = value as? PMInlineImage else { return }
+            let found = metadataScanCache[img.cid] ?? {
+                let scanned = InlineImageSizing.metadataSummary(in: img.data)
+                metadataScanCache[img.cid] = scanned
+                return scanned
+            }()
+            for label in found where !labels.contains(label) { labels.append(label) }
+        }
+        if labels != imageMetadataSummary { imageMetadataSummary = labels }
+    }
+
+    /// Anything a recipient would see as an enclosure: a staged file, an image
+    /// pasted into the body, or a forward's carried original.
+    var carriesSomething: Bool {
+        !attachments.isEmpty || forwardedOriginal != nil || hasInlineImage
+    }
+
+    private var hasInlineImage: Bool {
+        var found = false
+        body.enumerateAttribute(.pmInlineImage, in: NSRange(location: 0, length: body.length)) { value, _, stop in
+            if value != nil { found = true; stop.pointee = true }
+        }
+        return found
+    }
+
+    /// Recompute the reminder. Called from the `didSet` of every input.
+    func refreshAttachmentReminder() {
+        refreshImageMetadataSummary()   // same trigger set; per-cid cached
+        guard !carriesSomething else {
+            if missingAttachmentPhrase != nil { attachmentWarningAcknowledged = false }
+            missingAttachmentPhrase = nil
+            return
+        }
+        let authored = AttachmentIntent.authoredText(in: body, furniture: prefillFurniturePlain)
+        missingAttachmentPhrase = AttachmentIntent.promisedFile(in: subject + "\n" + authored)
+    }
 
     /// TRUE when sending this draft would deliver nothing of the user's own:
     /// no attachments beyond the prefill's, and body text that is (ignoring
@@ -127,6 +197,10 @@ final class ComposeDraft: ObservableObject, Identifiable {
         self.fromIdentity = fromIdentity
         self.inReplyTo = inReplyTo
         self.references = references
+        // didSet doesn't fire for assignments in init — seed it once here so a
+        // draft that arrives already promising a file (a mailto body, a resumed
+        // draft) shows its reminder without waiting for the first keystroke.
+        refreshAttachmentReminder()
     }
 }
 
@@ -166,6 +240,7 @@ struct ComposeView: View {
     @State private var bccInput = ""
     @State private var confirmingDiscard = false
     @State private var confirmingBlankSend = false
+    @State private var confirmingMissingAttachment = false
     @State private var discardHover = false
     @FocusState private var focusedField: Field?
 
@@ -206,6 +281,14 @@ struct ComposeView: View {
             if !draft.attachments.isEmpty {
                 Divider()
                 attachmentDrawer
+            }
+            if !draft.imageMetadataSummary.isEmpty {
+                Divider()
+                imageMetadataBand(draft.imageMetadataSummary)
+            }
+            if let phrase = draft.missingAttachmentPhrase {
+                Divider()
+                missingAttachmentBand(phrase)
             }
             Divider()
             footer
@@ -271,19 +354,29 @@ struct ComposeView: View {
                             draft.fromIdentity = option.identityAddress
                         }
                     )) {
-                        if state.accounts.count > 1 {
-                            // Grouped per account: its own address first, then
-                            // its identities (FromOptions preserves that order).
-                            ForEach(state.accounts) { account in
-                                Section(account.displayName) {
-                                    ForEach(FromOptions.options(for: account)) { option in
+                        // Sections mirror the sidebar's ACCOUNT GROUPS, not one
+                        // heading per account — per-account headings doubled
+                        // every row and made ten accounts read as twenty lines
+                        // (owner, 2026-07-29). No groups defined → one flat list.
+                        if state.groups.isEmpty {
+                            ForEach(fromOptions) { option in
+                                Text(option.display).tag(option)
+                            }
+                        } else {
+                            ForEach(state.groups) { group in
+                                Section(group.name) {
+                                    ForEach(FromOptions.options(for: state.accounts(in: group))) { option in
                                         Text(option.display).tag(option)
                                     }
                                 }
                             }
-                        } else {
-                            ForEach(fromOptions) { option in
-                                Text(option.display).tag(option)
+                            let ungrouped = FromOptions.options(for: state.ungroupedAccounts)
+                            if !ungrouped.isEmpty {
+                                Section(state.groups.isEmpty ? "" : "Other") {
+                                    ForEach(ungrouped) { option in
+                                        Text(option.display).tag(option)
+                                    }
+                                }
                             }
                         }
                     }
@@ -304,17 +397,20 @@ struct ComposeView: View {
                 }
             }
             .padding(.horizontal, 24).padding(.vertical, 9)
+            .fieldRowHitArea { focusedField = .to }
             .zIndex(3)   // keep the autocomplete dropdown above the rows below
             if draft.showCc {
                 Divider()
                 RecipientTokenField(label: "Cc", recipients: $draft.cc, input: $ccInput, focus: $focusedField, field: .cc)
                     .padding(.horizontal, 24).padding(.vertical, 9)
+                    .fieldRowHitArea { focusedField = .cc }
                     .zIndex(2)
             }
             if draft.showBcc {
                 Divider()
                 RecipientTokenField(label: "Bcc", recipients: $draft.bcc, input: $bccInput, focus: $focusedField, field: .bcc)
                     .padding(.horizontal, 24).padding(.vertical, 9)
+                    .fieldRowHitArea { focusedField = .bcc }
                     .zIndex(1)
             }
             Divider()
@@ -324,6 +420,7 @@ struct ComposeView: View {
                     .focused($focusedField, equals: .subject)
             }
             .padding(.horizontal, 24).padding(.vertical, 11)
+            .fieldRowHitArea { focusedField = .subject }
         }
     }
 
@@ -336,7 +433,11 @@ struct ComposeView: View {
                     draft.dragTargeted = active; draft.dragOverBody = body; draft.dragIsImage = isImage
                 },
                 onInlineImage: { data, mime in editor.insertImage(data: data, mimeType: mime) },
-                onAttach: { att in draft.attachments.append(att) })
+                onAttach: { att in draft.attachments.append(att) },
+                dropZones: draft.dragTargeted
+                    ? .init(isImage: draft.dragIsImage, overBody: draft.dragOverBody,
+                            attachBandHeight: Self.attachBandHeight)
+                    : nil)
             // Placeholder only in the empty body state — once a block (code, quote,
             // a list…) is active the caret is styled/indented and the placeholder
             // would overlap it.
@@ -346,7 +447,6 @@ struct ComposeView: View {
                     .padding(.horizontal, 25).padding(.vertical, 18)
                     .allowsHitTesting(false)
             }
-            if draft.dragTargeted { dropZonesOverlay }
             // Caret-anchored editor overlays. Origin matches the editor content's
             // top-leading, which is the coordinate space the controller reports
             // caret rects in.
@@ -388,36 +488,6 @@ struct ComposeView: View {
         }
     }
 
-    /// Drop hint shown while dragging over the editor. Images get two zones
-    /// (inline body / attach band); non-images can't go inline, so the whole
-    /// area is a single "attach" target.
-    private var dropZonesOverlay: some View {
-        VStack(spacing: 8) {
-            if draft.dragIsImage {
-                dropZone(label: "Drop image into the message", icon: "photo", active: draft.dragOverBody)
-                    .frame(maxHeight: .infinity)
-                dropZone(label: "Drop to attach", icon: "paperclip", active: !draft.dragOverBody)
-                    .frame(height: Self.attachBandHeight)
-            } else {
-                dropZone(label: "Drop to attach", icon: "paperclip", active: true)
-                    .frame(maxHeight: .infinity)
-            }
-        }
-        .padding(8)
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .allowsHitTesting(false)
-    }
-
-    private func dropZone(label: String, icon: String, active: Bool) -> some View {
-        RoundedRectangle(cornerRadius: Theme.radius)
-            .fill(Theme.accent.opacity(active ? 0.14 : 0.04))
-            .overlay(RoundedRectangle(cornerRadius: Theme.radius)
-                .strokeBorder(Theme.accent.opacity(active ? 1 : 0.35),
-                              style: StrokeStyle(lineWidth: 2, dash: [6])))
-            .overlay(Label(label, systemImage: icon).font(.headline)
-                .foregroundStyle(active ? AnyShapeStyle(Theme.accent) : AnyShapeStyle(.secondary)))
-    }
-
     /// Stand-in for the carried original of a forward. The message itself rides
     /// the draft verbatim (HTML + inline images — see ForwardedOriginal) and is
     /// appended below the user's text at send; it can't be rendered editable in
@@ -440,6 +510,67 @@ struct ComposeView: View {
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(Color.secondary.opacity(0.05))
         .help("The original email is included below your text exactly as you received it — formatting and images intact.")
+    }
+
+    /// Announces the default metadata strip whenever a body image carries
+    /// identifying metadata, with "Keep Metadata" as the per-draft escape
+    /// hatch (Matt's ruling 2026-07-29: stripping user data silently is wrong
+    /// even when it's the right default — say so, and let them override).
+    /// Quiet styling, not amber: this is disclosure, not a warning.
+    private func imageMetadataBand(_ labels: [String]) -> some View {
+        let summary = labels.joined(separator: ", ")
+        return HStack(spacing: 10) {
+            Image(systemName: draft.preserveImageMetadata ? "checkmark.shield" : "shield.slash")
+                .font(.body).foregroundStyle(.secondary)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(draft.preserveImageMetadata
+                     ? "Image metadata will be kept"
+                     : "Image metadata is removed when you send").font(.callout)
+                Text(draft.preserveImageMetadata
+                     ? "This message's images keep their \(summary)."
+                     : "An image in this message carries \(summary) — stripped automatically before sending.")
+                    .font(.caption).foregroundStyle(.secondary).lineLimit(2)
+            }
+            Spacer(minLength: 0)
+            Button(draft.preserveImageMetadata ? "Remove Metadata" : "Keep Metadata") {
+                draft.preserveImageMetadata.toggle()
+            }
+            .buttonStyle(.bordered)
+            .onContinuousHover { phase in
+                if case .active = phase { NSCursor.pointingHand.set() } else { NSCursor.arrow.set() }
+            }
+        }
+        .padding(.horizontal, 24).padding(.vertical, 10)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Color.secondary.opacity(0.05))
+        .help("Vireo strips location and camera metadata from inline images by default. Keep Metadata sends this message's images exactly as they are.")
+    }
+
+    /// "You mentioned a file but haven't attached one." Sits directly above the
+    /// footer so it's the last thing under the eye before Send, and disappears
+    /// the moment a file is staged (`missingAttachmentPhrase` goes nil). Amber
+    /// rather than red: this is a reminder, not an error — the send is still
+    /// perfectly legal, and the user may well mean it.
+    private func missingAttachmentBand(_ phrase: String) -> some View {
+        HStack(spacing: 10) {
+            Image(systemName: "paperclip.badge.ellipsis")
+                .font(.body).foregroundStyle(Theme.flag)
+            VStack(alignment: .leading, spacing: 2) {
+                Text("No file is attached").font(.callout)
+                Text("You wrote \u{201C}\(phrase)\u{201D} — attach the file before sending, or ignore this.")
+                    .font(.caption).foregroundStyle(.secondary).lineLimit(2)
+            }
+            Spacer(minLength: 0)
+            // Actionable, not a dead label: the fix is one click away.
+            Button("Attach Files\u{2026}", action: pickAttachments)
+                .buttonStyle(.bordered)
+                .onContinuousHover { phase in
+                    if case .active = phase { NSCursor.pointingHand.set() } else { NSCursor.arrow.set() }
+                }
+        }
+        .padding(.horizontal, 24).padding(.vertical, 10)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Theme.flag.opacity(0.12))
     }
 
     /// Staged attachments, each removable. Wraps to multiple rows when full.
@@ -490,6 +621,19 @@ struct ComposeView: View {
                 Text(status).font(.caption).foregroundStyle(.secondary)
             }
             Spacer()
+                // Its own node — stacked presenters on ONE view drop all but the
+                // last on macOS, and the Send button already carries blank-send.
+                .confirmationDialog("Send without the attachment?",
+                                    isPresented: $confirmingMissingAttachment,
+                                    titleVisibility: .visible) {
+                    Button("Attach Files\u{2026}") { pickAttachments() }
+                    Button("Send Anyway") { send(confirmedMissingAttachment: true) }
+                    Button("Keep Editing", role: .cancel) {}
+                } message: {
+                    Text(draft.missingAttachmentPhrase.map {
+                        "You wrote \u{201C}\($0)\u{201D}, but nothing is attached."
+                    } ?? "Nothing is attached.")
+                }
             Button("Send") { send() }
                 .keyboardShortcut(.return, modifiers: .command)
                 .buttonStyle(.borderedProminent)
@@ -512,7 +656,7 @@ struct ComposeView: View {
         draft.attachments.append(contentsOf: panel.urls.compactMap(ComposeAttachment.init(url:)))
     }
 
-    private func send(confirmedBlank: Bool = false) {
+    private func send(confirmedBlank: Bool = false, confirmedMissingAttachment: Bool = false) {
         editor.syncToDraft()
         // Fold any typed-but-unchipped addresses in: pasting into To and hitting
         // Send without pressing Return must still send to that address.
@@ -542,6 +686,14 @@ struct ComposeView: View {
         // ⌘↩. Confirm it while the composer is still open.
         if !confirmedBlank, draft.isBlankSend {
             confirmingBlankSend = true
+            return
+        }
+        // The promised file never arrived. Asked once per broken promise — a
+        // "Send Anyway" sticks for this draft unless the user attaches something
+        // and then writes a NEW promise (see `attachmentWarningAcknowledged`).
+        if confirmedMissingAttachment { draft.attachmentWarningAcknowledged = true }
+        if !draft.attachmentWarningAcknowledged, draft.missingAttachmentPhrase != nil {
+            confirmingMissingAttachment = true
             return
         }
         let (html, plain, inline) = OutgoingContent.assemble(from: draft)

@@ -21,6 +21,10 @@ struct RichTextView: NSViewRepresentable {
     var onInlineImage: (Data, String) -> Void = { _, _ in }
     /// Anything dropped on the attach band (or a non-image) → attach.
     var onAttach: (ComposeAttachment) -> Void = { _ in }
+    /// Drop-zone hint to paint over the body, or nil for none. Painted by the
+    /// text view (see PMDropTextView.dropZones) because a SwiftUI overlay in the
+    /// editor's ZStack composites underneath the glyphs.
+    var dropZones: PMDropTextView.DropZonePresentation?
 
     func makeCoordinator() -> Coordinator { Coordinator(self) }
 
@@ -79,6 +83,8 @@ struct RichTextView: NSViewRepresentable {
 
         // ⌘K → Gmail-style link entry over the selection. Returns true to swallow.
         tv.linkHandler = { [weak controller] in controller?.beginLinkEntry() ?? false }
+        // Inline-image hit-testing, resize commits, and pasteboard adoption.
+        tv.imageController = controller
 
         // Load initial content (e.g. a reply's quoted text).
         let initial = controller.initialBody
@@ -97,6 +103,7 @@ struct RichTextView: NSViewRepresentable {
 
     func updateNSView(_ nsView: NSScrollView, context: Context) {
         context.coordinator.parent = self   // refresh closures
+        (nsView.documentView as? PMDropTextView)?.dropZones = dropZones
     }
 
     final class Coordinator: NSObject, NSTextViewDelegate, PMTextDropHandling {
@@ -107,6 +114,7 @@ struct RichTextView: NSViewRepresentable {
         func textDidChange(_ notification: Notification) { parent.controller.handleTextChange() }
         func textViewDidChangeSelection(_ notification: Notification) {
             parent.controller.refresh()
+            parent.controller.imageSelectionChanged()   // repaint image ring/grabs
             parent.controller.updateSlashState()   // moving the caret away closes the menu
         }
         func textView(_ textView: NSTextView, doCommandBy commandSelector: Selector) -> Bool {
@@ -222,44 +230,5 @@ struct RichTextView: NSViewRepresentable {
             let p = tv.convert(sender.draggingLocation, from: nil)
             return p.y < tv.visibleRect.maxY - parent.attachBandHeight
         }
-    }
-}
-
-/// Bridges NSTextView's dragging-destination callbacks to the SwiftUI coordinator.
-protocol PMTextDropHandling: AnyObject {
-    func dragEntered(_ tv: PMDropTextView, _ sender: NSDraggingInfo) -> NSDragOperation
-    func dragUpdated(_ tv: PMDropTextView, _ sender: NSDraggingInfo) -> NSDragOperation
-    func dragExited(_ tv: PMDropTextView, _ sender: NSDraggingInfo?)
-    func performDrop(_ tv: PMDropTextView, _ sender: NSDraggingInfo) -> Bool
-}
-
-/// NSTextView that forwards file/image drops to a handler instead of inserting
-/// them as default text attachments.
-final class PMDropTextView: NSTextView {
-    weak var dropHandler: PMTextDropHandling?
-    /// ⌘K handler (link entry). Returns true when it consumed the key.
-    var linkHandler: (() -> Bool)?
-
-    override func performKeyEquivalent(with event: NSEvent) -> Bool {
-        if event.modifierFlags.intersection(.deviceIndependentFlagsMask) == .command,
-           event.charactersIgnoringModifiers?.lowercased() == "k",
-           linkHandler?() == true {
-            return true
-        }
-        return super.performKeyEquivalent(with: event)
-    }
-
-    override func draggingEntered(_ sender: NSDraggingInfo) -> NSDragOperation {
-        dropHandler?.dragEntered(self, sender) ?? []
-    }
-    override func draggingUpdated(_ sender: NSDraggingInfo) -> NSDragOperation {
-        dropHandler?.dragUpdated(self, sender) ?? []
-    }
-    override func draggingExited(_ sender: NSDraggingInfo?) {
-        dropHandler?.dragExited(self, sender)
-    }
-    override func prepareForDragOperation(_ sender: NSDraggingInfo) -> Bool { true }
-    override func performDragOperation(_ sender: NSDraggingInfo) -> Bool {
-        dropHandler?.performDrop(self, sender) ?? false
     }
 }

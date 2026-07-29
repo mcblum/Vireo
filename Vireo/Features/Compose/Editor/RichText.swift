@@ -91,6 +91,13 @@ final class PMInlineImage: NSObject, NSSecureCoding {
         self.displayWidth = displayWidth
     }
 
+    /// A copy at a new display width. Resizing never touches the bytes — the
+    /// original stays in the draft so scaling back up is lossless; the send
+    /// path re-encodes a scaled copy at serialization time.
+    func withDisplayWidth(_ width: Int) -> PMInlineImage {
+        PMInlineImage(cid: cid, mimeType: mimeType, data: data, displayWidth: width)
+    }
+
     func encode(with coder: NSCoder) {
         coder.encode(cid as NSString, forKey: "cid")
         coder.encode(mimeType as NSString, forKey: "mimeType")
