@@ -20,6 +20,21 @@ struct ReleaseNote: Identifiable {
 enum ReleaseNotes {
     static let all: [ReleaseNote] = [
         ReleaseNote(
+            version: "0.0.54",
+            date: "July 2026",
+            headline: "Pictures, properly",
+            changes: [
+                "Images pasted into an email now actually send. Pasting looked fine in the editor, but the image was silently dropped on the way out \u{2014} only dragged-in images survived. Every route in (paste, drag, Services) now produces the same real, sendable image.",
+                "Inline images are finally objects you can work with: click to select, drag a corner to resize (with a live size readout), or right-click for Small / Medium / Large / Original Size and Remove Image. Resizing also shrinks what you send \u{2014} a 4 MB screenshot sized down small no longer ships 4 MB.",
+                "Privacy: images you embed are stripped of location, camera identity and capture metadata before sending \u{2014} automatically, losslessly, and disclosed: a quiet band in the composer names what was found, with a per-draft Keep Metadata override for the times you want it kept. Apple Mail, for comparison, sends it all.",
+                "Received embedded images now display. Images pasted into a message by Apple Mail (or Vireo) arrived as a broken \u{201C}?\u{201D} \u{2014} the reader never learned their address scheme. It speaks it natively now, and big pictures open instantly. And a long-standing bug that quietly sent every inline image twice is fixed.",
+                "The reader remembers how you like to look at things. Leave a thread and come back: it reopens in the view you left \u{2014} Reader or Original, images loaded or not. Like a sender\u{2019}s emails a certain way every time? Pin it: the pin beside the Reader/Original toggle saves a standing rule per sender (pink when the saved view is what you\u{2019}re seeing, amber when you\u{2019}ve wandered off it). Manage them all in Settings \u{25B8} Appearance.",
+                "Fresh mail says \u{201C}Just now\u{201D} instead of \u{201C}0 mins. ago\u{201D}.",
+                "Compose niceties: the whole To / Cc / Bcc / Subject line is now clickable (with the cursor telling you so), backspace in an empty address field selects the last recipient chip and a second press removes it, and the From menu is grouped by your account groups instead of one heading per address.",
+                "Vireo starts in All Accounts, so what you see first is everything \u{2014} not whichever corner of the sidebar you last visited.",
+                "For mail that was already in Trash or Spam when the server\u{2019}s own cleanup collected it: that\u{2019}s expected housekeeping now, not a loss \u{2014} it no longer piles up in Fallen. (Vault copies are kept regardless.)",
+            ]),
+        ReleaseNote(
             version: "0.0.53",
             date: "July 2026",
             headline: "Recovery, rehearsed",
