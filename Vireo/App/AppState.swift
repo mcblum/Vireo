@@ -1229,6 +1229,17 @@ final class AppState: ObservableObject {
                 if let self, self.reminderCount != count { self.reminderCount = count }
             }
             .store(in: &eventCancellables)
+        // Scheduled-send count mirror (the reminderCount pattern): the sidebar
+        // observes AppState, not the engine — equality-guarded, low-frequency.
+        scheduledSendCount = scheduledSends.drafts.count
+        scheduledSends.$drafts
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] drafts in
+                if let self, self.scheduledSendCount != drafts.count {
+                    self.scheduledSendCount = drafts.count
+                }
+            }
+            .store(in: &eventCancellables)
     }
     private var reminderTimer: Timer?
 
@@ -1279,10 +1290,17 @@ final class AppState: ObservableObject {
 
     /// Restore drafts persisted last session as minimized pills.
     private func restoreDrafts() {
-        let restored = draftStore.loadAll().filter { d in
-            !minimizedDrafts.contains { $0.id == d.id } && !d.isEmpty
+        let all = draftStore.loadAll()
+        let restored = all.filter { d in
+            d.scheduledAt == nil && !minimizedDrafts.contains { $0.id == d.id } && !d.isEmpty
         }
         minimizedDrafts.append(contentsOf: restored)
+        // Scheduled sends route to their engine, never the pill tray: launch
+        // catch-up fires anything that came due while the app was closed
+        // (always sends — Apple Mail parity, Matt's ruling 2026-07-30), the
+        // rest re-arm their wakes. Only ever called from startAutoSync, so
+        // the engine's timers sit behind the XCTest/--smoke guards.
+        scheduledSends.start(with: all.filter { $0.scheduledAt != nil })
     }
 
     /// Fire-and-forget sync (UI button / timer). Forwarded to the engine.
@@ -2607,6 +2625,10 @@ final class AppState: ObservableObject {
     /// Mirrored from ReminderStore (its own ObservableObject) at launch and on
     /// every store change so AppState observers see it.
     @Published var reminderCount = 0
+    /// Scheduled-send count — drives the conditional Scheduled sidebar row.
+    /// Mirrored from ScheduledSendEngine (its own ObservableObject) at launch
+    /// and on every change, the reminderCount pattern exactly.
+    @Published var scheduledSendCount = 0
     /// A pending "Custom…" date+time pick (sheet presented at the window root).
     @Published var customSnoozeRequest: CustomSnoozeRequest?
 
@@ -3478,6 +3500,15 @@ final class AppState: ObservableObject {
             if composeDraft?.id != live.id { reopen(live) }
             return nil
         }
+        // The server copy of a SCHEDULED send (it syncs to Drafts like any
+        // draft): editing cancels the schedule (Gmail model) and opens the
+        // engine's session — a cold DraftOpener re-open here would mean two
+        // live copies of one draft.
+        if let uuid = DraftOpener.draftUUID(fromMessageID: m.id),
+           scheduledSends.drafts.contains(where: { $0.id == uuid }) {
+            cancelScheduledSend(uuid, toComposer: true)
+            return nil
+        }
         stashCurrent()
         let file = m.filenames.first
         let headers = file.flatMap { MaildirMessage.rawHeaders(atPath: $0) } ?? [:]
@@ -3597,8 +3628,9 @@ final class AppState: ObservableObject {
         minimizedDrafts.removeAll { $0.id == draft.id }
         windowedDrafts[draft.id] = nil
         if composeDraft?.id == draft.id { composeDraft = nil }
+        scheduledSends.forget(draft.id) // a scheduled entry dies with its draft
         stopDraftAutosave(draft.id)     // a late debounce tick must not resurrect it
-        draftStore.delete(draft.id)     // sent or discarded → drop the saved copy
+        draftStore.delete(draft.id)     // sent or discarded → drop the saved copy (attachments sidecar too)
         serverDeleteDraft(draft)        // …and the server copy, if it was synced there
         purgeLocalDraftFiles(messageID: Self.draftMessageID(for: draft))   // …and any already-synced maildir copies, NOW
         outbox.supersedeOrigin(of: draft)      // …and the foreign original it was opened from
@@ -3637,6 +3669,62 @@ final class AppState: ObservableObject {
 
     // MARK: - Undo send (a short hold before SMTP fires)
 
+    // MARK: - Scheduled send (Send Later, 0.0.55)
+
+    /// The timing engine (wakes, sweep, launch catch-up, the Scheduled nest's
+    /// list). Owns nothing about SMTP — its fire hook funnels into the one
+    /// send path below (queueSend → performSend), 5s hold included.
+    lazy var scheduledSends: ScheduledSendEngine = {
+        let engine = ScheduledSendEngine()
+        engine.hooks = ScheduledSendEngine.Hooks(
+            saveDraft: { [weak self] in self?.draftStore.save($0) },
+            fire: { [weak self] in await self?.fireScheduledSend($0) },
+            notifyFailure: { NestNotifier.postScheduledSendFailed(subject: $0, error: $1) })
+        return engine
+    }()
+
+    /// Schedule the composer's draft for later (Send ▸ Send Later). The
+    /// composer has already validated (recipients/account/blank/attachments —
+    /// at SCHEDULE time, while the user can fix things); assembly waits for
+    /// fire time so the draft record stays the single truth. The composer
+    /// closes now, exactly like queueSend.
+    func scheduleSend(_ draft: ComposeDraft, at date: Date) {
+        draft.sendError = nil
+        if composeDraft?.id == draft.id { composeDraft = nil }
+        windowedDrafts[draft.id] = nil
+        minimizedDrafts.removeAll { $0.id == draft.id }
+        stopDraftAutosave(draft.id)     // closed for editing; the engine owns it now
+        scheduledSends.schedule(draft, at: date)
+    }
+
+    /// Cancel a scheduled send back to an editable draft. `toComposer` opens
+    /// it (the nest's Edit verb — Gmail model: editing cancels the schedule);
+    /// otherwise it returns to the pill tray.
+    func cancelScheduledSend(_ id: UUID, toComposer: Bool) {
+        guard let draft = scheduledSends.cancel(id) else { return }
+        if toComposer {
+            reopen(draft)
+        } else if !minimizedDrafts.contains(where: { $0.id == draft.id }) {
+            minimizedDrafts.append(draft)
+        }
+    }
+
+    /// A scheduled fire: re-resolve the account (it can be gone days later),
+    /// assemble NOW (the record was the truth until this moment), and queue
+    /// through the standard 5s hold — toast, undo, and the messageSent
+    /// workflow trigger all ride for free. Failure parks the draft back in
+    /// the Scheduled nest with an error badge + banner; it never reopens a
+    /// composer into an unattended session.
+    private func fireScheduledSend(_ draft: ComposeDraft) async {
+        guard let account = accounts.first(where: { $0.id == draft.fromAddress }) ?? sendingAccount,
+              mailServer(for: account) != nil else {
+            scheduledSends.parkFailed(draft, error: "The sending account is no longer configured.")
+            return
+        }
+        let outgoing = OutgoingContent.outgoing(from: draft, account: account)
+        queueSend(outgoing, account: account, draft: draft)
+    }
+
     /// How long a send is held before SMTP actually fires. Fixed on purpose —
     /// no setting, per Vireo minimalism.
     static let sendHoldDuration: TimeInterval = 5   // short: the toast reads as done, Undo is the escape hatch
@@ -3672,6 +3760,13 @@ final class AppState: ObservableObject {
         pending.countdown?.cancel()
         pendingSends.removeAll { $0.id == pending.id }
         if let draft = pending.draft {
+            // Undoing a scheduled fire's hold means "stop — let me at it":
+            // the schedule cancels (Gmail model — editing a scheduled draft
+            // always unschedules) and the composer opens.
+            if draft.scheduledAt != nil {
+                draft.scheduledAt = nil
+                draftStore.save(draft)
+            }
             reopen(draft)
         } else {
             pending.onUndone?()
@@ -3694,6 +3789,14 @@ final class AppState: ObservableObject {
         } catch {
             pendingSends.removeAll { $0.id == pending.id }
             if let draft = pending.draft {
+                // A scheduled fire's failure parks back in the Scheduled nest
+                // (error badge + banner) — reopening a composer at 3am into an
+                // unattended session helps nobody. Interactive sends keep the
+                // reopen-with-error behavior.
+                if draft.scheduledAt != nil {
+                    scheduledSends.parkFailed(draft, error: "Send failed: \(error.localizedDescription)")
+                    return
+                }
                 draft.sendError = "Send failed: \(error.localizedDescription)"
                 reopen(draft)
             } else {

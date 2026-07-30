@@ -109,4 +109,26 @@ final class NestNotifier {
                                             content: content, trigger: nil)   // deliver now
         try? await UNUserNotificationCenter.current().add(request)
     }
+
+    /// A scheduled send failed at fire time (0.0.55). The draft is parked in
+    /// the Scheduled nest with the error — this banner is how an unattended
+    /// user finds out the mail did NOT go. Identifier prefix "send-failed-"
+    /// is non-UUID-shaped on purpose: reconcileNotificationCenter must never
+    /// mistake it for an orphaned reminder. Fire-and-forget from a MainActor
+    /// hook, hence the wrapping Task inside.
+    static func postScheduledSendFailed(subject: String, error: String) {
+        Task {
+            guard await ReminderStore.ensureAuthorized() else { return }
+            let content = UNMutableNotificationContent()
+            content.title = "Scheduled send failed"
+            content.subtitle = subject
+            content.body = "\(error) The message is waiting in Scheduled — open Vireo to retry."
+            content.interruptionLevel = .timeSensitive
+            content.sound = .default
+            content.categoryIdentifier = NotificationCategory.nestAlert
+            let request = UNNotificationRequest(identifier: "send-failed-\(UUID().uuidString)",
+                                                content: content, trigger: nil)   // deliver now
+            try? await UNUserNotificationCenter.current().add(request)
+        }
+    }
 }

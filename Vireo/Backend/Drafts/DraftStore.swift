@@ -40,6 +40,28 @@ struct DraftStore {
         /// band). A privacy choice that silently reverted on reopen would be
         /// worse than no choice at all.
         var preserveImageMetadata: Bool?
+        /// Send Later's fire date (0.0.55; optional: predates scheduling).
+        /// A record with this set is a SCHEDULED send, not a pill draft —
+        /// restoreDrafts routes it to ScheduledSendEngine, not the tray.
+        var scheduledFor: Date?
+        /// Staged file attachments (0.0.55; optional: predates the field).
+        /// Metadata only — bytes live as sidecar files (see `attachmentsDir`)
+        /// so a 20 MB attachment doesn't ride every 2s-debounced JSON save.
+        /// Before this field, attachments silently VANISHED from any draft
+        /// that round-tripped a relaunch — fatal once drafts can wait days
+        /// for a scheduled fire.
+        var attachments: [AttachmentRecord]?
+    }
+
+    /// One staged attachment's metadata; `file` names its sidecar bytes.
+    struct AttachmentRecord: Codable {
+        var filename: String
+        var mimeType: String
+        var file: String
+    }
+
+    private func attachmentsDir(_ id: UUID) -> URL {
+        dir.appendingPathComponent("\(id.uuidString)-attachments", isDirectory: true)
     }
 
     func save(_ draft: ComposeDraft) {
@@ -50,13 +72,49 @@ struct DraftStore {
                          references: draft.references, bodyRTF: nil,
                          bodyArchive: Self.encodeBody(draft.body),
                          forwarded: draft.forwardedOriginal,
-                         preserveImageMetadata: draft.preserveImageMetadata)
+                         preserveImageMetadata: draft.preserveImageMetadata,
+                         scheduledFor: draft.scheduledAt,
+                         attachments: saveAttachmentSidecars(draft))
         if let data = try? JSONEncoder().encode(rec) {
             try? data.write(to: url(draft.id), options: .atomic)
         }
     }
 
-    func delete(_ id: UUID) { try? FileManager.default.removeItem(at: url(id)) }
+    /// Write each staged attachment's bytes beside the record (skipping files
+    /// already on disk at the same size — the 2s autosave must not rewrite
+    /// megabytes per keystroke) and prune sidecars for removed attachments.
+    private func saveAttachmentSidecars(_ draft: ComposeDraft) -> [AttachmentRecord]? {
+        let fm = FileManager.default
+        let adir = attachmentsDir(draft.id)
+        guard !draft.attachments.isEmpty else {
+            try? fm.removeItem(at: adir)
+            return nil
+        }
+        try? fm.createDirectory(at: adir, withIntermediateDirectories: true)
+        var records: [AttachmentRecord] = []
+        var kept = Set<String>()
+        for (idx, att) in draft.attachments.enumerated() {
+            let name = "\(idx)-\(att.filename.replacingOccurrences(of: "/", with: "_"))"
+            let target = adir.appendingPathComponent(name)
+            let existingSize = (try? fm.attributesOfItem(atPath: target.path)[.size] as? Int) ?? nil
+            if existingSize != att.data.count {
+                try? att.data.write(to: target, options: .atomic)
+            }
+            records.append(AttachmentRecord(filename: att.filename, mimeType: att.mimeType, file: name))
+            kept.insert(name)
+        }
+        if let stale = try? fm.contentsOfDirectory(at: adir, includingPropertiesForKeys: nil) {
+            for f in stale where !kept.contains(f.lastPathComponent) {
+                try? fm.removeItem(at: f)
+            }
+        }
+        return records
+    }
+
+    func delete(_ id: UUID) {
+        try? FileManager.default.removeItem(at: url(id))
+        try? FileManager.default.removeItem(at: attachmentsDir(id))
+    }
 
     /// Reconstruct every persisted draft (e.g. on launch).
     func loadAll() -> [ComposeDraft] {
@@ -74,6 +132,15 @@ struct DraftStore {
                                      inReplyTo: rec.inReplyTo, references: rec.references)
             draft.forwardedOriginal = rec.forwarded
             draft.preserveImageMetadata = rec.preserveImageMetadata ?? false
+            draft.scheduledAt = rec.scheduledFor
+            if let atts = rec.attachments {
+                let adir = attachmentsDir(rec.id)
+                draft.attachments = atts.compactMap { a in
+                    guard let bytes = try? Data(contentsOf: adir.appendingPathComponent(a.file)),
+                          !bytes.isEmpty else { return nil }
+                    return ComposeAttachment(filename: a.filename, mimeType: a.mimeType, data: bytes)
+                }
+            }
             return draft
         }
     }

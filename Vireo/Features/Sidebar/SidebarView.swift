@@ -463,6 +463,7 @@ struct SidebarView: View {
     /// bottom area and vanishes whenever an account/group is selected).
     @ViewBuilder private func searchesSection(index: Int) -> some View {
         if !state.savedSearches.isEmpty || unreadCounter.snoozedCount > 0 || state.reminderCount > 0
+            || state.scheduledSendCount > 0 || state.sidebarSelection == "scheduled"
             || unreadCounter.fallenCount > 0 || state.sidebarSelection == "fallen" {
             collapsibleHeader("NESTS", section: "nests")
                 .modifier(SavedSearchAlerts(
@@ -494,6 +495,17 @@ struct SidebarView: View {
                                selected: state.sidebarSelection == "reminders",
                                badge: state.reminderCount) {
                         state.sidebarSelection = "reminders"
+                    }
+                }
+                // Send Later drafts waiting to fire (0.0.55) — the Snoozed
+                // pattern again, but backed by ScheduledSendEngine's draft
+                // records, not notmuch: MessageListView swaps in
+                // ScheduledListView for this selection.
+                if state.scheduledSendCount > 0 || state.sidebarSelection == "scheduled" {
+                    SidebarRow(title: "Scheduled", icon: "paperplane",
+                               selected: state.sidebarSelection == "scheduled",
+                               badge: state.scheduledSendCount) {
+                        state.sidebarSelection = "scheduled"
                     }
                 }
                 // Fallen (BACKUPS.md §2.2): a built-in, undeletable/

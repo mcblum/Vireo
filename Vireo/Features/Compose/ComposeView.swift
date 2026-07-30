@@ -105,6 +105,13 @@ final class ComposeDraft: ObservableObject, Identifiable {
     /// Per-draft and off by default; threaded into OutgoingContent.assemble.
     @Published var preserveImageMetadata = false
 
+    /// Send Later's fire date (0.0.55). Set = this draft is scheduled: it
+    /// lives in ScheduledSendEngine (never pendingSends until fire time) and
+    /// its DraftStore record routes to the Scheduled nest, not the pill tray.
+    /// Cleared on cancel-back-to-draft and on edit (Gmail model: opening a
+    /// scheduled draft cancels its schedule).
+    @Published var scheduledAt: Date?
+
     /// Union of the identifying-metadata labels ("location", "camera details",
     /// "capture date") across the body's inline images — non-empty shows the
     /// band. Stored, not computed, for the same reason as
@@ -241,6 +248,12 @@ struct ComposeView: View {
     @State private var confirmingDiscard = false
     @State private var confirmingBlankSend = false
     @State private var confirmingMissingAttachment = false
+    /// Send Later (0.0.55): a chosen fire date rides here through the
+    /// blank-send/missing-attachment confirm round-trips, so "Send Anyway"
+    /// resumes the SCHEDULE, not an immediate send. Cleared on completion.
+    @State private var pendingScheduleDate: Date?
+    @State private var showingCustomSchedule = false
+    @State private var customScheduleDate = Date().addingTimeInterval(3600)
     @State private var discardHover = false
     @FocusState private var focusedField: Field?
 
@@ -650,14 +663,58 @@ struct ComposeView: View {
                 .confirmationDialog("Send without the attachment?",
                                     isPresented: $confirmingMissingAttachment,
                                     titleVisibility: .visible) {
-                    Button("Attach Files\u{2026}") { pickAttachments() }
+                    Button("Attach Files\u{2026}") { pendingScheduleDate = nil; pickAttachments() }
                     Button("Send Anyway") { send(confirmedMissingAttachment: true) }
-                    Button("Keep Editing", role: .cancel) {}
+                    Button("Keep Editing", role: .cancel) { pendingScheduleDate = nil }
                 } message: {
                     Text(draft.missingAttachmentPhrase.map {
                         "You wrote \u{201C}\($0)\u{201D}, but nothing is attached."
                     } ?? "Nothing is attached.")
                 }
+            // Send Later (0.0.55): a native Menu beside Send — presets from
+            // SendSchedulePreset (clock-resolved, too-soon options drop out)
+            // plus Custom…. Local-only semantics stated where the choice is
+            // made. Own node for the custom-date popover.
+            Menu {
+                ForEach(SendSchedulePreset.available(), id: \.preset) { option in
+                    Button("\(option.preset.label)  —  \(SendSchedulePreset.detail(for: option.date))") {
+                        schedule(at: option.date)
+                    }
+                }
+                Button("Custom\u{2026}") {
+                    customScheduleDate = Date().addingTimeInterval(3600)
+                    showingCustomSchedule = true
+                }
+                Divider()
+                Text("Sends while Vireo is running")
+            } label: {
+                Label("Send Later", systemImage: "clock")
+                    .labelStyle(.titleAndIcon)
+            }
+            .menuStyle(.borderlessButton)
+            .fixedSize()
+            .popover(isPresented: $showingCustomSchedule, arrowEdge: .bottom) {
+                VStack(alignment: .leading, spacing: 12) {
+                    Text("Send at").font(.headline)
+                    DatePicker("", selection: $customScheduleDate, in: Date()...,
+                               displayedComponents: [.date, .hourAndMinute])
+                        .datePickerStyle(.field)
+                        .labelsHidden()
+                    Text("Local only — the message sends while Vireo is running.")
+                        .font(.caption).foregroundStyle(.secondary)
+                    HStack {
+                        Spacer()
+                        Button("Schedule") {
+                            showingCustomSchedule = false
+                            schedule(at: customScheduleDate)
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .disabled(customScheduleDate <= Date())
+                    }
+                }
+                .padding(16)
+                .frame(width: 260)
+            }
             Button("Send") { send() }
                 .keyboardShortcut(.return, modifiers: .command)
                 .buttonStyle(.borderedProminent)
@@ -666,7 +723,7 @@ struct ComposeView: View {
                 .confirmationDialog("Send an empty message?", isPresented: $confirmingBlankSend,
                                     titleVisibility: .visible) {
                     Button("Send Anyway") { send(confirmedBlank: true) }
-                    Button("Keep Editing", role: .cancel) {}
+                    Button("Keep Editing", role: .cancel) { pendingScheduleDate = nil }
                 } message: { Text("It adds no text or attachments of its own.") }
         }
         .padding(.horizontal, 24).padding(.vertical, 14)
@@ -687,8 +744,10 @@ struct ComposeView: View {
         draft.to = Self.foldingPending(draft.to, pending: toInput); toInput = ""
         draft.cc = Self.foldingPending(draft.cc, pending: ccInput); ccInput = ""
         draft.bcc = Self.foldingPending(draft.bcc, pending: bccInput); bccInput = ""
-        // Validate NOW, while the composer is open — never after the 10s undo
-        // hold (a post-hold "no recipients" is a lost message and a worse insult).
+        // Validate NOW, while the composer is open — never after the undo hold
+        // (a post-hold "no recipients" is a lost message and a worse insult).
+        // Send Later doubles down: for a scheduled send this is the LAST
+        // moment the user can fix anything before the fire.
         let everyone = draft.to + draft.cc + draft.bcc
         guard !everyone.isEmpty else {
             status = "Add at least one recipient."
@@ -720,30 +779,28 @@ struct ComposeView: View {
             confirmingMissingAttachment = true
             return
         }
-        let (html, plain, inline) = OutgoingContent.assemble(from: draft)
-        let outgoing = Mailer.Outgoing(
-            // The chosen send-as identity rides the From header AND (via
-            // Mailer.send) the SMTP MAIL FROM envelope. Gmail rewrites the
-            // header unless the alias is registered server-side — that's the
-            // provider's business; ours is to send it faithfully. The
-            // signature was inserted at draft creation from the ACCOUNT
-            // (identity-level signatures are a future feature).
-            from: account.outgoingFrom(as: draft.fromIdentity),
-            to: draft.to,
-            cc: draft.cc,
-            bcc: draft.bcc,
-            subject: draft.subject,
-            html: html,
-            plain: plain,
-            inReplyTo: draft.inReplyTo,
-            references: draft.references,
-            attachments: draft.attachments.map {
-                Mailer.Outgoing.Attachment(filename: $0.filename, mimeType: $0.mimeType, data: $0.data)
-            },
-            inlineImages: inline)
-        // The composer closes immediately; the message rides a ~10s undo hold
-        // (the "Sending — Undo" toast) before SMTP actually fires.
+        // Send Later: the validations above ran at SCHEDULE time (while the
+        // user can fix things — the queueSend doctrine); assembly waits for
+        // fire time so the draft record stays the single truth.
+        if let fireDate = pendingScheduleDate {
+            pendingScheduleDate = nil
+            state.scheduleSend(draft, at: fireDate)
+            return
+        }
+        // One Outgoing constructor for Send and scheduled fires — the
+        // identity/envelope commentary lives on OutgoingContent.outgoing.
+        let outgoing = OutgoingContent.outgoing(from: draft, account: account)
+        // The composer closes immediately; the message rides a short undo hold
+        // (the "sent!" toast — AppState.sendHoldDuration) before SMTP fires.
         state.queueSend(outgoing, account: account, draft: draft)
+    }
+
+    /// Send Later entry: stamp the chosen date, then run the SAME validation
+    /// gauntlet as Send — the confirm dialogs resume the schedule through
+    /// `pendingScheduleDate`.
+    private func schedule(at date: Date) {
+        pendingScheduleDate = date
+        send()
     }
 
     /// Fold typed-but-unchipped text into a recipient list. Whitespace/commas

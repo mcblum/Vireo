@@ -118,6 +118,66 @@ final class DraftStorePersistenceTests: XCTestCase {
         XCTAssertEqual(back.fromAddress, "matt@mattblum.com")
         XCTAssertNil(back.fromIdentity)
         XCTAssertEqual(back.bcc, [])
+        // Pre-0.0.55 record: no schedule, no attachments — tolerant nils.
+        XCTAssertNil(back.scheduledAt)
+        XCTAssertTrue(back.attachments.isEmpty)
+    }
+
+    // MARK: - 0.0.55: scheduledFor + the attachments sidecar
+
+    func testScheduledAtRoundTrips() {
+        let draft = ComposeDraft(subject: "Later")
+        let fireDate = Date(timeIntervalSince1970: 2_000_000_000)
+        draft.scheduledAt = fireDate
+        DraftStore().save(draft)
+        let back = DraftStore().loadAll().first { $0.id == draft.id }
+        XCTAssertEqual(back?.scheduledAt, fireDate)
+    }
+
+    func testAttachmentsSurviveTheRoundTrip() throws {
+        // THE 0.0.55 fix: before the sidecar, a relaunch-restored draft
+        // silently lost its file attachments — fatal once a draft can wait
+        // days for a scheduled fire.
+        let draft = ComposeDraft(subject: "With files")
+        draft.attachments = [
+            ComposeAttachment(filename: "report.pdf", mimeType: "application/pdf",
+                              data: Data([0x25, 0x50, 0x44, 0x46])),
+            ComposeAttachment(filename: "notes.txt", mimeType: "text/plain",
+                              data: Data("hello".utf8)),
+        ]
+        DraftStore().save(draft)
+        let back = try XCTUnwrap(DraftStore().loadAll().first { $0.id == draft.id })
+        XCTAssertEqual(back.attachments.map(\.filename), ["report.pdf", "notes.txt"])
+        XCTAssertEqual(back.attachments.map(\.mimeType), ["application/pdf", "text/plain"])
+        XCTAssertEqual(back.attachments.map(\.data),
+                       [Data([0x25, 0x50, 0x44, 0x46]), Data("hello".utf8)])
+    }
+
+    func testRemovedAttachmentSidecarIsPruned() throws {
+        let draft = ComposeDraft(subject: "Shrinking")
+        draft.attachments = [
+            ComposeAttachment(filename: "a.txt", mimeType: "text/plain", data: Data("a".utf8)),
+            ComposeAttachment(filename: "b.txt", mimeType: "text/plain", data: Data("b".utf8)),
+        ]
+        DraftStore().save(draft)
+        draft.attachments.removeLast()
+        DraftStore().save(draft)
+        let back = try XCTUnwrap(DraftStore().loadAll().first { $0.id == draft.id })
+        XCTAssertEqual(back.attachments.map(\.filename), ["a.txt"])
+        let sidecar = tempSupport.appendingPathComponent("Drafts/\(draft.id.uuidString)-attachments")
+        let files = try FileManager.default.contentsOfDirectory(atPath: sidecar.path)
+        XCTAssertEqual(files.count, 1)
+    }
+
+    func testDeleteRemovesTheAttachmentsSidecar() {
+        let draft = ComposeDraft(subject: "Doomed")
+        draft.attachments = [ComposeAttachment(filename: "x.txt", mimeType: "text/plain",
+                                               data: Data("x".utf8))]
+        DraftStore().save(draft)
+        DraftStore().delete(draft.id)
+        let sidecar = tempSupport.appendingPathComponent("Drafts/\(draft.id.uuidString)-attachments")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: sidecar.path))
+        XCTAssertTrue(DraftStore().loadAll().isEmpty)
     }
 }
 

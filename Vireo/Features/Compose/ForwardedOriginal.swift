@@ -102,6 +102,30 @@ enum OutgoingContent {
         return (html, plain, inline)
     }
 
+    /// The full wire-shape for a draft: assembly above plus headers,
+    /// recipients, and attachments. The ONE Outgoing constructor — the
+    /// composer's Send and a scheduled fire must build byte-identical
+    /// messages (the chosen send-as identity rides the From header AND, via
+    /// Mailer.send, the SMTP MAIL FROM envelope; the signature was inserted
+    /// at draft creation).
+    static func outgoing(from draft: ComposeDraft, account: Account) -> Mailer.Outgoing {
+        let (html, plain, inline) = assemble(from: draft)
+        return Mailer.Outgoing(
+            from: account.outgoingFrom(as: draft.fromIdentity),
+            to: draft.to,
+            cc: draft.cc,
+            bcc: draft.bcc,
+            subject: draft.subject,
+            html: html,
+            plain: plain,
+            inReplyTo: draft.inReplyTo,
+            references: draft.references,
+            attachments: draft.attachments.map {
+                Mailer.Outgoing.Attachment(filename: $0.filename, mimeType: $0.mimeType, data: $0.data)
+            },
+            inlineImages: inline)
+    }
+
     /// The conventional forwarded-message header (the form every client's quote
     /// detection already recognizes), as minimal HTML.
     static func headerHTML(_ fwd: ForwardedOriginal) -> String {

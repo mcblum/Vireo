@@ -182,6 +182,17 @@ struct MessageListView: View {
     }
 
     var body: some View {
+        // The Scheduled nest lists DRAFT records (ScheduledSendEngine), not
+        // notmuch messages — the search bar/filters don't apply, so the whole
+        // column swaps (0.0.55).
+        if state.sidebarSelection == "scheduled" {
+            ScheduledListView(engine: state.scheduledSends)
+        } else {
+            standardBody
+        }
+    }
+
+    private var listColumnCore: some View {
         VStack(spacing: 0) {
             // zIndex lifts the bar above later siblings so the search autocomplete
             // dropdown (an overlay hanging below the bar) draws over the list.
@@ -302,6 +313,15 @@ struct MessageListView: View {
         .modifier(FallenDeleteForeverConfirm(item: $deleteForeverTarget,
                                                 count: fallenDeleteTargetCount,
                                                 deleteForever: deleteForeverConfirmed))
+    }
+
+    /// The second half of the modifier chain. Split from `listColumnCore` at
+    /// an arbitrary midpoint because ONE expression carrying all ~30 modifiers
+    /// exceeds the type-checker's budget (it was borderline for years — the
+    /// SidebarView lesson — and the 0.0.55 scheduled branch tipped it). Each
+    /// computed property gets its own inference budget.
+    private var standardBody: some View {
+        listColumnCore
         // Trusting/untrusting a sender ("Not Spam", Settings) re-badges rows right away,
         // so the list's pill always agrees with the activity pane's "Trusted". The Task
         // defers past objectWillChange so we read the store AFTER the mutation lands.
@@ -348,19 +368,18 @@ struct MessageListView: View {
                 }
             }
         }
-        // Reminder set/cancelled → refresh the bell overlay. The Task defers past
-        // objectWillChange so we read the post-change items.
-        .onReceive(state.reminders.objectWillChange) { Task { @MainActor in
-            reminderIDs = state.reminders.reminderMessageIDs
-            if wakeDates != state.reminders.recentWakes {
-                wakeDates = state.reminders.recentWakes
-                threads = prepared(threads); recompute()   // a wake re-sorts the visible list
-            }
-        } }
-        .onAppear {
-            reminderIDs = state.reminders.reminderMessageIDs
-            wakeDates = state.reminders.recentWakes
-        }
+        // Reminder set/cancelled → refresh the bell overlay. (A ViewModifier,
+        // not inline onReceive+onAppear — the body chain is at the
+        // type-checker's limit; adding the 0.0.55 scheduled branch tipped it.)
+        .modifier(ReminderOverlayWiring(
+            store: state.reminders,
+            apply: { ids, wakes in
+                reminderIDs = ids
+                if wakeDates != wakes {
+                    wakeDates = wakes
+                    threads = prepared(threads); recompute()   // a wake re-sorts the visible list
+                }
+            }))
         .onChange(of: optimisticallyHidden) { recompute() }                // triage hide/restore
         // Undo lifts the veil for its messages — a FAST undo (before the delete's
         // reconcile settles the row) otherwise leaves the id veiled forever: the
@@ -1761,6 +1780,21 @@ private struct ChildBadgeRefresh: ViewModifier {
         content
             .onChange(of: expanded) { refresh() }
             .onChange(of: previews) { refresh() }
+    }
+}
+
+/// Reminder bell-overlay wiring (store change + first appearance) — extracted
+/// for the same type-checker-budget reason as `ChildBadgeRefresh`. The Task
+/// defers past objectWillChange so the closure reads the post-change items.
+private struct ReminderOverlayWiring: ViewModifier {
+    let store: ReminderStore
+    let apply: (Set<String>, [String: Date]) -> Void
+    func body(content: Content) -> some View {
+        content
+            .onReceive(store.objectWillChange) { Task { @MainActor in
+                apply(store.reminderMessageIDs, store.recentWakes)
+            } }
+            .onAppear { apply(store.reminderMessageIDs, store.recentWakes) }
     }
 }
 
