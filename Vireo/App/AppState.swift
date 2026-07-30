@@ -117,6 +117,7 @@ final class AppState: ObservableObject {
     let notmuch = NotmuchClient()
     let draftStore = DraftStore()
     let signatureStore = SignatureStore()
+    let templateStore = TemplateStore()
     let contactsStore = ContactsStore()
     let sync = MbsyncRunner()
     let mailer = Mailer()
@@ -136,6 +137,10 @@ final class AppState: ObservableObject {
     /// persists in config.json; rich bodies are keyed-archive files
     /// (`SignatureStore`), hydrated here on load. Accounts reference by id.
     @Published var signatures: [Signature] = []
+    /// Compose templates (Settings ▸ Templates, 0.0.55) — the Signature split:
+    /// {id, name} metadata in config.json, rich bodies via `TemplateStore`,
+    /// inserted in the composer through the slash menu.
+    @Published var templates: [Template] = []
     /// Mail automations (trigger → condition → actions) — see Workflow and
     /// WorkflowEngine.swift. Persisted in config.json; runtime state
     /// (seen-watermark, receipts) lives in its own stores. Since §8 this is the
@@ -964,6 +969,7 @@ final class AppState: ObservableObject {
         groups = cfg.groups
         savedSearches = cfg.savedSearches
         signatures = hydratedSignatures(cfg.signatures)
+        templates = hydratedTemplates(cfg.templates)
         // §8: fold any stored NotificationPipelines into workflows (once). The
         // save below drops `pipelines` from config.json, so this is idempotent;
         // migrated enabled pipelines stay enabled and prime silently on the
@@ -1009,6 +1015,7 @@ final class AppState: ObservableObject {
     private var currentConfig: MailConfig {
         MailConfig(servers: servers, accounts: accounts, groups: groups,
                    savedSearches: savedSearches, signatures: signatures,
+                   templates: templates,
                    pipelines: [],   // §8: pipelines now live in `workflows` (marked .pipeline)
                    workflows: workflows,
                    authorizedWebhookHosts: authorizedWebhookHosts,
@@ -1034,6 +1041,7 @@ final class AppState: ObservableObject {
         groups = cfg.groups
         savedSearches = cfg.savedSearches
         signatures = hydratedSignatures(cfg.signatures)
+        templates = hydratedTemplates(cfg.templates)
         // §8 migration applies to pasted JSON too — a power user may still have
         // a `pipelines` array; fold it into workflows (the save below drops it).
         workflows = PipelineWorkflowMigration.migrate(pipelines: cfg.pipelines,
@@ -2257,6 +2265,89 @@ final class AppState: ObservableObject {
     func signatureBody(for account: Account?) -> NSAttributedString? {
         guard let id = account?.signatureID else { return nil }
         return signatureBody(id: id)
+    }
+
+    // MARK: - Templates (the library behind Settings ▸ Templates, 0.0.55)
+
+    /// Attach each template's rich body to its config metadata — the
+    /// hydratedSignatures pattern exactly (live cache > in-memory > disk > empty).
+    private func hydratedTemplates(_ metas: [Template]) -> [Template] {
+        metas.map { meta in
+            var tpl = meta
+            tpl.body = liveTemplateBodies[meta.id]
+                ?? templates.first(where: { $0.id == meta.id })?.body
+                ?? templateStore.loadBody(for: meta.id)
+                ?? NSAttributedString()
+            return tpl
+        }
+    }
+
+    /// Create an empty template ("New Template", unique-ified) and return it
+    /// so the pane can select it immediately.
+    @discardableResult
+    func addTemplate() -> Template {
+        let name = Signature.uniqueName("New Template", existing: templates.map(\.name))
+        let template = Template(id: UUID(), name: name)
+        templates.append(template)
+        templateStore.saveBody(template.body, for: template.id)
+        saveConfig()
+        return template
+    }
+
+    func renameTemplate(_ id: UUID, to newName: String) {
+        let trimmed = newName.trimmingCharacters(in: .whitespaces)
+        guard !trimmed.isEmpty,
+              !templates.contains(where: { $0.name == trimmed }),
+              let i = templates.firstIndex(where: { $0.id == id }) else { return }
+        templates[i].name = trimmed
+        saveConfig()
+    }
+
+    /// Delete a template. Nothing references templates by id (unlike
+    /// signatures), so there is no dangling-reference cleanup.
+    func deleteTemplate(_ id: UUID) {
+        flushTemplateBodySave()
+        templates.removeAll { $0.id == id }
+        templateStore.deleteBody(for: id)
+        liveTemplateBodies[id] = nil
+        saveConfig()
+    }
+
+    /// Live edit from the Templates pane's editor — the NON-published cache +
+    /// 500ms debounce, exactly `updateSignatureBody` (keystroke-invalidation
+    /// rule: hot-frequency state never rides an app-wide @Published).
+    func updateTemplateBody(_ id: UUID, body: NSAttributedString) {
+        liveTemplateBodies[id] = body
+        pendingTemplateSave = id
+        templateSaveDebounce?.cancel()
+        templateSaveDebounce = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: 500_000_000)
+            guard !Task.isCancelled else { return }
+            self?.flushTemplateBodySave()
+        }
+    }
+
+    /// Write the pending body now (editor closing, template deleted, quit).
+    func flushTemplateBodySave() {
+        templateSaveDebounce?.cancel()
+        templateSaveDebounce = nil
+        guard let id = pendingTemplateSave else { return }
+        pendingTemplateSave = nil
+        if let body = liveTemplateBodies[id] {
+            templateStore.saveBody(body, for: id)
+        }
+    }
+
+    private var templateSaveDebounce: Task<Void, Never>?
+    private var pendingTemplateSave: UUID?
+    /// Bodies edited this session, keyed by template id — deliberately NOT
+    /// @Published (see updateTemplateBody).
+    private var liveTemplateBodies: [UUID: NSAttributedString] = [:]
+
+    /// The current rich body for a template id: the live edit when one exists,
+    /// else the loaded copy. EVERY body read goes through here.
+    func templateBody(id: UUID) -> NSAttributedString? {
+        liveTemplateBodies[id] ?? templates.first { $0.id == id }?.body
     }
 
     // MARK: - Search chips (structured include/exclude tokens)

@@ -5,6 +5,7 @@ import SwiftUI
 struct SettingsView: View {
     enum Tab: String, CaseIterable, Identifiable {
         case accounts = "Accounts", servers = "Servers", signatures = "Signatures"
+        case templates = "Templates"
         case appearance = "Appearance", updates = "Updates"
         case spam = "Spam", subscriptions = "Subscriptions"
         case assistant = "Assistant", workflows = "Workflows"
@@ -18,6 +19,7 @@ struct SettingsView: View {
             case .accounts:      "at"
             case .servers:       "server.rack"
             case .signatures:    "signature"
+            case .templates:     "doc.text"
             case .appearance:    "circle.lefthalf.filled"
             case .updates:       "arrow.down.circle"
             case .spam:          "hand.raised"
@@ -37,7 +39,7 @@ struct SettingsView: View {
         static let sections: [(title: String, tabs: [Tab])] = [
             ("App",                     [.appearance, .updates]),
             ("Mail",                    [.accounts, .servers]),
-            ("Composing",               [.signatures]),
+            ("Composing",               [.signatures, .templates]),
             ("Filtering",               [.spam, .subscriptions, .assistant, .workflows]),
             ("Notifications & Access",  [.notifications, .mcp]),
             ("Backups",                 [.backups]),
@@ -87,6 +89,7 @@ struct SettingsView: View {
         case .accounts:  AccountsSettings()
         case .servers:   ServersSettings()
         case .signatures: SignaturesSettings()
+        case .templates:  TemplatesSettings()
         case .appearance: AppearanceSettings(viewMemory: state.readerViewMemory)
         case .updates:    UpdatesSettings()
         case .spam:      SpamSettings(openAssistant: { tab = .assistant })

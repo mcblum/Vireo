@@ -22,6 +22,12 @@ final class RichTextController: ObservableObject {
     @Published var slashCaretRect: CGRect?
     /// Character index of the "/" that opened the menu (what we delete on commit).
     var slashLocation = 0
+    /// Dynamic insert-content commands for the slash menu — compose templates
+    /// (0.0.55). Injected by the surface that owns the controller: ComposeView
+    /// sets it (the controller stays AppState-free); the Signature/Template
+    /// editors leave it nil, so a template can't insert into a template
+    /// (recursion) or a signature. See DESIGN.md → Compose → slash commands.
+    var slashTemplateProvider: (() -> [SlashCommand])?
 
     // MARK: ⌘K link-entry state (Gmail-style). Rendered by LinkEntryField over the
     // editor; the target range is captured when ⌘K is pressed so it survives the

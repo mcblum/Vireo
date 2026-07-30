@@ -39,13 +39,42 @@ extension RichTextController {
                      run: { $0.setBlock(.codeBlock) }),
     ]
 
+    /// The full menu: the static block commands plus any injected
+    /// insert-content commands (compose templates — composer-only, via
+    /// `slashTemplateProvider`).
+    var allSlashCommands: [SlashCommand] {
+        Self.slashCommands + (slashTemplateProvider?() ?? [])
+    }
+
     /// Commands matching the current query (prefix/substring on any keyword).
     var filteredSlashCommands: [SlashCommand] {
         let q = slashQuery.lowercased()
-        guard !q.isEmpty else { return Self.slashCommands }
-        return Self.slashCommands.filter { cmd in
+        guard !q.isEmpty else { return allSlashCommands }
+        return allSlashCommands.filter { cmd in
             cmd.keywords.contains { $0.hasPrefix(q) } || cmd.title.lowercased().contains(q)
         }
+    }
+
+    /// Insert a template body at the caret (0.0.55). Called from a template
+    /// slash command's `run`, so the typed "/query" is already gone and the
+    /// caret is parked where it was. The body was authored in this same
+    /// editor, so its attributes ride verbatim (the signature-insertion rule);
+    /// typing attributes are sanitized afterwards — the tail of a template
+    /// must not leak an attachment payload (the 0.0.54 doubled-image lesson)
+    /// or colorless ink into what the user types next.
+    func insertTemplate(_ body: NSAttributedString) {
+        guard let tv = textView, let ts = tv.textStorage, body.length > 0 else { return }
+        let sel = tv.selectedRange()
+        withEdit(ts, tv) {
+            ts.replaceCharacters(in: sel, with: body)
+        }
+        tv.setSelectedRange(NSRange(location: sel.location + body.length, length: 0))
+        var typing = tv.typingAttributes
+        typing[.attachment] = nil
+        typing[.pmInlineImage] = nil
+        if typing[.foregroundColor] == nil { typing[.foregroundColor] = NSColor.labelColor }
+        tv.typingAttributes = typing
+        syncToDraft()
     }
 
     // MARK: - Detection

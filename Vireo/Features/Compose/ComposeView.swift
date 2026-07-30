@@ -313,6 +313,22 @@ struct ComposeView: View {
             DispatchQueue.main.async {
                 if draft.to.isEmpty { focusedField = .to } else { editor.focus() }
             }
+            // Compose templates ride the slash menu (0.0.55) — injected HERE,
+            // composer-only: the Signature/Template editors build their own
+            // controllers and leave the provider nil (no recursion). Evaluated
+            // at menu-open, so the list is always live.
+            editor.slashTemplateProvider = { [weak state] in
+                guard let state else { return [] }
+                return state.templates.map { tpl in
+                    SlashCommand(id: "template-\(tpl.id.uuidString)",
+                                 title: tpl.name, subtitle: "Template",
+                                 icon: "doc.text", keywords: tpl.slashKeywords,
+                                 run: { controller in
+                                     controller.insertTemplate(
+                                         state.templateBody(id: tpl.id) ?? NSAttributedString())
+                                 })
+                }
+            }
         }
     }
 

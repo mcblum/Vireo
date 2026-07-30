@@ -372,8 +372,16 @@ Constrained, Notion/Obsidian-style: a small format vocabulary
 **Input methods, all routed through the same `BlockStyle`/`InlineStyle` commands:**
 - **Slash menu** — `/` at a line start opens a caret-anchored palette
   (`Editor/SlashCommands.swift`, `SlashCommandMenu.swift`). Keys handled in the editor's
-  `doCommandBy` (↑↓/Return/Tab/Esc); never bind a slash command to anything but
-  `setBlock`/`toggle`.
+  `doCommandBy` (↑↓/Return/Tab/Esc). Slash commands come in exactly TWO
+  classes (amended 0.0.55, owner ruling): **block transforms** bound to
+  `setBlock`/`toggle`, and **insert-content commands** that splice a rich body
+  authored in this same editor at the caret (compose templates via
+  `insertTemplate` — the only current member). Insert-content commands are
+  injected per-surface through `slashTemplateProvider` (composer-only; the
+  Signature/Template editors leave it nil so a template can't insert into a
+  template), and their bodies ride verbatim like signatures. Nothing else —
+  a slash command never touches recipients, subject, or anything outside the
+  body.
 - **⌘K** → link the selection (or insert the URL), `LinkEntryField.swift`. Links use the
   **brand accent** (`#7c4585` in outbound HTML), never system blue.
 - **Markdown shortcuts** (`# `, `## `, `> `, `- `, `1. `, ``` `code` ```) still fire on input.
@@ -400,6 +408,17 @@ bodies written in this same constrained editor — never per-account strings.
   caret, signature, quote below it (Apple Mail convention). The signature's own
   attributes ride into the draft verbatim. No signature / visually-empty body →
   no insertion. Unsubscribe-mailto composes stay signature-free on purpose.
+
+**Templates (Settings ▸ Templates, 0.0.55)** are the same library pattern with
+the nouns changed: `Template {id, name, body}`, `{id, name}` metadata in
+`config.json`, bodies under `Application Support/Vireo/Templates/<id>.body`
+(`TemplateStore`, same codec), the identical master-detail pane. They differ
+from signatures only in HOW they insert: at the caret, on demand, via the
+composer's slash menu (`/` + the template's name — keywords derive from the
+name's words). Static bodies — NO `{{variables}}` (the double-brace grammar
+stays reserved; if variables ever come they reuse `WorkflowTemplate`'s
+vocabulary, one grammar app-wide). Nothing references a template by id, so
+deletion has no blast radius beyond the template itself.
 
 **Line/paragraph model (plain-text-email rhythm):** body `paragraphSpacing = 0`, so a
 single Return is a tight line break and a blank line is a paragraph gap. **Shift+Return**
