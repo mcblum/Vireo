@@ -76,7 +76,9 @@ struct ScheduledListView: View {
     private func row(_ draft: ComposeDraft) -> some View {
         // Opening KEEPS the schedule (ruling 2026-07-30): the composer shows
         // the booked time with Send Now / Cancel Send; closing comes back here.
-        HoverRow(onTap: { state.openScheduledDraft(draft.id) }) {
+        // Full-bleed SQUARE row chrome, not HoverRow — this column must read
+        // like the main message list (edge-to-edge hover, no rounded inset).
+        ScheduledRowChrome(onTap: { state.openScheduledDraft(draft.id) }) {
             HStack(spacing: 10) {
                 Image(systemName: draft.sendError == nil ? "paperplane" : "exclamationmark.triangle")
                     .font(.body)
@@ -103,7 +105,6 @@ struct ScheduledListView: View {
             // a bare borderless Menu is the exact anti-pattern DESIGN.md names).
             TriageMenu(systemName: "ellipsis", help: "Actions") { verbs(draft) }
         }
-        .padding(.horizontal, 6)
         .contextMenu { verbs(draft) }
     }
 
@@ -112,6 +113,44 @@ struct ScheduledListView: View {
         let names = draft.to.map(\.display)
         let to = names.isEmpty ? "no recipients" : names.joined(separator: ", ")
         return "To: \(to)"
+    }
+
+    /// Main-list-style row chrome: FULL-BLEED square hover wash (the message
+    /// list's language — no rounded inset, edge to edge), whole-row hit
+    /// target, pointing hand, trailing control revealed on hover with its
+    /// space reserved. HoverRow deliberately not used here: it's the
+    /// small-list component (rounded, inset) and this column must read like
+    /// ThreadTableView.
+    private struct ScheduledRowChrome<Content: View, Trailing: View>: View {
+        let onTap: () -> Void
+        @ViewBuilder var content: () -> Content
+        @ViewBuilder var trailing: () -> Trailing
+
+        @State private var hovering = false
+        @State private var pushedCursor = false
+
+        var body: some View {
+            HStack(spacing: 8) {
+                content()
+                Spacer(minLength: 6)
+                trailing()
+                    .opacity(hovering ? 1 : 0)
+                    .allowsHitTesting(hovering)
+            }
+            .padding(.horizontal, 16)
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
+            .background(Rectangle().fill(Color.secondary.opacity(hovering ? 0.12 : 0)))
+            .contentShape(Rectangle())
+            .onTapGesture { onTap() }
+            .onHover { inside in
+                hovering = inside
+                if inside {
+                    if !pushedCursor { NSCursor.pointingHand.push(); pushedCursor = true }
+                } else if pushedCursor {
+                    NSCursor.pop(); pushedCursor = false
+                }
+            }
+        }
     }
 
     /// The row's verbs — shared between the context menu and the hover ⋯.

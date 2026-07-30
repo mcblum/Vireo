@@ -184,9 +184,15 @@ struct MessageListView: View {
     var body: some View {
         // The Scheduled nest lists DRAFT records (ScheduledSendEngine), not
         // notmuch messages — the search bar/filters don't apply, so the whole
-        // column swaps (0.0.55).
+        // column swaps (0.0.55). It carries the SAME trailing hairline +
+        // width floor as the standard column (the system split divider is
+        // hidden; each branch must draw its own right edge).
         if state.sidebarSelection == "scheduled" {
             ScheduledListView(engine: state.scheduledSends)
+                .overlay(alignment: .trailing) {
+                    Rectangle().fill(Color(nsColor: .separatorColor)).frame(width: 1).ignoresSafeArea()
+                }
+                .frame(minWidth: WindowFloors.list)
         } else {
             standardBody
         }
