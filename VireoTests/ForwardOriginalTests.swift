@@ -75,6 +75,126 @@ final class ForwardOriginalTests: XCTestCase {
         XCTAssertEqual(inline.first?.data, Data([1, 2]))
     }
 
+    // MARK: - Reply quote (0.0.55)
+
+    private func replyDraft(userText: String, original m: ParsedMessage) -> ComposeDraft {
+        let draft = ComposeDraft(subject: "Re: \(m.subject)",
+                                 body: NSAttributedString(string: userText))
+        draft.forwardedOriginal = ForwardedOriginal(of: m, html: m.body,
+                                                    plain: HTMLSanitizer.plainText(from: m.body),
+                                                    kind: .replyQuote)
+        return draft
+    }
+
+    func testReplyQuoteCarriesOriginalInBlockquoteBelowUserText() {
+        let draft = replyDraft(userText: "Thanks — agreed.", original: fixtureMessage())
+        let (html, _, _) = OutgoingContent.assemble(from: draft)
+
+        // The original goes out VERBATIM inside a blockquote, under an
+        // attribution line — never the forwarded-message header.
+        XCTAssertTrue(html.contains("<p>original <b>rich</b> content</p>"))
+        XCTAssertTrue(html.contains("<blockquote"))
+        XCTAssertTrue(html.contains("</blockquote>"))
+        XCTAssertFalse(html.contains("Forwarded message"))
+        let user = html.range(of: "Thanks — agreed.")
+        let attribution = html.range(of: "wrote:")
+        let original = html.range(of: "original <b>rich</b>")
+        XCTAssertNotNil(user); XCTAssertNotNil(attribution); XCTAssertNotNil(original)
+        XCTAssertTrue(user!.lowerBound < attribution!.lowerBound)
+        XCTAssertTrue(attribution!.upperBound <= original!.lowerBound)
+        // The blockquote opens after the attribution and closes after the original.
+        let openQuote = html.range(of: "<blockquote")
+        XCTAssertTrue(attribution!.upperBound <= openQuote!.lowerBound)
+    }
+
+    func testReplyQuotePlainPartPrefixesEveryLine() {
+        let draft = ComposeDraft(subject: "Re: x",
+                                 body: NSAttributedString(string: "Inline answer."))
+        draft.forwardedOriginal = ForwardedOriginal(of: fixtureMessage(), html: "<p>x</p>",
+                                                    plain: "line one\nline two",
+                                                    kind: .replyQuote)
+        let (_, plain, _) = OutgoingContent.assemble(from: draft)
+
+        XCTAssertTrue(plain.contains("Inline answer."))
+        XCTAssertTrue(plain.contains("wrote:"))
+        // Every quoted line carries the universal "> " marker.
+        let quotedLines = plain.components(separatedBy: "\n").filter { $0.hasPrefix("> ") }
+        XCTAssertTrue(quotedLines.contains(where: { $0.contains("line one") }))
+        XCTAssertTrue(quotedLines.contains(where: { $0.contains("line two") }))
+        XCTAssertFalse(plain.contains("Forwarded message"))
+    }
+
+    func testReplyAttributionIsRecognizedByOurOwnQuoteDetection() {
+        // The attribution line must keep matching HTMLSanitizer's
+        // attributionPatterns (^on\s.+\swrote:$) — the reader's quote collapse
+        // and every other client's detection key on this exact shape.
+        let fwd = ForwardedOriginal(of: fixtureMessage(), html: "<p>x</p>", plain: "x",
+                                    kind: .replyQuote)
+        let attribution = OutgoingContent.attributionLine(fwd)
+        let stripped = HTMLSanitizer.stripQuotesPlaintext("my new words\n\(attribution)\nquoted text")
+        XCTAssertEqual(stripped, "my new words")
+    }
+
+    func testReplyQuoteInlineImagesRideTheOutgoingMessage() {
+        let draft = replyDraft(userText: "", original: fixtureMessage())
+        var fwd = draft.forwardedOriginal!
+        fwd.inlineImages = [.init(cid: "chart@x", mimeType: "image/png", data: Data([5, 6]))]
+        draft.forwardedOriginal = fwd
+        let (_, _, inline) = OutgoingContent.assemble(from: draft)
+        XCTAssertEqual(inline.map(\.cid), ["chart@x"])
+    }
+
+    func testLegacyRecordWithoutKindDecodesAsForward() throws {
+        // Draft records written before 0.0.55 carry no `kind` — they must keep
+        // decoding, and they mean a forward (the only carried kind then).
+        var fwd = ForwardedOriginal(of: fixtureMessage(), html: "<p>x</p>", plain: "x")
+        fwd.inlineImages = []
+        var json = try JSONSerialization.jsonObject(
+            with: JSONEncoder().encode(fwd)) as! [String: Any]
+        json.removeValue(forKey: "kind")
+        json.removeValue(forKey: "inlineImages")
+        let legacy = try JSONSerialization.data(withJSONObject: json)
+        let back = try JSONDecoder().decode(ForwardedOriginal.self, from: legacy)
+        XCTAssertEqual(back.kind, .forward)
+        XCTAssertTrue(back.inlineImages.isEmpty)
+    }
+
+    func testReplyQuoteKindSurvivesTheDraftRecordCodec() throws {
+        let fwd = ForwardedOriginal(of: fixtureMessage(), html: "<p>x</p>", plain: "x",
+                                    kind: .replyQuote)
+        let back = try JSONDecoder().decode(ForwardedOriginal.self,
+                                            from: JSONEncoder().encode(fwd))
+        XCTAssertEqual(back.kind, .replyQuote)
+        XCTAssertEqual(back, fwd)
+    }
+
+    // MARK: - DraftBody.meltedQuote (the one-way "Edit as text")
+
+    func testMeltedQuoteBuildsAttributionPlusEditableQuoteBlock() {
+        let fwd = ForwardedOriginal(of: fixtureMessage(), html: "<p>x</p>",
+                                    plain: "  first line\nsecond line  ",
+                                    kind: .replyQuote)
+        let melted = DraftBody.meltedQuote(from: fwd)
+        let text = melted.string
+        XCTAssertTrue(text.hasPrefix("On "))
+        XCTAssertTrue(text.contains("wrote:\n"))
+        XCTAssertTrue(text.contains("first line\nsecond line"))
+        // The quoted text carries the editable quote block attribute; the
+        // attribution line does not (it's a plain body line).
+        let quoteStart = (text as NSString).range(of: "first line").location
+        let block = melted.attribute(.pmBlock, at: quoteStart, effectiveRange: nil) as? String
+        XCTAssertEqual(block, BlockStyle.quote.rawValue)
+        let attributionBlock = melted.attribute(.pmBlock, at: 0, effectiveRange: nil) as? String
+        XCTAssertNil(attributionBlock)
+    }
+
+    func testMeltedQuoteWithEmptyPlainIsJustTheAttribution() {
+        let fwd = ForwardedOriginal(of: fixtureMessage(), html: "<p>x</p>", plain: "  \n ",
+                                    kind: .replyQuote)
+        let melted = DraftBody.meltedQuote(from: fwd)
+        XCTAssertTrue(melted.string.hasSuffix("wrote:\n"))
+    }
+
     // MARK: - AppState.forwardedInlineImages
 
     func testOnlyReferencedInlinePartsAreCarried() async {

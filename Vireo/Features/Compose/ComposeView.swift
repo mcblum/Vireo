@@ -488,28 +488,52 @@ struct ComposeView: View {
         }
     }
 
-    /// Stand-in for the carried original of a forward. The message itself rides
-    /// the draft verbatim (HTML + inline images — see ForwardedOriginal) and is
-    /// appended below the user's text at send; it can't be rendered editable in
-    /// the constrained editor, and a live web view inside the composer would
-    /// reintroduce the WebKit cursor fight the reader-snapshot mechanism exists
-    /// to avoid (MailWebView.setCoveredByOverlay). So: a quiet band that says
-    /// what's going out.
+    /// Stand-in for the carried original of a forward or reply. The message
+    /// itself rides the draft verbatim (HTML + inline images — see
+    /// ForwardedOriginal) and is appended below the user's text at send; it
+    /// can't be rendered editable in the constrained editor, and a live web
+    /// view inside the composer would reintroduce the WebKit cursor fight the
+    /// reader-snapshot mechanism exists to avoid
+    /// (MailWebView.setCoveredByOverlay). So: a quiet band that says what's
+    /// going out. A reply quote additionally offers the one-way "Edit as text"
+    /// melt (0.0.55 ruling) — trimming the quote costs its formatting and
+    /// images, exactly like the search bar's chip melt.
     private func forwardedBand(_ fwd: ForwardedOriginal) -> some View {
-        HStack(spacing: 10) {
-            Image(systemName: "arrowshape.turn.up.right")
+        let isQuote = fwd.kind == .replyQuote
+        return HStack(spacing: 10) {
+            Image(systemName: isQuote ? "arrowshape.turn.up.left" : "arrowshape.turn.up.right")
                 .font(.body).foregroundStyle(.secondary)
             VStack(alignment: .leading, spacing: 2) {
-                Text("Forwarding the original message").font(.callout)
+                Text(isQuote ? "Quoting the original message" : "Forwarding the original message")
+                    .font(.callout)
                 Text("\(fwd.subject.isEmpty ? "(no subject)" : fwd.subject) — \(fwd.fromDisplay), \(fwd.date.formatted(date: .abbreviated, time: .shortened))")
                     .font(.caption).foregroundStyle(.secondary).lineLimit(1)
             }
             Spacer(minLength: 0)
+            if isQuote {
+                Button("Edit as Text") { meltQuote(fwd) }
+                    .buttonStyle(.bordered)
+                    .onContinuousHover { phase in
+                        if case .active = phase { NSCursor.pointingHand.set() } else { NSCursor.arrow.set() }
+                    }
+                    .help("Turn the quote into editable text so you can trim it. One-way: the original's formatting and images won't be restored.")
+            }
         }
         .padding(.horizontal, 24).padding(.vertical, 10)
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(Color.secondary.opacity(0.05))
-        .help("The original email is included below your text exactly as you received it — formatting and images intact.")
+        .help(isQuote
+              ? "The message you're replying to is quoted below your text exactly as you received it — formatting and images intact."
+              : "The original email is included below your text exactly as you received it — formatting and images intact.")
+    }
+
+    /// The one-way melt: the carried original becomes an editable plain-text
+    /// quote appended below the user's text, and the band disappears. Goes
+    /// through the editor controller like every programmatic mutation (same
+    /// undo posture as slash commands: not individually undoable).
+    private func meltQuote(_ fwd: ForwardedOriginal) {
+        editor.appendMeltedQuote(DraftBody.meltedQuote(from: fwd))
+        draft.forwardedOriginal = nil
     }
 
     /// Announces the default metadata strip whenever a body image carries

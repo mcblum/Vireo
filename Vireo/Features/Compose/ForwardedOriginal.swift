@@ -1,18 +1,27 @@
 import Foundation
 
-/// The original message a Forward carries — VERBATIM.
+/// The original message a Forward or a Reply carries — VERBATIM.
 ///
-/// Forwarding must deliver the email the user received, not Vireo's rendering
-/// of it. The reader's sanitize/plainText passes are view-only: flattening the
-/// original into editable quote text forwarded the *view* (formatting, layout,
-/// and images lost). So an HTML original rides the draft as this opaque block —
-/// the editor holds only the user's own words, and at send the original HTML
-/// (plus its `cid:` inline images) is appended below them under a standard
-/// "Forwarded message" header. Plain-text originals don't need this: their
-/// quoted text IS the original, so they keep the editable-quote path.
+/// The carried message must go out as the user received it, not as Vireo's
+/// rendering of it. The reader's sanitize/plainText passes are view-only:
+/// flattening the original into editable quote text sent the *view* (formatting,
+/// layout, and images lost). So an HTML original rides the draft as this opaque
+/// block — the editor holds only the user's own words, and at send the original
+/// HTML (plus its `cid:` inline images) is appended below them. `kind` decides
+/// the framing: a forward gets the conventional "Forwarded message" header, a
+/// reply gets an attribution line + `<blockquote>` wrap (0.0.55). Plain-text
+/// originals don't need this: their quoted text IS the original, so they keep
+/// the editable-quote path.
 ///
 /// Codable so DraftStore can persist it across relaunch with the draft.
 struct ForwardedOriginal: Codable, Hashable {
+    /// How the carried original is framed at send. Decoded tolerantly: draft
+    /// records written before 0.0.55 have no `kind` and mean `.forward`.
+    enum Kind: String, Codable {
+        case forward
+        case replyQuote
+    }
+
     /// An embedded image the original's HTML references via `cid:`. Bytes load
     /// async from notmuch after the composer opens (same staging as forwarded
     /// file attachments).
@@ -32,9 +41,10 @@ struct ForwardedOriginal: Codable, Hashable {
     let html: String
     /// Readable flattening of the original, for the outgoing text/plain part.
     let plain: String
+    var kind: Kind = .forward
     var inlineImages: [InlineImage] = []
 
-    init(of m: ParsedMessage, html: String, plain: String) {
+    init(of m: ParsedMessage, html: String, plain: String, kind: Kind = .forward) {
         fromDisplay = m.from.display
         date = m.date
         subject = m.subject
@@ -42,13 +52,31 @@ struct ForwardedOriginal: Codable, Hashable {
         ccDisplay = m.cc.map(\.display).joined(separator: ", ")
         self.html = html
         self.plain = plain
+        self.kind = kind
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case fromDisplay, date, subject, toDisplay, ccDisplay, html, plain, kind, inlineImages
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        fromDisplay = try c.decode(String.self, forKey: .fromDisplay)
+        date = try c.decode(Date.self, forKey: .date)
+        subject = try c.decode(String.self, forKey: .subject)
+        toDisplay = try c.decode(String.self, forKey: .toDisplay)
+        ccDisplay = try c.decode(String.self, forKey: .ccDisplay)
+        html = try c.decode(String.self, forKey: .html)
+        plain = try c.decode(String.self, forKey: .plain)
+        kind = try c.decodeIfPresent(Kind.self, forKey: .kind) ?? .forward
+        inlineImages = try c.decodeIfPresent([InlineImage].self, forKey: .inlineImages) ?? []
     }
 }
 
 /// Assembles a draft's outgoing content — the editor's serialized body plus,
-/// for a forward, the carried original below it. The ONE place drafts become
-/// html/plain/inline for the Mailer, shared by Send and server-draft save so
-/// the saved draft and the sent message can never disagree.
+/// for a forward or reply, the carried original below it. The ONE place drafts
+/// become html/plain/inline for the Mailer, shared by Send and server-draft
+/// save so the saved draft and the sent message can never disagree.
 enum OutgoingContent {
     static func assemble(from draft: ComposeDraft) -> (html: String, plain: String, inline: [Mailer.Outgoing.Inline]) {
         let (editorHTML, editorInline) = RichTextSerializer.htmlWithInline(
@@ -57,8 +85,16 @@ enum OutgoingContent {
         guard let fwd = draft.forwardedOriginal else {
             return (editorHTML, RichTextSerializer.plain(from: draft.body), inline)
         }
-        let html = editorHTML + headerHTML(fwd) + fwd.html
-        let plain = RichTextSerializer.plain(from: draft.body) + "\n\n" + headerPlain(fwd) + "\n\n" + fwd.plain
+        let html: String
+        let plain: String
+        switch fwd.kind {
+        case .forward:
+            html = editorHTML + headerHTML(fwd) + fwd.html
+            plain = RichTextSerializer.plain(from: draft.body) + "\n\n" + headerPlain(fwd) + "\n\n" + fwd.plain
+        case .replyQuote:
+            html = editorHTML + quoteHTML(fwd)
+            plain = RichTextSerializer.plain(from: draft.body) + "\n\n" + quotePlain(fwd)
+        }
         var seen = Set(inline.map(\.cid))
         for img in fwd.inlineImages where seen.insert(img.cid).inserted {
             inline.append(Mailer.Outgoing.Inline(cid: img.cid, mimeType: img.mimeType, data: img.data))
@@ -90,6 +126,35 @@ enum OutgoingContent {
         ]
         if !fwd.ccDisplay.isEmpty { lines.append("Cc: \(fwd.ccDisplay)") }
         return lines.joined(separator: "\n")
+    }
+
+    /// The attribution line above a reply quote — the exact shape every
+    /// client's quote detection (including our own reader's
+    /// `HTMLSanitizer.attributionPatterns`, `^on\s.+\swrote:$`) recognizes.
+    /// Shared by the HTML and plain parts so they can never drift.
+    static func attributionLine(_ fwd: ForwardedOriginal) -> String {
+        "On \(dateString(fwd.date)), \(fwd.fromDisplay) wrote:"
+    }
+
+    /// A reply's carried original: attribution line, then the original HTML
+    /// wrapped in a `<blockquote>`. The inline style is the Gmail-compatible
+    /// quote bar — recipients' clients render HTML mail as-is (no client
+    /// stylesheet applies), so the bar must ride inline or nothing shows.
+    static func quoteHTML(_ fwd: ForwardedOriginal) -> String {
+        "<br><div>\(escape(attributionLine(fwd)))</div>"
+            + "<blockquote style=\"margin:0 0 0 0.8ex;border-left:1px solid #ccc;padding-left:1ex\">"
+            + fwd.html
+            + "</blockquote>"
+    }
+
+    /// The text/plain mirror: attribution, then every line of the flattened
+    /// original prefixed "> " (the universal plain-text quote convention).
+    static func quotePlain(_ fwd: ForwardedOriginal) -> String {
+        let quoted = fwd.plain
+            .split(separator: "\n", omittingEmptySubsequences: false)
+            .map { "> \($0)" }
+            .joined(separator: "\n")
+        return attributionLine(fwd) + "\n" + quoted
     }
 
     private static func dateString(_ date: Date) -> String {

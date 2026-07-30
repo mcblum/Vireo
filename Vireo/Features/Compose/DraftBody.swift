@@ -70,4 +70,31 @@ enum DraftBody {
         result.append(quote)
         return result
     }
+
+    /// The one-way "Edit as text" melt of a reply's carried original (0.0.55):
+    /// the attribution line + the original's plain flattening as an editable
+    /// quote block — exactly the shape `AppState.quotedHeader` builds for
+    /// plain-text replies, reconstructed from the ForwardedOriginal since the
+    /// source message is long gone by melt time. One-way like the search bar's
+    /// chip melt: formatting and inline images don't survive, the text does.
+    static func meltedQuote(from fwd: ForwardedOriginal) -> NSAttributedString {
+        let result = NSMutableAttributedString()
+        result.append(NSAttributedString(
+            string: OutgoingContent.attributionLine(fwd) + "\n",
+            attributes: [
+                .font: EditorFont.body,
+                .foregroundColor: NSColor.secondaryLabelColor,
+                .paragraphStyle: BlockStyle.body.paragraphStyle(),
+            ]))
+        let text = fwd.plain.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !text.isEmpty {
+            result.append(NSAttributedString(string: text, attributes: [
+                .font: EditorFont.body,
+                .foregroundColor: NSColor.secondaryLabelColor,
+                .paragraphStyle: BlockStyle.quote.paragraphStyle(),
+                .pmBlock: BlockStyle.quote.rawValue,   // serializes to <blockquote>
+            ]))
+        }
+        return result
+    }
 }

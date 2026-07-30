@@ -78,6 +78,23 @@ final class RichTextController: ObservableObject {
         syncToDraft()
     }
 
+    /// Append a melted reply quote to the end of the body (0.0.55 "Edit as
+    /// text"): the carried original's attribution + plain flattening as an
+    /// editable quote block, landing where the band visually sat — below
+    /// everything the user has. Programmatic mutation via `withEdit`, like
+    /// every other editor command; the caller clears `draft.forwardedOriginal`.
+    func appendMeltedQuote(_ quote: NSAttributedString) {
+        guard let tv = textView, let ts = tv.textStorage else { return }
+        let separator = NSAttributedString(string: "\n\n", attributes: DraftBody.bodyAttributes)
+        withEdit(ts, tv) {
+            let end = NSRange(location: ts.length, length: 0)
+            let addition = NSMutableAttributedString(attributedString: separator)
+            addition.append(quote)
+            ts.replaceCharacters(in: end, with: addition)
+        }
+        syncToDraft()
+    }
+
     // MARK: - Inline image selection, resize, removal
 
     /// The payload + drawing cell of the inline image at `index`, if there is one.

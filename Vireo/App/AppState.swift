@@ -3323,20 +3323,47 @@ final class AppState: ObservableObject {
             replyingTo: m.from, to: m.to, cc: m.cc, all: all,
             own: ReplyBuilder.ownAddresses(addressBook))
 
-        let draft = ComposeDraft(
-            to: recipients.to,
-            cc: recipients.cc,
-            subject: subject,
-            // The signature is the ACCOUNT's even when replying as an
-            // identity — identity-level signatures are a future feature.
-            body: DraftBody.replyOrForward(signature: signatureBody(for: fromAccount),
-                                           quote: quotedHeader(for: m)),
-            fromAddress: fromAccount?.address,
-            fromIdentity: resolved?.identity,
-            inReplyTo: m.id,
-            references: m.references.isEmpty ? [m.id] : m.references + [m.id])
+        let draft: ComposeDraft
+        if m.isHTML {
+            // An HTML original rides the draft opaquely and goes out VERBATIM
+            // under an attribution line + <blockquote> (0.0.55) — the same
+            // carry the forward path uses, with quote framing instead of the
+            // forwarded-message header. The editor holds only the user's own
+            // words + signature; the band below offers a one-way "Edit as
+            // text" melt for quote trimming.
+            draft = ComposeDraft(
+                to: recipients.to,
+                cc: recipients.cc,
+                subject: subject,
+                // The signature is the ACCOUNT's even when replying as an
+                // identity — identity-level signatures are a future feature.
+                body: DraftBody.newMessage(signature: signatureBody(for: fromAccount)),
+                fromAddress: fromAccount?.address,
+                fromIdentity: resolved?.identity,
+                inReplyTo: m.id,
+                references: m.references.isEmpty ? [m.id] : m.references + [m.id])
+            draft.forwardedOriginal = ForwardedOriginal(
+                of: m,
+                html: HTMLSanitizer.forwardableHTML(m.body),
+                plain: HTMLSanitizer.plainText(from: m.body),
+                kind: .replyQuote)
+        } else {
+            // A plain-text original: the quoted text IS the original, so it
+            // stays in the editor where the user can trim it.
+            draft = ComposeDraft(
+                to: recipients.to,
+                cc: recipients.cc,
+                subject: subject,
+                body: DraftBody.replyOrForward(signature: signatureBody(for: fromAccount),
+                                               quote: quotedHeader(for: m)),
+                fromAddress: fromAccount?.address,
+                fromIdentity: resolved?.identity,
+                inReplyTo: m.id,
+                references: m.references.isEmpty ? [m.id] : m.references + [m.id])
+        }
         draft.markBodyAsPrefill()
         composeDraft = draft
+        loadCarriedInlineImages(into: draft, from: m)
     }
 
     func forward(_ m: ParsedMessage) {
@@ -3366,19 +3393,7 @@ final class AppState: ObservableObject {
         }
         draft.markBodyAsPrefill()
         composeDraft = draft
-        // Embedded images the original's HTML shows via cid: — loaded async
-        // like the file attachments below, then merged into the outgoing
-        // message as inline parts under their original Content-IDs.
-        if let fwd = draft.forwardedOriginal, !m.inlineParts.isEmpty {
-            Task {
-                let images = await Self.forwardedInlineImages(of: m, referencedIn: fwd.html) { id, part in
-                    try await notmuch.attachmentData(messageID: id, partID: part)
-                }
-                guard !images.isEmpty, var updated = draft.forwardedOriginal else { return }
-                updated.inlineImages = images
-                draft.forwardedOriginal = updated
-            }
-        }
+        loadCarriedInlineImages(into: draft, from: m)
         // A forward carries the original's file attachments (inline images the
         // quoted body renders are already excluded from `attachments`). Bytes
         // load async via notmuch; the draft is a reference type, so the chips
@@ -3392,6 +3407,22 @@ final class AppState: ObservableObject {
             // forward still reads as blank to the send confirmation.
             draft.prefillAttachmentIDs.formUnion(attachments.map(\.id))
             draft.attachments.append(contentsOf: attachments)
+        }
+    }
+
+    /// Embedded images a carried original's HTML shows via cid: — loaded async
+    /// after the composer opens, then merged into the outgoing message as
+    /// inline parts under their original Content-IDs. Shared by reply (0.0.55)
+    /// and forward; a draft without a carried original is a no-op.
+    private func loadCarriedInlineImages(into draft: ComposeDraft, from m: ParsedMessage) {
+        guard let fwd = draft.forwardedOriginal, !m.inlineParts.isEmpty else { return }
+        Task {
+            let images = await Self.forwardedInlineImages(of: m, referencedIn: fwd.html) { id, part in
+                try await notmuch.attachmentData(messageID: id, partID: part)
+            }
+            guard !images.isEmpty, var updated = draft.forwardedOriginal else { return }
+            updated.inlineImages = images
+            draft.forwardedOriginal = updated
         }
     }
 
