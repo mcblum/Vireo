@@ -332,6 +332,11 @@ final class FallenEngine {
     /// gesture mid-job enqueues and returns; the running loop picks the new
     /// ids up on its next chunk.
     private var restoreRunning = false
+    /// Read-only seam for the retention sweep (`VaultRetentionSweeper`):
+    /// pruning must never run beside a restore — a prune racing
+    /// `runRestoreQueue` between its `fileSets` and `hardlinkBack` turns
+    /// restores into missingVaultCopy failures. The flag stays private-write.
+    var isRestoreRunning: Bool { restoreRunning }
     /// The footer's Stop was pressed. The loop finishes its current chunk and
     /// exits; the queue survives, so Stop and quitting are the same thing.
     private var restoreStopRequested = false
@@ -635,7 +640,10 @@ final class FallenEngine {
 
     // MARK: - Pure helpers (nonisolated — no actor state needed, testable directly)
 
-    private nonisolated static func isVaultOnly(_ files: [String]) -> Bool {
+    /// Every file lives under the Vault root — the "vault-only" predicate the
+    /// reconcile, the restore chunk, and the retention sweep
+    /// (`VaultRetentionSweeper`) all share. Pure/testable.
+    nonisolated static func isVaultOnly(_ files: [String]) -> Bool {
         let vaultRoot = "\(MbsyncConfig.maildirRoot)/\(VaultKeeper.vaultDirName)/"
         return files.allSatisfy { $0.hasPrefix(vaultRoot) }
     }

@@ -45,6 +45,10 @@ actor VaultStore {
       vaulted_at   REAL NOT NULL
     );
     CREATE INDEX IF NOT EXISTS idx_vaulted_msgsha ON vaulted(message_id, content_sha);
+    -- The retention sweep's candidate query (BACKUPS.md §2.5) selects by age;
+    -- `ensureOpen` re-executes this whole schema string on every open, so this
+    -- CREATE INDEX IF NOT EXISTS retrofits existing stores for free.
+    CREATE INDEX IF NOT EXISTS idx_vaulted_at ON vaulted(vaulted_at);
 
     CREATE TABLE IF NOT EXISTS tombstones (
       message_id TEXT PRIMARY KEY,
@@ -439,6 +443,86 @@ actor VaultStore {
             }
         }
         return out
+    }
+
+    // MARK: - Retention pruning (BACKUPS.md §2.5 — Phase B, 0.0.55)
+
+    /// Distinct message-ids with ANY row vaulted before `cutoff` — the
+    /// retention sweep's candidate query, backed by `idx_vaulted_at`. ANY-row
+    /// (i.e. MIN(vaulted_at) < cutoff) is the right semantics: a message
+    /// re-recorded recently (UIDVALIDITY-reset dedup) still ages from its
+    /// FIRST vaulting, and if it truly came back to life it has a live file
+    /// and the sweep's vault-only check skips it anyway.
+    func messageIDsVaultedBefore(_ cutoff: Date) throws -> [String] {
+        try ensureOpen()
+        var stmt: OpaquePointer?
+        let sql = "SELECT DISTINCT message_id FROM vaulted WHERE vaulted_at < ?"
+        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { throw err() }
+        defer { sqlite3_finalize(stmt) }
+        sqlite3_bind_double(stmt, 1, cutoff.timeIntervalSince1970)
+        var out: [String] = []
+        while sqlite3_step(stmt) == SQLITE_ROW {
+            if let c = sqlite3_column_text(stmt, 0) { out.append(String(cString: c)) }
+        }
+        return out
+    }
+
+    /// How many distinct message-ids `messageIDsVaultedBefore` would return —
+    /// the Settings picker's count-bearing confirmation ("this will remove up
+    /// to ~N messages on the next sweep"). Approximate by design: it doesn't
+    /// subtract Fallen-tagged / restore-queued / still-live ids, which the
+    /// sweep itself excludes — hence "up to".
+    func countVaultedBefore(_ cutoff: Date) throws -> Int {
+        try ensureOpen()
+        var stmt: OpaquePointer?
+        let sql = "SELECT COUNT(DISTINCT message_id) FROM vaulted WHERE vaulted_at < ?"
+        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { throw err() }
+        defer { sqlite3_finalize(stmt) }
+        sqlite3_bind_double(stmt, 1, cutoff.timeIntervalSince1970)
+        guard sqlite3_step(stmt) == SQLITE_ROW else { return 0 }
+        return Int(sqlite3_column_int64(stmt, 0))
+    }
+
+    /// EVERY id on the restore queue, in ANY state — pending (`failed = 0`,
+    /// possibly mid-job) AND parked failures (`failed = 1` missing-vault,
+    /// `failed = 2` orphaned-account rows that persist across sessions
+    /// awaiting the destination picker). The retention sweep excludes them
+    /// all: pruning the vault copy behind a queued row destroys mail a
+    /// restore has promised to deliver. (`pendingRestoreIDs(limit:)` is
+    /// capped and pending-only, so it can't serve this.)
+    func allRestoreQueueIDs() throws -> [String] {
+        try ensureOpen()
+        var stmt: OpaquePointer?
+        guard sqlite3_prepare_v2(db, "SELECT message_id FROM restore_queue", -1, &stmt, nil) == SQLITE_OK else { throw err() }
+        defer { sqlite3_finalize(stmt) }
+        var out: [String] = []
+        while sqlite3_step(stmt) == SQLITE_ROW {
+            if let c = sqlite3_column_text(stmt, 0) { out.append(String(cString: c)) }
+        }
+        return out
+    }
+
+    /// Batched form of `deleteVaultRows(forMessageID:)` for the retention
+    /// sweep: one transaction per call (not one per id — the recordBatch
+    /// rationale), `IN (…)` statements chunked at 200 ids to stay well under
+    /// SQLite's ~999 bound-parameter limit (same chunking as `tombstonedIDs`).
+    func deleteVaultRows(forMessageIDs ids: [String]) throws {
+        guard !ids.isEmpty else { return }
+        try ensureOpen()
+        try exec("BEGIN")
+        defer { try? exec("COMMIT") }
+        for start in stride(from: 0, to: ids.count, by: 200) {
+            let chunk = Array(ids[start..<min(start + 200, ids.count)])
+            let placeholders = chunk.map { _ in "?" }.joined(separator: ",")
+            var stmt: OpaquePointer?
+            let sql = "DELETE FROM vaulted WHERE message_id IN (\(placeholders))"
+            guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { throw err() }
+            defer { sqlite3_finalize(stmt) }
+            for (i, id) in chunk.enumerated() {
+                sqlite3_bind_text(stmt, Int32(i + 1), id, -1, SQLITE_TRANSIENT)
+            }
+            sqlite3_step(stmt)
+        }
     }
 
     // MARK: - Fallen watermark (the candidate sweep's lastmod mark)
