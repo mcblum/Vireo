@@ -27,6 +27,11 @@ final class ScheduledSendEngine: ObservableObject {
         var fire: (ComposeDraft) async -> Void
         /// A fire failed — tell the user (banner). Subject, error.
         var notifyFailure: (String, String) -> Void
+        /// Is this draft OPEN in a composer right now? A due send never fires
+        /// under the user's cursor (Matt's ruling 2026-07-30 — scheduled
+        /// drafts open for editing WITHOUT unscheduling): the entry stays
+        /// booked and the sweep retries, so it goes out shortly after close.
+        var isDraftBusy: (UUID) -> Bool
     }
 
     var hooks: Hooks?
@@ -131,8 +136,11 @@ final class ScheduledSendEngine: ObservableObject {
     /// The single fire implementation, all paths (wake, sweep, catch-up,
     /// Send Now). Membership check = idempotence: the wake and the sweep can
     /// both reach a due draft in the same second; the second call no-ops.
+    /// Busy check = mid-edit deferral: the entry STAYS booked (not removed)
+    /// and the 60s sweep retries after the composer closes.
     private func fire(_ draft: ComposeDraft) async {
         guard drafts.contains(where: { $0.id == draft.id }) else { return }
+        if hooks?.isDraftBusy(draft.id) == true { return }
         _ = remove(draft.id)
         await hooks?.fire(draft)
     }

@@ -12,6 +12,7 @@ final class ScheduledSendEngineTests: XCTestCase {
         var saved: [UUID] = []
         var fired: [UUID] = []
         var failures: [(subject: String, error: String)] = []
+        var busyIDs: Set<UUID> = []
     }
 
     private func makeEngine() -> (ScheduledSendEngine, Spy) {
@@ -20,7 +21,8 @@ final class ScheduledSendEngineTests: XCTestCase {
         engine.hooks = ScheduledSendEngine.Hooks(
             saveDraft: { spy.saved.append($0.id) },
             fire: { spy.fired.append($0.id) },
-            notifyFailure: { spy.failures.append(($0, $1)) })
+            notifyFailure: { spy.failures.append(($0, $1)) },
+            isDraftBusy: { spy.busyIDs.contains($0) })
         return (engine, spy)
     }
 
@@ -122,6 +124,23 @@ final class ScheduledSendEngineTests: XCTestCase {
         await waitUntil { !spy.fired.isEmpty }
         try? await Task.sleep(nanoseconds: 100_000_000)   // a second fire would land in this window
         XCTAssertEqual(spy.fired, [d.id])
+    }
+
+    func testBusyDraftDefersButStaysBooked() async {
+        // The mid-edit deferral (ruling 2026-07-30): a due draft OPEN in the
+        // composer never fires under the user's cursor — the entry stays
+        // booked, and the next sweep after close fires it.
+        let (engine, spy) = makeEngine()
+        let d = draft(subject: "being edited")
+        engine.schedule(d, at: Date(timeIntervalSinceNow: -60))
+        spy.busyIDs = [d.id]
+        engine.processDue()
+        try? await Task.sleep(nanoseconds: 100_000_000)
+        XCTAssertTrue(spy.fired.isEmpty)
+        XCTAssertEqual(engine.drafts.map(\.id), [d.id])   // still booked
+        spy.busyIDs = []
+        engine.processDue()
+        await waitUntil { spy.fired == [d.id] }
     }
 
     func testForgetDropsTheMirrorWithoutTouchingTheDraft() {

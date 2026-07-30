@@ -3681,12 +3681,12 @@ final class AppState: ObservableObject {
             return nil
         }
         // The server copy of a SCHEDULED send (it syncs to Drafts like any
-        // draft): editing cancels the schedule (Gmail model) and opens the
-        // engine's session — a cold DraftOpener re-open here would mean two
-        // live copies of one draft.
+        // draft): open the engine's session KEEPING the schedule (ruling
+        // 2026-07-30) — a cold DraftOpener re-open here would mean two live
+        // copies of one draft.
         if let uuid = DraftOpener.draftUUID(fromMessageID: m.id),
            scheduledSends.drafts.contains(where: { $0.id == uuid }) {
-            cancelScheduledSend(uuid, toComposer: true)
+            openScheduledDraft(uuid)
             return nil
         }
         stashCurrent()
@@ -3782,6 +3782,18 @@ final class AppState: ObservableObject {
         guard let d = composeDraft else { return }
         composeDraft = nil
         guard !d.isEmpty else { return }
+        // A SCHEDULED draft closes back to the Scheduled nest, never a pill
+        // (Matt's ruling 2026-07-30, reversing the earlier cancel-on-edit
+        // model): it never left the engine — closing the editor is just
+        // putting it down. Edits are saved; the send stays booked, and if it
+        // came DUE while being edited (fires defer for open drafts) it goes
+        // out now rather than at the next sweep tick.
+        if d.scheduledAt != nil {
+            draftStore.save(d)
+            serverSaveDraft(d)
+            scheduledSends.processDue()
+            return
+        }
         if !minimizedDrafts.contains(where: { $0.id == d.id }) { minimizedDrafts.append(d) }
         draftStore.save(d)
         serverSaveDraft(d)
@@ -3841,6 +3853,10 @@ final class AppState: ObservableObject {
     /// `windowedDrafts`, so this no-ops in those cases.
     func windowClosed(draftID: UUID) {
         guard let d = windowedDrafts.removeValue(forKey: draftID), !d.isEmpty else { return }
+        if d.scheduledAt != nil {   // scheduled: back to the nest, not a pill
+            draftStore.save(d)
+            return
+        }
         if !minimizedDrafts.contains(where: { $0.id == d.id }) { minimizedDrafts.append(d) }
         draftStore.save(d)
     }
@@ -3859,9 +3875,29 @@ final class AppState: ObservableObject {
         engine.hooks = ScheduledSendEngine.Hooks(
             saveDraft: { [weak self] in self?.draftStore.save($0) },
             fire: { [weak self] in await self?.fireScheduledSend($0) },
-            notifyFailure: { NestNotifier.postScheduledSendFailed(subject: $0, error: $1) })
+            notifyFailure: { NestNotifier.postScheduledSendFailed(subject: $0, error: $1) },
+            isDraftBusy: { [weak self] id in
+                self?.composeDraft?.id == id || self?.windowedDrafts[id] != nil
+            })
         return engine
     }()
+
+    /// Open a scheduled draft for viewing/editing WITHOUT unscheduling
+    /// (Matt's ruling 2026-07-30, reversing the earlier Gmail cancel-on-edit
+    /// model): the entry stays in the engine, the send stays booked (fires
+    /// defer while it's open), the composer footer shows the time with
+    /// Send Now / Cancel Send, and closing returns it to the nest — no pill.
+    func openScheduledDraft(_ id: UUID) {
+        guard let draft = scheduledSends.drafts.first(where: { $0.id == id }) else { return }
+        reopen(draft)
+    }
+
+    /// The open composer's "Cancel Send": unschedule in place — the draft
+    /// stays open and becomes an ordinary draft (the footer flips back to
+    /// Send / Send Later live via scheduledAt's publisher).
+    func unscheduleOpenDraft(_ draft: ComposeDraft) {
+        _ = scheduledSends.cancel(draft.id)
+    }
 
     /// Schedule the composer's draft for later (Send ▸ Send Later). The
     /// composer has already validated (recipients/account/blank/attachments —
@@ -3880,11 +3916,13 @@ final class AppState: ObservableObject {
     /// Cancel a scheduled send back to an editable draft. `toComposer` opens
     /// it (the nest's Edit verb — Gmail model: editing cancels the schedule);
     /// otherwise it returns to the pill tray.
-    func cancelScheduledSend(_ id: UUID, toComposer: Bool) {
+    /// The nest's "Cancel Schedule": unbook the send, the draft returns to
+    /// the pill tray as an ordinary draft. (Opening for EDIT keeps the
+    /// schedule — `openScheduledDraft`; unscheduling in an open composer is
+    /// `unscheduleOpenDraft`.)
+    func cancelScheduledSend(_ id: UUID) {
         guard let draft = scheduledSends.cancel(id) else { return }
-        if toComposer {
-            reopen(draft)
-        } else if !minimizedDrafts.contains(where: { $0.id == draft.id }) {
+        if !minimizedDrafts.contains(where: { $0.id == draft.id }) {
             minimizedDrafts.append(draft)
         }
     }

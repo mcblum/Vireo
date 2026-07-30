@@ -711,13 +711,25 @@ struct ComposeView: View {
                         "You wrote \u{201C}\($0)\u{201D}, but nothing is attached."
                     } ?? "Nothing is attached.")
                 }
+            // A SCHEDULED draft (open without unscheduling — ruling
+            // 2026-07-30): the footer says WHEN, offers the explicit outs.
+            // Closing the composer just returns it to the Scheduled nest.
+            if let fireDate = draft.scheduledAt {
+                Text("Scheduled — \(fireDate.formatted(date: .abbreviated, time: .shortened))")
+                    .font(.callout).foregroundStyle(.secondary)
+                Button("Cancel Send") { state.unscheduleOpenDraft(draft) }
+                    .help("Unschedule — keeps the draft open as an ordinary draft")
+            }
             // Send Later (0.0.55): a TriageMenu (the blessed hover-bg + hand-
             // cursor menu component — Rule #0) beside Send. Presets from
             // SendSchedulePreset (clock-resolved, too-soon options drop out)
             // plus Custom… via the shared DateTimeForm (the Snooze/Remind
             // vocabulary). Local-only semantics stated where the choice is
-            // made. Own node for the custom-date popover.
-            TriageMenu(systemName: "clock", help: "Send Later\u{2026}", side: 28) {
+            // made. On a scheduled draft it RESCHEDULES. Own node for the
+            // custom-date popover.
+            TriageMenu(systemName: "clock",
+                       help: draft.scheduledAt == nil ? "Send Later\u{2026}" : "Change send time\u{2026}",
+                       side: 28) {
                 ForEach(SendSchedulePreset.available(), id: \.preset) { option in
                     Button("\(option.preset.label)  —  \(SendSchedulePreset.detail(for: option.date))") {
                         schedule(at: option.date)
@@ -738,9 +750,19 @@ struct ComposeView: View {
                         schedule(at: picked)
                     })
             }
-            Button("Send") { send() }
-                .keyboardShortcut(.return, modifiers: .command)
-                .buttonStyle(.borderedProminent)
+            // ONE primary-button node whichever state renders, so the
+            // blank-send dialog always has its presenter (one per node).
+            Group {
+                if draft.scheduledAt != nil {
+                    Button("Send Now") { sendNow() }
+                        .keyboardShortcut(.return, modifiers: .command)
+                        .buttonStyle(.borderedProminent)
+                } else {
+                    Button("Send") { send() }
+                        .keyboardShortcut(.return, modifiers: .command)
+                        .buttonStyle(.borderedProminent)
+                }
+            }
                 // Own node — stacked presenters on one view drop all but the
                 // last on macOS (the workflow-delete lesson).
                 .confirmationDialog("Send an empty message?", isPresented: $confirmingBlankSend,
@@ -854,9 +876,18 @@ struct ComposeView: View {
 
     /// Send Later entry: stamp the chosen date, then run the SAME validation
     /// gauntlet as Send — the confirm dialogs resume the schedule through
-    /// `pendingScheduleDate`.
+    /// `pendingScheduleDate`. On an already-scheduled draft this RESCHEDULES
+    /// (the engine re-stamps and re-arms).
     private func schedule(at date: Date) {
         pendingScheduleDate = date
+        send()
+    }
+
+    /// A scheduled draft's "Send Now": unbook it, then ride the ordinary
+    /// send path — validation, confirms, the 5s hold, everything.
+    private func sendNow() {
+        state.scheduledSends.forget(draft.id)
+        draft.scheduledAt = nil
         send()
     }
 

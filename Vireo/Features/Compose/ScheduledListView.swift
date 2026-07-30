@@ -74,7 +74,9 @@ struct ScheduledListView: View {
     }
 
     private func row(_ draft: ComposeDraft) -> some View {
-        HoverRow(onTap: { state.cancelScheduledSend(draft.id, toComposer: true) }) {
+        // Opening KEEPS the schedule (ruling 2026-07-30): the composer shows
+        // the booked time with Send Now / Cancel Send; closing comes back here.
+        HoverRow(onTap: { state.openScheduledDraft(draft.id) }) {
             HStack(spacing: 10) {
                 Image(systemName: draft.sendError == nil ? "paperplane" : "exclamationmark.triangle")
                     .font(.body)
@@ -112,15 +114,15 @@ struct ScheduledListView: View {
         return "To: \(to)"
     }
 
-    /// The row's verbs — shared between the context menu and any future
-    /// hover control. Edit = Gmail model: opening the draft cancels its
-    /// schedule.
+    /// The row's verbs — shared between the context menu and the hover ⋯.
+    /// Edit opens WITH the schedule intact (ruling 2026-07-30); Cancel
+    /// Schedule is the explicit unbooking, back to an ordinary draft pill.
     @ViewBuilder private func verbs(_ draft: ComposeDraft) -> some View {
         Button(draft.sendError == nil ? "Send Now" : "Retry Send") {
             engine.sendNow(draft.id)
         }
-        Button("Edit Draft") { state.cancelScheduledSend(draft.id, toComposer: true) }
-        Button("Cancel Schedule") { state.cancelScheduledSend(draft.id, toComposer: false) }
+        Button("Edit Draft") { state.openScheduledDraft(draft.id) }
+        Button("Cancel Schedule") { state.cancelScheduledSend(draft.id) }
         Divider()
         Button("Discard\u{2026}", role: .destructive) { discarding = draft }
     }
