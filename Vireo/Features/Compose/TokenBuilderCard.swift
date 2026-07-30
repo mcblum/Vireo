@@ -108,7 +108,12 @@ struct TokenBuilderCard: View {
                 Button { options.append("") } label: {
                     Label("Add Option", systemImage: "plus").font(.callout)
                 }
-                .padding(.top, 2)
+                .controlSize(.small)
+                // Aligned with the input column (past the 14pt grip + 8
+                // spacing), with air above — it's an action on the list, not
+                // another row in it.
+                .padding(.leading, 22)
+                .padding(.top, 6)
                 // The tail target: dragging below the last row shows the
                 // placeholder gap HERE and lands the option at the end.
                 .frame(maxWidth: .infinity, alignment: .leading)
@@ -192,6 +197,7 @@ private struct OptionRow: View {
         HStack(spacing: 8) {
             Image(systemName: "line.3.horizontal")
                 .font(.caption).foregroundStyle(.tertiary)
+                .frame(width: 14)   // fixed grip column — Add Option aligns to the fields
                 .help("Drag to reorder")
                 // The grab affordance: open hand over the grip (re-asserted
                 // per move — the neighboring field's I-beam wins otherwise).
