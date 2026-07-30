@@ -253,6 +253,9 @@ struct ComposeView: View {
     /// resumes the SCHEDULE, not an immediate send. Cleared on completion.
     @State private var pendingScheduleDate: Date?
     @State private var showingCustomSchedule = false
+    /// A template with unresolved {{variables}} awaiting its fill-in sheet.
+    @State private var templateFill: TemplateFillRequest?
+    @State private var confirmingPlaceholders = false
     @State private var discardHover = false
     @FocusState private var focusedField: Field?
 
@@ -315,7 +318,9 @@ struct ComposeView: View {
             // Compose templates ride the slash menu (0.0.55) — injected HERE,
             // composer-only: the Signature/Template editors build their own
             // controllers and leave the provider nil (no recursion). Evaluated
-            // at menu-open, so the list is always live.
+            // at menu-open, so the list is always live. Variables (ruled
+            // 2026-07-30): auto values resolve silently from the draft;
+            // unresolved custom fields raise the fill-in sheet first.
             editor.slashTemplateProvider = { [weak state] in
                 guard let state else { return [] }
                 return state.templates.map { tpl in
@@ -323,11 +328,13 @@ struct ComposeView: View {
                                  title: tpl.name, subtitle: "Template",
                                  icon: "doc.text", keywords: tpl.slashKeywords,
                                  run: { controller in
-                                     controller.insertTemplate(
-                                         state.templateBody(id: tpl.id) ?? NSAttributedString())
+                                     insertTemplate(tpl, state: state, controller: controller)
                                  })
                 }
             }
+        }
+        .sheet(item: $templateFill) { request in
+            TemplateFillSheet(request: request, dismiss: { templateFill = nil })
         }
     }
 
@@ -725,6 +732,18 @@ struct ComposeView: View {
                 } message: { Text("It adds no text or attachments of its own.") }
         }
         .padding(.horizontal, 24).padding(.vertical, 14)
+        // Own node (the one-presenter-per-node rule) — the footer HStack had
+        // no presenter; Discard, Spacer, and Send each carry their own.
+        .confirmationDialog("Send with unfilled placeholders?",
+                            isPresented: $confirmingPlaceholders,
+                            titleVisibility: .visible) {
+            Button("Send Anyway") {
+                send(confirmedBlank: true, confirmedPlaceholders: true)
+            }
+            Button("Keep Editing", role: .cancel) { pendingScheduleDate = nil }
+        } message: {
+            Text("The message still contains {{\u{2026}}} placeholders — they'll go out as literal text.")
+        }
     }
 
     private func pickAttachments() {
@@ -735,7 +754,8 @@ struct ComposeView: View {
         draft.attachments.append(contentsOf: panel.urls.compactMap(ComposeAttachment.init(url:)))
     }
 
-    private func send(confirmedBlank: Bool = false, confirmedMissingAttachment: Bool = false) {
+    private func send(confirmedBlank: Bool = false, confirmedMissingAttachment: Bool = false,
+                      confirmedPlaceholders: Bool = false) {
         editor.syncToDraft()
         // Fold any typed-but-unchipped addresses in: pasting into To and hitting
         // Send without pressing Return must still send to that address.
@@ -784,6 +804,16 @@ struct ComposeView: View {
             confirmingMissingAttachment = true
             return
         }
+        // Unfilled {{placeholders}} — a skipped template field or a hand-typed
+        // token going out literal is almost never meant (the Superhuman warn-
+        // before-send behavior; ruled 2026-07-30). A dismissible confirm, not
+        // a block: bodies can legitimately contain braces (code, quoted mail).
+        if !confirmedPlaceholders,
+           TemplateVariables.containsUnfilledToken(draft.body.string)
+            || TemplateVariables.containsUnfilledToken(draft.subject) {
+            confirmingPlaceholders = true
+            return
+        }
         // Send Later: the validations above ran at SCHEDULE time (while the
         // user can fix things — the queueSend doctrine); assembly waits for
         // fire time so the draft record stays the single truth. The RESOLVED
@@ -810,6 +840,31 @@ struct ComposeView: View {
     private func schedule(at date: Date) {
         pendingScheduleDate = date
         send()
+    }
+
+    /// Template insertion with variables (0.0.55): auto values resolve from
+    /// the draft NOW ({{to.first}}, {{my.name}}, {{date}}); any remaining
+    /// custom fields raise the fill-in sheet before the body inserts. The
+    /// template's optional subject fills the subject field only when empty.
+    private func insertTemplate(_ tpl: Template, state: AppState, controller: RichTextController) {
+        let body = state.templateBody(id: tpl.id) ?? NSAttributedString()
+        let account = state.accounts.first { $0.id == draft.fromAddress } ?? state.sendingAccount
+        let auto = TemplateVariables.autoValues(to: draft.to, myName: account?.displayName)
+        let apply: ([String: String]) -> Void = { values in
+            controller.insertTemplate(TemplateVariables.render(body, values: values))
+            if let subjectTemplate = tpl.subject,
+               !subjectTemplate.trimmingCharacters(in: .whitespaces).isEmpty,
+               draft.subject.trimmingCharacters(in: .whitespaces).isEmpty {
+                draft.subject = TemplateVariables.renderString(subjectTemplate, values: values)
+            }
+        }
+        let fields = TemplateVariables.customFields(subject: tpl.subject, body: body.string, auto: auto)
+        if fields.isEmpty {
+            apply(auto)
+        } else {
+            templateFill = TemplateFillRequest(templateName: tpl.name, fields: fields,
+                                               auto: auto, apply: apply)
+        }
     }
 
     /// Fold typed-but-unchipped text into a recipient list. Whitespace/commas

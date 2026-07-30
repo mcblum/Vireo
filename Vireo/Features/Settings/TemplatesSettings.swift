@@ -5,12 +5,25 @@ import SwiftUI
 /// master-detail, HoverRow list left, the COMPOSE editor stack right, edits
 /// live-apply through AppState's debounced autosave — no OK/Save. Templates
 /// insert in the composer via the slash menu ("/" + the template's name).
+///
+/// 0.0.55 second wave (Matt's rulings): ONE level of folders (collapsible
+/// groups, Move to Folder via the row menu), an optional per-template SUBJECT
+/// (fills an empty subject at insertion), and {{variable}} support — see
+/// TemplateVariables for the grammar.
 struct TemplatesSettings: View {
     @EnvironmentObject var state: AppState
     @State private var selectedID: UUID?
     @State private var renamingID: UUID?
     @State private var renameText = ""
     @State private var deleting: Template?
+    @State private var newFolderForID: UUID?
+    @State private var newFolderText = ""
+    @State private var renamingFolder: String?
+    @State private var renameFolderText = ""
+    @State private var deletingFolder: String?
+    /// Session-collapsed folders (names). Session-only on purpose — a
+    /// template library rarely outgrows one screen.
+    @State private var collapsed: Set<String> = []
 
     private var selected: Template? { state.templates.first { $0.id == selectedID } }
 
@@ -20,7 +33,7 @@ struct TemplatesSettings: View {
                 ContentUnavailableView {
                     Label("No templates yet", systemImage: "doc.text")
                 } description: {
-                    Text("A template is a reusable message body. In the composer, type \u{201C}/\u{201D} and the template's name to insert it at the cursor.")
+                    Text("A template is a reusable message body. In the composer, type \u{201C}/\u{201D} and the template's name to insert it at the cursor. Use {{to.first}}, {{my.name}}, {{date}} — or any {{blank}} of your own, which asks to be filled in when the template is used.")
                 } actions: {
                     Button("New Template") { addTemplate() }
                 }
@@ -58,14 +71,24 @@ struct TemplatesSettings: View {
         }
     }
 
-    // MARK: - Left: the template list
+    // MARK: - Left: the template list, grouped by folder
 
     private var list: some View {
         VStack(spacing: 0) {
             ScrollView {
                 VStack(spacing: 2) {
-                    ForEach(state.templates) { template in
+                    // Top-level templates first, then folders alphabetically —
+                    // the one-level ruling: no nesting, ever.
+                    ForEach(state.templates.filter { $0.folder == nil }) { template in
                         row(template)
+                    }
+                    ForEach(state.templateFolders, id: \.self) { folder in
+                        folderHeader(folder)
+                        if !collapsed.contains(folder) {
+                            ForEach(state.templates.filter { $0.folder == folder }) { template in
+                                row(template).padding(.leading, 14)
+                            }
+                        }
                     }
                 }
                 .padding(8)
@@ -77,6 +100,43 @@ struct TemplatesSettings: View {
             }
             .padding(.horizontal, 12).padding(.vertical, 10)
         }
+        // Folder alerts live on the LIST node — the pane root already carries
+        // the template rename/delete pair (one presenter per node).
+        .alert("New Folder", isPresented: Binding(
+            get: { newFolderForID != nil },
+            set: { if !$0 { newFolderForID = nil; newFolderText = "" } }
+        )) {
+            TextField("Name", text: $newFolderText)
+            Button("Create") {
+                if let id = newFolderForID { state.moveTemplate(id, toFolder: newFolderText) }
+                newFolderForID = nil; newFolderText = ""
+            }
+            Button("Cancel", role: .cancel) { newFolderForID = nil; newFolderText = "" }
+        }
+        .modifier(TemplateFolderAlerts(state: state,
+                                       renamingFolder: $renamingFolder,
+                                       renameFolderText: $renameFolderText,
+                                       deletingFolder: $deletingFolder))
+    }
+
+    private func folderHeader(_ folder: String) -> some View {
+        HoverRow(onTap: {
+            if collapsed.contains(folder) { collapsed.remove(folder) } else { collapsed.insert(folder) }
+        }) {
+            HStack(spacing: 6) {
+                Image(systemName: "chevron.right")
+                    .font(.caption2.weight(.semibold))
+                    .rotationEffect(.degrees(collapsed.contains(folder) ? 0 : 90))
+                    .foregroundStyle(.secondary)
+                Image(systemName: "folder").font(.caption).foregroundStyle(.secondary)
+                Text(folder).font(.callout.weight(.medium)).foregroundStyle(.secondary)
+                    .lineLimit(1).truncationMode(.tail)
+            }
+        }
+        .contextMenu {
+            Button("Rename Folder…") { renameFolderText = folder; renamingFolder = folder }
+            Button("Delete Folder…") { deletingFolder = folder }
+        }
     }
 
     private func row(_ template: Template) -> some View {
@@ -87,6 +147,16 @@ struct TemplatesSettings: View {
         }
         .contextMenu {
             Button("Rename…") { renameText = template.name; renamingID = template.id }
+            Menu("Move to Folder") {
+                if template.folder != nil {
+                    Button("Top Level") { state.moveTemplate(template.id, toFolder: nil) }
+                }
+                ForEach(state.templateFolders.filter { $0 != template.folder }, id: \.self) { folder in
+                    Button(folder) { state.moveTemplate(template.id, toFolder: folder) }
+                }
+                Divider()
+                Button("New Folder…") { newFolderText = ""; newFolderForID = template.id }
+            }
             Button("Delete…", role: .destructive) { deleting = template }
         }
     }
@@ -122,8 +192,54 @@ struct TemplatesSettings: View {
     }
 }
 
-/// The right-hand editor: the compose stack, minus the To/Cc/Subject chrome —
-/// the SignatureEditor shape exactly. The slash menu here offers only the
+/// Folder rename/delete alerts — their own ViewModifier node (one presenter
+/// per view node; the list node already carries New Folder).
+private struct TemplateFolderAlerts: ViewModifier {
+    let state: AppState
+    @Binding var renamingFolder: String?
+    @Binding var renameFolderText: String
+    @Binding var deletingFolder: String?
+
+    func body(content: Content) -> some View {
+        content
+            .alert("Rename Folder", isPresented: Binding(
+                get: { renamingFolder != nil },
+                set: { if !$0 { renamingFolder = nil; renameFolderText = "" } }
+            )) {
+                TextField("Name", text: $renameFolderText)
+                Button("Rename") {
+                    if let old = renamingFolder { state.renameTemplateFolder(old, to: renameFolderText) }
+                    renamingFolder = nil; renameFolderText = ""
+                }
+                Button("Cancel", role: .cancel) { renamingFolder = nil; renameFolderText = "" }
+            }
+            .modifier(TemplateFolderDeleteAlert(state: state, deletingFolder: $deletingFolder))
+    }
+}
+
+private struct TemplateFolderDeleteAlert: ViewModifier {
+    let state: AppState
+    @Binding var deletingFolder: String?
+
+    func body(content: Content) -> some View {
+        content
+            .alert("Delete “\(deletingFolder ?? "")”?", isPresented: Binding(
+                get: { deletingFolder != nil },
+                set: { if !$0 { deletingFolder = nil } }
+            )) {
+                Button("Delete Folder") {
+                    if let folder = deletingFolder { state.deleteTemplateFolder(folder) }
+                    deletingFolder = nil
+                }
+                Button("Cancel", role: .cancel) { deletingFolder = nil }
+            } message: {
+                Text("Its templates move to the top level — nothing is deleted.")
+            }
+    }
+}
+
+/// The right-hand editor: subject row + variables menu above the compose
+/// stack (the SignatureEditor shape). The slash menu here offers only the
 /// BLOCK commands (no template insertion inside the template editor — the
 /// provider is composer-only, so recursion can't happen).
 private struct TemplateEditor: View {
@@ -131,6 +247,8 @@ private struct TemplateEditor: View {
     let template: Template
     @StateObject private var draft: ComposeDraft
     @StateObject private var controller: RichTextController
+    @State private var subjectText: String
+    @State private var subjectDebounce: Task<Void, Never>?
 
     init(template: Template, initialBody: NSAttributedString) {
         self.template = template
@@ -139,10 +257,28 @@ private struct TemplateEditor: View {
         let draft = ComposeDraft(body: initialBody)
         _draft = StateObject(wrappedValue: draft)
         _controller = StateObject(wrappedValue: RichTextController(draft: draft))
+        _subjectText = State(initialValue: template.subject ?? "")
     }
 
     var body: some View {
         VStack(spacing: 0) {
+            HStack(spacing: 10) {
+                LabeledField(label: "Subject", text: $subjectText,
+                             placeholder: "Optional — fills the subject when it's empty",
+                             help: "Inserted with the template when the draft's subject line is still empty. Variables work here too.")
+                // The variable vocabulary, one insert away (the Superhuman
+                // sidebar's job, menu-sized). Inserts at the caret.
+                TriageMenu(systemName: "curlybraces", help: "Insert a variable") {
+                    ForEach(TemplateVariables.autoNames, id: \.self) { name in
+                        Button("{{\(name)}}") { insertToken(name) }
+                    }
+                    Divider()
+                    Button("Custom blank…") { insertToken("Blank") }
+                    Text("Custom {{blanks}} ask to be filled in when the template is used")
+                }
+            }
+            .padding(.horizontal, 14).padding(.vertical, 8)
+            Divider()
             FormatBar(controller: controller)
             Divider()
             ZStack(alignment: .topLeading) {
@@ -161,6 +297,25 @@ private struct TemplateEditor: View {
             }
         }
         .onReceive(draft.$body.dropFirst()) { state.updateTemplateBody(template.id, body: $0) }
-        .onDisappear { state.flushTemplateBodySave() }
+        .onChange(of: subjectText) {
+            // Debounced like the body — a per-keystroke saveConfig would
+            // rewrite config.json continuously.
+            subjectDebounce?.cancel()
+            subjectDebounce = Task { [subjectText] in
+                try? await Task.sleep(nanoseconds: 500_000_000)
+                guard !Task.isCancelled else { return }
+                state.updateTemplateSubject(template.id, subject: subjectText)
+            }
+        }
+        .onDisappear {
+            subjectDebounce?.cancel()
+            state.updateTemplateSubject(template.id, subject: subjectText)
+            state.flushTemplateBodySave()
+        }
+    }
+
+    private func insertToken(_ name: String) {
+        controller.insertTemplate(NSAttributedString(string: "{{\(name)}}",
+                                                     attributes: DraftBody.bodyAttributes))
     }
 }

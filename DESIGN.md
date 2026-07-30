@@ -410,15 +410,28 @@ bodies written in this same constrained editor — never per-account strings.
   no insertion. Unsubscribe-mailto composes stay signature-free on purpose.
 
 **Templates (Settings ▸ Templates, 0.0.55)** are the same library pattern with
-the nouns changed: `Template {id, name, body}`, `{id, name}` metadata in
-`config.json`, bodies under `Application Support/Vireo/Templates/<id>.body`
-(`TemplateStore`, same codec), the identical master-detail pane. They differ
-from signatures only in HOW they insert: at the caret, on demand, via the
-composer's slash menu (`/` + the template's name — keywords derive from the
-name's words). Static bodies — NO `{{variables}}` (the double-brace grammar
-stays reserved; if variables ever come they reuse `WorkflowTemplate`'s
-vocabulary, one grammar app-wide). Nothing references a template by id, so
-deletion has no blast radius beyond the template itself.
+the nouns changed: `Template {id, name, subject?, folder?, body}`,
+metadata in `config.json`, bodies under
+`Application Support/Vireo/Templates/<id>.body` (`TemplateStore`, same codec),
+the identical master-detail pane — plus ONE level of folders (collapsible
+groups, Move to Folder on the row menu; folders are organization, deleting one
+never deletes templates). They differ from signatures in HOW they insert: at
+the caret, on demand, via the composer's slash menu (`/` + the template's
+name — keywords derive from the name's words), and the optional subject fills
+the draft's subject only when it's still empty.
+
+**Template variables** (`TemplateVariables`, ruled 2026-07-30) are the compose
+DIALECT of the app's one double-brace grammar: same `{{…}}` shape as
+`WorkflowTemplate`, but phrase names are allowed (they ARE the form labels)
+and there are no fallback chains. Two tiers, the market-consensus design:
+auto variables (`{{to.first}}`, `{{to.name}}`, `{{my.name}}`, `{{date}}`)
+resolve silently from the draft at insertion; anything else raises the
+fill-in form sheet (`TemplateFillSheet` — fields in document order, Return
+advances, Esc cancels the insertion) before the body inserts. A field left
+empty keeps its token LITERAL, and the send gauntlet confirms before any
+literal `{{…}}` goes out (the Superhuman warn-before-send). Nothing
+references a template by id, so deletion has no blast radius beyond the
+template itself.
 
 **Line/paragraph model (plain-text-email rhythm):** body `paragraphSpacing = 0`, so a
 single Return is a tight line break and a blank line is a paragraph gap. **Shift+Return**

@@ -2350,6 +2350,54 @@ final class AppState: ObservableObject {
         liveTemplateBodies[id] ?? templates.first { $0.id == id }?.body
     }
 
+    /// The template's optional subject line (may carry {{variables}}; fills
+    /// an empty subject at insertion).
+    func updateTemplateSubject(_ id: UUID, subject: String?) {
+        guard let i = templates.firstIndex(where: { $0.id == id }) else { return }
+        let trimmed = subject?.trimmingCharacters(in: .whitespaces)
+        let value = (trimmed?.isEmpty ?? true) ? nil : trimmed
+        guard templates[i].subject != value else { return }
+        templates[i].subject = value
+        saveConfig()
+    }
+
+    // MARK: Template folders (one level, ruled 2026-07-30)
+
+    /// Every folder name in use, sorted — drives the pane's sections and the
+    /// Move to Folder menu.
+    var templateFolders: [String] {
+        Array(Set(templates.compactMap(\.folder))).sorted {
+            $0.localizedCaseInsensitiveCompare($1) == .orderedAscending
+        }
+    }
+
+    func moveTemplate(_ id: UUID, toFolder folder: String?) {
+        guard let i = templates.firstIndex(where: { $0.id == id }) else { return }
+        let trimmed = folder?.trimmingCharacters(in: .whitespaces)
+        let value = (trimmed?.isEmpty ?? true) ? nil : trimmed
+        guard templates[i].folder != value else { return }
+        templates[i].folder = value
+        saveConfig()
+    }
+
+    func renameTemplateFolder(_ oldName: String, to newName: String) {
+        let trimmed = newName.trimmingCharacters(in: .whitespaces)
+        guard !trimmed.isEmpty, trimmed != oldName else { return }
+        for i in templates.indices where templates[i].folder == oldName {
+            templates[i].folder = trimmed
+        }
+        saveConfig()
+    }
+
+    /// Delete a folder: its templates move to the top level (never deleted —
+    /// the folder is organization, not content).
+    func deleteTemplateFolder(_ name: String) {
+        for i in templates.indices where templates[i].folder == name {
+            templates[i].folder = nil
+        }
+        saveConfig()
+    }
+
     // MARK: - Search chips (structured include/exclude tokens)
 
     /// Add a structured search chip. A chip on the same field+value is flipped in
