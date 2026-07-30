@@ -182,7 +182,7 @@ struct LLMClassifier: SpamClassifier {
         let marker = " […] "
         let budget = max(limit - marker.count, 20)
         let headLength = budget * 7 / 10
-        return text.prefix(headLength) + marker + text.suffix(budget - headLength)
+        return String(text.prefix(headLength)) + marker + String(text.suffix(budget - headLength))
     }
 
     /// The shrink ladder for context-window overflows: the configured budget,
