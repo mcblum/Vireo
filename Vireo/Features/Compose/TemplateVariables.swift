@@ -29,7 +29,8 @@ enum TemplateVariables {
     /// dotted; matching is case-insensitive so {{To.First}} works.
     static let autoNames = ["to.first", "to.name", "my.name", "date"]
 
-    /// One fill-in field: its label/name and input kind.
+    /// One fill-in field: its label/name, input kind, and (for text kinds) an
+    /// optional default the fill bar prefills.
     struct Field: Equatable, Identifiable {
         enum Kind: Equatable {
             case text
@@ -39,7 +40,14 @@ enum TemplateVariables {
         }
         let name: String
         let kind: Kind
+        var defaultValue: String?
         var id: String { name.lowercased() }
+
+        init(name: String, kind: Kind, defaultValue: String? = nil) {
+            self.name = name
+            self.kind = kind
+            self.defaultValue = defaultValue
+        }
     }
 
     /// One token: {{ inner }} where inner starts with a letter; the inner text
@@ -55,12 +63,19 @@ enum TemplateVariables {
                                 omittingEmptySubsequences: false)
             .map { $0.trimmingCharacters(in: .whitespaces) }
         if parts.count >= 2, !parts[0].isEmpty {
+            // The optional third segment: a DEFAULT for text kinds, the
+            // option list for choice.
+            let payload = parts.count > 2 ? parts[2] : ""
             switch parts[1].lowercased() {
-            case "text":      return Field(name: parts[0], kind: .text)
-            case "multiline": return Field(name: parts[0], kind: .multiline)
+            case "text":
+                return Field(name: parts[0], kind: .text,
+                             defaultValue: payload.isEmpty ? nil : payload)
+            case "multiline":
+                return Field(name: parts[0], kind: .multiline,
+                             defaultValue: payload.isEmpty ? nil : payload)
             case "date":      return Field(name: parts[0], kind: .date)
             case "choice":
-                let options = (parts.count > 2 ? parts[2] : "")
+                let options = payload
                     .split(separator: "|")
                     .map { $0.trimmingCharacters(in: .whitespaces) }
                     .filter { !$0.isEmpty }
@@ -70,6 +85,42 @@ enum TemplateVariables {
             }
         }
         return Field(name: inner, kind: .text)
+    }
+
+    /// The inverse of `parseToken` — the token string a Field serializes to
+    /// (what the builder widget writes back into the body). Plain text with
+    /// no default stays the bare "{{Name}}" form.
+    static func tokenString(for field: Field) -> String {
+        switch field.kind {
+        case .text:
+            if let d = field.defaultValue, !d.isEmpty { return "{{\(field.name):text:\(d)}}" }
+            return "{{\(field.name)}}"
+        case .multiline:
+            if let d = field.defaultValue, !d.isEmpty { return "{{\(field.name):multiline:\(d)}}" }
+            return "{{\(field.name):multiline}}"
+        case .choice(let options):
+            return "{{\(field.name):choice:\(options.joined(separator: "|"))}}"
+        case .date:
+            return "{{\(field.name):date}}"
+        }
+    }
+
+    /// Parse a full "{{…}}" token string (the builder widget's input when a
+    /// token is clicked). nil when it isn't a well-formed token.
+    static func parseTokenString(_ token: String) -> Field? {
+        guard token.hasPrefix("{{"), token.hasSuffix("}}") else { return nil }
+        let inner = String(token.dropFirst(2).dropLast(2)).trimmingCharacters(in: .whitespaces)
+        guard inner.first?.isLetter == true else { return nil }
+        return parseToken(inner)
+    }
+
+    /// Every token's character range, any name — the template editor's
+    /// click-to-edit hit test.
+    static func allTokenRanges(in string: String) -> [NSRange] {
+        guard string.contains("{{"), let regex = tokenRegex else { return [] }
+        return regex.matches(in: string,
+                             range: NSRange(location: 0, length: (string as NSString).length))
+            .map(\.range)
     }
 
     /// Every field in `string`, first-appearance order, deduped

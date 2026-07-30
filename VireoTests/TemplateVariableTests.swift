@@ -99,6 +99,36 @@ final class TemplateVariableTests: XCTestCase {
         XCTAssertEqual(ns.substring(with: ranges[1]), "{{Topic:choice:X|Y}}")
     }
 
+    func testDefaultsParseAndSerializeRoundTrip() {
+        // The builder's contract: parseToken ∘ tokenString == identity.
+        let cases: [TemplateVariables.Field] = [
+            .init(name: "Blank", kind: .text),
+            .init(name: "City", kind: .text, defaultValue: "Waukesha"),
+            .init(name: "Notes", kind: .multiline),
+            .init(name: "Notes", kind: .multiline, defaultValue: "Say more…"),
+            .init(name: "Mood", kind: .choice(["Great", "Fine"])),
+            .init(name: "When", kind: .date),
+        ]
+        for field in cases {
+            let token = TemplateVariables.tokenString(for: field)
+            XCTAssertEqual(TemplateVariables.parseTokenString(token), field, token)
+        }
+    }
+
+    func testParseTokenStringRejectsNonTokens() {
+        XCTAssertNil(TemplateVariables.parseTokenString("{{1st}}"))
+        XCTAssertNil(TemplateVariables.parseTokenString("{single}"))
+        XCTAssertNil(TemplateVariables.parseTokenString("plain"))
+        XCTAssertEqual(TemplateVariables.parseTokenString("{{ Topic }}")?.name, "Topic")
+    }
+
+    func testAllTokenRangesFindsEveryToken() {
+        let s = "x {{A}} y {{B:date}} z"
+        let ranges = TemplateVariables.allTokenRanges(in: s)
+        let ns = s as NSString
+        XCTAssertEqual(ranges.map { ns.substring(with: $0) }, ["{{A}}", "{{B:date}}"])
+    }
+
     func testRenderReplacesTypedDecorationsByName() {
         let out = TemplateVariables.renderString(
             "{{Mood:choice:Great|Bad}} today, {{mood}} indeed",

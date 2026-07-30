@@ -31,6 +31,10 @@ final class RichTextController: ObservableObject {
     /// The footer fill flow's current highlight (temporary attributes — never
     /// dirties the text storage). Tracked so clearing can't leave paint behind.
     var highlightedTokenRanges: [NSRange] = []
+    /// Template-EDITOR only (nil in the composer): a mouse click landing
+    /// inside a {{token}} calls this with the token's range — the pane opens
+    /// the builder widget there (clicking a clunky string beats editing one).
+    var tokenEditHandler: ((NSRange) -> Void)?
 
     // MARK: ⌘K link-entry state (Gmail-style). Rendered by LinkEntryField over the
     // editor; the target range is captured when ⌘K is pressed so it survives the

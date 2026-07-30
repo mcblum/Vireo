@@ -105,6 +105,21 @@ extension RichTextController {
         highlightedTokenRanges = []
     }
 
+    /// The builder widget's Apply: one specific token rewritten in place
+    /// (never by name — renaming an instance must not touch its siblings),
+    /// wearing the attributes at its own site.
+    func rewriteToken(in range: NSRange, with tokenString: String) {
+        guard let tv = textView, let ts = tv.textStorage, NSMaxRange(range) <= ts.length else { return }
+        let attrs = ts.attributes(at: range.location, effectiveRange: nil)
+            .filter { $0.key != .attachment && $0.key != .pmInlineImage }
+        withEdit(ts, tv) {
+            ts.replaceCharacters(in: range,
+                                 with: NSAttributedString(string: tokenString, attributes: attrs))
+        }
+        tv.setSelectedRange(NSRange(location: range.location + (tokenString as NSString).length, length: 0))
+        syncToDraft()
+    }
+
     /// Commit one fill value: every token with this name is replaced in place,
     /// each wearing the attributes at its own site (a token inside a quote
     /// block renders as quote text). Reverse order keeps earlier ranges valid.

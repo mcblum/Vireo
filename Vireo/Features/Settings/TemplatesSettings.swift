@@ -249,6 +249,15 @@ private struct TemplateEditor: View {
     @StateObject private var controller: RichTextController
     @State private var subjectText: String
     @State private var subjectDebounce: Task<Void, Never>?
+    /// A clicked (or freshly inserted) token being edited in the builder card.
+    @State private var editingToken: EditingToken?
+
+    struct EditingToken: Identifiable {
+        let id = UUID()
+        let range: NSRange
+        let field: TemplateVariables.Field
+        let rect: CGRect
+    }
 
     init(template: Template, initialBody: NSAttributedString) {
         self.template = template
@@ -279,10 +288,12 @@ private struct TemplateEditor: View {
                         }
                     }
                     Section("Asks when used") {
-                        Button("Text blank") { insertToken("Blank") }
-                        Button("Multi-line blank") { insertToken("Notes:multiline") }
-                        Button("Choice (dropdown)") { insertToken("Choice:choice:Option 1|Option 2") }
-                        Button("Date") { insertToken("When:date") }
+                        // Each opens the builder on the fresh token — nobody
+                        // hand-edits the string syntax.
+                        Button("Text blank") { insertToken("Blank", thenEdit: true) }
+                        Button("Multi-line blank") { insertToken("Notes:multiline", thenEdit: true) }
+                        Button("Choice (dropdown)") { insertToken("Choice:choice:Option 1|Option 2", thenEdit: true) }
+                        Button("Date") { insertToken("When:date", thenEdit: true) }
                     }
                 }
             }
@@ -303,9 +314,36 @@ private struct TemplateEditor: View {
                 }
                 SlashCommandMenu(controller: controller)
                 LinkEntryField(controller: controller)
+                // The token builder (click a {{token}} → edit it structurally;
+                // "those strings are clunky" — owner ruling). Anchored at the
+                // token like the slash menu.
+                if let editing = editingToken {
+                    TokenBuilderCard(
+                        initial: editing.field,
+                        onApply: { field in
+                            editingToken = nil
+                            controller.rewriteToken(in: editing.range,
+                                                    with: TemplateVariables.tokenString(for: field))
+                        },
+                        onCancel: { editingToken = nil })
+                        .offset(x: editing.rect.minX, y: editing.rect.maxY + 6)
+                        .zIndex(30)
+                }
             }
         }
-        .onReceive(draft.$body.dropFirst()) { state.updateTemplateBody(template.id, body: $0) }
+        .onAppear {
+            // Click-to-edit: a caret landing inside a token opens the builder.
+            controller.tokenEditHandler = { range in
+                openBuilder(forTokenAt: range)
+            }
+        }
+        .onReceive(draft.$body.dropFirst()) {
+            state.updateTemplateBody(template.id, body: $0)
+            // Any body edit invalidates the card's stored range — close it
+            // (Apply already cleared it before rewriting, so this only fires
+            // for real typing under an open card).
+            if editingToken != nil { editingToken = nil }
+        }
         .onChange(of: subjectText) {
             // Debounced like the body — a per-keystroke saveConfig would
             // rewrite config.json continuously.
@@ -323,8 +361,23 @@ private struct TemplateEditor: View {
         }
     }
 
-    private func insertToken(_ name: String) {
-        controller.insertTemplate(NSAttributedString(string: "{{\(name)}}",
+    private func insertToken(_ inner: String, thenEdit: Bool = false) {
+        let token = "{{\(inner)}}"
+        controller.insertTemplate(NSAttributedString(string: token,
                                                      attributes: DraftBody.bodyAttributes))
+        guard thenEdit, let tv = controller.textView else { return }
+        let length = (token as NSString).length
+        let location = tv.selectedRange().location - length
+        guard location >= 0 else { return }
+        openBuilder(forTokenAt: NSRange(location: location, length: length))
+    }
+
+    private func openBuilder(forTokenAt range: NSRange) {
+        guard let tv = controller.textView,
+              NSMaxRange(range) <= (tv.string as NSString).length else { return }
+        let token = (tv.string as NSString).substring(with: range)
+        guard let field = TemplateVariables.parseTokenString(token) else { return }
+        let rect = controller.caretRect(at: range.location) ?? .zero
+        editingToken = EditingToken(range: range, field: field, rect: rect)
     }
 }

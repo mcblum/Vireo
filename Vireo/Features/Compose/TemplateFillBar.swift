@@ -54,12 +54,19 @@ struct TemplateFillBar: View {
             .keyboardShortcut(.cancelAction)
         }
         .padding(.horizontal, 24).padding(.vertical, 12)
-        // The Typeform beat: each field slides up into place.
-        .id(field.id)
+        // The Typeform beat: each field slides up into place. Identity comes
+        // from the PARENT (.id on the bar itself) so @State resets per field.
         .transition(.asymmetric(insertion: .move(edge: .bottom).combined(with: .opacity),
                                 removal: .move(edge: .top).combined(with: .opacity)))
         .onAppear {
-            text = ""
+            switch field.kind {
+            case .text, .multiline:
+                text = field.defaultValue ?? ""      // defaults prefill, ready to accept
+            case .choice(let options):
+                text = options.first ?? ""           // first option preselected (field-find ruling)
+            case .date:
+                break
+            }
             date = Date()
             focused = true
         }
@@ -82,8 +89,8 @@ struct TemplateFillBar: View {
                 Text("⌥↩ for a new line").font(.caption2).foregroundStyle(.tertiary)
             }
         case .choice(let options):
-            // Choosing IS committing (the Typeform beat) — the menu closes
-            // and the flow advances in one gesture.
+            // First option preselected (Next accepts it); picking a different
+            // one commits in the same gesture (the Typeform beat).
             Menu {
                 ForEach(options, id: \.self) { option in
                     Button(option) { onCommit(option) }
@@ -107,18 +114,16 @@ struct TemplateFillBar: View {
     private var committable: Bool {
         switch field.kind {
         case .text, .multiline: return !text.trimmingCharacters(in: .whitespaces).isEmpty
-        case .choice:           return false   // the menu commits directly
+        case .choice:           return !text.isEmpty   // the preselected option
         case .date:             return true
         }
     }
 
     private func commit() {
         switch field.kind {
-        case .text, .multiline:
+        case .text, .multiline, .choice:
             let value = text.trimmingCharacters(in: .whitespaces)
             onCommit(value.isEmpty ? nil : value)
-        case .choice:
-            break
         case .date:
             onCommit(date.formatted(date: .long, time: .omitted))
         }

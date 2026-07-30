@@ -173,6 +173,7 @@ final class PMDropTextView: NSTextView {
         let point = convert(event.locationInWindow, from: nil)
         guard let hit = inlineImageHit(at: point) else {
             super.mouseDown(with: event)
+            notifyTokenClickIfNeeded()
             return
         }
         // A corner grab on the already-selected image starts a resize; anything
@@ -185,6 +186,22 @@ final class PMDropTextView: NSTextView {
         window?.makeFirstResponder(self)
         setSelectedRange(NSRange(location: hit.index, length: 1))
         refreshImageCursorRects()
+    }
+
+    /// Template-editor only (the handler is nil elsewhere): a plain click
+    /// whose caret lands strictly INSIDE a {{token}} opens the builder widget.
+    /// After super's tracking, so drags/selections behave normally — only a
+    /// clean caret placement triggers it. Strict interior on purpose: a click
+    /// at the boundary is just text editing next to the token.
+    private func notifyTokenClickIfNeeded() {
+        guard let handler = imageController?.tokenEditHandler else { return }
+        let sel = selectedRange()
+        guard sel.length == 0 else { return }
+        for r in TemplateVariables.allTokenRanges(in: string)
+        where sel.location > r.location && sel.location < NSMaxRange(r) {
+            handler(r)
+            return
+        }
     }
 
     /// Modal drag loop. Runs the resize to completion rather than interleaving

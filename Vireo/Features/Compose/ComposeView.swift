@@ -318,6 +318,12 @@ struct ComposeView: View {
                 TemplateFillBar(session: session, index: fillIndex,
                                 onCommit: { commitFill($0) },
                                 onCancel: { endFill() })
+                    // Identity keyed HERE, on the parent: the bar's @State
+                    // (typed text, picked date, selection) must reset between
+                    // steps — an inner .id can't reset state stored on the
+                    // bar itself (field-find: the choice step showed the
+                    // previous step's typed text as its "selection").
+                    .id(session.fields[fillIndex].id)
                     .animation(.spring(response: 0.3, dampingFraction: 0.85), value: fillIndex)
             } else {
                 footer
