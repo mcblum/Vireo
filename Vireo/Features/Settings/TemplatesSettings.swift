@@ -251,6 +251,14 @@ private struct TemplateEditor: View {
     @State private var subjectDebounce: Task<Void, Never>?
     /// A clicked (or freshly inserted) token being edited in the builder card.
     @State private var editingToken: EditingToken?
+    /// The builder panel's width — drag-resizable (assistant-panel pattern),
+    /// persisted across sessions.
+    @AppStorage("templateBuilderWidth") private var builderWidth: Double = 280
+    private static let builderWidthBounds: ClosedRange<CGFloat> = 240...420
+    private var clampedBuilderWidth: CGFloat {
+        min(max(CGFloat(builderWidth), Self.builderWidthBounds.lowerBound),
+            Self.builderWidthBounds.upperBound)
+    }
 
     struct EditingToken: Identifiable {
         let id = UUID()
@@ -278,6 +286,9 @@ private struct TemplateEditor: View {
         HStack(spacing: 0) {
             VStack(spacing: 0) {
             HStack(spacing: 10) {
+                // Height pinned to Theme.toolbarHeight so this row's divider
+                // runs CONTINUOUSLY into the builder panel's header divider
+                // (they read as one stroke across both columns).
                 LabeledField(label: "Subject", text: $subjectText,
                              placeholder: "Optional — fills the subject when it's empty",
                              help: "Inserted with the template when the draft's subject line is still empty. Variables work here too.")
@@ -302,7 +313,8 @@ private struct TemplateEditor: View {
                     }
                 }
             }
-            .padding(.horizontal, 14).padding(.vertical, 8)
+            .padding(.horizontal, 14)
+            .frame(height: Theme.toolbarHeight)
             Divider()
             FormatBar(controller: controller)
             Divider()
@@ -331,9 +343,18 @@ private struct TemplateEditor: View {
                                                 with: TemplateVariables.tokenString(for: field))
                     },
                     onCancel: { closeBuilder() })
-                    .frame(width: 280)
+                    .frame(width: clampedBuilderWidth)
                     // Rebuild the panel when a DIFFERENT token is clicked.
                     .id(editing.id)
+                    // Drag-resizable like the assistant panel: the handle
+                    // straddles the divider as a zero-layout-width overlay.
+                    .overlay(alignment: .leading) {
+                        InspectorResizeHandle(width: $builderWidth,
+                                              bounds: Self.builderWidthBounds)
+                            .frame(width: 12)
+                            .frame(maxHeight: .infinity)
+                            .offset(x: -6.5)
+                    }
             }
         }
         .onAppear {

@@ -562,7 +562,10 @@ private struct WindowWidthReader: NSViewRepresentable {
 /// directly, clamped to `bounds` (min .. the width that leaves the reader its floor). An
 /// AppKit view so the resize cursor is a real cursor RECT — SwiftUI's `.onHover` + NSCursor
 /// push/pop is unreliable next to the WKWebView reader (the cursor didn't change).
-private struct InspectorResizeHandle: NSViewRepresentable {
+/// Shared drag-to-resize handle for sibling panels (assistant inspector,
+/// template builder): an AppKit cursor-RECT view — SwiftUI onHover push/pop
+/// is unreliable beside a WKWebView (the 0.0.37 layout-saga lesson).
+struct InspectorResizeHandle: NSViewRepresentable {
     @Binding var width: Double
     let bounds: ClosedRange<CGFloat>
 
