@@ -1,18 +1,26 @@
 import AppKit
 
-/// Template variables (0.0.55, Matt's ruling 2026-07-30): the compose dialect
-/// of the app's one variable grammar — double braces, like WorkflowTemplate,
-/// but phrase names are allowed ("{{Meeting date}}") because these names ARE
-/// the form labels, and no fallback chains (a compose fill-in has no second
-/// source to fall back to).
+/// Template variables (0.0.55, Matt's rulings 2026-07-30): the compose
+/// dialect of the app's one variable grammar — double braces, like
+/// WorkflowTemplate, but phrase names are allowed ("{{Meeting date}}")
+/// because these names ARE the form labels, and no fallback chains (a
+/// compose fill-in has no second source to fall back to).
 ///
 /// Two tiers, the Superhuman/Spark/Mimestream consensus:
 /// - AUTO variables ({{to.first}}, {{to.name}}, {{my.name}}, {{date}}) resolve
 ///   silently from the draft at insertion time; unresolvable ones (no
-///   recipient yet) join the form like custom fields.
-/// - CUSTOM variables (any other name) raise the fill-in form sheet before
-///   the body inserts. A field left empty keeps its token LITERAL in the
-///   body — visible, and caught again by the send-time placeholder warning.
+///   recipient yet) join the fill flow like custom fields.
+/// - CUSTOM variables raise the FOOTER fill flow: the body inserts with the
+///   tokens still literal, the message pane locks, the current token
+///   highlights, and the footer walks the fields Typeform-style. A field
+///   skipped keeps its token LITERAL — visible, and caught again by the
+///   send-time placeholder warning.
+///
+/// TYPED fields (the TextExpander primitive set, ruled 2026-07-30 — no
+/// nested/optional sections yet): `{{Name}}` = single-line text,
+/// `{{Name:multiline}}`, `{{Name:choice:Option A|Option B}}`, `{{Name:date}}`.
+/// An unknown "type" is NOT an error — the whole inner text becomes the name
+/// (so "{{Re: the thing}}" stays a legal phrase name).
 ///
 /// Pure string/attributed-string logic — no AppState, fully unit-tested.
 enum TemplateVariables {
@@ -21,23 +29,77 @@ enum TemplateVariables {
     /// dotted; matching is case-insensitive so {{To.First}} works.
     static let autoNames = ["to.first", "to.name", "my.name", "date"]
 
-    /// One token: {{ name }} where name starts with a letter and may contain
-    /// letters, digits, spaces, dots, underscores, hyphens (trimmed).
-    private static let tokenRegex = try? NSRegularExpression(
-        pattern: "\\{\\{\\s*([A-Za-z][A-Za-z0-9 ._-]*?)\\s*\\}\\}")
+    /// One fill-in field: its label/name and input kind.
+    struct Field: Equatable, Identifiable {
+        enum Kind: Equatable {
+            case text
+            case multiline
+            case choice([String])
+            case date
+        }
+        let name: String
+        let kind: Kind
+        var id: String { name.lowercased() }
+    }
 
-    /// Every token name in `string`, first-appearance order, deduped
-    /// case-insensitively (the first spelling wins — it becomes the label).
-    static func tokens(in string: String) -> [String] {
+    /// One token: {{ inner }} where inner starts with a letter; the inner text
+    /// is then parsed for an optional :type[:options] suffix (parseToken).
+    private static let tokenRegex = try? NSRegularExpression(
+        pattern: "\\{\\{\\s*([A-Za-z][^{}]*?)\\s*\\}\\}")
+
+    /// Parse a token's inner text into a Field. "Name", "Name:type", or
+    /// "Name:choice:A|B|C". A second segment that isn't a known type keyword
+    /// means the colon was part of a phrase name — the whole inner is the name.
+    static func parseToken(_ inner: String) -> Field {
+        let parts = inner.split(separator: ":", maxSplits: 2,
+                                omittingEmptySubsequences: false)
+            .map { $0.trimmingCharacters(in: .whitespaces) }
+        if parts.count >= 2, !parts[0].isEmpty {
+            switch parts[1].lowercased() {
+            case "text":      return Field(name: parts[0], kind: .text)
+            case "multiline": return Field(name: parts[0], kind: .multiline)
+            case "date":      return Field(name: parts[0], kind: .date)
+            case "choice":
+                let options = (parts.count > 2 ? parts[2] : "")
+                    .split(separator: "|")
+                    .map { $0.trimmingCharacters(in: .whitespaces) }
+                    .filter { !$0.isEmpty }
+                return Field(name: parts[0], kind: .choice(options))
+            default:
+                break
+            }
+        }
+        return Field(name: inner, kind: .text)
+    }
+
+    /// Every field in `string`, first-appearance order, deduped
+    /// case-insensitively by NAME (the first spelling AND first kind win).
+    static func fields(in string: String) -> [Field] {
         guard string.contains("{{"), let regex = tokenRegex else { return [] }
         let ns = string as NSString
         var seen = Set<String>()
-        var out: [String] = []
+        var out: [Field] = []
         for match in regex.matches(in: string, range: NSRange(location: 0, length: ns.length)) {
-            let name = ns.substring(with: match.range(at: 1))
-            if seen.insert(name.lowercased()).inserted { out.append(name) }
+            let field = parseToken(ns.substring(with: match.range(at: 1)))
+            if seen.insert(field.name.lowercased()).inserted { out.append(field) }
         }
         return out
+    }
+
+    /// Every token NAME in `string` (fields, names only — kept for callers
+    /// that don't care about kinds).
+    static func tokens(in string: String) -> [String] {
+        fields(in: string).map(\.name)
+    }
+
+    /// The character ranges of every token whose parsed name matches
+    /// (case-insensitive) — the footer fill's highlight + replace targets.
+    static func tokenRanges(named name: String, in string: String) -> [NSRange] {
+        guard string.contains("{{"), let regex = tokenRegex else { return [] }
+        let ns = string as NSString
+        return regex.matches(in: string, range: NSRange(location: 0, length: ns.length))
+            .filter { parseToken(ns.substring(with: $0.range(at: 1))).name.lowercased() == name.lowercased() }
+            .map(\.range)
     }
 
     /// The auto values resolvable RIGHT NOW from the draft. Only non-empty
@@ -64,18 +126,19 @@ enum TemplateVariables {
         return values
     }
 
-    /// The form's fields: every token across subject + body (subject first —
-    /// it renders above the body in the mail) that the auto values can't
-    /// resolve. Case-insensitive against the auto map.
+    /// The fill flow's fields: every token across subject + body (subject
+    /// first — it renders above the body in the mail) that the auto values
+    /// can't resolve. Case-insensitive against the auto map.
     static func customFields(subject: String?, body: String,
-                             auto: [String: String]) -> [String] {
+                             auto: [String: String]) -> [Field] {
         let resolved = Set(auto.keys.map { $0.lowercased() })
-        return tokens(in: (subject ?? "") + "\n" + body)
-            .filter { !resolved.contains($0.lowercased()) }
+        return fields(in: (subject ?? "") + "\n" + body)
+            .filter { !resolved.contains($0.name.lowercased()) }
     }
 
-    /// Render a plain string: tokens whose (case-insensitive) name has a
-    /// NON-EMPTY value are replaced; everything else stays literal.
+    /// Render a plain string: tokens whose PARSED (case-insensitive) name has
+    /// a NON-EMPTY value are replaced — every decoration of the same name
+    /// gets the one value; everything else stays literal.
     static func renderString(_ string: String, values: [String: String]) -> String {
         guard string.contains("{{"), let regex = tokenRegex else { return string }
         let map = lowercasedMap(values)
@@ -84,7 +147,7 @@ enum TemplateVariables {
         var cursor = 0
         for match in regex.matches(in: string, range: NSRange(location: 0, length: ns.length)) {
             out += ns.substring(with: NSRange(location: cursor, length: match.range.location - cursor))
-            let name = ns.substring(with: match.range(at: 1)).lowercased()
+            let name = parseToken(ns.substring(with: match.range(at: 1))).name.lowercased()
             if let value = map[name], !value.isEmpty {
                 out += value
             } else {
@@ -106,7 +169,7 @@ enum TemplateVariables {
         let ns = body.string as NSString
         let matches = regex.matches(in: body.string, range: NSRange(location: 0, length: ns.length))
         for match in matches.reversed() {
-            let name = ns.substring(with: match.range(at: 1)).lowercased()
+            let name = parseToken(ns.substring(with: match.range(at: 1))).name.lowercased()
             guard let value = map[name], !value.isEmpty else { continue }
             let attrs = result.attributes(at: match.range.location, effectiveRange: nil)
                 .filter { $0.key != .attachment && $0.key != .pmInlineImage }

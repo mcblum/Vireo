@@ -28,6 +28,9 @@ final class RichTextController: ObservableObject {
     /// editors leave it nil, so a template can't insert into a template
     /// (recursion) or a signature. See DESIGN.md → Compose → slash commands.
     var slashTemplateProvider: (() -> [SlashCommand])?
+    /// The footer fill flow's current highlight (temporary attributes — never
+    /// dirties the text storage). Tracked so clearing can't leave paint behind.
+    var highlightedTokenRanges: [NSRange] = []
 
     // MARK: ⌘K link-entry state (Gmail-style). Rendered by LinkEntryField over the
     // editor; the target range is captured when ⌘K is pressed so it survives the

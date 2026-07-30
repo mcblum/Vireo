@@ -1,0 +1,126 @@
+import SwiftUI
+
+/// One template-fill session (0.0.55, Matt's footer ruling): the body already
+/// inserted with its custom tokens LITERAL; the composer's footer swaps to
+/// this bar, the message pane locks, and the current token highlights while
+/// the fields walk Typeform-style — Return advances, Esc bows out (skipped
+/// tokens stay literal; the send-time placeholder confirm backstops).
+struct TemplateFillSession: Identifiable {
+    let id = UUID()
+    let templateName: String
+    let fields: [TemplateVariables.Field]
+}
+
+/// The footer bar itself: progress + the CURRENT field's typed input.
+/// Text → field (Return advances) · Multi-line → growing field (⌥↩ for a
+/// new line) · Choice → dropdown (choosing advances) · Date → picker + Next.
+struct TemplateFillBar: View {
+    let session: TemplateFillSession
+    let index: Int
+    /// Commit the current field (nil/empty = skip — token stays literal).
+    let onCommit: (String?) -> Void
+    let onCancel: () -> Void
+
+    @State private var text = ""
+    @State private var date = Date()
+    @FocusState private var focused: Bool
+
+    private var field: TemplateVariables.Field { session.fields[index] }
+
+    var body: some View {
+        HStack(spacing: 12) {
+            VStack(alignment: .leading, spacing: 2) {
+                Text("\(session.templateName) — \(index + 1) of \(session.fields.count)")
+                    .font(.caption2).foregroundStyle(.tertiary)
+                Text(field.name).font(.callout.weight(.semibold))
+                    .lineLimit(1).truncationMode(.tail)
+            }
+            .frame(minWidth: 120, alignment: .leading)
+
+            input
+                .frame(maxWidth: 340)
+
+            Spacer(minLength: 8)
+
+            Button("Skip") { onCommit(nil) }
+            Button("Next") { commit() }
+                .buttonStyle(.borderedProminent)
+                .disabled(!committable)
+            HoverIconButton(action: onCancel) {
+                Image(systemName: "xmark").font(.caption).foregroundStyle(.secondary)
+            }
+            .help("Stop filling — remaining blanks stay as placeholders")
+            // Esc anywhere in the bar bows out.
+            .keyboardShortcut(.cancelAction)
+        }
+        .padding(.horizontal, 24).padding(.vertical, 12)
+        // The Typeform beat: each field slides up into place.
+        .id(field.id)
+        .transition(.asymmetric(insertion: .move(edge: .bottom).combined(with: .opacity),
+                                removal: .move(edge: .top).combined(with: .opacity)))
+        .onAppear {
+            text = ""
+            date = Date()
+            focused = true
+        }
+    }
+
+    @ViewBuilder private var input: some View {
+        switch field.kind {
+        case .text:
+            TextField("", text: $text)
+                .textFieldStyle(.roundedBorder)
+                .focused($focused)
+                .onSubmit { commit() }
+        case .multiline:
+            VStack(alignment: .leading, spacing: 2) {
+                TextField("", text: $text, axis: .vertical)
+                    .textFieldStyle(.roundedBorder)
+                    .lineLimit(1...4)
+                    .focused($focused)
+                    .onSubmit { commit() }
+                Text("⌥↩ for a new line").font(.caption2).foregroundStyle(.tertiary)
+            }
+        case .choice(let options):
+            // Choosing IS committing (the Typeform beat) — the menu closes
+            // and the flow advances in one gesture.
+            Menu {
+                ForEach(options, id: \.self) { option in
+                    Button(option) { onCommit(option) }
+                }
+            } label: {
+                HStack {
+                    Text(text.isEmpty ? "Choose…" : text)
+                    Image(systemName: "chevron.up.chevron.down").font(.caption2)
+                }
+            }
+            .menuStyle(.borderlessButton)
+            .fixedSize()
+        case .date:
+            DatePicker("", selection: $date, displayedComponents: .date)
+                .datePickerStyle(.field)
+                .labelsHidden()
+                .focused($focused)
+        }
+    }
+
+    private var committable: Bool {
+        switch field.kind {
+        case .text, .multiline: return !text.trimmingCharacters(in: .whitespaces).isEmpty
+        case .choice:           return false   // the menu commits directly
+        case .date:             return true
+        }
+    }
+
+    private func commit() {
+        switch field.kind {
+        case .text, .multiline:
+            let value = text.trimmingCharacters(in: .whitespaces)
+            onCommit(value.isEmpty ? nil : value)
+        case .choice:
+            break
+        case .date:
+            onCommit(date.formatted(date: .long, time: .omitted))
+        }
+    }
+}

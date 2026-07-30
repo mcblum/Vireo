@@ -77,6 +77,52 @@ extension RichTextController {
         syncToDraft()
     }
 
+    // MARK: - Footer fill flow (template {{variables}}, 0.0.55)
+
+    /// Paint the fill flow's CURRENT field: every token with this name gets a
+    /// highlight (temporary attributes via the layout manager — display-only,
+    /// the storage never dirties) and the first one scrolls into view.
+    func highlightToken(named name: String) {
+        guard let tv = textView, let lm = tv.layoutManager else { return }
+        clearTokenHighlight()
+        let ranges = TemplateVariables.tokenRanges(named: name, in: tv.string)
+        guard let first = ranges.first else { return }
+        for r in ranges {
+            lm.addTemporaryAttribute(.backgroundColor,
+                                     value: NSColor(Theme.accent).withAlphaComponent(0.22),
+                                     forCharacterRange: r)
+        }
+        tv.scrollRangeToVisible(first)
+        highlightedTokenRanges = ranges
+    }
+
+    func clearTokenHighlight() {
+        guard let tv = textView, let lm = tv.layoutManager else { return }
+        let length = (tv.string as NSString).length
+        for r in highlightedTokenRanges where NSMaxRange(r) <= length {
+            lm.removeTemporaryAttribute(.backgroundColor, forCharacterRange: r)
+        }
+        highlightedTokenRanges = []
+    }
+
+    /// Commit one fill value: every token with this name is replaced in place,
+    /// each wearing the attributes at its own site (a token inside a quote
+    /// block renders as quote text). Reverse order keeps earlier ranges valid.
+    func replaceToken(named name: String, with value: String) {
+        guard let tv = textView, let ts = tv.textStorage, !value.isEmpty else { return }
+        clearTokenHighlight()
+        let ranges = TemplateVariables.tokenRanges(named: name, in: tv.string)
+        guard !ranges.isEmpty else { return }
+        withEdit(ts, tv) {
+            for r in ranges.reversed() where NSMaxRange(r) <= ts.length {
+                let attrs = ts.attributes(at: r.location, effectiveRange: nil)
+                    .filter { $0.key != .attachment && $0.key != .pmInlineImage }
+                ts.replaceCharacters(in: r, with: NSAttributedString(string: value, attributes: attrs))
+            }
+        }
+        syncToDraft()
+    }
+
     // MARK: - Detection
 
     /// Recompute whether a slash menu should be open at the caret. Triggered on

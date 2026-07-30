@@ -422,16 +422,25 @@ the draft's subject only when it's still empty.
 
 **Template variables** (`TemplateVariables`, ruled 2026-07-30) are the compose
 DIALECT of the app's one double-brace grammar: same `{{…}}` shape as
-`WorkflowTemplate`, but phrase names are allowed (they ARE the form labels)
+`WorkflowTemplate`, but phrase names are allowed (they ARE the field labels)
 and there are no fallback chains. Two tiers, the market-consensus design:
 auto variables (`{{to.first}}`, `{{to.name}}`, `{{my.name}}`, `{{date}}`)
-resolve silently from the draft at insertion; anything else raises the
-fill-in form sheet (`TemplateFillSheet` — fields in document order, Return
-advances, Esc cancels the insertion) before the body inserts. A field left
-empty keeps its token LITERAL, and the send gauntlet confirms before any
-literal `{{…}}` goes out (the Superhuman warn-before-send). Nothing
-references a template by id, so deletion has no blast radius beyond the
-template itself.
+resolve silently from the draft at insertion; anything else is a FILL FIELD.
+Typed fields are the TextExpander primitive set (owner ruling — no
+nested/optional sections yet): `{{Name}}` text, `{{Name:multiline}}`,
+`{{Name:choice:A|B|C}}` dropdown, `{{Name:date}}`; an unknown "type" keyword
+just means the colon was part of a phrase name.
+
+**The footer fill flow** (owner ruling): a template with fill fields inserts
+IMMEDIATELY with its tokens literal, the message pane LOCKS (hit-testing
+off — you watch, you don't click), the current token highlights in the body
+(temporary layout-manager attributes, storage never dirties) and scrolls into
+view, and the composer's footer swaps to `TemplateFillBar` — one field at a
+time, Typeform-style: Return advances (choice: choosing advances; ⌥↩ for a
+newline in multi-line), Skip leaves the token literal, Esc bows out with the
+rest literal. The send gauntlet confirms before any literal `{{…}}` goes out
+(the Superhuman warn-before-send). Nothing references a template by id, so
+deletion has no blast radius beyond the template itself.
 
 **Line/paragraph model (plain-text-email rhythm):** body `paragraphSpacing = 0`, so a
 single Return is a tight line break and a blank line is a paragraph gap. **Shift+Return**

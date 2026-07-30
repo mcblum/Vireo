@@ -51,14 +51,59 @@ final class TemplateVariableTests: XCTestCase {
             subject: "{{Project}} status — {{date}}",
             body: "Hi {{to.first}}, {{Project}} is due {{Deadline}}.",
             auto: auto)
-        XCTAssertEqual(fields, ["Project", "Deadline"])
+        XCTAssertEqual(fields.map(\.name), ["Project", "Deadline"])
     }
 
     func testUnresolvableAutoVariableJoinsTheForm() {
         // No recipient yet → {{to.first}} can't resolve → it becomes a field.
         let fields = TemplateVariables.customFields(
             subject: nil, body: "Hi {{to.first}}!", auto: [:])
-        XCTAssertEqual(fields, ["to.first"])
+        XCTAssertEqual(fields.map(\.name), ["to.first"])
+    }
+
+    // MARK: - Typed fields (the primitive set, ruled 2026-07-30)
+
+    func testParseTokenKinds() {
+        XCTAssertEqual(TemplateVariables.parseToken("Blank"),
+                       .init(name: "Blank", kind: .text))
+        XCTAssertEqual(TemplateVariables.parseToken("Notes:multiline"),
+                       .init(name: "Notes", kind: .multiline))
+        XCTAssertEqual(TemplateVariables.parseToken("When:date"),
+                       .init(name: "When", kind: .date))
+        XCTAssertEqual(TemplateVariables.parseToken("Mood:choice:Great| Fine |Bad"),
+                       .init(name: "Mood", kind: .choice(["Great", "Fine", "Bad"])))
+        XCTAssertEqual(TemplateVariables.parseToken("Size:CHOICE:S|M"),
+                       .init(name: "Size", kind: .choice(["S", "M"])))   // keyword case-insensitive
+    }
+
+    func testUnknownTypeKeepsTheWholeInnerAsAPhraseName() {
+        // A colon inside a phrase name is not a type — "{{Re: the thing}}"
+        // stays one text field with that exact label.
+        XCTAssertEqual(TemplateVariables.parseToken("Re: the thing"),
+                       .init(name: "Re: the thing", kind: .text))
+    }
+
+    func testFieldsDedupeAcrossTypedDecorations() {
+        let fields = TemplateVariables.fields(
+            in: "{{Topic}} and again {{Topic:multiline}}")
+        XCTAssertEqual(fields.count, 1)
+        XCTAssertEqual(fields.first?.kind, .text)   // first decoration wins
+    }
+
+    func testTokenRangesMatchByParsedNameAcrossDecorations() {
+        let s = "a {{Topic}} b {{Topic:choice:X|Y}} c {{Other}}"
+        let ranges = TemplateVariables.tokenRanges(named: "topic", in: s)
+        XCTAssertEqual(ranges.count, 2)
+        let ns = s as NSString
+        XCTAssertEqual(ns.substring(with: ranges[0]), "{{Topic}}")
+        XCTAssertEqual(ns.substring(with: ranges[1]), "{{Topic:choice:X|Y}}")
+    }
+
+    func testRenderReplacesTypedDecorationsByName() {
+        let out = TemplateVariables.renderString(
+            "{{Mood:choice:Great|Bad}} today, {{mood}} indeed",
+            values: ["Mood": "Great"])
+        XCTAssertEqual(out, "Great today, Great indeed")
     }
 
     // MARK: - Rendering

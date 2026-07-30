@@ -253,8 +253,10 @@ struct ComposeView: View {
     /// resumes the SCHEDULE, not an immediate send. Cleared on completion.
     @State private var pendingScheduleDate: Date?
     @State private var showingCustomSchedule = false
-    /// A template with unresolved {{variables}} awaiting its fill-in sheet.
-    @State private var templateFill: TemplateFillRequest?
+    /// The footer fill flow for a template's unresolved {{variables}} (the
+    /// footer ruling — one field at a time, message pane locked).
+    @State private var fillSession: TemplateFillSession?
+    @State private var fillIndex = 0
     @State private var confirmingPlaceholders = false
     @State private var discardHover = false
     @FocusState private var focusedField: Field?
@@ -275,38 +277,51 @@ struct ComposeView: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            topBar
-            Divider()
-            headerFields
-            Divider()
-            ZStack(alignment: .trailing) {
-                FormatBar(controller: editor)
-                HoverIconButton(action: pickAttachments) {
-                    Image(systemName: "paperclip").font(.body).foregroundStyle(.secondary)
+            // Everything above the footer LOCKS during a template fill (the
+            // footer ruling: the message pane shows the highlighted blank but
+            // can't be clicked into — filling happens in the footer bar).
+            Group {
+                topBar
+                Divider()
+                headerFields
+                Divider()
+                ZStack(alignment: .trailing) {
+                    FormatBar(controller: editor)
+                    HoverIconButton(action: pickAttachments) {
+                        Image(systemName: "paperclip").font(.body).foregroundStyle(.secondary)
+                    }
+                    .help("Attach files")
+                    .padding(.trailing, 14)
                 }
-                .help("Attach files")
-                .padding(.trailing, 14)
+                Divider()
+                editorArea
+                if let fwd = draft.forwardedOriginal {
+                    Divider()
+                    forwardedBand(fwd)
+                }
+                if !draft.attachments.isEmpty {
+                    Divider()
+                    attachmentDrawer
+                }
+                if !draft.imageMetadataSummary.isEmpty {
+                    Divider()
+                    imageMetadataBand(draft.imageMetadataSummary)
+                }
+                if let phrase = draft.missingAttachmentPhrase {
+                    Divider()
+                    missingAttachmentBand(phrase)
+                }
             }
+            .allowsHitTesting(fillSession == nil)
             Divider()
-            editorArea
-            if let fwd = draft.forwardedOriginal {
-                Divider()
-                forwardedBand(fwd)
+            if let session = fillSession {
+                TemplateFillBar(session: session, index: fillIndex,
+                                onCommit: { commitFill($0) },
+                                onCancel: { endFill() })
+                    .animation(.spring(response: 0.3, dampingFraction: 0.85), value: fillIndex)
+            } else {
+                footer
             }
-            if !draft.attachments.isEmpty {
-                Divider()
-                attachmentDrawer
-            }
-            if !draft.imageMetadataSummary.isEmpty {
-                Divider()
-                imageMetadataBand(draft.imageMetadataSummary)
-            }
-            if let phrase = draft.missingAttachmentPhrase {
-                Divider()
-                missingAttachmentBand(phrase)
-            }
-            Divider()
-            footer
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(Color(nsColor: .windowBackgroundColor))
@@ -332,9 +347,6 @@ struct ComposeView: View {
                                  })
                 }
             }
-        }
-        .sheet(item: $templateFill) { request in
-            TemplateFillSheet(request: request, dismiss: { templateFill = nil })
         }
     }
 
@@ -843,28 +855,59 @@ struct ComposeView: View {
     }
 
     /// Template insertion with variables (0.0.55): auto values resolve from
-    /// the draft NOW ({{to.first}}, {{my.name}}, {{date}}); any remaining
-    /// custom fields raise the fill-in sheet before the body inserts. The
-    /// template's optional subject fills the subject field only when empty.
+    /// the draft NOW ({{to.first}}, {{my.name}}, {{date}}); the body inserts
+    /// IMMEDIATELY with any custom tokens still literal, and remaining fields
+    /// walk the FOOTER fill flow (Matt's ruling: highlighted blank in the
+    /// locked message pane, Typeform-style advance below). The template's
+    /// optional subject fills the subject field only when empty.
     private func insertTemplate(_ tpl: Template, state: AppState, controller: RichTextController) {
         let body = state.templateBody(id: tpl.id) ?? NSAttributedString()
         let account = state.accounts.first { $0.id == draft.fromAddress } ?? state.sendingAccount
         let auto = TemplateVariables.autoValues(to: draft.to, myName: account?.displayName)
-        let apply: ([String: String]) -> Void = { values in
-            controller.insertTemplate(TemplateVariables.render(body, values: values))
-            if let subjectTemplate = tpl.subject,
-               !subjectTemplate.trimmingCharacters(in: .whitespaces).isEmpty,
-               draft.subject.trimmingCharacters(in: .whitespaces).isEmpty {
-                draft.subject = TemplateVariables.renderString(subjectTemplate, values: values)
+        controller.insertTemplate(TemplateVariables.render(body, values: auto))
+        var appliedSubject: String?
+        if let subjectTemplate = tpl.subject,
+           !subjectTemplate.trimmingCharacters(in: .whitespaces).isEmpty,
+           draft.subject.trimmingCharacters(in: .whitespaces).isEmpty {
+            draft.subject = TemplateVariables.renderString(subjectTemplate, values: auto)
+            appliedSubject = tpl.subject
+        }
+        let fields = TemplateVariables.customFields(subject: appliedSubject,
+                                                    body: body.string, auto: auto)
+        guard !fields.isEmpty else { return }
+        fillIndex = 0
+        fillSession = TemplateFillSession(templateName: tpl.name, fields: fields)
+        controller.highlightToken(named: fields[0].name)
+    }
+
+    /// One footer-fill commit: nil/empty = skip (the token stays literal —
+    /// the send-time placeholder confirm backstops), else every token with
+    /// this name is replaced in the body AND the subject.
+    private func commitFill(_ value: String?) {
+        guard let session = fillSession, fillIndex < session.fields.count else { return }
+        let field = session.fields[fillIndex]
+        if let value, !value.isEmpty {
+            editor.replaceToken(named: field.name, with: value)
+            if TemplateVariables.containsUnfilledToken(draft.subject) {
+                draft.subject = TemplateVariables.renderString(draft.subject,
+                                                               values: [field.name: value])
             }
         }
-        let fields = TemplateVariables.customFields(subject: tpl.subject, body: body.string, auto: auto)
-        if fields.isEmpty {
-            apply(auto)
+        if fillIndex + 1 < session.fields.count {
+            fillIndex += 1
+            editor.highlightToken(named: session.fields[fillIndex].name)
         } else {
-            templateFill = TemplateFillRequest(templateName: tpl.name, fields: fields,
-                                               auto: auto, apply: apply)
+            endFill()
         }
+    }
+
+    /// The fill flow ends (finished or Esc): highlights clear, the pane
+    /// unlocks, the caret returns to the editor. Skipped tokens stay visible.
+    private func endFill() {
+        editor.clearTokenHighlight()
+        fillSession = nil
+        fillIndex = 0
+        editor.focus()
     }
 
     /// Fold typed-but-unchipped text into a recipient list. Whitespace/commas

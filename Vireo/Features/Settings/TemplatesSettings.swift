@@ -267,14 +267,23 @@ private struct TemplateEditor: View {
                              placeholder: "Optional — fills the subject when it's empty",
                              help: "Inserted with the template when the draft's subject line is still empty. Variables work here too.")
                 // The variable vocabulary, one insert away (the Superhuman
-                // sidebar's job, menu-sized). Inserts at the caret.
+                // sidebar's job, menu-sized). Inserts at the caret. The typed
+                // blanks are the TextExpander primitive set (ruled 2026-07-30):
+                // text, multi-line, choice dropdown, date — filled from the
+                // composer's footer flow. Rename the inserted token's name to
+                // taste; edit a choice's options right in the token.
                 TriageMenu(systemName: "curlybraces", help: "Insert a variable") {
-                    ForEach(TemplateVariables.autoNames, id: \.self) { name in
-                        Button("{{\(name)}}") { insertToken(name) }
+                    Section("Fills in automatically") {
+                        ForEach(TemplateVariables.autoNames, id: \.self) { name in
+                            Button("{{\(name)}}") { insertToken(name) }
+                        }
                     }
-                    Divider()
-                    Button("Custom blank…") { insertToken("Blank") }
-                    Text("Custom {{blanks}} ask to be filled in when the template is used")
+                    Section("Asks when used") {
+                        Button("Text blank") { insertToken("Blank") }
+                        Button("Multi-line blank") { insertToken("Notes:multiline") }
+                        Button("Choice (dropdown)") { insertToken("Choice:choice:Option 1|Option 2") }
+                        Button("Date") { insertToken("When:date") }
+                    }
                 }
             }
             .padding(.horizontal, 14).padding(.vertical, 8)
