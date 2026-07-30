@@ -212,6 +212,14 @@ final class AppState: ObservableObject {
             // Trash/Spam/Inbox this same sync must resolve via the four
             // reconciles above FIRST, so it isn't falsely flagged vault-only.
             await self.fallenEngine.reconcile()
+            // Retention sweep (BACKUPS.md §2.5): AFTER the Fallen reconcile —
+            // this tick's vault-only arrivals must be settled (tagged or
+            // condemned-skipped) before the sweep looks at anything. Full
+            // passes only; self-gates to at-most-daily (the ContactStore
+            // date-gate precedent) and to "no restore running".
+            if !scopedPass {
+                await self.vaultRetentionSweeper.sweepIfDue()
+            }
         }))
     var syncActivity: SyncActivity { syncEngine.activity }
 
@@ -526,6 +534,18 @@ final class AppState: ObservableObject {
         didSet { UserDefaults.standard.set(vaultEnabled, forKey: VaultKeeper.enabledKey) }
     }
 
+    /// Vault retention horizon in YEARS, 0 = keep forever (BACKUPS.md §2.5,
+    /// default) — clones `vaultEnabled`'s shape exactly: a `UserDefaults`-
+    /// backed `@Published` the Settings ▸ Backups picker binds and a
+    /// background engine (`VaultRetentionSweeper`) reads via a Hooks closure,
+    /// never by reaching into AppState. Justified on the root for the same
+    /// reason as `vaultEnabled`: it is user configuration a Settings pane
+    /// must observe and bind, not derived state. (`integer(forKey:)` returns
+    /// 0 when unset — Keep Forever out of the box.)
+    @Published var vaultRetentionYears = UserDefaults.standard.integer(forKey: VaultRetentionSweeper.retentionYearsKey) {
+        didSet { UserDefaults.standard.set(vaultRetentionYears, forKey: VaultRetentionSweeper.retentionYearsKey) }
+    }
+
     /// The Vault link pass (Phase A / Stage 1): pre-mbsync + post-index
     /// hardlink passes wired via `syncEngine`'s Hooks below. Not observable —
     /// its output is files on disk + sidecar rows, nothing views render (yet —
@@ -561,6 +581,18 @@ final class AppState: ObservableObject {
                      promptRestoreDestination: { [weak self] count in
                          self?.fallenDestinationPrompt = .init(count: count)
                      }))
+
+    /// Vault retention pruning (BACKUPS.md §2.5, Phase B): the at-most-daily
+    /// sweep that ages out INVISIBLE vault-only copies (condemned aged-out +
+    /// retired pre-rule mail — never Fallen-tagged, never restore-queued)
+    /// once `vaultRetentionYears` is finite, plus the always-on zero-file
+    /// sidecar-row GC. Wired at the end of `afterSync`'s full pass below.
+    private(set) lazy var vaultRetentionSweeper = VaultRetentionSweeper(
+        notmuch: notmuch, vaultStore: vaultStore,
+        hooks: .init(isRestoreRunning: { [weak self] in self?.fallenEngine.isRestoreRunning ?? false },
+                     reindexOnly: { [weak self] in await self?.reindexOnly() },
+                     reconcileIndex: { [weak self] in await self?.reconcileIndex() },
+                     retentionYears: { [weak self] in self?.vaultRetentionYears ?? 0 }))
 
     /// The orphaned-restore destination picker's payload (BACKUPS.md §2.4,
     /// ruled 2026-07-24): N fallen messages belong to accounts no longer

@@ -1,10 +1,10 @@
 # Backups, the Vault, and Purgatory
 
 **Status:** Phase A **SHIPPED in 0.0.52** ("Mail your server can't lose", 2026-07-23 —
-cut 61b5d2b, notarized + appcast live). Phase B **in progress for 0.0.53** — §2.4's
-chunked/resumable DR-scale restore is landed (see the deviations below); retention
-pruning and restore-to-original-folder are still open. Phase C not started. The B/C
-worklist is tracked in the deviations below and in BACKUPS-IMPL.md.
+cut 61b5d2b, notarized + appcast live). Phase B **COMPLETE as of 0.0.55** — §2.4's
+chunked/resumable DR-scale restore and restore-to-original-folder shipped in 0.0.53;
+§2.5's retention pruning + picker shipped in 0.0.55 (see the deviations below).
+Phase C not started; its worklist is tracked in BACKUPS-IMPL.md.
 
 ### Phase A as-built deviations
 
@@ -52,6 +52,26 @@ all deferred to a later phase per BACKUPS-IMPL.md's stage logs:
   with the right semantics. Non-inbox destinations do NOT gain `tag:inbox` (Archive
   returns to Archive without surfacing in the inbox); an id with no recorded
   `orig_folder` falls back to Inbox rather than failing.
+- **Retention pruning + the §2.5 picker SHIPPED in 0.0.55** (owner rulings
+  2026-07-30). As built: the horizon is Forever (default) / 1 / 2 / 5 years — one flat
+  label:control Picker row in Settings ▸ Backups. **Age basis is the sidecar's
+  `vaulted_at`**, not the message's own Date header (KISS: it's the only datum the
+  sidecar has, and for the condemned-aged-out population the two are near-identical).
+  The sweep (`VaultRetentionSweeper`, at most daily from `afterSync`'s full pass, and
+  it runs even when the vault toggle is OFF — retention governs the existing archive
+  independently of whether new links are made) prunes ONLY invisible vault-only
+  copies: **Fallen-TAGGED mail is excluded outright** (visible mail never silently
+  ages out; Clear Fallen / Delete Forever stay the user's explicit exits), as is
+  anything on the restore queue in ANY state and anything with a live file (per-chunk
+  vault-only re-check via `fileSets` + a belt-and-braces `st_nlink == 1` stat at
+  unlink time). Sidecar rows are dropped immediately after their files, and the
+  **zero-file row GC runs on EVERY sweep, Keep Forever included** — it is the
+  inode-reuse protection (a stale row makes `knownInodes()` silently skip a future
+  message that lands on the recycled inode), not hygiene. No tombstones are written
+  and the condemned table is never consulted. UX: **tightening the horizon shows a
+  count-bearing confirmation** ("remove up to ~N on the next sweep", counted from
+  rows older than the cutoff) before the setting takes effect; Cancel reverts the
+  picker; loosening applies immediately.
 - **Drafts are excluded from vaulting.** `VaultKeeper` skips Drafts-role folders
   entirely (folder-role override, or a bare "Drafts" path-component fallback) — a
   draft can never become vault-only, so it needs no tombstone or Purgatory handling.
@@ -249,7 +269,9 @@ Flat label:control rows per the 0.0.44 Appearance ruling — no per-setting pros
 
 - Vault on/off (default on) · vault size on disk (real bytes, i.e. vault-only inodes,
   not the hardlink-inflated `du`) · message count · Purgatory count
-- Retention: Keep forever (default) / prune vault-only messages older than N years
+- Retention: Keep forever (default) / prune vault-only messages older than N years —
+  SHIPPED in 0.0.55; see the as-built deviation above for the rulings (`vaulted_at`
+  age basis, Fallen excluded, zero-file GC always on, tighten-confirm UX)
 - Phase C: offsite destination picker, last-backup timestamp, "Back Up Now"
 - A short "what is this" footer linking to this doc's user-facing summary
 
