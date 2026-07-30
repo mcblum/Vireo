@@ -2,10 +2,11 @@ import SwiftUI
 
 /// The token builder (0.0.55, Matt's ruling: "those strings are clunky") —
 /// click a {{token}} in the TEMPLATE editor and edit it structurally: name
-/// field, type picker, a real option-list editor for choices (never a
-/// hand-typed "|"), a default-value field for text kinds. Apply serializes
-/// back through `TemplateVariables.tokenString` and rewrites the ONE clicked
-/// token in place. Anchored at the token like the slash menu.
+/// field, type picker, a real option-list editor for choices (boxed inputs,
+/// hover-revealed remove, drag-reorder with the sidebar's insertion-line
+/// pattern — never a hand-typed "|"), a default-value field for text kinds.
+/// Apply serializes back through `TemplateVariables.tokenString` and rewrites
+/// the ONE clicked token in place. Anchored at the token like the slash menu.
 struct TokenBuilderCard: View {
     /// What was clicked, parsed; Apply receives the rebuilt Field.
     let initial: TemplateVariables.Field
@@ -20,21 +21,27 @@ struct TokenBuilderCard: View {
         var id: String { rawValue }
     }
 
+    private static let labelWidth: CGFloat = 64
+
     @State private var name = ""
     @State private var kind: KindChoice = .text
     @State private var defaultValue = ""
     @State private var options: [String] = []
+    /// The option list's OWN drag state — never the sidebar's (one live drag
+    /// per state instance; the card's drags must not open sidebar gaps).
+    @StateObject private var optionDrag = SidebarDragState()
     @FocusState private var nameFocused: Bool
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 10) {
+        VStack(alignment: .leading, spacing: 14) {
             Text("Template blank").font(.headline)
 
-            LabeledField(label: "Name", text: $name, labelWidth: 60)
+            LabeledField(label: "Name", text: $name, labelWidth: Self.labelWidth)
                 .focused($nameFocused)
 
             HStack(spacing: 12) {
-                Text("Type").foregroundStyle(.secondary).frame(width: 60, alignment: .leading)
+                Text("Type").foregroundStyle(.secondary)
+                    .frame(width: Self.labelWidth, alignment: .leading)
                 Picker("", selection: $kind) {
                     ForEach(KindChoice.allCases) { k in Text(k.rawValue).tag(k) }
                 }
@@ -44,13 +51,14 @@ struct TokenBuilderCard: View {
 
             switch kind {
             case .text, .multiline:
-                LabeledField(label: "Default", text: $defaultValue, labelWidth: 60,
+                LabeledField(label: "Default", text: $defaultValue, labelWidth: Self.labelWidth,
                              help: "Prefilled in the blank when the template is used — accept it with Return or type over it.")
             case .choice:
                 optionsEditor
             case .date:
                 Text("A date picker is offered when the template is used.")
                     .font(.caption).foregroundStyle(.secondary)
+                    .padding(.leading, Self.labelWidth + 12)
             }
 
             HStack {
@@ -63,8 +71,8 @@ struct TokenBuilderCard: View {
                     .disabled(!applicable)
             }
         }
-        .padding(14)
-        .frame(width: 320)
+        .padding(18)
+        .frame(width: 360)
         .background(RoundedRectangle(cornerRadius: Theme.radius)
             .fill(.regularMaterial)
             .shadow(color: .black.opacity(0.25), radius: 12, y: 4))
@@ -73,29 +81,52 @@ struct TokenBuilderCard: View {
         .onAppear { seed() }
     }
 
-    /// The choice editor: one row per option, remove ✕ on hover, Add Option.
+    // MARK: - The choice-option list
+
+    /// One boxed input row per option: grip + field + hover-revealed remove,
+    /// draggable with the sidebar's placeholder-gap reorder (C19: never a
+    /// position-less drag).
     private var optionsEditor: some View {
-        VStack(alignment: .leading, spacing: 4) {
-            Text("Options").font(.caption).foregroundStyle(.secondary)
-            ForEach(options.indices, id: \.self) { idx in
-                HoverRow {
-                    TextField("Option \(idx + 1)", text: Binding(
-                        get: { idx < options.count ? options[idx] : "" },
-                        set: { if idx < options.count { options[idx] = $0 } }
-                    ))
-                    .textFieldStyle(.plain)
-                } trailing: {
-                    HoverIconButton(action: { options.remove(at: idx) }) {
-                        Image(systemName: "xmark").font(.caption2).foregroundStyle(.secondary)
-                    }
-                    .help("Remove option")
+        HStack(alignment: .top, spacing: 12) {
+            Text("Options").foregroundStyle(.secondary)
+                .frame(width: Self.labelWidth, alignment: .leading)
+                .padding(.top, 5)
+            VStack(spacing: 4) {
+                ForEach(options.indices, id: \.self) { idx in
+                    OptionRow(
+                        prompt: "Option \(idx + 1)",
+                        text: Binding(
+                            get: { idx < options.count ? options[idx] : "" },
+                            set: { if idx < options.count { options[idx] = $0 } }),
+                        removable: options.count > 1,
+                        onRemove: { options.remove(at: idx) })
+                        .reorderable(id: "option:\(idx)", container: .tokenOptions, index: idx,
+                                     drag: optionDrag,
+                                     accepts: { $0.hasPrefix("option:") },
+                                     onMove: { id, _, slot in moveOption(id: id, to: slot) })
                 }
-            }
-            Button { options.append("") } label: {
-                Label("Add Option", systemImage: "plus").font(.callout)
+                Button { options.append("") } label: {
+                    Label("Add Option", systemImage: "plus").font(.callout)
+                }
+                .padding(.top, 2)
+                // The tail drop target: dragging below the last row lands the
+                // option at the end (the sidebar's section-header trick).
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .onDrop(of: [.text], delegate: GapReorderDelegate(
+                    container: .tokenOptions, index: options.count, drag: optionDrag,
+                    accepts: { $0.hasPrefix("option:") },
+                    onMove: { id, _, slot in moveOption(id: id, to: slot) }))
             }
         }
     }
+
+    private func moveOption(id: String, to slot: Int) {
+        guard let from = Int(id.dropFirst("option:".count)), from < options.count else { return }
+        let value = options.remove(at: from)
+        options.insert(value, at: from < slot ? slot - 1 : slot)
+    }
+
+    // MARK: - Validation / seed / apply
 
     private var applicable: Bool {
         let trimmed = name.trimmingCharacters(in: .whitespaces)
@@ -141,5 +172,41 @@ struct TokenBuilderCard: View {
             field = .init(name: trimmedName, kind: .choice(cleaned))
         }
         onApply(field)
+    }
+}
+
+/// One option row: drag grip, a BOXED left-aligned input (the LabeledField
+/// box vocabulary — these are content values, not label:value settings rows,
+/// so the text sits left), and a hover-revealed remove with reserved space
+/// (DESIGN.md interactive-row rules).
+private struct OptionRow: View {
+    let prompt: String
+    @Binding var text: String
+    let removable: Bool
+    let onRemove: () -> Void
+
+    @FocusState private var focused: Bool
+    @State private var hovering = false
+
+    var body: some View {
+        HStack(spacing: 8) {
+            Image(systemName: "line.3.horizontal")
+                .font(.caption).foregroundStyle(.tertiary)
+                .help("Drag to reorder")
+            TextField(prompt, text: $text)
+                .textFieldStyle(.plain)
+                .padding(.horizontal, 10).padding(.vertical, 6)
+                .background(RoundedRectangle(cornerRadius: Theme.controlRadius)
+                    .fill(Color.secondary.opacity(focused ? 0.14 : 0.08)))
+                .focused($focused)
+            HoverIconButton(action: onRemove) {
+                Image(systemName: "xmark").font(.caption2).foregroundStyle(.secondary)
+            }
+            .help("Remove option")
+            .opacity(hovering && removable ? 1 : 0)          // hover-revealed,
+            .allowsHitTesting(hovering && removable)         // space reserved
+        }
+        .contentShape(Rectangle())
+        .onHover { hovering = $0 }
     }
 }

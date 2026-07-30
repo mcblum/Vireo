@@ -29,6 +29,9 @@ enum DropContainer: Equatable, Hashable {
     case smart
     case nests
     case sections
+    /// The token builder's choice-option list (TokenBuilderCard) — its own
+    /// SidebarDragState instance, so its drags never touch the sidebar's.
+    case tokenOptions
 }
 
 /// An insertion point within a container — `index` is where the dragged item
@@ -281,7 +284,7 @@ extension View {
 func isAccountDragID(_ id: String?) -> Bool {
     guard let id else { return false }
     return !id.hasPrefix("folder:") && !id.hasPrefix("nest:") && !id.hasPrefix("group:")
-        && !id.hasPrefix("section:") && !id.hasPrefix("smart:")
+        && !id.hasPrefix("section:") && !id.hasPrefix("smart:") && !id.hasPrefix("option:")
 }
 
 /// Section headers serve TWO drags, like group rows: a SECTION drag reorders
