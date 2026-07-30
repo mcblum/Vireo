@@ -109,13 +109,13 @@ struct TokenBuilderCard: View {
                     Label("Add Option", systemImage: "plus").font(.callout)
                 }
                 .padding(.top, 2)
-                // The tail drop target: dragging below the last row lands the
-                // option at the end (the sidebar's section-header trick).
+                // The tail target: dragging below the last row shows the
+                // placeholder gap HERE and lands the option at the end.
                 .frame(maxWidth: .infinity, alignment: .leading)
-                .onDrop(of: [.text], delegate: GapReorderDelegate(
-                    container: .tokenOptions, index: options.count, drag: optionDrag,
-                    accepts: { $0.hasPrefix("option:") },
-                    onMove: { id, _, slot in moveOption(id: id, to: slot) }))
+                .reorderTailTarget(container: .tokenOptions, index: options.count,
+                                   drag: optionDrag,
+                                   accepts: { $0.hasPrefix("option:") },
+                                   onMove: { id, _, slot in moveOption(id: id, to: slot) })
             }
         }
     }
@@ -193,14 +193,21 @@ private struct OptionRow: View {
             Image(systemName: "line.3.horizontal")
                 .font(.caption).foregroundStyle(.tertiary)
                 .help("Drag to reorder")
+                // The grab affordance: open hand over the grip (re-asserted
+                // per move — the neighboring field's I-beam wins otherwise).
+                .onContinuousHover { phase in
+                    if case .active = phase { NSCursor.openHand.set() } else { NSCursor.arrow.set() }
+                }
             TextField(prompt, text: $text)
                 .textFieldStyle(.plain)
                 .padding(.horizontal, 10).padding(.vertical, 6)
                 .background(RoundedRectangle(cornerRadius: Theme.controlRadius)
                     .fill(Color.secondary.opacity(focused ? 0.14 : 0.08)))
                 .focused($focused)
-            HoverIconButton(action: onRemove) {
-                Image(systemName: "xmark").font(.caption2).foregroundStyle(.secondary)
+            HoverIconButton(size: CGSize(width: 18, height: 18), action: onRemove) {
+                Image(systemName: "xmark")
+                    .font(.system(size: 9, weight: .semibold))
+                    .foregroundStyle(.secondary)
             }
             .help("Remove option")
             .opacity(hovering && removable ? 1 : 0)          // hover-revealed,

@@ -277,6 +277,44 @@ extension View {
                 container: container, index: index, drag: drag,
                 accepts: accepts, onMove: onMove))
     }
+
+    /// A TAIL reorder target: gap visuals + drop handling for the slot AFTER
+    /// the last row, WITHOUT becoming a drag source itself (ReorderGapVisuals
+    /// attaches onDrag — wrong for a trailing "Add …" control). The gap
+    /// renders above this view exactly like a row's, so dragging past the end
+    /// of a list shows where the item will land (2026-07-30 field find: the
+    /// bottom slot accepted drops but showed nothing).
+    func reorderTailTarget(container: DropContainer, index: Int,
+                           drag: SidebarDragState,
+                           accepts: @escaping (String) -> Bool,
+                           onMove: @escaping (String, DropContainer, Int) -> Void) -> some View {
+        modifier(ReorderTailGapVisuals(container: container, index: index, drag: drag))
+            .onDrop(of: [.text], delegate: GapReorderDelegate(
+                container: container, index: index, drag: drag,
+                accepts: accepts, onMove: onMove))
+    }
+}
+
+/// The drag-source-free half of ReorderGapVisuals — gap + placeholder only.
+struct ReorderTailGapVisuals: ViewModifier {
+    let container: DropContainer
+    let index: Int
+    @ObservedObject var drag: SidebarDragState
+
+    private var gapAbove: CGFloat {
+        drag.gapOpen(at: DropSlot(container: container, index: index)) ? SidebarDnD.gapHeight : 0
+    }
+
+    func body(content: Content) -> some View {
+        content
+            .padding(.top, gapAbove)
+            .overlay(alignment: .top) {
+                if gapAbove > 0 {
+                    ReorderPlaceholder().frame(height: SidebarDnD.gapHeight - 4).padding(.top, 2)
+                }
+            }
+            .animation(SidebarDnD.spring, value: gapAbove)
+    }
 }
 
 /// True when the live drag is an ACCOUNT (bare address id — no known prefix).
