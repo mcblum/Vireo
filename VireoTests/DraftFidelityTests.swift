@@ -169,6 +169,53 @@ final class DraftStorePersistenceTests: XCTestCase {
         XCTAssertEqual(files.count, 1)
     }
 
+    func testParkedSendFailureSurvivesTheRoundTrip() {
+        // The 3am-auto-resend fix: a parked scheduled-send failure must come
+        // back PARKED — sendError persisted beside scheduledFor, so launch
+        // catch-up skips it and Send Now stays the deliberate retry.
+        let draft = ComposeDraft(subject: "Parked")
+        draft.scheduledAt = Date(timeIntervalSince1970: 2_000_000_000)
+        draft.sendError = "Send failed: SMTP said no"
+        DraftStore().save(draft)
+        let back = DraftStore().loadAll().first { $0.id == draft.id }
+        XCTAssertEqual(back?.sendError, "Send failed: SMTP said no")
+        XCTAssertNotNil(back?.scheduledAt)
+    }
+
+    func testSameSizeContentChangeRewritesTheSidecar() throws {
+        // Content-addressed sidecars: replacing an attachment with same-name
+        // same-SIZE different bytes must not serve the old bytes after a
+        // relaunch (the review's contract-v1/contract-v2 scenario).
+        let draft = ComposeDraft(subject: "Contract")
+        draft.attachments = [ComposeAttachment(filename: "contract.pdf",
+                                               mimeType: "application/pdf",
+                                               data: Data("version-A".utf8))]
+        DraftStore().save(draft)
+        draft.attachments = [ComposeAttachment(filename: "contract.pdf",
+                                               mimeType: "application/pdf",
+                                               data: Data("version-B".utf8))]   // same byte count
+        DraftStore().save(draft)
+        let back = try XCTUnwrap(DraftStore().loadAll().first { $0.id == draft.id })
+        XCTAssertEqual(back.attachments.first?.data, Data("version-B".utf8))
+    }
+
+    func testMissingSidecarParksAScheduledDraft() throws {
+        // A scheduled send whose attachment bytes are gone must PARK (error
+        // set → the engine never fires it), not silently send stripped.
+        let draft = ComposeDraft(subject: "Later, with file")
+        draft.scheduledAt = Date(timeIntervalSince1970: 2_000_000_000)
+        draft.attachments = [ComposeAttachment(filename: "deck.key", mimeType: "application/octet-stream",
+                                               data: Data("bytes".utf8))]
+        DraftStore().save(draft)
+        let sidecar = tempSupport.appendingPathComponent("Drafts/\(draft.id.uuidString)-attachments")
+        for f in try FileManager.default.contentsOfDirectory(atPath: sidecar.path) {
+            try FileManager.default.removeItem(atPath: sidecar.appendingPathComponent(f).path)
+        }
+        let back = try XCTUnwrap(DraftStore().loadAll().first { $0.id == draft.id })
+        XCTAssertTrue(back.attachments.isEmpty)
+        XCTAssertNotNil(back.sendError)   // parked, not silently stripped
+    }
+
     func testDeleteRemovesTheAttachmentsSidecar() {
         let draft = ComposeDraft(subject: "Doomed")
         draft.attachments = [ComposeAttachment(filename: "x.txt", mimeType: "text/plain",

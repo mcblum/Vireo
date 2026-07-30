@@ -97,10 +97,9 @@ struct ScheduledListView: View {
                 }
             }
         } trailing: {
-            Menu { verbs(draft) } label: {
-                Image(systemName: "ellipsis.circle").font(.body).foregroundStyle(.secondary)
-            }
-            .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
+            // TriageMenu — the blessed hover-bg + hand-cursor menu (Rule #0;
+            // a bare borderless Menu is the exact anti-pattern DESIGN.md names).
+            TriageMenu(systemName: "ellipsis", help: "Actions") { verbs(draft) }
         }
         .padding(.horizontal, 6)
         .contextMenu { verbs(draft) }

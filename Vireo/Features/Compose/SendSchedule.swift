@@ -31,10 +31,11 @@ enum SendSchedulePreset: CaseIterable {
             let tomorrow = calendar.date(byAdding: .day, value: 1, to: now)!
             return calendar.date(bySettingHour: 9, minute: 0, second: 0, of: tomorrow)
         case .mondayMorning:
-            // Only meaningful across a weekend (Fri/Sat/Sun) — on a Tuesday,
-            // "Monday Morning" is either absurdly far or yesterday.
+            // Only meaningful across a weekend — and only Fri/Sat: on a
+            // Sunday, "Monday Morning" IS "Tomorrow Morning" and the two
+            // entries would name the identical instant (review find).
             let weekday = calendar.component(.weekday, from: now)   // 1 = Sunday
-            guard weekday == 6 || weekday == 7 || weekday == 1 else { return nil }
+            guard weekday == 6 || weekday == 7 else { return nil }
             var next = now
             repeat {
                 next = calendar.date(byAdding: .day, value: 1, to: next)!

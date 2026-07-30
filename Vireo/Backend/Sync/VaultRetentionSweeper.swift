@@ -219,8 +219,13 @@ final class VaultRetentionSweeper {
             let chunk = work[start..<min(start + chunkSize, work.count)]
                 .filter { !queued.contains($0) }
             guard !chunk.isEmpty else { continue }
+            // excludeHidden: false — the prune's PRIMARY population (condemned
+            // Trash/Spam residents) sits behind search.exclude_tags; with
+            // excludes on, `show` omits them and they'd be misrouted to
+            // rows-only GC (files orphaned forever, ledger rows deleted).
             guard let sets = try? await notmuch.fileSets(forMessageIDs: Array(chunk),
-                                                         lane: .background) else { continue }
+                                                         lane: .background,
+                                                         excludeHidden: false) else { continue }
 
             // Ids absent from the show have zero files anywhere → sidecar GC
             // only (belt-and-braces beside gcZeroFileRows: an id can go

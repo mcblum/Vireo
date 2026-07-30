@@ -334,13 +334,20 @@ actor NotmuchClient {
     /// not one per message — the difference between a minute and an afternoon on
     /// a DR-scale restore.
     func fileSets(forMessageIDs ids: [String],
-                  lane: Lane = .interactive) async throws -> [(id: String, files: [String])] {
+                  lane: Lane = .interactive,
+                  excludeHidden: Bool = true) async throws -> [(id: String, files: [String])] {
         var pairs: [(id: String, files: [String])] = []
         for start in stride(from: 0, to: ids.count, by: 200) {
             let batch = ids[start..<min(start + 200, ids.count)]
             let sel = "(" + batch.map { Self.idTerm($0) }.joined(separator: " or ") + ")"
-            let data = try await run(["show", "--format=json", "--body=false",
-                                      "--entire-thread=false", sel], lane: lane)
+            // excludeHidden: false lifts search.exclude_tags — REQUIRED when the
+            // caller's population lives behind them (deleted/spam-tagged vault
+            // mail: with excludes on, `show` omits those messages entirely and
+            // the caller misreads them as zero-file — the 0.0.55 retention-
+            // sweep review find).
+            var args = ["show", "--format=json", "--body=false", "--entire-thread=false"]
+            if !excludeHidden { args.append("--exclude=false") }
+            let data = try await run(args + [sel], lane: lane)
             let forest = try JSONSerialization.jsonObject(with: data)
             for msg in Self.allMessages(forest) {
                 guard let id = msg["id"] as? String else { continue }

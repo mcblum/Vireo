@@ -14,6 +14,13 @@ import AppKit
 struct Template: Identifiable, Hashable {
     let id: UUID
     var name: String
+    /// Optional subject line (may carry {{variables}}) — fills the draft's
+    /// subject at insertion ONLY when the subject field is empty (Mimestream
+    /// parity, ruled 2026-07-30).
+    var subject: String?
+    /// One-level folder for the Templates pane's list (nil = top level).
+    /// Purely organizational — the slash menu searches across all folders.
+    var folder: String?
     /// Rich body — NOT part of the Codable form. Loaded from `TemplateStore`
     /// after the metadata decodes; empty until then (tolerant of a missing file).
     var body: NSAttributedString = NSAttributedString()
@@ -31,13 +38,16 @@ struct Template: Identifiable, Hashable {
 
 extension Template: Codable {
     // Only the metadata round-trips through config.json; the body is loaded
-    // separately from its keyed-archive file.
-    enum CodingKeys: String, CodingKey { case id, name }
+    // separately from its keyed-archive file. subject/folder decode
+    // tolerantly — templates saved before they existed keep loading.
+    enum CodingKeys: String, CodingKey { case id, name, subject, folder }
 
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         id = try c.decode(UUID.self, forKey: .id)
         name = try c.decode(String.self, forKey: .name)
+        subject = try c.decodeIfPresent(String.self, forKey: .subject)
+        folder = try c.decodeIfPresent(String.self, forKey: .folder)
         body = NSAttributedString()
     }
 
@@ -45,5 +55,7 @@ extension Template: Codable {
         var c = encoder.container(keyedBy: CodingKeys.self)
         try c.encode(id, forKey: .id)
         try c.encode(name, forKey: .name)
+        try c.encodeIfPresent(subject, forKey: .subject)
+        try c.encodeIfPresent(folder, forKey: .folder)
     }
 }

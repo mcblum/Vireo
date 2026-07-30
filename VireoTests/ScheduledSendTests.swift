@@ -182,8 +182,12 @@ final class SendSchedulePresetTests: XCTestCase {
         XCTAssertEqual(parts.minute, 0)
     }
 
-    func testMondayMorningOnlyOffersAcrossAWeekend() {
+    func testMondayMorningOnlyOffersFridayAndSaturday() {
         XCTAssertNil(SendSchedulePreset.mondayMorning.date(from: wednesdayMorning, calendar: calendar))
+        // Sunday: "Monday Morning" would duplicate "Tomorrow Morning" for the
+        // identical instant — dropped (review find).
+        let sunday = calendar.date(from: DateComponents(year: 2026, month: 7, day: 12, hour: 10))!
+        XCTAssertNil(SendSchedulePreset.mondayMorning.date(from: sunday, calendar: calendar))
         let monday = SendSchedulePreset.mondayMorning.date(from: fridayAfternoon, calendar: calendar)!
         let parts = calendar.dateComponents([.month, .day, .hour, .weekday], from: monday)
         XCTAssertEqual(parts.weekday, 2)  // Monday

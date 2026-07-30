@@ -55,10 +55,12 @@ final class NotificationDelegate: NSObject, NSApplicationDelegate, UNUserNotific
     /// the app go. A failed flush keeps the draft saved for next launch.
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         MainActor.assumeIsolated {
-            // A signature edit's debounced save may still be pending — flush it
-            // synchronously so quitting within the debounce window can't drop
-            // the last keystrokes.
+            // A signature or template edit's debounced save may still be
+            // pending — flush both synchronously so quitting within the
+            // debounce window can't drop the last keystrokes (the template
+            // half was missed when the pane was cloned — review find).
             Self.state?.flushSignatureBodySave()
+            Self.state?.flushTemplateBodySave()
             guard let state = Self.state, !state.pendingSends.isEmpty else { return .terminateNow }
             Task { @MainActor in
                 await state.flushPendingSends()

@@ -3568,6 +3568,15 @@ final class AppState: ObservableObject {
             guard !images.isEmpty, var updated = draft.forwardedOriginal else { return }
             updated.inlineImages = images
             draft.forwardedOriginal = updated
+            // If the bytes landed AFTER the draft left the live surfaces
+            // (scheduled or minimized before the async load finished), no
+            // autosave observer will persist them — a relaunch would fire a
+            // husk with broken cid: images (review find). Persist explicitly;
+            // guarded on membership so a discarded draft can't resurrect.
+            if scheduledSends.drafts.contains(where: { $0.id == draft.id })
+                || minimizedDrafts.contains(where: { $0.id == draft.id }) {
+                draftStore.save(draft)
+            }
         }
     }
 
@@ -3838,14 +3847,27 @@ final class AppState: ObservableObject {
     /// workflow trigger all ride for free. Failure parks the draft back in
     /// the Scheduled nest with an error badge + banner; it never reopens a
     /// composer into an unattended session.
+    ///
+    /// Account resolution is EXACT — never the default-account fallback the
+    /// interactive path uses: silently sending scheduled mail through a
+    /// different account than the user chose is worse than not sending
+    /// (review find, 2026-07-30). The composer stamps the resolved account
+    /// at schedule time, so a nil/missing match here means it was deleted.
     private func fireScheduledSend(_ draft: ComposeDraft) async {
-        guard let account = accounts.first(where: { $0.id == draft.fromAddress }) ?? sendingAccount,
+        guard let account = accounts.first(where: { $0.id == draft.fromAddress }),
               mailServer(for: account) != nil else {
             scheduledSends.parkFailed(draft, error: "The sending account is no longer configured.")
             return
         }
+        // CLAIM the record before the hold: scheduledAt clears and persists
+        // NOW, so a crash anywhere between here and discard() restores the
+        // draft as a pill, never as an auto-refiring overdue send (the
+        // duplicate-send window the review closed). The pending carries
+        // isScheduledFire so the failure path still knows to park.
+        draft.scheduledAt = nil
+        draftStore.save(draft)
         let outgoing = OutgoingContent.outgoing(from: draft, account: account)
-        queueSend(outgoing, account: account, draft: draft)
+        queueSend(outgoing, account: account, draft: draft, isScheduledFire: true)
     }
 
     /// How long a send is held before SMTP actually fires. Fixed on purpose —
@@ -3858,7 +3880,8 @@ final class AppState: ObservableObject {
     /// intact; a failure after the composer is gone reopens it with the error
     /// in its status line. The draft is snapshotted to disk first so a crash
     /// during the hold restores it as a pill instead of losing the mail.
-    func queueSend(_ outgoing: Mailer.Outgoing, account: Account, draft: ComposeDraft) {
+    func queueSend(_ outgoing: Mailer.Outgoing, account: Account, draft: ComposeDraft,
+                   isScheduledFire: Bool = false) {
         draft.sendError = nil
         if composeDraft?.id == draft.id { composeDraft = nil }
         windowedDrafts[draft.id] = nil          // its window auto-closes (ComposeWindowView)
@@ -3866,7 +3889,8 @@ final class AppState: ObservableObject {
         draftStore.save(draft)
 
         let pending = PendingSend(draft: draft, outgoing: outgoing, account: account,
-                                  fireDate: Date().addingTimeInterval(Self.sendHoldDuration))
+                                  fireDate: Date().addingTimeInterval(Self.sendHoldDuration),
+                                  isScheduledFire: isScheduledFire)
         pendingSends.append(pending)
         pending.countdown = Task { [weak self] in
             try? await Task.sleep(nanoseconds: UInt64(Self.sendHoldDuration * 1_000_000_000))
@@ -3915,8 +3939,9 @@ final class AppState: ObservableObject {
                 // A scheduled fire's failure parks back in the Scheduled nest
                 // (error badge + banner) — reopening a composer at 3am into an
                 // unattended session helps nobody. Interactive sends keep the
-                // reopen-with-error behavior.
-                if draft.scheduledAt != nil {
+                // reopen-with-error behavior. Keyed off the pending's flag:
+                // the draft's scheduledAt was already claimed at fire time.
+                if pending.isScheduledFire {
                     scheduledSends.parkFailed(draft, error: "Send failed: \(error.localizedDescription)")
                     return
                 }

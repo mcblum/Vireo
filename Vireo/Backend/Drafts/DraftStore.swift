@@ -1,5 +1,6 @@
 import Foundation
 import AppKit
+import CryptoKit
 
 /// Persists in-progress drafts to disk so they survive quit/crash and can be
 /// restored on next launch. **Phase 1: local only** — one file per draft id under
@@ -44,6 +45,11 @@ struct DraftStore {
         /// A record with this set is a SCHEDULED send, not a pill draft —
         /// restoreDrafts routes it to ScheduledSendEngine, not the tray.
         var scheduledFor: Date?
+        /// A parked scheduled-send failure (0.0.55). MUST persist: without it
+        /// a relaunch forgot the park and launch catch-up auto-retried a send
+        /// the user was explicitly told was waiting for a deliberate retry —
+        /// the review find that closed the 3am-auto-resend hole.
+        var sendFailure: String?
         /// Staged file attachments (0.0.55; optional: predates the field).
         /// Metadata only — bytes live as sidecar files (see `attachmentsDir`)
         /// so a 20 MB attachment doesn't ride every 2s-debounced JSON save.
@@ -74,15 +80,20 @@ struct DraftStore {
                          forwarded: draft.forwardedOriginal,
                          preserveImageMetadata: draft.preserveImageMetadata,
                          scheduledFor: draft.scheduledAt,
+                         sendFailure: draft.sendError,
                          attachments: saveAttachmentSidecars(draft))
         if let data = try? JSONEncoder().encode(rec) {
             try? data.write(to: url(draft.id), options: .atomic)
         }
     }
 
-    /// Write each staged attachment's bytes beside the record (skipping files
-    /// already on disk at the same size — the 2s autosave must not rewrite
-    /// megabytes per keystroke) and prune sidecars for removed attachments.
+    /// Write each staged attachment's bytes beside the record and prune
+    /// sidecars for removed attachments. Sidecar names are CONTENT-ADDRESSED
+    /// ("<sha256-16>-<filename>"): skip-if-exists is then provably safe (same
+    /// name ⇒ same bytes), so the 2s autosave never rewrites megabytes per
+    /// keystroke — and the index-renumber collision the review found (delete
+    /// attachment 0, attachment 1 shifts onto its old sidecar name and keeps
+    /// the OLD bytes) cannot exist: names never depend on position.
     private func saveAttachmentSidecars(_ draft: ComposeDraft) -> [AttachmentRecord]? {
         let fm = FileManager.default
         let adir = attachmentsDir(draft.id)
@@ -93,11 +104,12 @@ struct DraftStore {
         try? fm.createDirectory(at: adir, withIntermediateDirectories: true)
         var records: [AttachmentRecord] = []
         var kept = Set<String>()
-        for (idx, att) in draft.attachments.enumerated() {
-            let name = "\(idx)-\(att.filename.replacingOccurrences(of: "/", with: "_"))"
+        for att in draft.attachments {
+            let digest = SHA256.hash(data: att.data).prefix(8)
+                .map { String(format: "%02x", $0) }.joined()
+            let name = "\(digest)-\(att.filename.replacingOccurrences(of: "/", with: "_"))"
             let target = adir.appendingPathComponent(name)
-            let existingSize = (try? fm.attributesOfItem(atPath: target.path)[.size] as? Int) ?? nil
-            if existingSize != att.data.count {
+            if !fm.fileExists(atPath: target.path) {
                 try? att.data.write(to: target, options: .atomic)
             }
             records.append(AttachmentRecord(filename: att.filename, mimeType: att.mimeType, file: name))
@@ -133,12 +145,20 @@ struct DraftStore {
             draft.forwardedOriginal = rec.forwarded
             draft.preserveImageMetadata = rec.preserveImageMetadata ?? false
             draft.scheduledAt = rec.scheduledFor
+            draft.sendError = rec.sendFailure
             if let atts = rec.attachments {
                 let adir = attachmentsDir(rec.id)
+                // Zero-byte attachments are legal — only a MISSING sidecar
+                // drops one, and a scheduled send with any sidecar missing is
+                // PARKED (error set → the engine never fires it) rather than
+                // silently sent stripped (review find).
                 draft.attachments = atts.compactMap { a in
-                    guard let bytes = try? Data(contentsOf: adir.appendingPathComponent(a.file)),
-                          !bytes.isEmpty else { return nil }
+                    guard let bytes = try? Data(contentsOf: adir.appendingPathComponent(a.file))
+                    else { return nil }
                     return ComposeAttachment(filename: a.filename, mimeType: a.mimeType, data: bytes)
+                }
+                if draft.attachments.count < atts.count, rec.scheduledFor != nil {
+                    draft.sendError = "Some attachments couldn't be restored — review the draft before sending."
                 }
             }
             return draft

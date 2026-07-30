@@ -102,8 +102,14 @@ final class ScheduledSendEngine: ObservableObject {
     /// A fire failed after the draft left the list (account gone, SMTP error).
     /// Park it back with the error visible; the sweep skips parked entries, so
     /// nothing silently retries at 3am — Send Now is the deliberate retry.
+    /// Both the error AND a scheduledAt stamp persist: the record must keep
+    /// routing to this engine at relaunch (scheduledAt was claimed to nil at
+    /// fire time — re-stamp it, keeping the original when it survived, else
+    /// the attempt time), and the persisted error is what stops launch
+    /// catch-up from silently auto-retrying (review find).
     func parkFailed(_ draft: ComposeDraft, error: String) {
         draft.sendError = error
+        draft.scheduledAt = draft.scheduledAt ?? Date()
         hooks?.saveDraft(draft)
         drafts.removeAll { $0.id == draft.id }
         drafts.append(draft)

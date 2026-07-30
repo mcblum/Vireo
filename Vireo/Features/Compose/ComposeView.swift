@@ -253,7 +253,6 @@ struct ComposeView: View {
     /// resumes the SCHEDULE, not an immediate send. Cleared on completion.
     @State private var pendingScheduleDate: Date?
     @State private var showingCustomSchedule = false
-    @State private var customScheduleDate = Date().addingTimeInterval(3600)
     @State private var discardHover = false
     @FocusState private var focusedField: Field?
 
@@ -687,49 +686,32 @@ struct ComposeView: View {
                         "You wrote \u{201C}\($0)\u{201D}, but nothing is attached."
                     } ?? "Nothing is attached.")
                 }
-            // Send Later (0.0.55): a native Menu beside Send — presets from
+            // Send Later (0.0.55): a TriageMenu (the blessed hover-bg + hand-
+            // cursor menu component — Rule #0) beside Send. Presets from
             // SendSchedulePreset (clock-resolved, too-soon options drop out)
-            // plus Custom…. Local-only semantics stated where the choice is
+            // plus Custom… via the shared DateTimeForm (the Snooze/Remind
+            // vocabulary). Local-only semantics stated where the choice is
             // made. Own node for the custom-date popover.
-            Menu {
+            TriageMenu(systemName: "clock", help: "Send Later\u{2026}", side: 28) {
                 ForEach(SendSchedulePreset.available(), id: \.preset) { option in
                     Button("\(option.preset.label)  —  \(SendSchedulePreset.detail(for: option.date))") {
                         schedule(at: option.date)
                     }
                 }
-                Button("Custom\u{2026}") {
-                    customScheduleDate = Date().addingTimeInterval(3600)
-                    showingCustomSchedule = true
-                }
+                Button("Custom\u{2026}") { showingCustomSchedule = true }
                 Divider()
                 Text("Sends while Vireo is running")
-            } label: {
-                Label("Send Later", systemImage: "clock")
-                    .labelStyle(.titleAndIcon)
             }
-            .menuStyle(.borderlessButton)
-            .fixedSize()
             .popover(isPresented: $showingCustomSchedule, arrowEdge: .bottom) {
-                VStack(alignment: .leading, spacing: 12) {
-                    Text("Send at").font(.headline)
-                    DatePicker("", selection: $customScheduleDate, in: Date()...,
-                               displayedComponents: [.date, .hourAndMinute])
-                        .datePickerStyle(.field)
-                        .labelsHidden()
-                    Text("Local only — the message sends while Vireo is running.")
-                        .font(.caption).foregroundStyle(.secondary)
-                    HStack {
-                        Spacer()
-                        Button("Schedule") {
-                            showingCustomSchedule = false
-                            schedule(at: customScheduleDate)
-                        }
-                        .buttonStyle(.borderedProminent)
-                        .disabled(customScheduleDate <= Date())
-                    }
-                }
-                .padding(16)
-                .frame(width: 260)
+                DateTimeForm(
+                    title: "Send at",
+                    verb: "Schedule",
+                    footnote: "Local only — the message sends while Vireo is running.",
+                    onCancel: { showingCustomSchedule = false },
+                    onPick: { picked in
+                        showingCustomSchedule = false
+                        schedule(at: picked)
+                    })
             }
             Button("Send") { send() }
                 .keyboardShortcut(.return, modifiers: .command)
@@ -764,19 +746,26 @@ struct ComposeView: View {
         // (a post-hold "no recipients" is a lost message and a worse insult).
         // Send Later doubles down: for a scheduled send this is the LAST
         // moment the user can fix anything before the fire.
+        // Every validation-failure return CLEARS the pending schedule date:
+        // a stale one would silently turn the user's NEXT plain Send into a
+        // schedule (review find — Send Later with no recipient, fix, ⌘↩,
+        // and the mail they watched "send" sits in Scheduled overnight).
         let everyone = draft.to + draft.cc + draft.bcc
         guard !everyone.isEmpty else {
+            pendingScheduleDate = nil
             status = "Add at least one recipient."
             focusedField = .to
             return
         }
         if let bad = Self.firstInvalidRecipient(everyone) {
+            pendingScheduleDate = nil
             status = "\u{201C}\(bad.address)\u{201D} doesn\u{2019}t look like an email address."
             focusedField = .to
             return
         }
         let account = state.accounts.first { $0.id == draft.fromAddress } ?? state.sendingAccount
         guard let account, state.mailServer(for: account) != nil else {
+            pendingScheduleDate = nil
             status = "No account configured — add one in Settings (⌘,)."
             return
         }
@@ -797,9 +786,13 @@ struct ComposeView: View {
         }
         // Send Later: the validations above ran at SCHEDULE time (while the
         // user can fix things — the queueSend doctrine); assembly waits for
-        // fire time so the draft record stays the single truth.
+        // fire time so the draft record stays the single truth. The RESOLVED
+        // account is stamped onto the draft — the fire path matches exactly,
+        // never by fallback (it must park, not silently send through a
+        // different account, if this one is later deleted).
         if let fireDate = pendingScheduleDate {
             pendingScheduleDate = nil
+            draft.fromAddress = account.id
             state.scheduleSend(draft, at: fireDate)
             return
         }

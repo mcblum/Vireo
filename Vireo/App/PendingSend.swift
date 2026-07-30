@@ -35,17 +35,25 @@ final class PendingSend: ObservableObject, Identifiable {
     /// Draftless sends only: run when the send fails (the composer reopen path
     /// doesn't exist without a draft).
     var onFailure: ((String) -> Void)?
+    /// This hold is a SCHEDULED fire (Send Later, 0.0.55) — its failure parks
+    /// the draft back in the Scheduled nest instead of reopening a composer
+    /// into an unattended session. Carried on the pending itself because the
+    /// draft's `scheduledAt` was already claimed (cleared + persisted) at fire
+    /// time — the crash-safe ordering that prevents a relaunch double-send.
+    let isScheduledFire: Bool
     @Published var phase: Phase = .counting
     /// The hold timer; cancelled by Undo and by the quit-flush.
     var countdown: Task<Void, Never>?
 
-    init(draft: ComposeDraft, outgoing: Mailer.Outgoing, account: Account, fireDate: Date) {
+    init(draft: ComposeDraft, outgoing: Mailer.Outgoing, account: Account, fireDate: Date,
+         isScheduledFire: Bool = false) {
         self.id = draft.id
         self.draft = draft
         self.outgoing = outgoing
         self.account = account
         self.fireDate = fireDate
         self.calendarUID = nil
+        self.isScheduledFire = isScheduledFire
     }
 
     /// A draftless send (RSVP replies) — no composer session behind it.
@@ -56,6 +64,7 @@ final class PendingSend: ObservableObject, Identifiable {
         self.account = account
         self.fireDate = fireDate
         self.calendarUID = calendarUID
+        self.isScheduledFire = false
     }
 
     /// Undo is only honored while the hold is still counting down.
