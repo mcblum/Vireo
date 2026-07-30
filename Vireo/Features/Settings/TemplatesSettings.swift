@@ -270,7 +270,13 @@ private struct TemplateEditor: View {
     }
 
     var body: some View {
-        VStack(spacing: 0) {
+        // The builder is a SIBLING panel, never an overlay: a card floating
+        // over the NSTextView lost the cursor fight (the text view's tracking
+        // kept the I-beam under it — the AssistantPanel lesson, owner ruling
+        // 2026-07-30). Opening it compresses the editor; the edited token
+        // highlights in the body since the panel no longer anchors at it.
+        HStack(spacing: 0) {
+            VStack(spacing: 0) {
             HStack(spacing: 10) {
                 LabeledField(label: "Subject", text: $subjectText,
                              placeholder: "Optional — fills the subject when it's empty",
@@ -279,8 +285,7 @@ private struct TemplateEditor: View {
                 // sidebar's job, menu-sized). Inserts at the caret. The typed
                 // blanks are the TextExpander primitive set (ruled 2026-07-30):
                 // text, multi-line, choice dropdown, date — filled from the
-                // composer's footer flow. Rename the inserted token's name to
-                // taste; edit a choice's options right in the token.
+                // composer's footer flow.
                 TriageMenu(systemName: "curlybraces", help: "Insert a variable") {
                     Section("Fills in automatically") {
                         ForEach(TemplateVariables.autoNames, id: \.self) { name in
@@ -314,21 +319,21 @@ private struct TemplateEditor: View {
                 }
                 SlashCommandMenu(controller: controller)
                 LinkEntryField(controller: controller)
-                // The token builder (click a {{token}} → edit it structurally;
-                // "those strings are clunky" — owner ruling). Anchored at the
-                // token like the slash menu.
-                if let editing = editingToken {
-                    TokenBuilderCard(
-                        initial: editing.field,
-                        onApply: { field in
-                            editingToken = nil
-                            controller.rewriteToken(in: editing.range,
-                                                    with: TemplateVariables.tokenString(for: field))
-                        },
-                        onCancel: { editingToken = nil })
-                        .offset(x: editing.rect.minX, y: editing.rect.maxY + 6)
-                        .zIndex(30)
-                }
+            }
+            }
+            if let editing = editingToken {
+                Divider()
+                TokenBuilderCard(
+                    initial: editing.field,
+                    onApply: { field in
+                        closeBuilder()
+                        controller.rewriteToken(in: editing.range,
+                                                with: TemplateVariables.tokenString(for: field))
+                    },
+                    onCancel: { closeBuilder() })
+                    .frame(width: 280)
+                    // Rebuild the panel when a DIFFERENT token is clicked.
+                    .id(editing.id)
             }
         }
         .onAppear {
@@ -339,10 +344,10 @@ private struct TemplateEditor: View {
         }
         .onReceive(draft.$body.dropFirst()) {
             state.updateTemplateBody(template.id, body: $0)
-            // Any body edit invalidates the card's stored range — close it
+            // Any body edit invalidates the panel's stored range — close it
             // (Apply already cleared it before rewriting, so this only fires
-            // for real typing under an open card).
-            if editingToken != nil { editingToken = nil }
+            // for real typing while the panel is open).
+            if editingToken != nil { closeBuilder() }
         }
         .onChange(of: subjectText) {
             // Debounced like the body — a per-keystroke saveConfig would
@@ -377,7 +382,14 @@ private struct TemplateEditor: View {
               NSMaxRange(range) <= (tv.string as NSString).length else { return }
         let token = (tv.string as NSString).substring(with: range)
         guard let field = TemplateVariables.parseTokenString(token) else { return }
-        let rect = controller.caretRect(at: range.location) ?? .zero
-        editingToken = EditingToken(range: range, field: field, rect: rect)
+        editingToken = EditingToken(range: range, field: field, rect: .zero)
+        // The panel isn't anchored at the token — the body shows which one
+        // it's about instead.
+        controller.highlightTokenRange(range)
+    }
+
+    private func closeBuilder() {
+        controller.clearTokenHighlight()
+        editingToken = nil
     }
 }

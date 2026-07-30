@@ -33,34 +33,40 @@ struct TokenBuilderCard: View {
     @FocusState private var nameFocused: Bool
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 14) {
+        // A sibling PANEL of the template editor (never an overlay — the
+        // floating card lost the cursor fight with the NSTextView under it).
+        // Header, scrolling fields, pinned footer.
+        VStack(alignment: .leading, spacing: 0) {
             Text("Template blank").font(.headline)
+                .padding(.horizontal, 14)
+                .frame(height: Theme.toolbarHeight)
+            Divider()
+            ScrollView {
+                VStack(alignment: .leading, spacing: 14) {
+                    LabeledField(label: "Name", text: $name, labelWidth: Self.labelWidth)
+                        .focused($nameFocused)
 
-            LabeledField(label: "Name", text: $name, labelWidth: Self.labelWidth)
-                .focused($nameFocused)
+                    // LabeledPicker, not segmented: four segments don't fit
+                    // the 280pt panel without truncating "Multi-line".
+                    LabeledPicker(label: "Type", selection: $kind) {
+                        ForEach(KindChoice.allCases) { k in Text(k.rawValue).tag(k) }
+                    }
 
-            HStack(spacing: 12) {
-                Text("Type").foregroundStyle(.secondary)
-                    .frame(width: Self.labelWidth, alignment: .leading)
-                Picker("", selection: $kind) {
-                    ForEach(KindChoice.allCases) { k in Text(k.rawValue).tag(k) }
+                    switch kind {
+                    case .text, .multiline:
+                        LabeledField(label: "Default", text: $defaultValue, labelWidth: Self.labelWidth,
+                                     help: "Prefilled in the blank when the template is used — accept it with Return or type over it.")
+                    case .choice:
+                        optionsEditor
+                    case .date:
+                        Text("A date picker is offered when the template is used.")
+                            .font(.caption).foregroundStyle(.secondary)
+                            .padding(.leading, Self.labelWidth + 12)
+                    }
                 }
-                .pickerStyle(.segmented)
-                .labelsHidden()
+                .padding(14)
             }
-
-            switch kind {
-            case .text, .multiline:
-                LabeledField(label: "Default", text: $defaultValue, labelWidth: Self.labelWidth,
-                             help: "Prefilled in the blank when the template is used — accept it with Return or type over it.")
-            case .choice:
-                optionsEditor
-            case .date:
-                Text("A date picker is offered when the template is used.")
-                    .font(.caption).foregroundStyle(.secondary)
-                    .padding(.leading, Self.labelWidth + 12)
-            }
-
+            Divider()
             HStack {
                 Spacer()
                 Button("Cancel") { onCancel() }
@@ -70,14 +76,9 @@ struct TokenBuilderCard: View {
                     .keyboardShortcut(.defaultAction)
                     .disabled(!applicable)
             }
+            .padding(.horizontal, 14).padding(.vertical, 10)
         }
-        .padding(18)
-        .frame(width: 360)
-        .background(RoundedRectangle(cornerRadius: Theme.radius)
-            .fill(.regularMaterial)
-            .shadow(color: .black.opacity(0.25), radius: 12, y: 4))
-        .overlay(RoundedRectangle(cornerRadius: Theme.radius)
-            .strokeBorder(Color.secondary.opacity(0.25)))
+        .background(Color(nsColor: .windowBackgroundColor))
         .onAppear { seed() }
     }
 

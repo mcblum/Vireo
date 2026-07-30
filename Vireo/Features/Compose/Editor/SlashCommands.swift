@@ -96,6 +96,20 @@ extension RichTextController {
         highlightedTokenRanges = ranges
     }
 
+    /// Paint ONE specific token range (the builder panel's "this is the one
+    /// you're editing" tie — the panel is a sibling, not an anchored popup,
+    /// so the body needs to show which token it's about).
+    func highlightTokenRange(_ range: NSRange) {
+        guard let tv = textView, let lm = tv.layoutManager,
+              NSMaxRange(range) <= (tv.string as NSString).length else { return }
+        clearTokenHighlight()
+        lm.addTemporaryAttribute(.backgroundColor,
+                                 value: NSColor(Theme.accent).withAlphaComponent(0.22),
+                                 forCharacterRange: range)
+        tv.scrollRangeToVisible(range)
+        highlightedTokenRanges = [range]
+    }
+
     func clearTokenHighlight() {
         guard let tv = textView, let lm = tv.layoutManager else { return }
         let length = (tv.string as NSString).length
