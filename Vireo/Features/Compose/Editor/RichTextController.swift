@@ -502,8 +502,8 @@ final class RichTextController: ObservableObject {
         }
 
         switch block {
-        case .body:
-            return false   // let the default newline happen; body just continues
+        case .body, .small:
+            return false   // default newline; body and fine print continue
 
         case .heading1, .heading2, .quote:
             // Always drop back to body. An empty styled line resets in place; a line

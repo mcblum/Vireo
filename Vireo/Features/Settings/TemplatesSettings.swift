@@ -586,15 +586,18 @@ private struct TemplateEditor: View {
             // recipient fields at insertion).
             HStack(spacing: 10) {
                 LabeledField(label: "Trigger", text: $triggerText,
-                             placeholder: "Optional — /alias",
-                             help: "A slash alias: type / plus this word in the composer to match this template regardless of its name.")
-                    .frame(maxWidth: 200)
+                             placeholder: "/alias",
+                             help: "A slash alias: type / plus this word in the composer to match this template regardless of its name.",
+                             inputMinWidth: 60)
+                    .frame(maxWidth: 180)
                 LabeledField(label: "To", text: $toText,
                              placeholder: "Optional, comma-separated",
-                             help: "Fills the To field at insertion — only when it's still empty.")
+                             help: "Fills the To field at insertion — only when it's still empty.",
+                             inputMinWidth: 70)
                 LabeledField(label: "Cc", text: $ccText,
                              placeholder: "Optional",
-                             help: "Fills the Cc field at insertion — only when it's still empty.")
+                             help: "Fills the Cc field at insertion — only when it's still empty.",
+                             inputMinWidth: 70)
             }
             .padding(.horizontal, 14).padding(.vertical, 6)
             Divider()

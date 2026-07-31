@@ -37,6 +37,9 @@ extension RichTextController {
         SlashCommand(id: "code", title: "Code Block", subtitle: "Monospaced block",
                      icon: "chevron.left.forwardslash.chevron.right", keywords: ["code", "block", "mono", "monospace", "pre"],
                      run: { $0.setBlock(.codeBlock) }),
+        SlashCommand(id: "small", title: "Small", subtitle: "Fine print",
+                     icon: "textformat.size.smaller", keywords: ["small", "fine", "print", "tiny", "disclaimer"],
+                     run: { $0.setBlock(.small) }),
     ]
 
     /// The full menu: the static block commands plus any injected

@@ -20,6 +20,26 @@ final class RichTextDeserializerTests: XCTestCase {
         assertRoundTrips("<div>Hello there.</div><div><br></div><div>Second paragraph.</div>")
     }
 
+    func test_roundTrip_smallFinePrint() {
+        // The 0.0.55 fine-print block: <small> is the semantic element, and a
+        // synced-down draft must resume it at full fidelity.
+        assertRoundTrips("<div>Body text.</div><div><small>CONFIDENTIALITY NOTICE: fine print.</small></div>")
+    }
+
+    func test_smallBlock_serializesAndCarriesTheAttribute() {
+        let s = NSMutableAttributedString(string: "legal line", attributes: [
+            .pmBlock: BlockStyle.small.rawValue,
+            .font: EditorFont.small,
+            .paragraphStyle: BlockStyle.small.paragraphStyle(),
+        ])
+        XCTAssertEqual(RichTextSerializer.html(from: s),
+                       "<div><small>legal line</small></div>")
+        let back = RichTextDeserializer.attributedString(
+            fromHTML: "<div><small>legal line</small></div>")
+        XCTAssertEqual(back?.attribute(.pmBlock, at: 0, effectiveRange: nil) as? String,
+                       BlockStyle.small.rawValue)
+    }
+
     func test_roundTrip_inlineStyles() {
         assertRoundTrips("<div>a <strong>bold</strong> and <em>italic</em> and <u>under</u> and <s>gone</s> word</div>")
     }

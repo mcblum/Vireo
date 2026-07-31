@@ -17,6 +17,7 @@ struct FormatBar: View {
                 Button("Bullet List")   { controller.setBlock(.bulletList) }
                 Button("Numbered List") { controller.setBlock(.numberedList) }
                 Button("Code Block")    { controller.setBlock(.codeBlock) }
+                Button("Small")         { controller.setBlock(.small) }
             } label: {
                 Text(blockLabel)
             }
@@ -59,6 +60,7 @@ struct FormatBar: View {
         case .bulletList:   return "Bullet List"
         case .numberedList: return "Numbered List"
         case .codeBlock:    return "Code Block"
+        case .small:        return "Small"
         }
     }
 

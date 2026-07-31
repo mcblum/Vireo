@@ -20,6 +20,11 @@ struct LabeledField: View {
     /// Multi-line entry (vertical-axis TextField, left-aligned, grows to a few
     /// lines) — for prose-shaped values like an llm prompt template.
     var multiline: Bool = false
+    /// The input box's minimum width. The 150 default fits Settings forms;
+    /// dense multi-field rows (the template header's Trigger/To/Cc) pass a
+    /// smaller floor so the row can compress instead of shoving the split
+    /// view's columns off the window (the 0.0.55 bleed class).
+    var inputMinWidth: CGFloat = 150
 
     @FocusState private var focused: Bool
     @State private var pushedCursor = false
@@ -37,7 +42,7 @@ struct LabeledField: View {
                 .multilineTextAlignment(multiline ? .leading : .trailing)
                 .focused($focused)
                 .padding(.horizontal, 8).padding(.vertical, 5)
-                .frame(minWidth: 150, maxWidth: multiline ? .infinity : 280)
+                .frame(minWidth: inputMinWidth, maxWidth: multiline ? .infinity : 280)
                 .background(
                     RoundedRectangle(cornerRadius: Theme.controlRadius)
                         .fill(Color.secondary.opacity(focused ? 0.20 : 0.10))

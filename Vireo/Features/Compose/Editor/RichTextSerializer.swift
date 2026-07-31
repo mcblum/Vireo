@@ -104,6 +104,9 @@ enum RichTextSerializer {
             // <div> (not <p>) so lines are single-spaced; <p>'s 1em margins
             // balloon spacing in most mail clients.
             case .body:     closeAllLists(); out += inner.isEmpty ? "<div><br></div>" : "<div>\(inner)</div>"
+            // <small> is the HTML element FOR fine print — semantic, and
+            // universally rendered by mail clients.
+            case .small:    closeAllLists(); out += inner.isEmpty ? "<div><br></div>" : "<div><small>\(inner)</small></div>"
             case .codeBlock: break   // handled above
             }
         }

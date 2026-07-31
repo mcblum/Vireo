@@ -9,6 +9,11 @@ enum InlineStyle: String, CaseIterable {
 
 enum BlockStyle: String, CaseIterable {
     case body, heading1, heading2, quote, bulletList, numberedList, codeBlock
+    /// Fine print (0.0.55, owner ruling): a SEMANTIC size step below body —
+    /// disclaimers, legal boilerplate, trailing notes. Serializes to <small>
+    /// (the HTML element specified for exactly this), completing the scale
+    /// H1 > H2 > Body > Small without opening font-size soup.
+    case small
 }
 
 /// Detects a leading "<digits>.\t" numbered-list marker on a paragraph string —
@@ -154,6 +159,7 @@ final class PMInlineImage: NSObject, NSSecureCoding {
 /// Typography for the editor. One small, deliberate scale.
 enum EditorFont {
     static let body = NSFont.systemFont(ofSize: 15)
+    static let small = NSFont.systemFont(ofSize: 12)   // fine print (BlockStyle.small)
     static let h1   = NSFont.systemFont(ofSize: 26, weight: .bold)
     static let h2   = NSFont.systemFont(ofSize: 20, weight: .semibold)
     static let mono = NSFont.monospacedSystemFont(ofSize: 13.5, weight: .regular)
@@ -189,6 +195,7 @@ extension BlockStyle {
         case .heading1: return EditorFont.h1
         case .heading2: return EditorFont.h2
         case .codeBlock: return EditorFont.mono
+        case .small: return EditorFont.small
         case .body, .quote, .bulletList, .numberedList: return EditorFont.body
         }
     }
@@ -215,7 +222,7 @@ extension BlockStyle {
         p.paragraphSpacing = 8
         let indent = CGFloat(max(0, min(level, ListMarker.maxLevel))) * Self.listLevelIndent
         switch self {
-        case .body: p.paragraphSpacing = 0
+        case .body, .small: p.paragraphSpacing = 0   // fine print keeps body rhythm
         case .heading1, .heading2: p.paragraphSpacingBefore = 6
         case .quote: p.headIndent = 22; p.firstLineHeadIndent = 22
         case .codeBlock:

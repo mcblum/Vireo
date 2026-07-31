@@ -118,6 +118,13 @@ enum RichTextDeserializer {
                 walkChildren(of: el, inline: inline, block: el.tagName() == "h1" ? .heading1 : .heading2)
                 flushParagraph(as: el.tagName() == "h1" ? .heading1 : .heading2)
                 return
+            case "small":
+                // Our own output nests <small> inside a <div>; foreign HTML
+                // may not. Either way its content lands as a fine-print block.
+                flushParagraph()
+                walkChildren(of: el, inline: inline, block: .small)
+                flushParagraph(as: .small)
+                return
             case "blockquote":
                 flushParagraph()
                 // The serializer wraps each quote line in a <div>; foreign HTML may
