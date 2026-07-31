@@ -826,6 +826,12 @@ final class RichTextController: ObservableObject {
         if tv.typingAttributes[.pmInlineImage] != nil {
             tv.typingAttributes.removeValue(forKey: .pmInlineImage)
         }
+        // Same class of bug for live auto-variable runs (0.0.55): typing after
+        // a resolved {{to.first}} must not extend its LIVE payload — the text
+        // would look normal but silently rewrite on the next recipient change.
+        if tv.typingAttributes[.pmAutoVar] != nil {
+            tv.typingAttributes.removeValue(forKey: .pmAutoVar)
+        }
         let range = tv.selectedRange()
         activeInline = Set(InlineStyle.allCases.filter { isActive($0, at: range, in: ts) })
         // On an empty line there's no character carrying pmBlock, so trust the

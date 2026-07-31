@@ -26,6 +26,27 @@ final class EditorLayoutManager: NSLayoutManager {
         enumerateRuns(of: .quote, intersecting: shown) { run in
             paintQuoteBar(for: run, container: container, origin: origin)
         }
+        paintAutoVarWashes(intersecting: shown, container: container, origin: origin)
+    }
+
+    /// A soft accent wash behind each LIVE auto-variable run (0.0.55) — the
+    /// "this text is still a variable" tell. Inline runs can wrap, so the wash
+    /// uses per-line enclosing rects rather than one bounding box.
+    private func paintAutoVarWashes(intersecting shown: NSRange,
+                                    container: NSTextContainer, origin: NSPoint) {
+        guard let ts = textStorage, ts.length > 0 else { return }
+        ts.enumerateAttribute(.pmAutoVar, in: NSRange(location: 0, length: ts.length)) { value, range, _ in
+            guard value is PMAutoVar,
+                  shown.length == 0 || NSIntersectionRange(range, shown).length > 0 else { return }
+            let glyphs = glyphRange(forCharacterRange: range, actualCharacterRange: nil)
+            enumerateEnclosingRects(forGlyphRange: glyphs,
+                                    withinSelectedGlyphRange: NSRange(location: NSNotFound, length: 0),
+                                    in: container) { rect, _ in
+                let r = rect.insetBy(dx: -2, dy: 1).offsetBy(dx: origin.x, dy: origin.y)
+                NSColor(Theme.accent).withAlphaComponent(0.12).setFill()
+                NSBezierPath(roundedRect: r, xRadius: 4, yRadius: 4).fill()
+            }
+        }
     }
 
     // MARK: - Run enumeration

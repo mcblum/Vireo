@@ -908,7 +908,8 @@ struct ComposeView: View {
         let body = state.templateBody(id: tpl.id) ?? NSAttributedString()
         let account = state.accounts.first { $0.id == draft.fromAddress } ?? state.sendingAccount
         let auto = TemplateVariables.autoValues(to: draft.to, myName: account?.displayName)
-        controller.insertTemplate(TemplateVariables.render(body, values: auto))
+        controller.insertTemplate(TemplateVariables.render(body, values: auto,
+                                                           liveNames: Set(TemplateVariables.autoNames)))
         var appliedSubject: String?
         if let subjectTemplate = tpl.subject,
            !subjectTemplate.trimmingCharacters(in: .whitespaces).isEmpty,
@@ -955,15 +956,18 @@ struct ComposeView: View {
     }
 
     /// Resolve any auto tokens the draft can now answer ({{to.first}},
-    /// {{to.name}}, {{my.name}}, {{date}}) in the body AND subject. Cheap
-    /// no-op when none remain.
+    /// {{to.name}}, {{my.name}}, {{date}}) in the body AND subject, and
+    /// RE-resolve live runs whose recipient changed (untouched runs update to
+    /// the new name; edited runs demote to prose — the user's words win).
     private func resolveAutoTokens() {
-        guard draft.body.string.contains("{{") || draft.subject.contains("{{") else { return }
         let account = state.accounts.first { $0.id == draft.fromAddress } ?? state.sendingAccount
         let auto = TemplateVariables.autoValues(to: draft.to, myName: account?.displayName)
-        for name in TemplateVariables.autoNames {
-            guard let value = auto[name] else { continue }
-            editor.replaceToken(named: name, with: value)
+        editor.refreshAutoVars(auto)
+        if draft.body.string.contains("{{") {
+            for name in TemplateVariables.autoNames {
+                guard let value = auto[name] else { continue }
+                editor.replaceToken(named: name, with: value, liveAs: name)
+            }
         }
         if TemplateVariables.containsUnfilledToken(draft.subject) {
             draft.subject = TemplateVariables.renderString(draft.subject, values: auto)

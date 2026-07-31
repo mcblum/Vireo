@@ -69,11 +69,7 @@ extension RichTextController {
             ts.replaceCharacters(in: sel, with: body)
         }
         tv.setSelectedRange(NSRange(location: sel.location + body.length, length: 0))
-        var typing = tv.typingAttributes
-        typing[.attachment] = nil
-        typing[.pmInlineImage] = nil
-        if typing[.foregroundColor] == nil { typing[.foregroundColor] = NSColor.labelColor }
-        tv.typingAttributes = typing
+        sanitizeTypingAttributes()
         syncToDraft()
     }
 
@@ -137,19 +133,52 @@ extension RichTextController {
     /// Commit one fill value: every token with this name is replaced in place,
     /// each wearing the attributes at its own site (a token inside a quote
     /// block renders as quote text). Reverse order keeps earlier ranges valid.
-    func replaceToken(named name: String, with value: String) {
+    /// `liveAs` non-nil tags the runs as LIVE auto variables (PMAutoVar) that
+    /// re-resolve on recipient change until the user edits them.
+    func replaceToken(named name: String, with value: String, liveAs autoVarName: String? = nil) {
         guard let tv = textView, let ts = tv.textStorage, !value.isEmpty else { return }
         clearTokenHighlight()
         let ranges = TemplateVariables.tokenRanges(named: name, in: tv.string)
         guard !ranges.isEmpty else { return }
         withEdit(ts, tv) {
             for r in ranges.reversed() where NSMaxRange(r) <= ts.length {
-                let attrs = ts.attributes(at: r.location, effectiveRange: nil)
+                var attrs = ts.attributes(at: r.location, effectiveRange: nil)
                     .filter { $0.key != .attachment && $0.key != .pmInlineImage }
+                if let autoVarName {
+                    attrs[.pmAutoVar] = PMAutoVar(name: autoVarName, expected: value)
+                }
                 ts.replaceCharacters(in: r, with: NSAttributedString(string: value, attributes: attrs))
             }
         }
+        sanitizeTypingAttributes()
         syncToDraft()
+    }
+
+    /// Recipient (or account) changed: re-resolve every LIVE auto-variable run
+    /// the fresh values can improve; user-edited runs demote to prose. Whole-
+    /// storage swap only when something actually changed (the pure seam
+    /// returns nil otherwise), caret clamped.
+    func refreshAutoVars(_ values: [String: String]) {
+        guard let tv = textView, let ts = tv.textStorage,
+              let refreshed = TemplateVariables.refreshedAutoVars(in: ts, values: values)
+        else { return }
+        let caret = tv.selectedRange().location
+        withEdit(ts, tv) { ts.setAttributedString(refreshed) }
+        tv.setSelectedRange(NSRange(location: min(caret, ts.length), length: 0))
+        sanitizeTypingAttributes()
+        syncToDraft()
+    }
+
+    /// Typing after a live-token or image run must not inherit its payload
+    /// (the 0.0.54 doubled-image class of bug).
+    func sanitizeTypingAttributes() {
+        guard let tv = textView else { return }
+        var typing = tv.typingAttributes
+        typing[.attachment] = nil
+        typing[.pmInlineImage] = nil
+        typing[.pmAutoVar] = nil
+        if typing[.foregroundColor] == nil { typing[.foregroundColor] = NSColor.labelColor }
+        tv.typingAttributes = typing
     }
 
     // MARK: - Detection

@@ -71,6 +71,43 @@ extension NSAttributedString.Key {
     /// bytes + MIME so the serializer can emit a `cid:` reference and the mailer
     /// can attach the related part.
     static let pmInlineImage = NSAttributedString.Key("pmInlineImage")
+    /// Live auto-variable payload (PMAutoVar) on a resolved {{to.first}}-class
+    /// run (0.0.55): the run's TEXT is the current value; the payload remembers
+    /// which variable and what was written, so recipient changes re-resolve
+    /// untouched runs and user-edited runs demote to plain prose.
+    static let pmAutoVar = NSAttributedString.Key("pmAutoVar")
+}
+
+/// A resolved auto variable that stays LIVE in the body (Matt's ruling
+/// 2026-07-30): displays its current value, re-resolves while its text still
+/// equals `expected`, becomes ordinary prose the moment the user edits it.
+/// NSSecureCoding so it survives the DraftStore keyed archive (the 0.0.54
+/// crash-loop lesson: every codable-reachable NSCoding type must round-trip).
+final class PMAutoVar: NSObject, NSSecureCoding {
+    static let supportsSecureCoding = true
+
+    /// The variable's canonical name ("to.first").
+    let name: String
+    /// The value this run was last resolved to — if the run's text no longer
+    /// matches, the user edited it and their words win.
+    let expected: String
+
+    init(name: String, expected: String) {
+        self.name = name
+        self.expected = expected
+    }
+
+    func encode(with coder: NSCoder) {
+        coder.encode(name as NSString, forKey: "name")
+        coder.encode(expected as NSString, forKey: "expected")
+    }
+
+    convenience init?(coder: NSCoder) {
+        guard let name = coder.decodeObject(of: NSString.self, forKey: "name") as String?,
+              let expected = coder.decodeObject(of: NSString.self, forKey: "expected") as String?
+        else { return nil }
+        self.init(name: name, expected: expected)
+    }
 }
 
 /// An image embedded in the message body. `cid` links the `<img src="cid:…">` in

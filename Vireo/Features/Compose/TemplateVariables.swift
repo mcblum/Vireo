@@ -218,22 +218,64 @@ enum TemplateVariables {
 
     /// Render an attributed body: each replaced token takes the attributes at
     /// its own start (so a token inside a quote block renders as quote text),
-    /// replacements run in REVERSE so earlier ranges stay valid.
-    static func render(_ body: NSAttributedString, values: [String: String]) -> NSAttributedString {
+    /// replacements run in REVERSE so earlier ranges stay valid. Names in
+    /// `liveNames` (the auto tier) get a PMAutoVar payload — the run stays a
+    /// LIVE token that re-resolves on recipient change until the user edits it.
+    static func render(_ body: NSAttributedString, values: [String: String],
+                       liveNames: Set<String> = []) -> NSAttributedString {
         guard body.string.contains("{{"), let regex = tokenRegex else { return body }
         let map = lowercasedMap(values)
+        let live = Set(liveNames.map { $0.lowercased() })
         let result = NSMutableAttributedString(attributedString: body)
         let ns = body.string as NSString
         let matches = regex.matches(in: body.string, range: NSRange(location: 0, length: ns.length))
         for match in matches.reversed() {
             let name = parseToken(ns.substring(with: match.range(at: 1))).name.lowercased()
             guard let value = map[name], !value.isEmpty else { continue }
-            let attrs = result.attributes(at: match.range.location, effectiveRange: nil)
+            var attrs = result.attributes(at: match.range.location, effectiveRange: nil)
                 .filter { $0.key != .attachment && $0.key != .pmInlineImage }
+            if live.contains(name) {
+                attrs[.pmAutoVar] = PMAutoVar(name: name, expected: value)
+            }
             result.replaceCharacters(in: match.range,
                                      with: NSAttributedString(string: value, attributes: attrs))
         }
         return result
+    }
+
+    /// Refresh the LIVE auto-variable runs against fresh values: an untouched
+    /// run (text == expected) whose value changed re-resolves; a run the user
+    /// edited demotes to plain prose (attribute stripped — their words win); a
+    /// run whose variable has no current value keeps its last text AND its
+    /// payload (it re-resolves when the answer comes back). Returns nil when
+    /// nothing changed. Pure — the controller wraps it in withEdit.
+    static func refreshedAutoVars(in body: NSAttributedString,
+                                  values: [String: String]) -> NSAttributedString? {
+        guard body.length > 0 else { return nil }
+        let map = lowercasedMap(values)
+        var runs: [(NSRange, PMAutoVar)] = []
+        body.enumerateAttribute(.pmAutoVar, in: NSRange(location: 0, length: body.length)) { v, r, _ in
+            if let payload = v as? PMAutoVar { runs.append((r, payload)) }
+        }
+        guard !runs.isEmpty else { return nil }
+        let result = NSMutableAttributedString(attributedString: body)
+        let ns = body.string as NSString
+        var changed = false
+        for (range, payload) in runs.reversed() {
+            let current = ns.substring(with: range)
+            if current != payload.expected {
+                result.removeAttribute(.pmAutoVar, range: range)
+                changed = true
+            } else if let fresh = map[payload.name.lowercased()], !fresh.isEmpty,
+                      fresh != payload.expected {
+                var attrs = result.attributes(at: range.location, effectiveRange: nil)
+                attrs[.pmAutoVar] = PMAutoVar(name: payload.name, expected: fresh)
+                result.replaceCharacters(in: range,
+                                         with: NSAttributedString(string: fresh, attributes: attrs))
+                changed = true
+            }
+        }
+        return changed ? result : nil
     }
 
     /// Send-time backstop: does any token remain? (Skipped form fields and

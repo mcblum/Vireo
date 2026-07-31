@@ -173,6 +173,71 @@ final class TemplateVariableTests: XCTestCase {
         XCTAssertEqual(out, "Re: {{Topic}}")
     }
 
+    // MARK: - Live auto-variable runs (0.0.55 ruling: re-resolve on recipient change)
+
+    func testRenderTagsLiveNamesWithPayload() {
+        let body = NSAttributedString(string: "Hi {{to.first}}, re {{Topic}}",
+                                      attributes: [.font: EditorFont.body])
+        let out = TemplateVariables.render(body, values: ["to.first": "Ada", "Topic": "Vireo"],
+                                           liveNames: ["to.first"])
+        let adaLoc = (out.string as NSString).range(of: "Ada").location
+        let payload = out.attribute(.pmAutoVar, at: adaLoc, effectiveRange: nil) as? PMAutoVar
+        XCTAssertEqual(payload?.name, "to.first")
+        XCTAssertEqual(payload?.expected, "Ada")
+        // The custom fill value is plain prose — no payload.
+        let topicLoc = (out.string as NSString).range(of: "Vireo").location
+        XCTAssertNil(out.attribute(.pmAutoVar, at: topicLoc, effectiveRange: nil))
+    }
+
+    func testRefreshReResolvesUntouchedRun() {
+        let body = TemplateVariables.render(
+            NSAttributedString(string: "Hi {{to.first}}!", attributes: [.font: EditorFont.body]),
+            values: ["to.first": "Ada"], liveNames: ["to.first"])
+        let out = TemplateVariables.refreshedAutoVars(in: body, values: ["to.first": "Bob"])
+        XCTAssertEqual(out?.string, "Hi Bob!")
+        let loc = (out!.string as NSString).range(of: "Bob").location
+        XCTAssertEqual((out!.attribute(.pmAutoVar, at: loc, effectiveRange: nil) as? PMAutoVar)?.expected,
+                       "Bob")
+    }
+
+    func testRefreshDemotesUserEditedRunToProse() {
+        let body = TemplateVariables.render(
+            NSAttributedString(string: "Hi {{to.first}}!", attributes: [.font: EditorFont.body]),
+            values: ["to.first": "Ada"], liveNames: ["to.first"])
+        // Simulate the user editing "Ada" → "Adam" (payload expected stays "Ada").
+        let edited = NSMutableAttributedString(attributedString: body)
+        let adaRange = (edited.string as NSString).range(of: "Ada")
+        edited.replaceCharacters(in: NSRange(location: adaRange.location + 3, length: 0), with: "m")
+        // Extending inherits the attribute — exactly the real editor's behavior.
+        let out = TemplateVariables.refreshedAutoVars(in: edited, values: ["to.first": "Bob"])
+        XCTAssertEqual(out?.string, "Hi Adam!")   // their words win, NOT rewritten to Bob
+        let loc = (out!.string as NSString).range(of: "Adam").location
+        XCTAssertNil(out!.attribute(.pmAutoVar, at: loc, effectiveRange: nil))   // demoted
+    }
+
+    func testRefreshKeepsPayloadWhenValueGoesMissing() {
+        // Recipient removed → no fresh value → keep the text AND the payload
+        // (it re-resolves when a recipient comes back). Nothing changed → nil.
+        let body = TemplateVariables.render(
+            NSAttributedString(string: "Hi {{to.first}}!", attributes: [.font: EditorFont.body]),
+            values: ["to.first": "Ada"], liveNames: ["to.first"])
+        XCTAssertNil(TemplateVariables.refreshedAutoVars(in: body, values: [:]))
+    }
+
+    func testAutoVarPayloadSurvivesTheDraftCodec() throws {
+        // The 0.0.54 crash-loop class: every NSCoding type reachable from the
+        // body archive must round-trip, or one saved draft = crash-on-launch.
+        let body = TemplateVariables.render(
+            NSAttributedString(string: "Hi {{to.first}}!", attributes: [.font: EditorFont.body]),
+            values: ["to.first": "Ada"], liveNames: ["to.first"])
+        let data = try XCTUnwrap(DraftStore.encodeBody(body))
+        let back = try XCTUnwrap(DraftStore.decodeBody(archive: data, rtf: nil))
+        let loc = (back.string as NSString).range(of: "Ada").location
+        let payload = back.attribute(.pmAutoVar, at: loc, effectiveRange: nil) as? PMAutoVar
+        XCTAssertEqual(payload?.name, "to.first")
+        XCTAssertEqual(payload?.expected, "Ada")
+    }
+
     // MARK: - Send-time warning
 
     func testContainsUnfilledTokenDetection() {
