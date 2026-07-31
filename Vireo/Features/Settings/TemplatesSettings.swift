@@ -255,9 +255,18 @@ private struct TemplateEditor: View {
     /// persisted across sessions.
     @AppStorage("templateBuilderWidth") private var builderWidth: Double = 280
     private static let builderWidthBounds: ClosedRange<CGFloat> = 240...420
+    /// The editor keeps at least this much — the panel yields first.
+    private static let editorFloor: CGFloat = 300
     private var clampedBuilderWidth: CGFloat {
         min(max(CGFloat(builderWidth), Self.builderWidthBounds.lowerBound),
             Self.builderWidthBounds.upperBound)
+    }
+    /// The panel's rendered width: the user's chosen width, capped so the
+    /// editor never drops below its floor — a narrow window squeezes the
+    /// PANEL, never shoves the split view's columns off the window edges.
+    private func panelWidth(available: CGFloat) -> CGFloat {
+        min(clampedBuilderWidth, max(Self.builderWidthBounds.lowerBound,
+                                     available - Self.editorFloor))
     }
 
     struct EditingToken: Identifiable {
@@ -283,6 +292,10 @@ private struct TemplateEditor: View {
         // kept the I-beam under it — the AssistantPanel lesson, owner ruling
         // 2026-07-30). Opening it compresses the editor; the edited token
         // highlights in the body since the panel no longer anchors at it.
+        // GeometryReader caps the panel at what's ACTUALLY available (0.0.37
+        // lesson: a fixed-width sibling whose width exceeds the column doesn't
+        // compress — the split view shoves content off BOTH window edges).
+        GeometryReader { geo in
         HStack(spacing: 0) {
             VStack(spacing: 0) {
             HStack(spacing: 10) {
@@ -343,7 +356,7 @@ private struct TemplateEditor: View {
                                                 with: TemplateVariables.tokenString(for: field))
                     },
                     onCancel: { closeBuilder() })
-                    .frame(width: clampedBuilderWidth)
+                    .frame(width: panelWidth(available: geo.size.width))
                     // Rebuild the panel when a DIFFERENT token is clicked.
                     .id(editing.id)
                     // Drag-resizable like the assistant panel: the handle
@@ -356,6 +369,7 @@ private struct TemplateEditor: View {
                             .offset(x: -6.5)
                     }
             }
+        }
         }
         .onAppear {
             // Click-to-edit: a caret landing inside a token opens the builder.
