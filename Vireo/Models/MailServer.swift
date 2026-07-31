@@ -44,6 +44,15 @@ struct MailServer: Identifiable, Codable, Hashable {
     /// OAuth client (desktop app) for accounts on this server using authMethod=oauth.
     var oauthClientID: String? = nil
     var oauthClientSecret: String? = nil
+    /// Absolute path to a PEM certificate mbsync should additionally trust for
+    /// this server (rendered as mbsync's `CertificateFile`). Exists for servers
+    /// whose certificate no public chain vouches for — Proton Mail Bridge's
+    /// self-signed localhost cert is the motivating case: the bundled mbsync
+    /// links its own OpenSSL, so even a cert the user trusted in Keychain
+    /// (Bridge's own setup step, which is what the app's Network.framework
+    /// clients rely on) is invisible to it. Optional so existing configs
+    /// decode unchanged.
+    var certificateFile: String? = nil
 
     var id: String { name }
 
@@ -109,6 +118,45 @@ struct MailServer: Identifiable, Codable, Hashable {
         imapHost: "imap.mail.me.com", imapPort: 993,
         smtpHost: "smtp.mail.me.com", smtpPort: 587,
         smtpTLSType: "STARTTLS")
+
+    // MARK: - Proton Mail Bridge (prefilled default — NOT an implicit built-in)
+
+    /// The fixed name of the Proton prefill server. The account form's Proton
+    /// segment derives from (and saves under) this name.
+    static let protonBridgeName = "Proton Bridge"
+
+    /// Bridge's "All Mail" mirrors every message already synced in its real
+    /// folder — the Gmail Important/Starred rationale — so skip it.
+    static let protonBridgePatterns = ["*", "!All Mail"]
+
+    /// Proton Mail has no public IMAP endpoint — mail flows through the local
+    /// Proton Mail Bridge app (included with paid Proton plans), which serves
+    /// IMAP/SMTP on localhost with STARTTLS and a self-signed certificate.
+    /// These are Bridge's factory ports; users can change them in Bridge, so
+    /// unlike Gmail/iCloud this prefill becomes a normal user-managed server
+    /// (persisted, editable in Settings ▸ Servers), never a reserved built-in.
+    static func protonBridgeDefaults(certificateFile: String?) -> MailServer {
+        MailServer(name: protonBridgeName,
+                   imapHost: "127.0.0.1", imapPort: 1143,
+                   smtpHost: "127.0.0.1", smtpPort: 1025,
+                   patterns: protonBridgePatterns,
+                   imapTLSType: "STARTTLS", smtpTLSType: "STARTTLS",
+                   certificateFile: certificateFile)
+    }
+
+    /// Bridge's PEM certificate on disk, for mbsync's `CertificateFile`:
+    /// Bridge v3's location first, then legacy v2's. Neither existing (Bridge
+    /// not installed yet) falls back to the v3 default path — Bridge writes it
+    /// on first launch, so an account saved BEFORE installing Bridge comes
+    /// good on its own once Bridge is set up.
+    static func protonBridgeCertificate(home: String = NSHomeDirectory(),
+                                        exists: (String) -> Bool = { FileManager.default.fileExists(atPath: $0) }) -> String {
+        let candidates = [
+            "\(home)/Library/Application Support/protonmail/bridge-v3/cert.pem",
+            "\(home)/Library/Application Support/protonmail/bridge/cert.pem",
+        ]
+        return candidates.first(where: exists) ?? candidates[0]
+    }
 
     /// The implicit built-in presets. Accounts cite them by name; they are
     /// never stored in config.json (any stray stored copy is dropped on load),

@@ -87,6 +87,30 @@ final class MbsyncConfigTests: XCTestCase {
         XCTAssertFalse(rc.contains("STARTTLS"))
     }
 
+    // MARK: - CertificateFile (Proton Bridge's self-signed localhost cert)
+
+    func test_certificateFile_rendersBetweenTLSTypeAndAuthMechs_quoted() {
+        // Quoted on purpose: the Bridge cert path contains "Application Support".
+        let server = MailServer.protonBridgeDefaults(
+            certificateFile: "/Users/me/Library/Application Support/protonmail/bridge-v3/cert.pem")
+        let account = serverAccount(server: "Proton Bridge")
+        let rc = MbsyncConfig.generate(servers: [server], accounts: [account])
+        let golden = """
+        TLSType STARTTLS
+        CertificateFile "/Users/me/Library/Application Support/protonmail/bridge-v3/cert.pem"
+        AuthMechs LOGIN
+        """
+        XCTAssertTrue(rc.contains(golden), "generated:\n\(rc)")
+        XCTAssertTrue(rc.contains("Port 1143"))
+        XCTAssertTrue(rc.contains("\"!All Mail\""),
+                      "All Mail duplicates every synced message — excluded like Gmail's virtual labels")
+    }
+
+    func test_noCertificateFile_lineOmitted() {
+        let rc = MbsyncConfig.generate(servers: [.gmail], accounts: [account(auth: .password)])
+        XCTAssertFalse(rc.contains("CertificateFile"))
+    }
+
     // MARK: - Vault exclusion (BACKUPS.md §2.1 — defense-in-depth)
 
     func test_generatedPatterns_excludeVault() {

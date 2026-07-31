@@ -91,13 +91,18 @@ enum MbsyncConfig {
             // Single-quote the path: it lives under "~/Library/Application Support",
             // whose space would otherwise split the `cat` argument.
             let passCmd = "cat '\(tokenURL(for: account).path)'"
+            // Extra trusted cert (Proton Bridge's self-signed localhost cert):
+            // the bundled mbsync links its own OpenSSL, so keychain trust
+            // doesn't reach it — the PEM path must be spelled out. Quoted: the
+            // Bridge cert lives under "Application Support".
+            let certLine = server.certificateFile.map { "\nCertificateFile \"\($0)\"" } ?? ""
             blocks.append("""
             IMAPAccount \(channel)
             Host \(server.imapHost)
             Port \(server.imapPort)
             User \(account.username)
             PassCmd "\(passCmd)"
-            TLSType \(server.imapTLSType ?? "IMAPS")
+            TLSType \(server.imapTLSType ?? "IMAPS")\(certLine)
             AuthMechs \(authMech)
 
             IMAPStore \(channel)-remote

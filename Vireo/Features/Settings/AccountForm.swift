@@ -2,7 +2,8 @@ import SwiftUI
 
 /// Reusable account add/edit form (presented from Settings, the sidebar's New
 /// Account, and embedded in the onboarding wizard's account step).
-/// Type-first: Gmail → OAuth/password, no server fields; IMAP → server picker +
+/// Type-first: Gmail → OAuth/password, no server fields; Proton → prefilled
+/// localhost Bridge server + Bridge-password guidance; IMAP → server picker +
 /// host/port (with "New Server…" to define one inline).
 ///
 /// Two presentations over the same fields + save pipeline:
@@ -26,7 +27,7 @@ struct AccountForm: View {
     /// wizard advances here; sheet callers rely on the dismiss instead.
     let onSaved: (Account) -> Void
 
-    enum AccountType: String, CaseIterable { case gmail = "Gmail", icloud = "iCloud", imap = "IMAP" }
+    enum AccountType: String, CaseIterable { case gmail = "Gmail", icloud = "iCloud", proton = "Proton", imap = "IMAP" }
     private static let newServerTag = "__new__"
 
     @State private var draft: Account
@@ -37,6 +38,11 @@ struct AccountForm: View {
     @State private var serverChoice: String
     @State private var newServer = MailServer(name: "", imapHost: "", imapPort: 993,
                                               smtpHost: "", smtpPort: 465)
+    /// The Proton segment's prefill (Bridge factory ports, editable for a
+    /// custom Bridge port setup) — used only until a "Proton Bridge" server
+    /// exists, after which the stored server is cited like any other.
+    @State private var protonServer = MailServer.protonBridgeDefaults(
+        certificateFile: MailServer.protonBridgeCertificate())
     @State private var checking: StatusInfo?
     @State private var failConfirm = false
 
@@ -47,23 +53,28 @@ struct AccountForm: View {
         self.original = original; self.isNew = isNew
         self.presentation = presentation; self.onSaved = onSaved
         _draft = State(initialValue: original)
-        // Type-first: a new form starts on Gmail; editing derives the segment
-        // from the server the account cites (the built-in names are reserved —
-        // "Gmail"/"iCloud" ARE those account types, anything else is IMAP).
-        let type: AccountType
-        switch (isNew, original.server) {
-        case (true, _):        type = .gmail
-        case (_, "Gmail"):     type = .gmail
-        case (_, "iCloud"):    type = .icloud
-        default:               type = .imap
-        }
-        _accountType = State(initialValue: type)
+        _accountType = State(initialValue: Self.derivedType(isNew: isNew, server: original.server))
         // Gmail defaults to OAuth ("Sign in with Google") — the bundled SASL
         // xoauth2 plugin lets mbsync sync with it (see Packaging/sasl-xoauth2).
         // iCloud and IMAP are password-only (finalize/resolveAuth ignore this
         // state for them). Editing an existing account keeps whatever it uses.
         _authMethod = State(initialValue: isNew ? .oauth : original.auth)
         _serverChoice = State(initialValue: original.server.isEmpty ? Self.newServerTag : original.server)
+    }
+
+    /// Type-first: a new form starts on Gmail; editing derives the segment
+    /// from the server the account cites. The built-in names are reserved —
+    /// "Gmail"/"iCloud" ARE those account types — and "Proton Bridge" is the
+    /// Proton prefill's fixed name (a normal user server, but the segment
+    /// key). Anything else is IMAP. Pure — pinned in ProtonServerTests.
+    nonisolated static func derivedType(isNew: Bool, server: String) -> AccountType {
+        switch (isNew, server) {
+        case (true, _):                         return .gmail
+        case (_, "Gmail"):                      return .gmail
+        case (_, "iCloud"):                     return .icloud
+        case (_, MailServer.protonBridgeName):  return .proton
+        default:                                return .imap
+        }
     }
 
     var body: some View {
@@ -121,6 +132,11 @@ struct AccountForm: View {
                 if accountType == .imap {
                     LabeledField(label: "Username", text: $draft.username)
                     imapServerSection
+                }
+                // Proton signs in to Bridge with the email address itself, so
+                // there is no Username field (mirrors iCloud).
+                if accountType == .proton {
+                    protonServerSection
                 }
                 authSection
                 // Per-account extras (identities, folder roles) appear when
@@ -333,6 +349,34 @@ struct AccountForm: View {
         }
     }
 
+    /// True once a "Proton Bridge" server has been saved — from then on the
+    /// Proton segment cites it (edit it in Settings ▸ Servers) instead of
+    /// offering the prefill fields.
+    private var hasStoredProtonServer: Bool {
+        state.servers.contains { $0.name == MailServer.protonBridgeName }
+    }
+
+    /// Proton's "server" is the local Bridge app: localhost + Bridge's factory
+    /// ports, prefilled but editable (Bridge lets users change its ports). Once
+    /// saved it's a normal user-managed server, summarized here like the IMAP
+    /// path's picker summary.
+    @ViewBuilder private var protonServerSection: some View {
+        if let s = state.servers.first(where: { $0.name == MailServer.protonBridgeName }) {
+            HStack {
+                Spacer()
+                Text("IMAP \(s.imapHost):\(s.imapPort)  ·  SMTP \(s.smtpHost):\(s.smtpPort)")
+                    .font(.caption2).foregroundStyle(.secondary)
+            }
+        } else {
+            LabeledField(label: "IMAP host", text: $protonServer.imapHost)
+            LabeledField(label: "IMAP port", text: $protonServer.imapPort.asText)
+            LabeledField(label: "SMTP host", text: $protonServer.smtpHost)
+            LabeledField(label: "SMTP port", text: $protonServer.smtpPort.asText)
+            Tip("Bridge's factory ports are prefilled — if you changed them in Bridge's settings, match them here. Both connections use STARTTLS, which Bridge requires.", icon: "network")
+                .frame(maxWidth: .infinity, alignment: .leading)
+        }
+    }
+
     @ViewBuilder private var authSection: some View {
         if accountType == .gmail {
             LabeledPicker(label: "Sign-in method", selection: $authMethod) {
@@ -350,6 +394,11 @@ struct AccountForm: View {
             // IMAP/SMTP clients; an app-specific password is the only auth.
             LabeledField(label: "App-specific password", text: $password, secure: true)
             icloudAppPasswordHelper
+        } else if accountType == .proton {
+            // Bridge generates a local password per account — the Proton
+            // account password never works here (and Vireo should never see it).
+            LabeledField(label: "Bridge password", text: $password, secure: true)
+            protonBridgeHelper
         } else {
             LabeledField(label: "Password", text: $password, secure: true)
         }
@@ -433,10 +482,43 @@ struct AccountForm: View {
         .background(RoundedRectangle(cornerRadius: Theme.radius).fill(Color.secondary.opacity(0.08)))
     }
 
+    /// Proton's own guide for installing and configuring the Bridge app — the
+    /// prerequisite for everything on this pane.
+    private static let protonBridgeDocsURL = URL(string: "https://proton.me/support/protonmail-bridge-install")!
+
+    /// In-app guidance for the Proton pane — Proton Mail has no public IMAP;
+    /// the local Bridge app (included with paid Proton plans) is the supported
+    /// path. Mirrors `icloudAppPasswordHelper`; the link is a `HoverLinkText`
+    /// per the STYLEGUIDE's text-link treatment.
+    private var protonBridgeHelper: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Label("Proton Mail connects through the Proton Mail Bridge app — your Proton password won't work here.", systemImage: "info.circle")
+                .font(.caption.weight(.medium))
+            Text("""
+            1.  Install Proton Mail Bridge (included with paid Proton plans) and sign in.
+            2.  Let Bridge install its certificate in your keychain when it asks — Vireo's secure connection to it depends on that.
+            3.  In Bridge, open your account's Mailbox details and copy the Bridge password into the field above.
+            4.  Keep Bridge running — it's the local relay Vireo syncs through.
+            """)
+                .font(.caption).foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+            HoverLinkText(text: "Set up Proton Mail Bridge", font: .caption,
+                          help: "Opens Proton's Bridge installation guide in your browser") {
+                openURL(Self.protonBridgeDocsURL)
+            }
+        }
+        .padding(10)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(RoundedRectangle(cornerRadius: Theme.radius).fill(Color.secondary.opacity(0.08)))
+    }
+
     private var canSave: Bool {
         guard !draft.address.isEmpty else { return false }
         if accountType == .imap && serverChoice == Self.newServerTag {
             return !newServer.name.isEmpty && !newServer.imapHost.isEmpty
+        }
+        if accountType == .proton && !hasStoredProtonServer {
+            return !protonServer.imapHost.isEmpty && !protonServer.smtpHost.isEmpty
         }
         return true
     }
@@ -504,6 +586,17 @@ struct AccountForm: View {
             a.server = "iCloud"         // implicit built-in server; not stored
             // Password-only: Apple offers no OAuth for third-party IMAP/SMTP.
             a.authMethod = .password
+        case .proton:
+            // First Proton account stores the (possibly port-edited) prefill
+            // as a real user server; later ones cite it. The name is forced so
+            // segment derivation and the citation can't drift apart.
+            if !hasStoredProtonServer {
+                var server = protonServer
+                server.name = MailServer.protonBridgeName
+                inlineServer = server
+            }
+            a.server = MailServer.protonBridgeName
+            a.authMethod = .password    // Bridge-generated password; no OAuth
         case .imap:
             if serverChoice == Self.newServerTag {
                 inlineServer = newServer
@@ -536,6 +629,13 @@ struct AccountForm: View {
             // to the Apple Account; the address routes to it). The pane shows
             // no Username field, so `username` is the address here.
             return Target(server: .icloud, username: username)
+        case .proton:
+            // Bridge signs in with the full email address (no Username field
+            // on the pane, so `username` is the address here). Verification
+            // needs Bridge running — the "Save Anyway" fallback covers saving
+            // before Bridge is set up.
+            let server = state.servers.first { $0.name == MailServer.protonBridgeName } ?? protonServer
+            return Target(server: server, username: username)
         case .imap:
             if serverChoice == Self.newServerTag { return Target(server: newServer, username: username) }
             guard let s = state.servers.first(where: { $0.name == serverChoice }) else {
@@ -545,15 +645,18 @@ struct AccountForm: View {
         }
     }
 
-    /// Save-time credential hygiene, pure (pinned in ICloudAccountFormTests).
-    /// iCloud app-specific passwords ride the clipboard with stray SURROUNDING
-    /// whitespace, so the iCloud pane trims the edges — the xxxx-xxxx-xxxx-xxxx
-    /// hyphens are part of the password and are never touched, and interior
-    /// whitespace is left to `saveAccount`'s shared strip-and-retry (which
-    /// exists for Google's space-grouped app passwords). Other account types
-    /// pass through untouched.
+    /// Save-time credential hygiene, pure (pinned in ICloudAccountFormTests /
+    /// ProtonServerTests). iCloud app-specific passwords and Proton Bridge
+    /// passwords ride the clipboard with stray SURROUNDING whitespace, so
+    /// those panes trim the edges — interior characters are never touched
+    /// (iCloud's hyphens are part of the password; interior whitespace is left
+    /// to `saveAccount`'s shared strip-and-retry, which exists for Google's
+    /// space-grouped app passwords). Other account types pass through untouched.
     nonisolated static func normalizedCredential(_ raw: String, type: AccountType) -> String {
-        type == .icloud ? raw.trimmingCharacters(in: .whitespacesAndNewlines) : raw
+        switch type {
+        case .icloud, .proton: return raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        case .gmail, .imap:    return raw
+        }
     }
 
     private func resolveAuth(server: MailServer, password: String) async throws -> SMTPClient.Auth {
