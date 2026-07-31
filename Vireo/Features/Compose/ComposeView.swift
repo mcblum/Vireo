@@ -286,6 +286,13 @@ struct ComposeView: View {
                 topBar
                 Divider()
                 headerFields
+                    // The recipient autocomplete hangs BELOW this row as an
+                    // overlay — without the lift, the editor's AppKit text
+                    // view (a LATER sibling) composites over the dropdown's
+                    // lower half and body text reads through it (the message
+                    // list's listBar.zIndex lesson, same bug over
+                    // ThreadTableView).
+                    .zIndex(10)
                 Divider()
                 ZStack(alignment: .trailing) {
                     FormatBar(controller: editor)
