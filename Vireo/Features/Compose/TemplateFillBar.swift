@@ -28,42 +28,52 @@ struct TemplateFillBar: View {
     private var field: TemplateVariables.Field { session.fields[index] }
 
     var body: some View {
-        HStack(spacing: 12) {
-            VStack(alignment: .leading, spacing: 2) {
-                Text("\(session.templateName) — \(index + 1) of \(session.fields.count)")
-                    .font(.caption2).foregroundStyle(.tertiary)
+        // Progress caption ABOVE the row, then the field name baseline-
+        // aligned to the input's FIRST line (Matt's line-height find): a
+        // single-line input reads as one row with its label, and a growing
+        // multiline box keeps the label pinned to its top line for free.
+        VStack(alignment: .leading, spacing: 4) {
+            Text("\(session.templateName) — \(index + 1) of \(session.fields.count)")
+                .font(.caption2).foregroundStyle(.tertiary)
+            HStack(alignment: .firstTextBaseline, spacing: 12) {
                 Text(field.name).font(.callout.weight(.semibold))
                     .lineLimit(1).truncationMode(.tail)
-            }
-            .frame(minWidth: 120, alignment: .leading)
+                    .frame(minWidth: 120, alignment: .leading)
 
-            input
-                .frame(maxWidth: 340, alignment: .leading)
+                input
+                    .frame(maxWidth: 340, alignment: .leading)
 
-            Spacer(minLength: 8)
+                Spacer(minLength: 8)
 
-            Button("Skip") { onCommit(nil) }
-            // Return advances: text kinds submit through the focused field's
-            // onSubmit; choice/date have no submitting field, so Next carries
-            // the default action THERE (never on text kinds — a focused
-            // field's Return would double-fire and skip a step).
-            switch field.kind {
-            case .choice, .date:
-                Button("Next") { commit() }
-                    .buttonStyle(.borderedProminent)
-                    .keyboardShortcut(.defaultAction)
-                    .disabled(!committable)
-            case .text, .multiline:
-                Button("Next") { commit() }
-                    .buttonStyle(.borderedProminent)
-                    .disabled(!committable)
+                // The buttons keep center alignment among THEMSELVES (the ✕
+                // is an icon with no useful baseline); the group rides the
+                // row's baseline via Skip's.
+                HStack(spacing: 8) {
+                    Button("Skip") { onCommit(nil) }
+                    // Return advances: text kinds submit through the focused
+                    // field's onSubmit; choice/date have no submitting field,
+                    // so Next carries the default action THERE (never on text
+                    // kinds — a focused field's Return would double-fire and
+                    // skip a step).
+                    switch field.kind {
+                    case .choice, .date:
+                        Button("Next") { commit() }
+                            .buttonStyle(.borderedProminent)
+                            .keyboardShortcut(.defaultAction)
+                            .disabled(!committable)
+                    case .text, .multiline:
+                        Button("Next") { commit() }
+                            .buttonStyle(.borderedProminent)
+                            .disabled(!committable)
+                    }
+                    HoverIconButton(action: onCancel) {
+                        Image(systemName: "xmark").font(.caption).foregroundStyle(.secondary)
+                    }
+                    .help("Stop filling — remaining blanks stay as placeholders")
+                    // Esc anywhere in the bar bows out.
+                    .keyboardShortcut(.cancelAction)
+                }
             }
-            HoverIconButton(action: onCancel) {
-                Image(systemName: "xmark").font(.caption).foregroundStyle(.secondary)
-            }
-            .help("Stop filling — remaining blanks stay as placeholders")
-            // Esc anywhere in the bar bows out.
-            .keyboardShortcut(.cancelAction)
         }
         .padding(.horizontal, 24).padding(.vertical, 12)
         // The Typeform beat: each field slides up into place. Identity comes
