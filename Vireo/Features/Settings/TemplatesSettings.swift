@@ -262,11 +262,12 @@ private struct TemplateEditor: View {
             Self.builderWidthBounds.upperBound)
     }
     /// The panel's rendered width: the user's chosen width, capped so the
-    /// editor never drops below its floor — a narrow window squeezes the
-    /// PANEL, never shoves the split view's columns off the window edges.
+    /// editor NEVER drops below its floor. No lower clamp — when the window
+    /// can't fit floor+panel, the PANEL is what shrinks (the first version's
+    /// max(240,…) floor re-created the reader-pane squeeze: below ~540pt the
+    /// panel held 240 and the editor got the sliver).
     private func panelWidth(available: CGFloat) -> CGFloat {
-        min(clampedBuilderWidth, max(Self.builderWidthBounds.lowerBound,
-                                     available - Self.editorFloor))
+        max(0, min(clampedBuilderWidth, available - Self.editorFloor))
     }
 
     struct EditingToken: Identifiable {
@@ -297,6 +298,71 @@ private struct TemplateEditor: View {
         // compress — the split view shoves content off BOTH window edges).
         GeometryReader { geo in
         HStack(spacing: 0) {
+            editorColumn
+            if let editing = editingToken {
+                Divider()
+                TokenBuilderCard(
+                    initial: editing.field,
+                    onApply: { field in
+                        closeBuilder()
+                        controller.rewriteToken(in: editing.range,
+                                                with: TemplateVariables.tokenString(for: field))
+                    },
+                    onCancel: { closeBuilder() })
+                    .frame(width: panelWidth(available: geo.size.width))
+                    // Rebuild the panel when a DIFFERENT token is clicked.
+                    .id(editing.id)
+                    // Drag-resizable like the assistant panel: the handle
+                    // straddles the divider as a zero-layout-width overlay.
+                    .overlay(alignment: .leading) {
+                        InspectorResizeHandle(width: $builderWidth,
+                                              bounds: Self.builderWidthBounds)
+                            .frame(width: 12)
+                            .frame(maxHeight: .infinity)
+                            .offset(x: -6.5)
+                    }
+            }
+        }
+        // Pin to the measured size and CLIP: children with hard intrinsic
+        // minimums (LabeledField's 150pt input, FormatBar) must never paint
+        // past the window edge, whatever the compression.
+        .frame(width: geo.size.width, alignment: .leading)
+        .clipped()
+        }
+        .onAppear {
+            // Click-to-edit: a caret landing inside a token opens the builder.
+            controller.tokenEditHandler = { range in
+                openBuilder(forTokenAt: range)
+            }
+        }
+        .onReceive(draft.$body.dropFirst()) {
+            state.updateTemplateBody(template.id, body: $0)
+            // Any body edit invalidates the panel's stored range — close it
+            // (Apply already cleared it before rewriting, so this only fires
+            // for real typing while the panel is open).
+            if editingToken != nil { closeBuilder() }
+        }
+        .onChange(of: subjectText) {
+            // Debounced like the body — a per-keystroke saveConfig would
+            // rewrite config.json continuously.
+            subjectDebounce?.cancel()
+            subjectDebounce = Task { [subjectText] in
+                try? await Task.sleep(nanoseconds: 500_000_000)
+                guard !Task.isCancelled else { return }
+                state.updateTemplateSubject(template.id, subject: subjectText)
+            }
+        }
+        .onDisappear {
+            subjectDebounce?.cancel()
+            state.updateTemplateSubject(template.id, subject: subjectText)
+            state.flushTemplateBodySave()
+        }
+    }
+
+    /// The editor column: subject row, format bar, the compose editor stack.
+    /// Flexible width with layout priority — it wins the space fight; the
+    /// builder panel yields (the reader-pane rule).
+    private var editorColumn: some View {
             VStack(spacing: 0) {
             HStack(spacing: 10) {
                 // Height pinned to Theme.toolbarHeight so this row's divider
@@ -345,60 +411,9 @@ private struct TemplateEditor: View {
                 SlashCommandMenu(controller: controller)
                 LinkEntryField(controller: controller)
             }
-            }
-            if let editing = editingToken {
-                Divider()
-                TokenBuilderCard(
-                    initial: editing.field,
-                    onApply: { field in
-                        closeBuilder()
-                        controller.rewriteToken(in: editing.range,
-                                                with: TemplateVariables.tokenString(for: field))
-                    },
-                    onCancel: { closeBuilder() })
-                    .frame(width: panelWidth(available: geo.size.width))
-                    // Rebuild the panel when a DIFFERENT token is clicked.
-                    .id(editing.id)
-                    // Drag-resizable like the assistant panel: the handle
-                    // straddles the divider as a zero-layout-width overlay.
-                    .overlay(alignment: .leading) {
-                        InspectorResizeHandle(width: $builderWidth,
-                                              bounds: Self.builderWidthBounds)
-                            .frame(width: 12)
-                            .frame(maxHeight: .infinity)
-                            .offset(x: -6.5)
-                    }
-            }
         }
-        }
-        .onAppear {
-            // Click-to-edit: a caret landing inside a token opens the builder.
-            controller.tokenEditHandler = { range in
-                openBuilder(forTokenAt: range)
-            }
-        }
-        .onReceive(draft.$body.dropFirst()) {
-            state.updateTemplateBody(template.id, body: $0)
-            // Any body edit invalidates the panel's stored range — close it
-            // (Apply already cleared it before rewriting, so this only fires
-            // for real typing while the panel is open).
-            if editingToken != nil { closeBuilder() }
-        }
-        .onChange(of: subjectText) {
-            // Debounced like the body — a per-keystroke saveConfig would
-            // rewrite config.json continuously.
-            subjectDebounce?.cancel()
-            subjectDebounce = Task { [subjectText] in
-                try? await Task.sleep(nanoseconds: 500_000_000)
-                guard !Task.isCancelled else { return }
-                state.updateTemplateSubject(template.id, subject: subjectText)
-            }
-        }
-        .onDisappear {
-            subjectDebounce?.cancel()
-            state.updateTemplateSubject(template.id, subject: subjectText)
-            state.flushTemplateBodySave()
-        }
+        .frame(maxWidth: .infinity)
+        .layoutPriority(1)
     }
 
     private func insertToken(_ inner: String, thenEdit: Bool = false) {

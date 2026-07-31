@@ -962,6 +962,16 @@ struct RootView: View {
             Group {
                 if state.queryWorkbenchActive {
                     QueryWorkbenchView()
+                } else if state.sidebarSelection == "scheduled" {
+                    // The Scheduled nest's rows open in the COMPOSER, so the
+                    // reader has nothing to show here — a stale previously-
+                    // selected message under the compose slab read as a bug
+                    // (field find 2026-07-30). Quiet empty state instead.
+                    ContentUnavailableView {
+                        Label("Scheduled", systemImage: "paperplane")
+                    } description: {
+                        Text("Messages here are waiting to send. Click one to review or edit it — it opens in the composer.")
+                    }
                 } else {
                     ReaderView()
                 }
