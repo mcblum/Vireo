@@ -45,19 +45,22 @@ struct TemplateFillBar: View {
         VStack(alignment: .leading, spacing: 4) {
             Text("\(session.templateName) — \(index + 1) of \(session.fields.count)")
                 .font(.caption2).foregroundStyle(.tertiary)
-            HStack(alignment: .firstTextBaseline, spacing: 12) {
+            // TOP alignment, not baseline (owner ruling on the multiline
+            // look): label, the input's FIRST line, and the buttons share one
+            // line; a growing box extends DOWNWARD under stationary controls.
+            HStack(alignment: .top, spacing: 12) {
                 Text(field.name).font(.callout.weight(.semibold))
                     .lineLimit(1).truncationMode(.tail)
                     .frame(minWidth: 120, alignment: .leading)
+                    .padding(.top, 5)   // optical: match the field's first text line
 
                 input
                     .frame(maxWidth: 340, alignment: .leading)
 
                 Spacer(minLength: 8)
 
-                // The buttons keep center alignment among THEMSELVES (the ✕
-                // is an icon with no useful baseline); the group rides the
-                // row's baseline via Back's.
+                // The buttons keep center alignment among THEMSELVES and pin
+                // to the row TOP beside the input's first line.
                 HStack(spacing: 8) {
                     Button("Back") { onBack() }
                         .disabled(index == 0)
@@ -129,7 +132,7 @@ struct TemplateFillBar: View {
                     .lineLimit(3...6)
                     .focused($focused)
                     .onSubmit { commit() }
-                Text("↩ next · ⌘↩ new line").font(.caption2).foregroundStyle(.tertiary)
+                Text("↩ next · ⇧↩ new line").font(.caption2).foregroundStyle(.tertiary)
             }
         case .choice(let options):
             // First option preselected (Next accepts it); picking a different
@@ -182,15 +185,16 @@ struct TemplateFillBar: View {
         }
     }
 
-    /// ⌘↩ inserts a newline at the CARET in the multi-line field (owner
-    /// ruling — it submitted before). An NSEvent monitor (the
+    /// ⇧↩ or ⌘↩ inserts a newline at the CARET in the multi-line field
+    /// (owner rulings — both submitted before). An NSEvent monitor (the
     /// RecipientBackspace precedent) because SwiftUI can't reach the field
     /// editor's insertion point; scoped to this bar instance's lifetime and
     /// guarded to the field editor so it can't touch other responders.
     private func installNewlineMonitorIfNeeded() {
         guard case .multiline = field.kind, newlineMonitor == nil else { return }
         newlineMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { event in
-            guard event.keyCode == 36, event.modifierFlags.contains(.command),
+            guard event.keyCode == 36,
+                  !event.modifierFlags.intersection([.command, .shift]).isEmpty,
                   let editor = NSApp.keyWindow?.firstResponder as? NSTextView,
                   editor.isFieldEditor else { return event }
             editor.insertNewlineIgnoringFieldEditor(nil)
