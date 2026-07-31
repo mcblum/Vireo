@@ -105,24 +105,34 @@ struct TemplateFillBar: View {
             }
         case .choice(let options):
             // First option preselected (Next accepts it); picking a different
-            // one commits in the same gesture (the Typeform beat).
-            Menu {
-                ForEach(options, id: \.self) { option in
-                    Button(option) { onCommit(option) }
+            // one commits in the same gesture (the Typeform beat). The inner
+            // HStack + trailing Spacer pins the intrinsic-width menu to the
+            // slot's LEADING edge, where every other input starts — a flex
+            // frame's alignment quietly centered it (field find).
+            HStack(spacing: 0) {
+                Menu {
+                    ForEach(options, id: \.self) { option in
+                        Button(option) { onCommit(option) }
+                    }
+                } label: {
+                    HStack {
+                        Text(text.isEmpty ? "Choose…" : text)
+                        Image(systemName: "chevron.up.chevron.down").font(.caption2)
+                    }
                 }
-            } label: {
-                HStack {
-                    Text(text.isEmpty ? "Choose…" : text)
-                    Image(systemName: "chevron.up.chevron.down").font(.caption2)
-                }
+                .menuStyle(.borderlessButton)
+                .fixedSize()
+                Spacer(minLength: 0)
             }
-            .menuStyle(.borderlessButton)
-            .fixedSize()
         case .date:
-            DatePicker("", selection: $date, displayedComponents: .date)
-                .datePickerStyle(.field)
-                .labelsHidden()
-                .focused($focused)
+            HStack(spacing: 0) {
+                DatePicker("", selection: $date, displayedComponents: .date)
+                    .datePickerStyle(.field)
+                    .labelsHidden()
+                    .focused($focused)
+                    .fixedSize()
+                Spacer(minLength: 0)
+            }
         }
     }
 
