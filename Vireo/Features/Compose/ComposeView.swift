@@ -394,7 +394,10 @@ struct ComposeView: View {
                 HoverIconButton(action: {
                     if let id = state.popOutCompose() { openWindow(id: "compose", value: id) }
                 }) {
-                    Image(systemName: "macwindow").font(.body).foregroundStyle(.secondary)
+                    // The standard opens-in-new glyph (up-forward arrow in a
+                    // square) — "macwindow" read as a generic window, not as
+                    // "this pops out" (owner request).
+                    Image(systemName: "arrow.up.forward.square").font(.body).foregroundStyle(.secondary)
                 }
                 .help("Open in separate window")
 
