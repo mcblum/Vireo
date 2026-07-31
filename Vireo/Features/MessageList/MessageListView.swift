@@ -321,12 +321,37 @@ struct MessageListView: View {
                                                 deleteForever: deleteForeverConfirmed))
     }
 
-    /// The second half of the modifier chain. Split from `listColumnCore` at
-    /// an arbitrary midpoint because ONE expression carrying all ~30 modifiers
-    /// exceeds the type-checker's budget (it was borderline for years — the
-    /// SidebarView lesson — and the 0.0.55 scheduled branch tipped it). Each
-    /// computed property gets its own inference budget.
-    private var standardBody: some View {
+    /// The narrow-mode titlebar button row: edges pinned to the search bar
+    /// below via measured math (toolbar insets differ by launch state and
+    /// macOS version); ComposeCoveredGate on the CONTENT (the item itself
+    /// must stay contributed, or the titlebar collapses). Its own function —
+    /// a separate type-inference context — because this expression inside
+    /// the body chain is what blew the CI runner's smaller checker budget
+    /// (local Xcode passed; macos-15's toolchain didn't. Third dose of the
+    /// SidebarView medicine).
+    private var narrowToolbarRow: some View {
+        HStack(spacing: 12) {
+            refreshButton(compact: false)
+            summarizeButton(compact: false)
+            Spacer(minLength: 0)
+            composeButton(compact: false)
+        }
+        .padding(.leading, max(searchSpanLo - toolbarRowX, 0))
+        .frame(width: max(searchSpanHi - toolbarRowX, 10), alignment: .leading)
+        .background(WindowXSpanReader { lo, _ in
+            if abs(lo - toolbarRowX) > 0.5 { toolbarRowX = lo }
+        })
+        // Sit low in the strip, toward the search bar (system centers
+        // toolbar items high relative to our header underneath).
+        .offset(y: 6)
+        .modifier(ComposeCoveredGate())
+    }
+
+    /// Second third of the modifier chain (see standardBody). Split because
+    /// ONE expression carrying all ~30 modifiers exceeds the type-checker's
+    /// budget — and the CI runner's budget is SMALLER than local Xcode's, so
+    /// each piece must clear the lower bar.
+    private var listColumnMid: some View {
         listColumnCore
         // Trusting/untrusting a sender ("Not Spam", Settings) re-badges rows right away,
         // so the list's pill always agrees with the activity pane's "Trusted". The Task
@@ -334,46 +359,24 @@ struct MessageListView: View {
         .onReceive(state.senderRules.objectWillChange) { Task { @MainActor in rebuildVerdicts() } }
         // Narrow mode: refresh/summarize (leading) + compose (trailing) render
         // in the titlebar strip above THIS column (macOS per-column toolbar
-        // sections) — see listBar. Wide mode keeps them inline beside search.
+        // sections) — see listBar/narrowToolbarRow. Wide mode keeps them
+        // inline beside search. sharedBackgroundVisibility(.hidden) strips
+        // macOS 26's glass capsule chrome (older macOS never drew it).
         .toolbar {
             if isTwoRowColumn && !state.showLaunchOverlay {
-                // sharedBackgroundVisibility(.hidden) strips macOS 26's glass
-                // capsule chrome so the buttons keep Vireo's own icon style
-                // (older macOS never drew the capsules to begin with).
-                // ONE item sized to the measured column width (the toolbar is a
-                // window-wide strip — placements/spacers align to the WINDOW, so
-                // "right edge of the column" has to be built inside the item).
-                let row = HStack(spacing: 12) {
-                    refreshButton(compact: false)
-                    summarizeButton(compact: false)
-                    Spacer(minLength: 0)
-                    composeButton(compact: false)
-                }
-                // Both edges pinned to the search bar below: inner leading
-                // padding walks the row right to the field's left edge; the
-                // frame ends at the field's right edge. Pure measured math —
-                // toolbar insets differ by launch state and macOS version.
-                .padding(.leading, max(searchSpanLo - toolbarRowX, 0))
-                .frame(width: max(searchSpanHi - toolbarRowX, 10), alignment: .leading)
-                .background(WindowXSpanReader { lo, _ in
-                    if abs(lo - toolbarRowX) > 0.5 { toolbarRowX = lo }
-                })
-                // Sit low in the strip, toward the search bar (system centers
-                // toolbar items high relative to our header underneath).
-                .offset(y: 6)
-                // Compose covers the strip too — the buttons go hover/click-dead
-                // with the rest of the column. Gated on the ITEM's content: the
-                // toolbar item itself must stay contributed, or the titlebar
-                // collapses (see ComposeCoveredGate).
-                .modifier(ComposeCoveredGate())
                 if #available(macOS 26.0, *) {
-                    ToolbarItem(placement: .navigation) { row }
+                    ToolbarItem(placement: .navigation) { narrowToolbarRow }
                         .sharedBackgroundVisibility(.hidden)
                 } else {
-                    ToolbarItem(placement: .navigation) { row }
+                    ToolbarItem(placement: .navigation) { narrowToolbarRow }
                 }
             }
         }
+    }
+
+    /// Final third of the modifier chain (splits documented on listColumnMid).
+    private var standardBody: some View {
+        listColumnMid
         // Reminder set/cancelled → refresh the bell overlay. (A ViewModifier,
         // not inline onReceive+onAppear — the body chain is at the
         // type-checker's limit; adding the 0.0.55 scheduled branch tipped it.)
