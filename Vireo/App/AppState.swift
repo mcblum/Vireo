@@ -2390,16 +2390,33 @@ final class AppState: ObservableObject {
 
     // MARK: Template folders (one level, ruled 2026-07-30)
 
-    /// Every folder name in use, in DISPLAY order: the persisted order first
-    /// (filtered to folders that still exist), then any unlisted newcomers
-    /// alphabetically. Drives the pane's sections and the Move to Folder menu.
+    /// Every folder, in DISPLAY order: the persisted order first (EMPTY
+    /// folders included — a folder is first-class once created, like sidebar
+    /// groups; it never vanishes just because its last member moved out),
+    /// then unlisted names that appear on templates, alphabetically. Drives
+    /// the pane's sections and the Move to Folder menu.
     var templateFolders: [String] {
-        let existing = Set(templates.compactMap(\.folder))
-        let ordered = templateFolderOrder.filter { existing.contains($0) }
-        let rest = existing.subtracting(ordered).sorted {
-            $0.localizedCaseInsensitiveCompare($1) == .orderedAscending
+        var seen = Set<String>()
+        var ordered: [String] = []
+        for name in templateFolderOrder where seen.insert(name.lowercased()).inserted {
+            ordered.append(name)
         }
+        let rest = Set(templates.compactMap(\.folder))
+            .filter { !seen.contains($0.lowercased()) }
+            .sorted { $0.localizedCaseInsensitiveCompare($1) == .orderedAscending }
         return ordered + rest
+    }
+
+    /// Create an EMPTY folder (the list's container menu). No-op on a blank
+    /// or duplicate name.
+    func createTemplateFolder(_ name: String) {
+        let trimmed = name.trimmingCharacters(in: .whitespaces)
+        guard !trimmed.isEmpty,
+              !templateFolders.contains(where: {
+                  $0.caseInsensitiveCompare(trimmed) == .orderedSame
+              }) else { return }
+        templateFolderOrder = templateFolders + [trimmed]
+        saveConfig()
     }
 
     /// Drag-reorder a folder to `index` within the folder strip (insertion

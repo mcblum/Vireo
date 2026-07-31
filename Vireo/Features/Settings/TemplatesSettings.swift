@@ -17,6 +17,7 @@ struct TemplatesSettings: View {
     @State private var renameText = ""
     @State private var deleting: Template?
     @State private var newFolderForID: UUID?
+    @State private var creatingEmptyFolder = false
     @State private var newFolderText = ""
     @State private var renamingFolder: String?
     @State private var renameFolderText = ""
@@ -129,6 +130,13 @@ struct TemplatesSettings: View {
                                            onMove: handleFolderMove)
                 }
                 .padding(8)
+                .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            // Empty-space container menu (row menus win where they exist —
+            // DESIGN.md context-menu rule; owner ask 2026-07-31).
+            .contextMenu {
+                Button("New Template") { addTemplate() }
+                Button("New Folder…") { newFolderText = ""; creatingEmptyFolder = true }
             }
             Divider()
             HStack {
@@ -144,15 +152,21 @@ struct TemplatesSettings: View {
         // Folder alerts live on the LIST node — the pane root already carries
         // the template rename/delete pair (one presenter per node).
         .alert("New Folder", isPresented: Binding(
-            get: { newFolderForID != nil },
-            set: { if !$0 { newFolderForID = nil; newFolderText = "" } }
+            get: { newFolderForID != nil || creatingEmptyFolder },
+            set: { if !$0 { newFolderForID = nil; creatingEmptyFolder = false; newFolderText = "" } }
         )) {
             TextField("Name", text: $newFolderText)
             Button("Create") {
-                if let id = newFolderForID { state.moveTemplate(id, toFolder: newFolderText) }
-                newFolderForID = nil; newFolderText = ""
+                if let id = newFolderForID {
+                    state.moveTemplate(id, toFolder: newFolderText)   // move-into flow
+                } else {
+                    state.createTemplateFolder(newFolderText)         // empty folder (container menu)
+                }
+                newFolderForID = nil; creatingEmptyFolder = false; newFolderText = ""
             }
-            Button("Cancel", role: .cancel) { newFolderForID = nil; newFolderText = "" }
+            Button("Cancel", role: .cancel) {
+                newFolderForID = nil; creatingEmptyFolder = false; newFolderText = ""
+            }
         }
         .modifier(TemplateFolderAlerts(state: state,
                                        renamingFolder: $renamingFolder,
