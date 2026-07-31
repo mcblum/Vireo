@@ -20,6 +20,21 @@ struct ReleaseNote: Identifiable {
 enum ReleaseNotes {
     static let all: [ReleaseNote] = [
         ReleaseNote(
+            version: "0.0.55",
+            date: "July 2026",
+            headline: "Everything you send looks right, whenever you want it sent",
+            changes: [
+                "Replies finally quote properly. When you reply to a rich HTML email, the recipient now sees their own message quoted below yours \u{2014} formatting, images and all \u{2014} under the standard \u{201C}On \u{2026} wrote:\u{201D} line, instead of a plain-text flattening of it. Want to trim the quote? The band below the editor has a one-way Edit as Text that melts it into editable text.",
+                "Send Later. The clock beside Send offers smart times (This Evening, Tomorrow Morning \u{2014} and Monday Morning when a weekend is in the way) or any custom date and time. Scheduled mail waits in a new Scheduled nest in the sidebar; open one to review or edit it \u{2014} it stays scheduled, shows when it goes, and offers Send Now and Cancel Send. Sends fire while Vireo is running \u{2014} Apple Mail\u{2019}s model \u{2014} and one that came due while Vireo was closed goes out at next launch, with the usual undo window.",
+                "Templates. Reusable messages live in Settings \u{25B8} Templates \u{2014} organized in folders, inserted by typing \u{201C}/\u{201D} and a name in the composer (or from the Message menu, or right-click). A template can fill the subject and recipients, and carry blanks: text, multi-line, dropdown choices, and dates in your choice of format. Blanks are asked Typeform-style in a footer bar \u{2014} type, Return, done, with Back to revisit \u{2014} while automatic ones ({{to.first}}, {{my.name}}, {{date}}) just fill themselves and stay live until you edit them.",
+                "Templates compose: embed one template inside another \u{2014} keep your disclaimer as its own template, reference it anywhere, edit it once. Blanks inside an embedded template are asked along with the rest. Templates also export and import as files, so you can share them.",
+                "Blanks are built visually: click any {{blank}} in the template editor and a side panel opens with a name field, a type picker, a real option-list editor with drag-to-reorder \u{2014} no syntax to memorize.",
+                "A new Small text style \u{2014} fine print for disclaimers and trailing notes, in the format menu and as /small.",
+                "Right-click any address chip \u{2014} in the composer\u{2019}s To/Cc fields or a message\u{2019}s header \u{2014} for the same menu everywhere: copy the address, start a new message, filter mail involving them.",
+                "The vault can now let go: Settings \u{25B8} Backups \u{2019} new retention picker prunes vault-only copies older than 1, 2, or 5 years (Keep Forever remains the default, and mail visible in Fallen is never touched). Changing it tells you what the next sweep would remove before anything happens.",
+                "Under the hood: scheduled sends survive relaunches safely (a failed send waits for you rather than silently retrying at 3am), attachments on saved drafts now survive relaunch too, and a batch of layout, focus and cursor fixes across the new surfaces.",
+            ]),
+        ReleaseNote(
             version: "0.0.54",
             date: "July 2026",
             headline: "Pictures, properly",
