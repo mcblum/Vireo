@@ -112,7 +112,7 @@ check that ignores Vault and All Mail copies. See the engine's header doc.
 - **Trash-folder resolution happens at execution time** on both sides (trash
   and restore use the same explicit-override-or-LIST resolution), so undo
   records don't need to know server folder names in advance
-  (`AppState.resolveTrashAtExecution` sentinel).
+  (`TriageEngine.resolveTrashAtExecution` sentinel).
 
 ## The interactive lane (NotmuchClient)
 
@@ -153,9 +153,11 @@ is per data dir, so `--smoke`/test runs with `VIREO_DATA_DIR` never collide.
    the timer, the ↻ button, the queue's drain, the IDLE doorbell (IdleEngine —
    an IMAP server push requests a sync through the same serialized chain,
    scoped to the ringing account's INBOX and promoted to a full pass on
-   multi-account bursts), and (rarely) explicit awaited flows like send. If you think you need a sync "so
-   the change shows up", what you actually need is a tag (L1) — the list
-   already reflects tags.
+   multi-account bursts), and (rarely) explicit user flows like adding an
+   account, spam retrain, or Empty Trash. (Send does NOT sync: it appends the
+   sent copy to the local Sent maildir and reindexes — see OutboxEngine.) If
+   you think you need a sync "so the change shows up", what you actually need
+   is a tag (L1) — the list already reflects tags.
 4. **Events publish at action time, not execution time** — the undo log,
    assistant training, and any future listener record what the user *decided*,
    immediately.
@@ -178,8 +180,11 @@ is per data dir, so `--smoke`/test runs with `VIREO_DATA_DIR` never collide.
 - **Reconciles** (L3): they are the self-heal lane, already serialized behind
   sync completion, and they own the orphan-purge policy. They repair; the queue
   acts.
-- **Send** (`PendingSend` undo-hold → SMTP): a distinct pipeline with its own
-  undo semantics; validation happens at Send-click (see ComposeView).
+- **Send** (`PendingSend` undo-hold → SMTP, plus `ScheduledSendEngine` for
+  Send Later — scheduled drafts fire into the same `queueSend`/`performSend`
+  path with the 5s hold): a distinct pipeline with its own undo semantics;
+  validation happens at Send-click (see ComposeView), and again at fire time
+  for scheduled sends.
 
 ## Known gaps / future work
 
@@ -189,5 +194,3 @@ is per data dir, so `--smoke`/test runs with `VIREO_DATA_DIR` never collide.
   current pruning is correct in practice).
 - `.moveTo`/`.moveBack` pairs don't auto-cancel (rare; both execute, correct
   either way).
-- Sidebar unread counts and contact refresh still run interactive-lane;
-  flip to `.background` if they ever show up in the tripwire lines.

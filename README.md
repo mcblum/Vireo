@@ -64,6 +64,13 @@ Installed copies auto-update via Sparkle.
 - Rich **compose** with recipient autocomplete, attachments (drag-drop, inline
   images), signatures, reply/reply-all/forward with full quoting, and pop-out
   windows.
+- **Send Later** — schedule any message for a smart suggestion or a custom
+  time; scheduled mail waits in a Scheduled sidebar nest and stays editable
+  until it goes.
+- **Templates** — reusable messages with fill-in blanks and variables
+  (`{{to.first}}`, `{{date}}`), organized into folders and inserted by typing
+  `/` in the composer; templates can embed other templates and import/export
+  as files.
 - Contact cards backed by macOS Contacts plus harvested sender stats.
 - Spam screening with trusted senders and per-sender overrides, plus optional
   LLM-backed detection with a full audit log of every verdict.

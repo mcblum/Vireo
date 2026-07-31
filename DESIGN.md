@@ -74,7 +74,7 @@ not reach into the published arrays.
 
 AppState is the most-observed object in the app (~40 views hold it wholesale via
 `@EnvironmentObject`), so **every `@Published` write invalidates most of the
-window**. History: the file grew toward 4,000 lines, and multiple performance
+window**. History: the file grew past 4,300 lines, and multiple performance
 regressions traced to hot state or heavy work living on the root store. The
 remedy is the **numbered-cuts program** — engines extracted one responsibility at
 a time on a single consistent pattern (SyncEngine #1, AssistantEngine #2,
@@ -133,9 +133,11 @@ listeners subscribe in `subscribeToMailEvents()` and each does its own thing:
 the Assistant panel, the auto-filter — and every listener must react identically no
 matter the trigger. So a trigger **publishes**; it must not call the reactions directly.
 Adding a new reacting layer (or, one day, a plugin) is just another `sink` — you never
-touch the call sites. `MailEventSource` (`.user` / `.automatic`) lets a listener ignore
-the app's own automatic decisions (e.g. don't train the filter on the LLM's auto-verdicts
-— that's a feedback loop).
+touch the call sites. `MailEventSource` (`.user` / `.automatic` /
+`.workflow(name:runID:)`) lets a listener ignore the app's own automatic decisions
+(e.g. don't train the filter on the LLM's auto-verdicts — that's a feedback loop);
+`.workflow` carries the label + per-run id the undo log uses to group a firing's
+batch into one "Undo Workflow …".
 
 When you add a feature that should respond to one of these operations, subscribe to
 `mailEvents`; do not wedge a call into the operation.
@@ -334,9 +336,9 @@ Tokens live in `App/Theme.swift`. The reader's HTML typography lives in
 
 **Text Size (user setting).** Settings ▸ Advanced ▸ Text size (Small / Default /
 Large, `TextSize` in `App/TextSize.swift`, `@AppStorage("textSize")`) scales the
-**message-list row typography** (via `Theme.listBody/listSubject/listDetail/
-listSummary/listCaption(_:)` — row *height* scales in step via
-`Theme.listRowHeight`) and the **reader body** (reader.css `--body-size`,
+**message-list row typography** (via `Theme.listSender/listBody/listDetail/
+listSummary/listCaption(_:)` — the sender line is `listSender`, subject text
+uses `listBody`; row *height* scales in step via `Theme.listRowHeight`) and the **reader body** (reader.css `--body-size`,
 injected by `Theme.cssVariables(for:textSize:)`; the open message re-typesets
 when the setting changes). Compose and the sidebar are deliberately out of
 scope. It is a UserDefaults-backed setting on purpose: views re-render off
@@ -370,7 +372,7 @@ Constrained, Notion/Obsidian-style: a small format vocabulary
 `BlockStyle`, we don't offer it. Output is minimal semantic HTML.
 
 **Input methods, all routed through the same `BlockStyle`/`InlineStyle` commands:**
-- **Slash menu** — `/` at a line start opens a caret-anchored palette
+- **Slash menu** — `/` at a line start or after a space opens a caret-anchored palette
   (`Editor/SlashCommands.swift`, `SlashCommandMenu.swift`). Keys handled in the editor's
   `doCommandBy` (↑↓/Return/Tab/Esc). Slash commands come in exactly TWO
   classes (amended 0.0.55, owner ruling): **block transforms** bound to
@@ -379,9 +381,10 @@ Constrained, Notion/Obsidian-style: a small format vocabulary
   `insertTemplate` — the only current member). Insert-content commands are
   injected per-surface through `slashTemplateProvider` (composer-only; the
   Signature/Template editors leave it nil so a template can't insert into a
-  template), and their bodies ride verbatim like signatures. Nothing else —
-  a slash command never touches recipients, subject, or anything outside the
-  body.
+  template), and their bodies ride verbatim like signatures. The body splice
+  itself stays body-only; a template insert may additionally prefill
+  subject/To/Cc — but only into fields still EMPTY at insertion, never
+  overwriting what the user typed.
 - **⌘K** → link the selection (or insert the URL), `LinkEntryField.swift`. Links use the
   **brand accent** (`#7c4585` in outbound HTML), never system blue.
 - **Markdown shortcuts** (`# `, `## `, `> `, `- `, `1. `, ``` `code` ```) still fire on input.
@@ -410,31 +413,41 @@ bodies written in this same constrained editor — never per-account strings.
   no insertion. Unsubscribe-mailto composes stay signature-free on purpose.
 
 **Templates (Settings ▸ Templates, 0.0.55)** are the same library pattern with
-the nouns changed: `Template {id, name, subject?, folder?, body}`,
-metadata in `config.json`, bodies under
+the nouns changed: `Template {id, name, subject?, folder?, trigger?, to?, cc?,
+body}`, metadata in `config.json`, bodies under
 `Application Support/Vireo/Templates/<id>.body` (`TemplateStore`, same codec),
 the identical master-detail pane — plus ONE level of folders (collapsible
 groups, Move to Folder on the row menu; folders are organization, deleting one
 never deletes templates). They differ from signatures in HOW they insert: at
-the caret, on demand, via the composer's slash menu (`/` + the template's
-name — keywords derive from the name's words), and the optional subject fills
-the draft's subject only when it's still empty.
+the caret, on demand, three ways — the composer's slash menu (`/` + the
+template's name; keywords derive from the name's words, and the optional
+`trigger` alias matches FIRST, beating name collisions), Message ▸ Insert
+Template (targets the key window), or the editor's right-click menu. The
+optional subject fills the draft's subject only when it's still empty, and
+the To/Cc prefill likewise fills only empty recipient fields.
 
 **Template variables** (`TemplateVariables`, ruled 2026-07-30) are the compose
 DIALECT of the app's one double-brace grammar: same `{{…}}` shape as
 `WorkflowTemplate`, but phrase names are allowed (they ARE the field labels)
-and there are no fallback chains. Two tiers, the market-consensus design:
-auto variables (`{{to.first}}`, `{{to.name}}`, `{{my.name}}`, `{{date}}`)
-resolve silently from the draft — and stay LIVE (owner ruling): the resolved
-run keeps a `PMAutoVar` payload under a soft accent wash, re-resolves when
-the recipient changes (body and subject), demotes to plain prose the moment
-the user edits it, and finalizes as ordinary text at send. Unresolvable auto
-tokens are NEVER fill fields — they wait visibly and resolve the moment the
-draft can answer. Anything else is a FILL FIELD.
+and there are no fallback chains. Two tiers plus partials, the
+market-consensus design: auto variables (`{{to.first}}`, `{{to.name}}`,
+`{{my.first}}`, `{{my.name}}`, `{{date}}`) resolve silently from the draft —
+and stay LIVE (owner ruling): the resolved run keeps a `PMAutoVar` payload
+under a soft accent wash, re-resolves when the recipient changes (body and
+subject), demotes to plain prose the moment the user edits it, and finalizes
+as ordinary text at send. Unresolvable auto tokens are NEVER fill fields —
+they wait visibly and resolve the moment the draft can answer.
+`{{embed:Name}}` partials embed one template inside another: expanded
+recursively (cycle-safe, depth-capped) BEFORE field derivation, so an
+embedded template's blanks join the fill flow — never fill fields
+themselves; a missing or cyclic reference stays literal for the send-time
+confirm. Anything else is a FILL FIELD.
 Typed fields are the TextExpander primitive set (owner ruling — no
 nested/optional sections yet): `{{Name}}` text, `{{Name:multiline}}`,
-`{{Name:choice:A|B|C}}` dropdown, `{{Name:date}}`; an unknown "type" keyword
-just means the colon was part of a phrase name.
+`{{Name:choice:A|B|C}}` dropdown, `{{Name:date}}` — plus date output
+formats (`{{Name:date:short|iso|long-time|short-time}}`) and default
+payloads for text/multiline (`{{Name:text:default}}`); an unknown "type"
+keyword just means the colon was part of a phrase name.
 
 **The footer fill flow** (owner ruling): a template with fill fields inserts
 IMMEDIATELY with its tokens literal, the message pane LOCKS (hit-testing
@@ -442,8 +455,11 @@ off — you watch, you don't click), the current token highlights in the body
 (temporary layout-manager attributes, storage never dirties) and scrolls into
 view, and the composer's footer swaps to `TemplateFillBar` — one field at a
 time, Typeform-style: Return advances (choice: choosing advances; ⌥↩ for a
-newline in multi-line), Skip leaves the token literal, Esc bows out with the
-rest literal. The send gauntlet confirms before any literal `{{…}}` goes out
+newline in multi-line), Back revisits earlier fields (committed answers
+prefill), Skip leaves the token literal, Esc bows out with the rest literal.
+Each commit or Back rebuilds body+subject from the session's insertion-time
+base snapshot plus the committed values — a pure recompute, safe because the
+pane is locked. The send gauntlet confirms before any literal `{{…}}` goes out
 (the Superhuman warn-before-send). Nothing references a template by id, so
 deletion has no blast radius beyond the template itself.
 

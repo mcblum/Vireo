@@ -3,7 +3,7 @@
 Five layers: three suites in `VireoTests/`, the XCUITest suite in
 `VireoUITests/`, and the in-app `--smoke` self-test:
 
-1. **Unit tests** (default) — 300+ pure input→answer tests. No network, no
+1. **Unit tests** (default) — 1,650+ pure input→answer tests. No network, no
    subprocesses, no setup. They run on every `xcodebuild … test`.
 2. **IMAP integration tests** (`VireoTests/Integration/`) — the sync seam the
    unit tests can't see: a real IMAP server, real `mbsync`, real `notmuch`.
@@ -69,6 +69,33 @@ scripts/integration-test.sh --server
   `BundledTools` falls back to the Homebrew binaries (same as dev builds of the
   app). isync ≥ 1.5 (`TLSType` config syntax).
 - **Full Xcode + xcodegen** — same as building the app.
+
+## CI (GitHub Actions)
+
+`.github/workflows/ci.yml` runs two jobs on `macos-15` for every pull request
+and every push to `main`: **unit-tests** (the full `VireoTests` suite via
+`test -only-testing:VireoTests`, ad-hoc signed) and **self-smoke**
+(`scripts/self-smoke.sh`). Deliberately absent: the Docker integration suite
+(no Docker on hosted runners — those tests self-skip), the XCUITest ui-smoke
+suite (no interactive desktop), and release signing (secrets never go to
+hosted runners).
+
+**CI is the merge gate and the release gate.** `main` is protected — every
+change, including the maintainers', lands via a feature branch + pull request
+on GitHub, merged only after Actions CI is green. Releases are cut only AFTER
+the release commit is on `main` with GitHub Actions green: push → CI green →
+then `Packaging/make-release.sh`. Never cut from an unpushed or red tree.
+
+**Runner traps — local-green is NOT CI-green:**
+
+- **Type-check budget:** the hosted `macos-15` runner has a smaller Swift
+  type-check budget than local Xcode — a big SwiftUI modifier chain that
+  builds locally can fail CI type-checking. Split it into
+  sub-expressions/properties; break the expression up rather than bumping
+  timeouts.
+- **SDK gap:** macOS-26-SDK-only symbols need compile-time guards
+  (`#if compiler(>=6.2)` or `#if canImport(...)`) — `#available` only gates
+  runtime, not compilation on the runner's older SDK.
 
 ## What the fixture is
 
@@ -152,7 +179,10 @@ Conventions and traps (each one cost a debugging round):
 > **⚠️ EXPLICIT-RUN-ONLY. Runs synthesized UI on the CURRENT desktop — steals
 > focus, moves windows, quits any running Vireo. Run only when you are not
 > using the machine, or on a CI runner.** It never rides the default suite,
-> and the CI job is manual-trigger only.
+> and it is deliberately absent from GitHub Actions CI
+> (`.github/workflows/ci.yml`) — hosted runners have no interactive desktop.
+> The legacy GitLab config's manual-trigger ui-smoke job goes away with the
+> migration; run `scripts/ui-smoke.sh` on a spare Mac/VM instead.
 
 **Isolation (the whole point):** every test launches the app with
 `VIREO_DATA_DIR` pointing at a fresh per-test path under `/tmp` — zero

@@ -28,7 +28,7 @@ Set in the workflow editor's trigger picker (Settings ▸ Workflows):
 |---|---|
 | **Email is received** | New mail matching your condition arrives (the default) |
 | **Email is sent** | A copy of mail *you* sent matches the condition — good for auto-filing or follow-up tracking on outbound mail |
-| **Every day at a time** | Once a day, at a time you set, Vireo re-**Find**s everything currently matching the condition and acts on it — a sweep, not an arrival watch. The condition editor even relabels itself "Find" for this trigger, and the preview pane says "What today's 5:00 PM run would find and act on." Good for retention rules ("archive read newsletters older than 7 days, nightly") and digests. |
+| **Every day at a time** | Once a day, at a time you set, Vireo re-**Find**s everything currently matching the condition and acts on it — a sweep, not an arrival watch. The condition editor even relabels itself "Find" for this trigger, and the preview pane says "What today's 17:00 run would find and act on." Good for retention rules ("archive read newsletters older than 7 days, nightly") and digests. |
 | **A reminder fires** | A "Remind Me" or a snooze wakes up and the reminded message matches the condition — the escalation trigger ("a reminder on mail from the client fires → also ping the webhook that pages me"). If you re-snooze and it wakes again, it can escalate again — that's the point, not a bug. |
 
 There's also a fifth way to run a workflow that isn't a trigger at all:
@@ -61,7 +61,7 @@ training, and the activity log all keep working:
 | Archive / Trash / Mark spam / Mark read / Flag | The usual triage verbs — mark spam trains the filter like a click |
 | Add/remove tags | Power-user notmuch tags — feeds Nests and searches |
 | Notify | Posts a Vireo notification, with your template rendered in |
-| Set a reminder | `in 2 hours`, or at a specific time |
+| Set a reminder | `2h` (also `30m`, `1d`), or at a specific time |
 | Webhook | POSTs a templated body to a URL — Slack, Home Assistant, ntfy, n8n, anything that takes an HTTP POST |
 | **Ask model** | Sends a templated prompt to your configured assistant (Settings ▸ Assistant) and gets an answer back for later actions to use |
 
@@ -70,14 +70,18 @@ calls out to an LLM. The first time you enable a workflow that has an "Ask
 model" step, Vireo asks you once, plainly: *"Allow 'Invoice due dates' to use
 your assistant model?"* — naming exactly what leaves (whatever fields the
 prompt names; if it names the full message body, the alert says so), where it
-goes (your configured assistant server), and how many calls a day it's
-allowed (50 by default, and you can change the number right there, 1–500).
+goes (your configured assistant — an endpoint you run, or on-device Apple
+Intelligence, in which case nothing leaves your Mac), and how many calls a
+day it's allowed (50 by default, and you can change the number right there,
+1–500).
 That daily number **is** the consent — no budget means the action refuses to
 run, the same way an unauthorized webhook host refuses. Spend resets every
-day, survives you toggling the workflow off and on, and if you (or an agent)
-later change what the prompt asks for, the approval is cleared and you're
-asked again. When the budget runs out for the day, the action just skips
-quietly (logged, never a notification storm) until tomorrow.
+day, survives you toggling the workflow off and on, and if an agent later
+changes what the prompt asks for, the approval is cleared and you're asked
+again (your own edits in Settings keep the grant — you're the one who gave
+it; removing the last Ask-model step revokes it). When the budget runs out
+for the day, the action just skips quietly (logged, never a notification
+storm) until tomorrow.
 
 An "Ask model" action can't invent a folder to file mail into or a tag to
 apply out of thin air — if a later action uses the model's answer to choose a
