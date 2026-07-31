@@ -31,6 +31,14 @@ struct ContactChip: View {
             .popover(isPresented: $showCard, arrowEdge: .bottom) {
                 ContactCardView(person: person).environmentObject(state)
             }
+            // The shared address-chip verbs (AddressChipMenu — identical on
+            // compose recipient pills, per the one-chip-one-menu ruling),
+            // plus this surface's own: the card, for the click-averse.
+            .contextMenu {
+                AddressChipMenu(person: person)
+                Divider()
+                Button("Show Contact Card") { showCard = true }
+            }
     }
 }
 

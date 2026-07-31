@@ -169,6 +169,14 @@ struct RecipientTokenField: View {
         .overlay(Capsule().stroke(Theme.accent.opacity(selected ? 0 : 0.35)))
         .contentShape(Capsule())
         .onTapGesture { selectedPill = index }   // click selects; the × deletes
+        // The shared address-chip verbs (AddressChipMenu — identical on the
+        // reader's header chips; Kess's field find: right-click gave nothing
+        // here), plus this surface's own editing verb.
+        .contextMenu {
+            AddressChipMenu(person: recipient)
+            Divider()
+            Button("Remove") { remove(at: index) }
+        }
         // A pill is a clickable object inside an I-beam row — pointing hand
         // over it (STYLEGUIDE Rule #0). set() not push/pop: hover can move
         // pill→pill without a clean exit/enter ordering, which desyncs a
