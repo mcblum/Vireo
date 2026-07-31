@@ -141,6 +141,9 @@ final class AppState: ObservableObject {
     /// {id, name} metadata in config.json, rich bodies via `TemplateStore`,
     /// inserted in the composer through the slash menu.
     @Published var templates: [Template] = []
+    /// Template-folder display order (config-persisted; unlisted folders
+    /// append alphabetically — see `templateFolders`).
+    @Published var templateFolderOrder: [String] = []
     /// Mail automations (trigger → condition → actions) — see Workflow and
     /// WorkflowEngine.swift. Persisted in config.json; runtime state
     /// (seen-watermark, receipts) lives in its own stores. Since §8 this is the
@@ -970,6 +973,7 @@ final class AppState: ObservableObject {
         savedSearches = cfg.savedSearches
         signatures = hydratedSignatures(cfg.signatures)
         templates = hydratedTemplates(cfg.templates)
+        templateFolderOrder = cfg.templateFolderOrder
         // §8: fold any stored NotificationPipelines into workflows (once). The
         // save below drops `pipelines` from config.json, so this is idempotent;
         // migrated enabled pipelines stay enabled and prime silently on the
@@ -1015,7 +1019,7 @@ final class AppState: ObservableObject {
     private var currentConfig: MailConfig {
         MailConfig(servers: servers, accounts: accounts, groups: groups,
                    savedSearches: savedSearches, signatures: signatures,
-                   templates: templates,
+                   templates: templates, templateFolderOrder: templateFolderOrder,
                    pipelines: [],   // §8: pipelines now live in `workflows` (marked .pipeline)
                    workflows: workflows,
                    authorizedWebhookHosts: authorizedWebhookHosts,
@@ -1042,6 +1046,7 @@ final class AppState: ObservableObject {
         savedSearches = cfg.savedSearches
         signatures = hydratedSignatures(cfg.signatures)
         templates = hydratedTemplates(cfg.templates)
+        templateFolderOrder = cfg.templateFolderOrder
         // §8 migration applies to pasted JSON too — a power user may still have
         // a `pipelines` array; fold it into workflows (the save below drops it).
         workflows = PipelineWorkflowMigration.migrate(pipelines: cfg.pipelines,
@@ -2363,21 +2368,76 @@ final class AppState: ObservableObject {
 
     // MARK: Template folders (one level, ruled 2026-07-30)
 
-    /// Every folder name in use, sorted — drives the pane's sections and the
-    /// Move to Folder menu.
+    /// Every folder name in use, in DISPLAY order: the persisted order first
+    /// (filtered to folders that still exist), then any unlisted newcomers
+    /// alphabetically. Drives the pane's sections and the Move to Folder menu.
     var templateFolders: [String] {
-        Array(Set(templates.compactMap(\.folder))).sorted {
+        let existing = Set(templates.compactMap(\.folder))
+        let ordered = templateFolderOrder.filter { existing.contains($0) }
+        let rest = existing.subtracting(ordered).sorted {
             $0.localizedCaseInsensitiveCompare($1) == .orderedAscending
         }
+        return ordered + rest
     }
 
-    func moveTemplate(_ id: UUID, toFolder folder: String?) {
-        guard let i = templates.firstIndex(where: { $0.id == id }) else { return }
+    /// Drag-reorder a folder to `index` within the folder strip (insertion
+    /// semantics — the SidebarDnD slot model).
+    func moveTemplateFolder(_ name: String, toIndex index: Int) {
+        var order = templateFolders
+        guard let from = order.firstIndex(of: name) else { return }
+        order.remove(at: from)
+        order.insert(name, at: min(max(from < index ? index - 1 : index, 0), order.count))
+        templateFolderOrder = order
+        saveConfig()
+    }
+
+    /// Move a template to a folder (nil = top level), optionally to a precise
+    /// slot within that section (nil = keep position / append on section
+    /// change). The templates ARRAY is the order truth within each section.
+    func moveTemplate(_ id: UUID, toFolder folder: String?, atIndex slot: Int? = nil) {
+        guard let reordered = Self.reorderedTemplates(templates, moving: id,
+                                                      toFolder: folder, atIndex: slot)
+        else { return }
+        templates = reordered
+        if let value = reordered.first(where: { $0.id == id })?.folder,
+           !templateFolderOrder.contains(value) {
+            templateFolderOrder = templateFolders   // adopt + append the newcomer
+        }
+        saveConfig()
+    }
+
+    /// The pure move arithmetic (test-pinned — "pure logic in nonisolated
+    /// statics"). `slot` is an INSERTION index in the pre-removal section
+    /// (SidebarDnD semantics): dragging downward within one section shifts by
+    /// one once the item is removed (the moveAccount idiom). nil = no change.
+    nonisolated static func reorderedTemplates(_ templates: [Template], moving id: UUID,
+                                               toFolder folder: String?,
+                                               atIndex slot: Int?) -> [Template]? {
+        guard let from = templates.firstIndex(where: { $0.id == id }) else { return nil }
         let trimmed = folder?.trimmingCharacters(in: .whitespaces)
         let value = (trimmed?.isEmpty ?? true) ? nil : trimmed
-        guard templates[i].folder != value else { return }
-        templates[i].folder = value
-        saveConfig()
+        guard templates[from].folder != value || slot != nil else { return nil }
+        var adjustedSlot = slot
+        if let slot, templates[from].folder == value,
+           let preIdx = templates.filter({ $0.folder == value })
+               .firstIndex(where: { $0.id == id }),
+           preIdx < slot {
+            adjustedSlot = slot - 1
+        }
+        var out = templates
+        var moved = out.remove(at: from)
+        moved.folder = value
+        let section = out.enumerated().filter { $0.element.folder == value }
+        let target: Int
+        if let adjustedSlot, adjustedSlot < section.count {
+            target = section[adjustedSlot].offset
+        } else if let last = section.last {
+            target = last.offset + 1
+        } else {
+            target = out.count
+        }
+        out.insert(moved, at: min(target, out.count))
+        return out
     }
 
     func renameTemplateFolder(_ oldName: String, to newName: String) {
@@ -2386,6 +2446,7 @@ final class AppState: ObservableObject {
         for i in templates.indices where templates[i].folder == oldName {
             templates[i].folder = trimmed
         }
+        templateFolderOrder = templateFolderOrder.map { $0 == oldName ? trimmed : $0 }
         saveConfig()
     }
 
@@ -2395,6 +2456,7 @@ final class AppState: ObservableObject {
         for i in templates.indices where templates[i].folder == name {
             templates[i].folder = nil
         }
+        templateFolderOrder.removeAll { $0 == name }
         saveConfig()
     }
 

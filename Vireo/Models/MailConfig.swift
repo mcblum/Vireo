@@ -9,7 +9,8 @@ struct MailConfig: Codable {
     var groups: [MailGroup]
     var savedSearches: [SavedSearch]
     var signatures: [Signature]   // {id, name} metadata only — bodies are keyed-archive files (SignatureStore)
-    var templates: [Template]     // {id, name} metadata only — bodies are keyed-archive files (TemplateStore)
+    var templates: [Template]     // metadata only — bodies are keyed-archive files (TemplateStore); ARRAY ORDER = display order within each folder
+    var templateFolderOrder: [String]   // display order of template folders (names; unlisted append alphabetically)
     var pipelines: [NotificationPipeline]   // notification rules on search semantics
     var workflows: [Workflow]     // mail automations (trigger → condition → actions)
     var authorizedWebhookHosts: [String]   // per-host consent for the workflow `webhook` egress
@@ -20,7 +21,7 @@ struct MailConfig: Codable {
 
     init(servers: [MailServer], accounts: [Account], groups: [MailGroup] = [],
          savedSearches: [SavedSearch] = [], signatures: [Signature] = [],
-         templates: [Template] = [],
+         templates: [Template] = [], templateFolderOrder: [String] = [],
          pipelines: [NotificationPipeline] = [], workflows: [Workflow] = [],
          authorizedWebhookHosts: [String] = [],
          defaultAccount: String? = nil, llm: LLMConfig? = nil,
@@ -31,6 +32,7 @@ struct MailConfig: Codable {
         self.savedSearches = savedSearches
         self.signatures = signatures
         self.templates = templates
+        self.templateFolderOrder = templateFolderOrder
         self.pipelines = pipelines
         self.workflows = workflows
         self.authorizedWebhookHosts = authorizedWebhookHosts
@@ -41,7 +43,7 @@ struct MailConfig: Codable {
     }
 
     // Decode tolerantly so older config.json (no "groups"/"llm"/… key) still loads.
-    enum CodingKeys: String, CodingKey { case servers, accounts, groups, savedSearches, signatures, templates, pipelines, workflows, authorizedWebhookHosts, defaultAccount, llm, mcp, diagnostics }
+    enum CodingKeys: String, CodingKey { case servers, accounts, groups, savedSearches, signatures, templates, templateFolderOrder, pipelines, workflows, authorizedWebhookHosts, defaultAccount, llm, mcp, diagnostics }
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         servers = try c.decodeIfPresent([MailServer].self, forKey: .servers) ?? []
@@ -50,6 +52,7 @@ struct MailConfig: Codable {
         savedSearches = try c.decodeIfPresent([SavedSearch].self, forKey: .savedSearches) ?? []
         signatures = try c.decodeIfPresent([Signature].self, forKey: .signatures) ?? []
         templates = try c.decodeIfPresent([Template].self, forKey: .templates) ?? []
+        templateFolderOrder = try c.decodeIfPresent([String].self, forKey: .templateFolderOrder) ?? []
         pipelines = try c.decodeIfPresent([NotificationPipeline].self, forKey: .pipelines) ?? []
         workflows = try c.decodeIfPresent([Workflow].self, forKey: .workflows) ?? []
         authorizedWebhookHosts = try c.decodeIfPresent([String].self, forKey: .authorizedWebhookHosts) ?? []

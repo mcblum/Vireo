@@ -32,6 +32,10 @@ enum DropContainer: Equatable, Hashable {
     /// The token builder's choice-option list (TokenBuilderCard) — its own
     /// SidebarDragState instance, so its drags never touch the sidebar's.
     case tokenOptions
+    /// The Templates pane's lists (own drag-state instance): items within a
+    /// folder section (nil = top level), and the folder strip itself.
+    case templates(String?)
+    case templateFolders
 }
 
 /// An insertion point within a container — `index` is where the dragged item
@@ -323,6 +327,7 @@ func isAccountDragID(_ id: String?) -> Bool {
     guard let id else { return false }
     return !id.hasPrefix("folder:") && !id.hasPrefix("nest:") && !id.hasPrefix("group:")
         && !id.hasPrefix("section:") && !id.hasPrefix("smart:") && !id.hasPrefix("option:")
+        && !id.hasPrefix("template:") && !id.hasPrefix("tfolder:")
 }
 
 /// Section headers serve TWO drags, like group rows: a SECTION drag reorders

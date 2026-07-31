@@ -88,6 +88,65 @@ final class TemplateTests: XCTestCase {
         XCTAssertEqual(tpl.slashKeywords, ["intro", "call", "v2"])
     }
 
+    // MARK: - Drag-reorder arithmetic (pure, SidebarDnD slot semantics)
+
+    private func tpl(_ name: String, folder: String? = nil) -> Template {
+        var t = Template(id: UUID(), name: name)
+        t.folder = folder
+        return t
+    }
+
+    func testReorderWithinSectionDownwardAdjustsForRemoval() {
+        let a = tpl("A"), b = tpl("B"), c = tpl("C")
+        // Drag A to the slot AFTER C (pre-removal insertion index 3).
+        let out = AppState.reorderedTemplates([a, b, c], moving: a.id,
+                                              toFolder: nil, atIndex: 3)
+        XCTAssertEqual(out?.map(\.name), ["B", "C", "A"])
+        // Drag C to slot 0.
+        let out2 = AppState.reorderedTemplates([a, b, c], moving: c.id,
+                                               toFolder: nil, atIndex: 0)
+        XCTAssertEqual(out2?.map(\.name), ["C", "A", "B"])
+    }
+
+    func testMoveIntoFolderAppendsAndAtSlotInserts() {
+        let a = tpl("A"), x = tpl("X", folder: "Work"), y = tpl("Y", folder: "Work")
+        // Drop onto the folder header → append (nil slot).
+        let out = AppState.reorderedTemplates([a, x, y], moving: a.id,
+                                              toFolder: "Work", atIndex: nil)
+        XCTAssertEqual(out?.filter { $0.folder == "Work" }.map(\.name), ["X", "Y", "A"])
+        // Drop into the expanded rows at slot 1 → between X and Y.
+        let out2 = AppState.reorderedTemplates([a, x, y], moving: a.id,
+                                               toFolder: "Work", atIndex: 1)
+        XCTAssertEqual(out2?.filter { $0.folder == "Work" }.map(\.name), ["X", "A", "Y"])
+        XCTAssertEqual(out2?.first { $0.name == "A" }?.folder, "Work")
+    }
+
+    func testMoveToTopLevelFromFolder() {
+        let a = tpl("A"), x = tpl("X", folder: "Work")
+        let out = AppState.reorderedTemplates([a, x], moving: x.id,
+                                              toFolder: nil, atIndex: 0)
+        XCTAssertEqual(out?.filter { $0.folder == nil }.map(\.name), ["X", "A"])
+        XCTAssertNil(out?.first { $0.name == "X" }?.folder)
+    }
+
+    func testNoOpMoveReturnsNil() {
+        let a = tpl("A")
+        XCTAssertNil(AppState.reorderedTemplates([a], moving: a.id,
+                                                 toFolder: nil, atIndex: nil))
+        XCTAssertNil(AppState.reorderedTemplates([a], moving: UUID(),
+                                                 toFolder: "Work", atIndex: nil))
+    }
+
+    func testFolderOrderRoundTripsThroughConfig() throws {
+        let cfg = MailConfig(servers: [], accounts: [],
+                             templates: [tpl("A", folder: "Zeta"), tpl("B", folder: "Alpha")],
+                             templateFolderOrder: ["Zeta", "Alpha"])
+        let back = try ConfigFile.parse(ConfigFile.jsonString(cfg))
+        XCTAssertEqual(back.templateFolderOrder, ["Zeta", "Alpha"])
+        // Old configs without the key decode to empty (alphabetical fallback).
+        XCTAssertTrue(try ConfigFile.parse(#"{"servers":[],"accounts":[]}"#).templateFolderOrder.isEmpty)
+    }
+
     func testUniqueNameSuffixing() {
         XCTAssertEqual(Signature.uniqueName("New Template", existing: []), "New Template")
         XCTAssertEqual(Signature.uniqueName("New Template",

@@ -823,7 +823,7 @@ struct SidebarView: View {
         case .group(let name):
             state.moveAccount(address, toGroup: name, at: index)
             expanded.insert(name)
-        case .folders, .nests, .groups, .sections, .smart, .tokenOptions:
+        case .folders, .nests, .groups, .sections, .smart, .tokenOptions, .templates, .templateFolders:
             break   // account drops never target these (accepts filter)
         }
     }
@@ -833,7 +833,7 @@ struct SidebarView: View {
         switch container {
         case .topLevel: state.moveAccount(address, toGroup: nil)
         case .group(let name): state.moveAccount(address, toGroup: name); expanded.insert(name)
-        case .folders, .nests, .groups, .sections, .smart, .tokenOptions:
+        case .folders, .nests, .groups, .sections, .smart, .tokenOptions, .templates, .templateFolders:
             break   // never a move-into target
         }
     }

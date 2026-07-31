@@ -24,6 +24,10 @@ struct TemplatesSettings: View {
     /// Session-collapsed folders (names). Session-only on purpose — a
     /// template library rarely outgrows one screen.
     @State private var collapsed: Set<String> = []
+    /// The list's OWN drag state (never the sidebar's — one live drag per
+    /// instance) + the drop-into ring's active folder.
+    @StateObject private var listDrag = SidebarDragState()
+    @State private var folderRingActive: String?
 
     private var selected: Template? { state.templates.first { $0.id == selectedID } }
 
@@ -77,19 +81,52 @@ struct TemplatesSettings: View {
         VStack(spacing: 0) {
             ScrollView {
                 VStack(spacing: 2) {
-                    // Top-level templates first, then folders alphabetically —
-                    // the one-level ruling: no nesting, ever.
-                    ForEach(state.templates.filter { $0.folder == nil }) { template in
+                    // Top-level templates first, then folders in display
+                    // order — the one-level ruling: no nesting, ever. Fully
+                    // drag-reorderable with the sidebar's placeholder-gap
+                    // machinery (own drag-state instance): reorder templates,
+                    // reorder folders, drop a template ONTO a folder header
+                    // (ring) or into its expanded rows.
+                    let topLevel = state.templates.filter { $0.folder == nil }
+                    ForEach(Array(topLevel.enumerated()), id: \.element.id) { i, template in
                         row(template)
+                            .reorderable(id: "template:\(template.id.uuidString)",
+                                         container: .templates(nil), index: i,
+                                         drag: listDrag,
+                                         accepts: { $0.hasPrefix("template:") },
+                                         onMove: handleTemplateMove)
                     }
-                    ForEach(state.templateFolders, id: \.self) { folder in
-                        folderHeader(folder)
+                    Color.clear.frame(height: 2)
+                        .reorderTailTarget(container: .templates(nil), index: topLevel.count,
+                                           drag: listDrag,
+                                           accepts: { $0.hasPrefix("template:") },
+                                           onMove: handleTemplateMove)
+                    ForEach(Array(state.templateFolders.enumerated()), id: \.element) { fi, folder in
+                        folderHeader(folder, index: fi)
                         if !collapsed.contains(folder) {
-                            ForEach(state.templates.filter { $0.folder == folder }) { template in
-                                row(template).padding(.leading, 14)
+                            let members = state.templates.filter { $0.folder == folder }
+                            ForEach(Array(members.enumerated()), id: \.element.id) { i, template in
+                                row(template)
+                                    .padding(.leading, 14)
+                                    .reorderable(id: "template:\(template.id.uuidString)",
+                                                 container: .templates(folder), index: i,
+                                                 drag: listDrag,
+                                                 accepts: { $0.hasPrefix("template:") },
+                                                 onMove: handleTemplateMove)
                             }
+                            Color.clear.frame(height: 2)
+                                .reorderTailTarget(container: .templates(folder), index: members.count,
+                                                   drag: listDrag,
+                                                   accepts: { $0.hasPrefix("template:") },
+                                                   onMove: handleTemplateMove)
                         }
                     }
+                    Color.clear.frame(height: 2)
+                        .reorderTailTarget(container: .templateFolders,
+                                           index: state.templateFolders.count,
+                                           drag: listDrag,
+                                           accepts: { $0.hasPrefix("tfolder:") },
+                                           onMove: handleFolderMove)
                 }
                 .padding(8)
             }
@@ -119,7 +156,7 @@ struct TemplatesSettings: View {
                                        deletingFolder: $deletingFolder))
     }
 
-    private func folderHeader(_ folder: String) -> some View {
+    private func folderHeader(_ folder: String, index: Int) -> some View {
         HoverRow(onTap: {
             if collapsed.contains(folder) { collapsed.remove(folder) } else { collapsed.insert(folder) }
         }) {
@@ -137,6 +174,39 @@ struct TemplatesSettings: View {
             Button("Rename Folder…") { renameFolderText = folder; renamingFolder = folder }
             Button("Delete Folder…") { deletingFolder = folder }
         }
+        // Folder drag (gap reorder among folders) + the drop-INTO ring for
+        // template drags — the sidebar's dual-role header pattern.
+        .modifier(ReorderGapVisuals(id: "tfolder:\(folder)", container: .templateFolders,
+                                    index: index, drag: listDrag))
+        .overlay(
+            RoundedRectangle(cornerRadius: Theme.controlRadius)
+                .strokeBorder(Theme.accent, lineWidth: 2)
+                .background(RoundedRectangle(cornerRadius: Theme.controlRadius)
+                    .fill(Theme.accent.opacity(0.12)))
+                .opacity(folderRingActive == folder ? 1 : 0)
+                .allowsHitTesting(false))
+        .onDrop(of: [.text], delegate: TemplateFolderHeaderDelegate(
+            folder: folder, index: index, drag: listDrag,
+            ringActive: $folderRingActive,
+            onDropTemplateIn: { id in
+                handleTemplateMove(id, .templates(folder), Int.max)   // append
+                collapsed.remove(folder)                              // show the landing
+            },
+            onMoveFolder: handleFolderMove))
+    }
+
+    /// Parse a "template:<uuid>" drag id into a slot-aware move.
+    private func handleTemplateMove(_ dragID: String, _ container: DropContainer, _ slot: Int) {
+        guard dragID.hasPrefix("template:"),
+              let uuid = UUID(uuidString: String(dragID.dropFirst("template:".count))),
+              case .templates(let folder) = container else { return }
+        state.moveTemplate(uuid, toFolder: folder, atIndex: slot == Int.max ? nil : slot)
+    }
+
+    /// Parse a "tfolder:<name>" drag id into a folder-strip reorder.
+    private func handleFolderMove(_ dragID: String, _ container: DropContainer, _ slot: Int) {
+        guard dragID.hasPrefix("tfolder:"), case .templateFolders = container else { return }
+        state.moveTemplateFolder(String(dragID.dropFirst("tfolder:".count)), toIndex: slot)
     }
 
     private func row(_ template: Template) -> some View {
@@ -189,6 +259,71 @@ struct TemplatesSettings: View {
     private func delete(_ template: Template) {
         state.deleteTemplate(template.id)
         if selectedID == template.id { selectedID = state.templates.first?.id }
+    }
+}
+
+/// The folder header's dual drop role, the sidebar's SectionHeaderDropDelegate
+/// pattern: a FOLDER drag reorders the folder strip (placeholder-gap UX, same
+/// midpoint math), a TEMPLATE drag drops INTO the folder (highlight ring,
+/// appended, folder expands to show the landing).
+private struct TemplateFolderHeaderDelegate: DropDelegate {
+    let folder: String
+    let index: Int
+    let drag: SidebarDragState
+    @Binding var ringActive: String?
+    let onDropTemplateIn: (String) -> Void
+    let onMoveFolder: (String, DropContainer, Int) -> Void
+
+    private var isFolderDrag: Bool { drag.draggedID?.hasPrefix("tfolder:") == true }
+    private var isTemplateDrag: Bool { drag.draggedID?.hasPrefix("template:") == true }
+
+    func validateDrop(info: DropInfo) -> Bool {
+        guard info.hasItemsConforming(to: [.text]) else { return false }
+        return isFolderDrag || isTemplateDrag
+    }
+
+    func dropEntered(info: DropInfo) {
+        if isTemplateDrag { ringActive = folder }
+    }
+
+    func dropExited(info: DropInfo) {
+        if ringActive == folder { ringActive = nil }
+    }
+
+    func dropUpdated(info: DropInfo) -> DropProposal? {
+        if isFolderDrag {
+            // Midpoint slot proposal against the folder strip (the shared
+            // proposeRowSlot is private to SidebarDnD — same math inline).
+            let mySlot = DropSlot(container: .templateFolders, index: index)
+            let gap: CGFloat = drag.gapOpen(at: mySlot) ? SidebarDnD.gapHeight : 0
+            let y = info.location.y - gap
+            let proposed = DropSlot(container: .templateFolders,
+                                    index: y > SidebarDnD.rowHeight / 2 ? index + 1 : index)
+            if drag.slot != proposed {
+                withAnimation(SidebarDnD.spring) { drag.slot = proposed }
+            }
+            return DropProposal(operation: .move)
+        }
+        if isTemplateDrag { return DropProposal(operation: .move) }
+        return DropProposal(operation: .forbidden)
+    }
+
+    func performDrop(info: DropInfo) -> Bool {
+        guard let id = drag.draggedID else { return false }
+        ringActive = nil
+        if id.hasPrefix("tfolder:") {
+            if let slot = drag.slot, slot.container == .templateFolders, !drag.isNoOp(slot) {
+                withAnimation(SidebarDnD.spring) { onMoveFolder(id, slot.container, slot.index) }
+            }
+            drag.end()
+            return true
+        }
+        if id.hasPrefix("template:") {
+            withAnimation(SidebarDnD.spring) { onDropTemplateIn(id) }
+            drag.end()
+            return true
+        }
+        return false
     }
 }
 
