@@ -364,12 +364,21 @@ struct MessageListView: View {
         // macOS 26's glass capsule chrome (older macOS never drew it).
         .toolbar {
             if isTwoRowColumn && !state.showLaunchOverlay {
+                // #if compiler: sharedBackgroundVisibility is a macOS 26 SDK
+                // symbol — #available only guards RUNTIME, so building against
+                // an older SDK (the CI runner's default Xcode) still fails to
+                // compile. Swift 6.2 == Xcode 26, the SDK that introduced it.
+                // (Same class of guard as AppleIntelligenceClient's canImport.)
+                #if compiler(>=6.2)
                 if #available(macOS 26.0, *) {
                     ToolbarItem(placement: .navigation) { narrowToolbarRow }
                         .sharedBackgroundVisibility(.hidden)
                 } else {
                     ToolbarItem(placement: .navigation) { narrowToolbarRow }
                 }
+                #else
+                ToolbarItem(placement: .navigation) { narrowToolbarRow }
+                #endif
             }
         }
     }
