@@ -47,10 +47,10 @@ final class ICloudAccountFormTests: XCTestCase {
 
     // MARK: - The segmented control
 
-    func test_accountTypeSegments_areGmailICloudProtonIMAP() {
+    func test_accountTypeSegments_areTheSixProviders() {
         // The onboarding wizard embeds the same form, so the segment list IS
-        // the wizard's account-type list too. Proton joined in 0.0.56.
+        // the wizard's account-type list too. Yahoo/AOL/Proton joined in 0.0.56.
         XCTAssertEqual(AccountForm.AccountType.allCases.map(\.rawValue),
-                       ["Gmail", "iCloud", "Proton", "IMAP"])
+                       ["Gmail", "iCloud", "Yahoo", "AOL", "Proton", "IMAP"])
     }
 }

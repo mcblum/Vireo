@@ -119,6 +119,21 @@ struct MailServer: Identifiable, Codable, Hashable {
         smtpHost: "smtp.mail.me.com", smtpPort: 587,
         smtpTLSType: "STARTTLS")
 
+    /// Yahoo Mail — real IMAP behind an app password (like iCloud, no OAuth
+    /// for third-party clients without a partner program). Both sides are
+    /// implicit TLS on the standard ports.
+    static let yahoo = MailServer(
+        name: "Yahoo",
+        imapHost: "imap.mail.yahoo.com", imapPort: 993,
+        smtpHost: "smtp.mail.yahoo.com", smtpPort: 465)
+
+    /// AOL Mail — Yahoo's infrastructure under the old brand, same
+    /// app-password model on AOL's own hostnames.
+    static let aol = MailServer(
+        name: "AOL",
+        imapHost: "imap.aol.com", imapPort: 993,
+        smtpHost: "smtp.aol.com", smtpPort: 465)
+
     // MARK: - Proton Mail Bridge (prefilled default — NOT an implicit built-in)
 
     /// The fixed name of the Proton prefill server. The account form's Proton
@@ -164,9 +179,10 @@ struct MailServer: Identifiable, Codable, Hashable {
     /// server picker — both render the user-managed `servers` list, which the
     /// load filter keeps builtin-free. `AppState.resolvedServers` folds a
     /// preset back in only while an account references it.
-    static let builtins: [MailServer] = [.gmail, .icloud]
+    static let builtins: [MailServer] = [.gmail, .icloud, .yahoo, .aol]
 
-    /// The built-in preset for `name`, if it is one ("Gmail" / "iCloud").
+    /// The built-in preset for `name`, if it is one ("Gmail" / "iCloud" /
+    /// "Yahoo" / "AOL").
     static func builtin(named name: String) -> MailServer? {
         builtins.first { $0.name == name }
     }

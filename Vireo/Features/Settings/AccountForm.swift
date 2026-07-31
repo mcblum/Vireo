@@ -27,7 +27,10 @@ struct AccountForm: View {
     /// wizard advances here; sheet callers rely on the dismiss instead.
     let onSaved: (Account) -> Void
 
-    enum AccountType: String, CaseIterable { case gmail = "Gmail", icloud = "iCloud", proton = "Proton", imap = "IMAP" }
+    enum AccountType: String, CaseIterable {
+        case gmail = "Gmail", icloud = "iCloud", yahoo = "Yahoo", aol = "AOL",
+             proton = "Proton", imap = "IMAP"
+    }
     private static let newServerTag = "__new__"
 
     @State private var draft: Account
@@ -64,14 +67,17 @@ struct AccountForm: View {
 
     /// Type-first: a new form starts on Gmail; editing derives the segment
     /// from the server the account cites. The built-in names are reserved —
-    /// "Gmail"/"iCloud" ARE those account types — and "Proton Bridge" is the
-    /// Proton prefill's fixed name (a normal user server, but the segment
-    /// key). Anything else is IMAP. Pure — pinned in ProtonServerTests.
+    /// "Gmail"/"iCloud"/"Yahoo"/"AOL" ARE those account types — and "Proton
+    /// Bridge" is the Proton prefill's fixed name (a normal user server, but
+    /// the segment key). Anything else is IMAP. Pure — pinned in
+    /// ProtonServerTests / YahooAolServerTests.
     nonisolated static func derivedType(isNew: Bool, server: String) -> AccountType {
         switch (isNew, server) {
         case (true, _):                         return .gmail
         case (_, "Gmail"):                      return .gmail
         case (_, "iCloud"):                     return .icloud
+        case (_, "Yahoo"):                      return .yahoo
+        case (_, "AOL"):                        return .aol
         case (_, MailServer.protonBridgeName):  return .proton
         default:                                return .imap
         }
@@ -394,6 +400,15 @@ struct AccountForm: View {
             // IMAP/SMTP clients; an app-specific password is the only auth.
             LabeledField(label: "App-specific password", text: $password, secure: true)
             icloudAppPasswordHelper
+        } else if accountType == .yahoo {
+            // App-password-only, the iCloud model — Yahoo offers no OAuth to
+            // third-party IMAP clients outside its partner program.
+            LabeledField(label: "App password", text: $password, secure: true)
+            yahooAppPasswordHelper
+        } else if accountType == .aol {
+            // Yahoo's infrastructure under the old brand — same model.
+            LabeledField(label: "App password", text: $password, secure: true)
+            aolAppPasswordHelper
         } else if accountType == .proton {
             // Bridge generates a local password per account — the Proton
             // account password never works here (and Vireo should never see it).
@@ -457,29 +472,77 @@ struct AccountForm: View {
     /// host (the appleid.apple.com paths redirect there).
     private static let appleAccountURL = URL(string: "https://account.apple.com/account/manage")!
 
-    /// In-app guidance for the iCloud pane — Apple requires an app-specific
-    /// password for third-party mail apps (there is no OAuth for IMAP/SMTP).
-    /// Mirrors `gmailAppPasswordHelper`; the link is a `HoverLinkText` per the
-    /// STYLEGUIDE's text-link treatment.
-    private var icloudAppPasswordHelper: some View {
+    /// Shared shape of the provider guidance boxes (iCloud/Yahoo/AOL app
+    /// passwords, Proton's Bridge): headline + numbered steps + one
+    /// `HoverLinkText` (the STYLEGUIDE's text-link treatment) in the quiet
+    /// rounded box. Gmail's box predates this and keeps its `Link` for now.
+    private func providerHelpBox(headline: String, steps: String,
+                                 linkText: String, linkHelp: String, url: URL) -> some View {
         VStack(alignment: .leading, spacing: 6) {
-            Label("Apple requires an app-specific password for mail apps like Vireo — your Apple Account password won't work here.", systemImage: "info.circle")
+            Label(headline, systemImage: "info.circle")
                 .font(.caption.weight(.medium))
-            Text("""
-            1.  Sign in at account.apple.com and open Sign-In and Security.
-            2.  Choose App-Specific Passwords and create one named “Vireo”.
-            3.  Paste it into the field above — keep the hyphens (xxxx-xxxx-xxxx-xxxx).
-            """)
+            Text(steps)
                 .font(.caption).foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
-            HoverLinkText(text: "Generate an app-specific password", font: .caption,
-                          help: "Opens account.apple.com in your browser") {
-                openURL(Self.appleAccountURL)
+            HoverLinkText(text: linkText, font: .caption, help: linkHelp) {
+                openURL(url)
             }
         }
         .padding(10)
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(RoundedRectangle(cornerRadius: Theme.radius).fill(Color.secondary.opacity(0.08)))
+    }
+
+    /// In-app guidance for the iCloud pane — Apple requires an app-specific
+    /// password for third-party mail apps (there is no OAuth for IMAP/SMTP).
+    private var icloudAppPasswordHelper: some View {
+        providerHelpBox(
+            headline: "Apple requires an app-specific password for mail apps like Vireo — your Apple Account password won't work here.",
+            steps: """
+            1.  Sign in at account.apple.com and open Sign-In and Security.
+            2.  Choose App-Specific Passwords and create one named “Vireo”.
+            3.  Paste it into the field above — keep the hyphens (xxxx-xxxx-xxxx-xxxx).
+            """,
+            linkText: "Generate an app-specific password",
+            linkHelp: "Opens account.apple.com in your browser",
+            url: Self.appleAccountURL)
+    }
+
+    /// Where Yahoo app passwords live (Account Security ▸ Generate and manage
+    /// app passwords).
+    private static let yahooSecurityURL = URL(string: "https://login.yahoo.com/account/security")!
+
+    /// In-app guidance for the Yahoo pane — Yahoo requires an app password
+    /// for third-party IMAP clients (the iCloud model).
+    private var yahooAppPasswordHelper: some View {
+        providerHelpBox(
+            headline: "Yahoo requires an app password for mail apps like Vireo — your Yahoo password won't work here.",
+            steps: """
+            1.  Sign in at login.yahoo.com and open Account Security.
+            2.  Choose Generate and manage app passwords and create one named “Vireo”.
+            3.  Paste the code into the field above.
+            """,
+            linkText: "Generate a Yahoo app password",
+            linkHelp: "Opens Yahoo Account Security in your browser",
+            url: Self.yahooSecurityURL)
+    }
+
+    /// Where AOL app passwords live (same page shape as Yahoo — one company).
+    private static let aolSecurityURL = URL(string: "https://login.aol.com/account/security")!
+
+    /// In-app guidance for the AOL pane — AOL runs on Yahoo's infrastructure
+    /// and uses the same app-password model.
+    private var aolAppPasswordHelper: some View {
+        providerHelpBox(
+            headline: "AOL requires an app password for mail apps like Vireo — your AOL password won't work here.",
+            steps: """
+            1.  Sign in at login.aol.com and open Account Security.
+            2.  Choose Generate and manage app passwords and create one named “Vireo”.
+            3.  Paste the code into the field above.
+            """,
+            linkText: "Generate an AOL app password",
+            linkHelp: "Opens AOL Account Security in your browser",
+            url: Self.aolSecurityURL)
     }
 
     /// Proton's own guide for installing and configuring the Bridge app — the
@@ -488,28 +551,19 @@ struct AccountForm: View {
 
     /// In-app guidance for the Proton pane — Proton Mail has no public IMAP;
     /// the local Bridge app (included with paid Proton plans) is the supported
-    /// path. Mirrors `icloudAppPasswordHelper`; the link is a `HoverLinkText`
-    /// per the STYLEGUIDE's text-link treatment.
+    /// path.
     private var protonBridgeHelper: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            Label("Proton Mail connects through the Proton Mail Bridge app — your Proton password won't work here.", systemImage: "info.circle")
-                .font(.caption.weight(.medium))
-            Text("""
+        providerHelpBox(
+            headline: "Proton Mail connects through the Proton Mail Bridge app — your Proton password won't work here.",
+            steps: """
             1.  Install Proton Mail Bridge (included with paid Proton plans) and sign in.
             2.  Let Bridge install its certificate in your keychain when it asks — Vireo's secure connection to it depends on that.
             3.  In Bridge, open your account's Mailbox details and copy the Bridge password into the field above.
             4.  Keep Bridge running — it's the local relay Vireo syncs through.
-            """)
-                .font(.caption).foregroundStyle(.secondary)
-                .fixedSize(horizontal: false, vertical: true)
-            HoverLinkText(text: "Set up Proton Mail Bridge", font: .caption,
-                          help: "Opens Proton's Bridge installation guide in your browser") {
-                openURL(Self.protonBridgeDocsURL)
-            }
-        }
-        .padding(10)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(RoundedRectangle(cornerRadius: Theme.radius).fill(Color.secondary.opacity(0.08)))
+            """,
+            linkText: "Set up Proton Mail Bridge",
+            linkHelp: "Opens Proton's Bridge installation guide in your browser",
+            url: Self.protonBridgeDocsURL)
     }
 
     private var canSave: Bool {
@@ -586,6 +640,12 @@ struct AccountForm: View {
             a.server = "iCloud"         // implicit built-in server; not stored
             // Password-only: Apple offers no OAuth for third-party IMAP/SMTP.
             a.authMethod = .password
+        case .yahoo:
+            a.server = "Yahoo"          // implicit built-in server; not stored
+            a.authMethod = .password    // app password — the iCloud model
+        case .aol:
+            a.server = "AOL"            // implicit built-in server; not stored
+            a.authMethod = .password    // app password — the iCloud model
         case .proton:
             // First Proton account stores the (possibly port-edited) prefill
             // as a real user server; later ones cite it. The name is forced so
@@ -629,6 +689,11 @@ struct AccountForm: View {
             // to the Apple Account; the address routes to it). The pane shows
             // no Username field, so `username` is the address here.
             return Target(server: .icloud, username: username)
+        case .yahoo:
+            // Full address as username, same as iCloud (no Username field).
+            return Target(server: .yahoo, username: username)
+        case .aol:
+            return Target(server: .aol, username: username)
         case .proton:
             // Bridge signs in with the full email address (no Username field
             // on the pane, so `username` is the address here). Verification
@@ -646,16 +711,19 @@ struct AccountForm: View {
     }
 
     /// Save-time credential hygiene, pure (pinned in ICloudAccountFormTests /
-    /// ProtonServerTests). iCloud app-specific passwords and Proton Bridge
-    /// passwords ride the clipboard with stray SURROUNDING whitespace, so
-    /// those panes trim the edges — interior characters are never touched
-    /// (iCloud's hyphens are part of the password; interior whitespace is left
-    /// to `saveAccount`'s shared strip-and-retry, which exists for Google's
-    /// space-grouped app passwords). Other account types pass through untouched.
+    /// ProtonServerTests / YahooAolServerTests). App passwords (iCloud, Yahoo,
+    /// AOL) and Proton Bridge passwords ride the clipboard with stray
+    /// SURROUNDING whitespace, so those panes trim the edges — interior
+    /// characters are never touched (iCloud's hyphens are part of the
+    /// password; interior whitespace is left to `saveAccount`'s shared
+    /// strip-and-retry, which exists for Google's space-grouped app
+    /// passwords). Other account types pass through untouched.
     nonisolated static func normalizedCredential(_ raw: String, type: AccountType) -> String {
         switch type {
-        case .icloud, .proton: return raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        case .gmail, .imap:    return raw
+        case .icloud, .yahoo, .aol, .proton:
+            return raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        case .gmail, .imap:
+            return raw
         }
     }
 
