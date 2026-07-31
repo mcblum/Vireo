@@ -177,14 +177,20 @@ enum TemplateVariables {
         return values
     }
 
-    /// The fill flow's fields: every token across subject + body (subject
-    /// first — it renders above the body in the mail) that the auto values
-    /// can't resolve. Case-insensitive against the auto map.
+    /// The fill flow's fields: every CUSTOM token across subject + body
+    /// (subject first — it renders above the body in the mail). Auto names
+    /// are NEVER fill fields, resolved or not (Matt's field find 2026-07-30:
+    /// the flow stopped on an unresolvable {{to.first}} and asked the user to
+    /// type the thing that's supposed to be automatic) — an unresolved auto
+    /// token stays visible in the body and resolves LIVE the moment the
+    /// draft can answer it (recipient chipped; see ComposeView's
+    /// resolveAutoTokens), with the send-time placeholder warning as the
+    /// backstop for the never-resolvable.
     static func customFields(subject: String?, body: String,
                              auto: [String: String]) -> [Field] {
-        let resolved = Set(auto.keys.map { $0.lowercased() })
+        let autoSet = Set(autoNames)
         return fields(in: (subject ?? "") + "\n" + body)
-            .filter { !resolved.contains($0.name.lowercased()) }
+            .filter { !autoSet.contains($0.name.lowercased()) }
     }
 
     /// Render a plain string: tokens whose PARSED (case-insensitive) name has

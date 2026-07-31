@@ -354,6 +354,13 @@ struct ComposeView: View {
                 }
             }
         }
+        // LIVE auto-variable resolution: a template inserted before the
+        // recipient exists leaves {{to.first}}/{{to.name}} visible in the
+        // body — the moment a recipient lands (or changes while tokens
+        // remain), they become the actual text, so the user sees exactly
+        // what will send. Once resolved they're plain text; later recipient
+        // changes don't rewrite prose (replaceToken no-ops without tokens).
+        .onChange(of: draft.to) { resolveAutoTokens() }
     }
 
     private var title: String {
@@ -945,6 +952,22 @@ struct ComposeView: View {
         fillSession = nil
         fillIndex = 0
         editor.focus()
+    }
+
+    /// Resolve any auto tokens the draft can now answer ({{to.first}},
+    /// {{to.name}}, {{my.name}}, {{date}}) in the body AND subject. Cheap
+    /// no-op when none remain.
+    private func resolveAutoTokens() {
+        guard draft.body.string.contains("{{") || draft.subject.contains("{{") else { return }
+        let account = state.accounts.first { $0.id == draft.fromAddress } ?? state.sendingAccount
+        let auto = TemplateVariables.autoValues(to: draft.to, myName: account?.displayName)
+        for name in TemplateVariables.autoNames {
+            guard let value = auto[name] else { continue }
+            editor.replaceToken(named: name, with: value)
+        }
+        if TemplateVariables.containsUnfilledToken(draft.subject) {
+            draft.subject = TemplateVariables.renderString(draft.subject, values: auto)
+        }
     }
 
     /// Fold typed-but-unchipped text into a recipient list. Whitespace/commas

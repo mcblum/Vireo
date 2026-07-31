@@ -54,11 +54,14 @@ final class TemplateVariableTests: XCTestCase {
         XCTAssertEqual(fields.map(\.name), ["Project", "Deadline"])
     }
 
-    func testUnresolvableAutoVariableJoinsTheForm() {
-        // No recipient yet → {{to.first}} can't resolve → it becomes a field.
+    func testAutoVariablesAreNeverFillFields() {
+        // No recipient yet → {{to.first}} can't resolve — but it must NOT
+        // become a manual field (Matt's field find: the flow asked the user
+        // to type the automatic thing). It stays a visible token and
+        // resolves live when the recipient lands; only custom names form.
         let fields = TemplateVariables.customFields(
-            subject: nil, body: "Hi {{to.first}}!", auto: [:])
-        XCTAssertEqual(fields.map(\.name), ["to.first"])
+            subject: nil, body: "Hi {{to.first}}, re {{Topic}}", auto: [:])
+        XCTAssertEqual(fields.map(\.name), ["Topic"])
     }
 
     // MARK: - Typed fields (the primitive set, ruled 2026-07-30)
