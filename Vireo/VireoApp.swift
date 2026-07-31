@@ -114,6 +114,8 @@ struct VireoApp: App {
             // ours, and menu key equivalents win over responder-chain handling.)
             CommandMenu("Message") {
                 MessageMenuCommands(state: state, selection: state.selection)
+                Divider()
+                InsertTemplateMenu(state: state)
             }
             CommandGroup(replacing: .appSettings) { SettingsMenuCommand() }
             // Custom About panel (app icon, version, developer credit) in place of the default.
@@ -318,6 +320,22 @@ private struct FindMenuCommands: View {
 
 /// The Message menu's items — reply/snooze/triage verbs for the current
 /// selection; every `.disabled` reads the live selection from the model.
+/// Message ▸ Insert Template (0.0.55): routes to the ACTIVE composer via
+/// AppState.requestedTemplateInsertID (key-window guard on the consumer side —
+/// panel and pop-out windows both host ComposeView).
+private struct InsertTemplateMenu: View {
+    @ObservedObject var state: AppState
+    var body: some View {
+        Menu("Insert Template") {
+            ForEach(state.templates) { tpl in
+                Button(tpl.name) { state.requestedTemplateInsertID = tpl.id }
+            }
+        }
+        .disabled(state.templates.isEmpty ||
+                  (state.composeDraft == nil && state.windowedDrafts.isEmpty))
+    }
+}
+
 private struct MessageMenuCommands: View {
     @ObservedObject var state: AppState
     @ObservedObject var selection: SelectionModel

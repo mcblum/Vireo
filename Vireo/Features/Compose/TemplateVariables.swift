@@ -27,7 +27,7 @@ enum TemplateVariables {
 
     /// The auto vocabulary, resolved from the draft. Names are lowercase and
     /// dotted; matching is case-insensitive so {{To.First}} works.
-    static let autoNames = ["to.first", "to.name", "my.name", "date"]
+    static let autoNames = ["to.first", "to.name", "my.first", "my.name", "date"]
 
     /// One fill-in field: its label/name, input kind, and (for text kinds) an
     /// optional default the fill bar prefills.
@@ -36,7 +36,7 @@ enum TemplateVariables {
             case text
             case multiline
             case choice([String])
-            case date
+            case date(DateFormat)
         }
         let name: String
         let kind: Kind
@@ -47,6 +47,42 @@ enum TemplateVariables {
             self.name = name
             self.kind = kind
             self.defaultValue = defaultValue
+        }
+    }
+
+    /// A date field's output style ({{When:date:short}} etc.; ruled
+    /// 2026-07-30 — including date+time, "our call at {{When}}"). The raw
+    /// value rides the token; unknown values fall back to .long.
+    enum DateFormat: String, CaseIterable {
+        case long
+        case short
+        case iso
+        case longTime = "long-time"
+        case shortTime = "short-time"
+
+        var includesTime: Bool { self == .longTime || self == .shortTime }
+
+        func string(from date: Date) -> String {
+            switch self {
+            case .long:      return date.formatted(date: .long, time: .omitted)
+            case .short:     return date.formatted(date: .numeric, time: .omitted)
+            case .iso:       return date.formatted(.iso8601.year().month().day())
+            case .longTime:  return date.formatted(date: .long, time: .shortened)
+            case .shortTime: return date.formatted(date: .numeric, time: .shortened)
+            }
+        }
+
+        /// Picker label with a live example — the format names mean nothing
+        /// without one.
+        var label: String {
+            let example = string(from: Date(timeIntervalSince1970: 1_785_500_000))
+            switch self {
+            case .long:      return "Long — \(example)"
+            case .short:     return "Short — \(example)"
+            case .iso:       return "ISO — \(example)"
+            case .longTime:  return "Long + time — \(example)"
+            case .shortTime: return "Short + time — \(example)"
+            }
         }
     }
 
@@ -73,7 +109,9 @@ enum TemplateVariables {
             case "multiline":
                 return Field(name: parts[0], kind: .multiline,
                              defaultValue: payload.isEmpty ? nil : payload)
-            case "date":      return Field(name: parts[0], kind: .date)
+            case "date":
+                return Field(name: parts[0],
+                             kind: .date(DateFormat(rawValue: payload.lowercased()) ?? .long))
             case "choice":
                 let options = payload
                     .split(separator: "|")
@@ -100,8 +138,9 @@ enum TemplateVariables {
             return "{{\(field.name):multiline}}"
         case .choice(let options):
             return "{{\(field.name):choice:\(options.joined(separator: "|"))}}"
-        case .date:
-            return "{{\(field.name):date}}"
+        case .date(let format):
+            return format == .long ? "{{\(field.name):date}}"
+                                   : "{{\(field.name):date:\(format.rawValue)}}"
         }
     }
 
@@ -172,6 +211,9 @@ enum TemplateVariables {
         }
         if let myName, !myName.trimmingCharacters(in: .whitespaces).isEmpty {
             values["my.name"] = myName
+            if let word = myName.trimmingCharacters(in: .whitespaces).split(separator: " ").first {
+                values["my.first"] = String(word)
+            }
         }
         values["date"] = now.formatted(date: .long, time: .omitted)
         return values

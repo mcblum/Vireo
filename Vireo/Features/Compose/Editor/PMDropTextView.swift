@@ -167,6 +167,43 @@ final class PMDropTextView: NSTextView {
         return true
     }
 
+    // MARK: - Insert Template context menu (0.0.55)
+
+    /// The commands backing the open context menu's Insert Template items
+    /// (NSMenuItem actions can't carry closures; tag = index into this).
+    private var contextTemplateCommands: [SlashCommand] = []
+
+    /// Append the submenu to the standard text menu (called from the ONE
+    /// `menu(for:)` override's fall-through — the image-resize branch keeps
+    /// its own dedicated menu).
+    private func appendingTemplateMenu(to menu: NSMenu?) -> NSMenu? {
+        // Composer-only: the template editors leave the provider nil.
+        guard let commands = imageController?.slashTemplateProvider?(),
+              !commands.isEmpty else { return menu }
+        let m = menu ?? NSMenu()
+        m.addItem(.separator())
+        let parent = NSMenuItem(title: "Insert Template", action: nil, keyEquivalent: "")
+        let submenu = NSMenu()
+        contextTemplateCommands = commands
+        for (i, command) in commands.enumerated() {
+            let item = NSMenuItem(title: command.title,
+                                  action: #selector(insertTemplateFromMenu(_:)),
+                                  keyEquivalent: "")
+            item.target = self
+            item.tag = i
+            submenu.addItem(item)
+        }
+        parent.submenu = submenu
+        m.addItem(parent)
+        return m
+    }
+
+    @objc private func insertTemplateFromMenu(_ sender: NSMenuItem) {
+        guard let controller = imageController,
+              sender.tag < contextTemplateCommands.count else { return }
+        contextTemplateCommands[sender.tag].run(controller)
+    }
+
     // MARK: - Inline image selection + resize
 
     override func mouseDown(with event: NSEvent) {
@@ -235,7 +272,7 @@ final class PMDropTextView: NSTextView {
         guard let hit = inlineImageHit(at: point),
               let controller = imageController,
               let (payload, cell) = controller.inlineImage(at: hit.index) else {
-            return super.menu(for: event)
+            return appendingTemplateMenu(to: super.menu(for: event))
         }
         setSelectedRange(NSRange(location: hit.index, length: 1))
 

@@ -1,37 +1,47 @@
 import SwiftUI
+import AppKit
 
 /// One template-fill session (0.0.55, Matt's footer ruling): the body already
 /// inserted with its custom tokens LITERAL; the composer's footer swaps to
 /// this bar, the message pane locks, and the current token highlights while
-/// the fields walk Typeform-style — Return advances, Esc bows out (skipped
-/// tokens stay literal; the send-time placeholder confirm backstops).
+/// the fields walk Typeform-style — Return advances, Back revisits (answers
+/// prefill; the body rebuilds from the session base on every commit), Esc
+/// bows out (skipped tokens stay literal; the send-time placeholder confirm
+/// backstops).
 struct TemplateFillSession: Identifiable {
     let id = UUID()
     let templateName: String
     let fields: [TemplateVariables.Field]
 }
 
-/// The footer bar itself: progress + the CURRENT field's typed input.
-/// Text → field (Return advances) · Multi-line → growing field (⌥↩ for a
-/// new line) · Choice → dropdown (choosing advances) · Date → picker + Next.
+/// The footer bar itself: progress + Back + the CURRENT field's typed input.
+/// Text → field (Return advances) · Multi-line → a real 3–6 line box
+/// (⌘↩/⌥↩ for a new line, Return advances) · Choice → dropdown (choosing
+/// advances; first option preselected) · Date → picker + Next.
 struct TemplateFillBar: View {
     let session: TemplateFillSession
     let index: Int
-    /// Commit the current field (nil/empty = skip — token stays literal).
-    let onCommit: (String?) -> Void
+    /// A previously committed answer (Back revisit) — prefills the input.
+    var committedText: String?
+    var committedDate: Date?
+    /// Commit the current field (nil = skip — token stays literal). The raw
+    /// Date rides along for date fields so Back can prefill the picker.
+    let onCommit: (String?, Date?) -> Void
+    let onBack: () -> Void
     let onCancel: () -> Void
 
     @State private var text = ""
     @State private var date = Date()
+    @State private var newlineMonitor: Any?
     @FocusState private var focused: Bool
 
     private var field: TemplateVariables.Field { session.fields[index] }
 
     var body: some View {
         // Progress caption ABOVE the row, then the field name baseline-
-        // aligned to the input's FIRST line (Matt's line-height find): a
-        // single-line input reads as one row with its label, and a growing
-        // multiline box keeps the label pinned to its top line for free.
+        // aligned to the input's FIRST line: a single-line input reads as one
+        // row with its label, and a growing multiline box keeps the label
+        // pinned to its top line for free.
         VStack(alignment: .leading, spacing: 4) {
             Text("\(session.templateName) — \(index + 1) of \(session.fields.count)")
                 .font(.caption2).foregroundStyle(.tertiary)
@@ -47,9 +57,12 @@ struct TemplateFillBar: View {
 
                 // The buttons keep center alignment among THEMSELVES (the ✕
                 // is an icon with no useful baseline); the group rides the
-                // row's baseline via Skip's.
+                // row's baseline via Back's.
                 HStack(spacing: 8) {
-                    Button("Skip") { onCommit(nil) }
+                    Button("Back") { onBack() }
+                        .disabled(index == 0)
+                        .keyboardShortcut(.leftArrow, modifiers: .command)
+                    Button("Skip") { onCommit(nil, nil) }
                     // Return advances: text kinds submit through the focused
                     // field's onSubmit; choice/date have no submitting field,
                     // so Next carries the default action THERE (never on text
@@ -83,17 +96,20 @@ struct TemplateFillBar: View {
         .onAppear {
             switch field.kind {
             case .text, .multiline:
-                text = field.defaultValue ?? ""      // defaults prefill, ready to accept
+                text = committedText ?? field.defaultValue ?? ""
             case .choice(let options):
-                text = options.first ?? ""           // first option preselected (field-find ruling)
+                text = committedText ?? options.first ?? ""   // first option preselected
             case .date:
-                break
+                date = committedDate ?? Date()
             }
-            date = Date()
             // Autofocus must land AFTER the composer resigns its responder
-            // (same-turn focus assignment loses that race — the field find:
-            // the flow demanded the mouse).
+            // (same-turn focus assignment loses that race).
             DispatchQueue.main.async { focused = true }
+            installNewlineMonitorIfNeeded()
+        }
+        .onDisappear {
+            if let newlineMonitor { NSEvent.removeMonitor(newlineMonitor) }
+            newlineMonitor = nil
         }
     }
 
@@ -106,23 +122,24 @@ struct TemplateFillBar: View {
                 .onSubmit { commit() }
         case .multiline:
             VStack(alignment: .leading, spacing: 2) {
+                // A REAL multi-line box (Matt's find: one line read as a text
+                // field) — reserves three rows, grows to six.
                 TextField("", text: $text, axis: .vertical)
                     .textFieldStyle(.roundedBorder)
-                    .lineLimit(1...4)
+                    .lineLimit(3...6)
                     .focused($focused)
                     .onSubmit { commit() }
-                Text("⌥↩ for a new line").font(.caption2).foregroundStyle(.tertiary)
+                Text("↩ next · ⌘↩ new line").font(.caption2).foregroundStyle(.tertiary)
             }
         case .choice(let options):
             // First option preselected (Next accepts it); picking a different
             // one commits in the same gesture (the Typeform beat). The inner
             // HStack + trailing Spacer pins the intrinsic-width menu to the
-            // slot's LEADING edge, where every other input starts — a flex
-            // frame's alignment quietly centered it (field find).
+            // slot's LEADING edge, where every other input starts.
             HStack(spacing: 0) {
                 Menu {
                     ForEach(options, id: \.self) { option in
-                        Button(option) { onCommit(option) }
+                        Button(option) { onCommit(option, nil) }
                     }
                 } label: {
                     HStack {
@@ -134,9 +151,10 @@ struct TemplateFillBar: View {
                 .fixedSize()
                 Spacer(minLength: 0)
             }
-        case .date:
+        case .date(let format):
             HStack(spacing: 0) {
-                DatePicker("", selection: $date, displayedComponents: .date)
+                DatePicker("", selection: $date,
+                           displayedComponents: format.includesTime ? [.date, .hourAndMinute] : [.date])
                     .datePickerStyle(.field)
                     .labelsHidden()
                     .focused($focused)
@@ -158,9 +176,25 @@ struct TemplateFillBar: View {
         switch field.kind {
         case .text, .multiline, .choice:
             let value = text.trimmingCharacters(in: .whitespaces)
-            onCommit(value.isEmpty ? nil : value)
-        case .date:
-            onCommit(date.formatted(date: .long, time: .omitted))
+            onCommit(value.isEmpty ? nil : value, nil)
+        case .date(let format):
+            onCommit(format.string(from: date), date)
+        }
+    }
+
+    /// ⌘↩ inserts a newline at the CARET in the multi-line field (owner
+    /// ruling — it submitted before). An NSEvent monitor (the
+    /// RecipientBackspace precedent) because SwiftUI can't reach the field
+    /// editor's insertion point; scoped to this bar instance's lifetime and
+    /// guarded to the field editor so it can't touch other responders.
+    private func installNewlineMonitorIfNeeded() {
+        guard case .multiline = field.kind, newlineMonitor == nil else { return }
+        newlineMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { event in
+            guard event.keyCode == 36, event.modifierFlags.contains(.command),
+                  let editor = NSApp.keyWindow?.firstResponder as? NSTextView,
+                  editor.isFieldEditor else { return event }
+            editor.insertNewlineIgnoringFieldEditor(nil)
+            return nil
         }
     }
 }

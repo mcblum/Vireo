@@ -2299,6 +2299,19 @@ final class AppState: ObservableObject {
         return template
     }
 
+    /// Adopt an imported template (fresh id from TemplateShare; the name
+    /// unique-ifies against the library). Returns the adopted copy.
+    @discardableResult
+    func importTemplate(_ template: Template, body: NSAttributedString) -> Template {
+        var adopted = template
+        adopted.name = Signature.uniqueName(template.name, existing: templates.map(\.name))
+        adopted.body = body
+        templates.append(adopted)
+        templateStore.saveBody(body, for: adopted.id)
+        saveConfig()
+        return adopted
+    }
+
     func renameTemplate(_ id: UUID, to newName: String) {
         let trimmed = newName.trimmingCharacters(in: .whitespaces)
         guard !trimmed.isEmpty,
@@ -2355,14 +2368,23 @@ final class AppState: ObservableObject {
         liveTemplateBodies[id] ?? templates.first { $0.id == id }?.body
     }
 
-    /// The template's optional subject line (may carry {{variables}}; fills
-    /// an empty subject at insertion).
-    func updateTemplateSubject(_ id: UUID, subject: String?) {
+    /// The template's optional header metadata (subject / trigger alias /
+    /// To / Cc — all may be nil; empty strings normalize to nil). One save
+    /// for however many changed.
+    func updateTemplateMeta(_ id: UUID, subject: String?, trigger: String?,
+                            to: String?, cc: String?) {
         guard let i = templates.firstIndex(where: { $0.id == id }) else { return }
-        let trimmed = subject?.trimmingCharacters(in: .whitespaces)
-        let value = (trimmed?.isEmpty ?? true) ? nil : trimmed
-        guard templates[i].subject != value else { return }
-        templates[i].subject = value
+        func norm(_ s: String?) -> String? {
+            let t = s?.trimmingCharacters(in: .whitespaces)
+            return (t?.isEmpty ?? true) ? nil : t
+        }
+        var tpl = templates[i]
+        tpl.subject = norm(subject)
+        tpl.trigger = norm(trigger)
+        tpl.to = norm(to)
+        tpl.cc = norm(cc)
+        guard tpl != templates[i] else { return }
+        templates[i] = tpl
         saveConfig()
     }
 
@@ -2864,6 +2886,10 @@ final class AppState: ObservableObject {
     @Published var scheduledSendCount = 0
     /// A pending "Custom…" date+time pick (sheet presented at the window root).
     @Published var customSnoozeRequest: CustomSnoozeRequest?
+    /// Menu-bar Message ▸ Insert Template routing (0.0.55): the ACTIVE
+    /// composer (key-window guard in ComposeView) consumes and clears it.
+    /// Justified @Published: cross-window intent, the customSnoozeRequest shape.
+    @Published var requestedTemplateInsertID: UUID?
 
     /// Snooze: the conversation leaves every view (`+snoozed -inbox`, and the
     /// standard query exclusions hide the tag) until `date`, when the wake

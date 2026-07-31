@@ -132,6 +132,10 @@ struct TemplatesSettings: View {
             }
             Divider()
             HStack {
+                Button { importTemplatePanel() } label: {
+                    Label("Import…", systemImage: "square.and.arrow.down").font(.callout)
+                }
+                .controlSize(.small)
                 Spacer()
                 Button { addTemplate() } label: { Label("New Template", systemImage: "plus") }
             }
@@ -217,6 +221,7 @@ struct TemplatesSettings: View {
         }
         .contextMenu {
             Button("Rename…") { renameText = template.name; renamingID = template.id }
+            Button("Export…") { exportTemplate(template) }
             Menu("Move to Folder") {
                 if template.folder != nil {
                     Button("Top Level") { state.moveTemplate(template.id, toFolder: nil) }
@@ -259,6 +264,31 @@ struct TemplatesSettings: View {
     private func delete(_ template: Template) {
         state.deleteTemplate(template.id)
         if selectedID == template.id { selectedID = state.templates.first?.id }
+    }
+
+    // MARK: - Import / export (.vireotemplate, ruled 2026-07-30)
+
+    private func exportTemplate(_ template: Template) {
+        let panel = NSSavePanel()
+        panel.nameFieldStringValue = template.name + ".vireotemplate"
+        guard panel.runModal() == .OK, let url = panel.url,
+              let data = TemplateShare.exportData(
+                  for: template,
+                  body: state.templateBody(id: template.id) ?? NSAttributedString())
+        else { return }
+        try? data.write(to: url)
+    }
+
+    private func importTemplatePanel() {
+        let panel = NSOpenPanel()
+        panel.allowsMultipleSelection = true
+        panel.canChooseDirectories = false
+        guard panel.runModal() == .OK else { return }
+        for url in panel.urls {
+            guard let data = try? Data(contentsOf: url),
+                  let imported = TemplateShare.importTemplate(from: data) else { continue }
+            selectedID = state.importTemplate(imported.template, body: imported.body).id
+        }
     }
 }
 
@@ -383,6 +413,9 @@ private struct TemplateEditor: View {
     @StateObject private var draft: ComposeDraft
     @StateObject private var controller: RichTextController
     @State private var subjectText: String
+    @State private var triggerText: String
+    @State private var toText: String
+    @State private var ccText: String
     @State private var subjectDebounce: Task<Void, Never>?
     /// A clicked (or freshly inserted) token being edited in the builder card.
     @State private var editingToken: EditingToken?
@@ -420,6 +453,9 @@ private struct TemplateEditor: View {
         _draft = StateObject(wrappedValue: draft)
         _controller = StateObject(wrappedValue: RichTextController(draft: draft))
         _subjectText = State(initialValue: template.subject ?? "")
+        _triggerText = State(initialValue: template.trigger ?? "")
+        _toText = State(initialValue: template.to ?? "")
+        _ccText = State(initialValue: template.cc ?? "")
     }
 
     var body: some View {
@@ -477,19 +513,13 @@ private struct TemplateEditor: View {
             // for real typing while the panel is open).
             if editingToken != nil { closeBuilder() }
         }
-        .onChange(of: subjectText) {
-            // Debounced like the body — a per-keystroke saveConfig would
-            // rewrite config.json continuously.
-            subjectDebounce?.cancel()
-            subjectDebounce = Task { [subjectText] in
-                try? await Task.sleep(nanoseconds: 500_000_000)
-                guard !Task.isCancelled else { return }
-                state.updateTemplateSubject(template.id, subject: subjectText)
-            }
-        }
+        .onChange(of: subjectText) { scheduleMetaSave() }
+        .onChange(of: triggerText) { scheduleMetaSave() }
+        .onChange(of: toText) { scheduleMetaSave() }
+        .onChange(of: ccText) { scheduleMetaSave() }
         .onDisappear {
             subjectDebounce?.cancel()
-            state.updateTemplateSubject(template.id, subject: subjectText)
+            saveMeta()
             state.flushTemplateBodySave()
         }
     }
@@ -530,6 +560,23 @@ private struct TemplateEditor: View {
             .padding(.horizontal, 14)
             .frame(height: Theme.toolbarHeight)
             Divider()
+            // Second header row (ruled 2026-07-30): the slash-trigger alias
+            // and the To/Cc prefill (Mimestream parity — fills only EMPTY
+            // recipient fields at insertion).
+            HStack(spacing: 10) {
+                LabeledField(label: "Trigger", text: $triggerText,
+                             placeholder: "Optional — /alias",
+                             help: "A slash alias: type / plus this word in the composer to match this template regardless of its name.")
+                    .frame(maxWidth: 200)
+                LabeledField(label: "To", text: $toText,
+                             placeholder: "Optional, comma-separated",
+                             help: "Fills the To field at insertion — only when it's still empty.")
+                LabeledField(label: "Cc", text: $ccText,
+                             placeholder: "Optional",
+                             help: "Fills the Cc field at insertion — only when it's still empty.")
+            }
+            .padding(.horizontal, 14).padding(.vertical, 6)
+            Divider()
             FormatBar(controller: controller)
             Divider()
             ZStack(alignment: .topLeading) {
@@ -549,6 +596,22 @@ private struct TemplateEditor: View {
         }
         .frame(maxWidth: .infinity)
         .layoutPriority(1)
+    }
+
+    /// Debounced like the body — a per-keystroke saveConfig would rewrite
+    /// config.json continuously.
+    private func scheduleMetaSave() {
+        subjectDebounce?.cancel()
+        subjectDebounce = Task {
+            try? await Task.sleep(nanoseconds: 500_000_000)
+            guard !Task.isCancelled else { return }
+            saveMeta()
+        }
+    }
+
+    private func saveMeta() {
+        state.updateTemplateMeta(template.id, subject: subjectText,
+                                 trigger: triggerText, to: toText, cc: ccText)
     }
 
     private func insertToken(_ inner: String, thenEdit: Bool = false) {

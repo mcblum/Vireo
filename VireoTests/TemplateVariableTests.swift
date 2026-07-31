@@ -72,7 +72,11 @@ final class TemplateVariableTests: XCTestCase {
         XCTAssertEqual(TemplateVariables.parseToken("Notes:multiline"),
                        .init(name: "Notes", kind: .multiline))
         XCTAssertEqual(TemplateVariables.parseToken("When:date"),
-                       .init(name: "When", kind: .date))
+                       .init(name: "When", kind: .date(.long)))
+        XCTAssertEqual(TemplateVariables.parseToken("When:date:short-time"),
+                       .init(name: "When", kind: .date(.shortTime)))
+        XCTAssertEqual(TemplateVariables.parseToken("When:date:nonsense"),
+                       .init(name: "When", kind: .date(.long)))   // unknown format → long
         XCTAssertEqual(TemplateVariables.parseToken("Mood:choice:Great| Fine |Bad"),
                        .init(name: "Mood", kind: .choice(["Great", "Fine", "Bad"])))
         XCTAssertEqual(TemplateVariables.parseToken("Size:CHOICE:S|M"),
@@ -110,12 +114,79 @@ final class TemplateVariableTests: XCTestCase {
             .init(name: "Notes", kind: .multiline),
             .init(name: "Notes", kind: .multiline, defaultValue: "Say more…"),
             .init(name: "Mood", kind: .choice(["Great", "Fine"])),
-            .init(name: "When", kind: .date),
+            .init(name: "When", kind: .date(.long)),
+            .init(name: "When", kind: .date(.iso)),
+            .init(name: "Call", kind: .date(.longTime)),
         ]
         for field in cases {
             let token = TemplateVariables.tokenString(for: field)
             XCTAssertEqual(TemplateVariables.parseTokenString(token), field, token)
         }
+    }
+
+    // MARK: - Wave 6 (rulings 2026-07-30)
+
+    func testDateFormatsRenderExpectedShapes() {
+        let anchor = Calendar(identifier: .gregorian)
+            .date(from: DateComponents(year: 2026, month: 7, day: 31, hour: 14, minute: 30))!
+        XCTAssertTrue(TemplateVariables.DateFormat.long.string(from: anchor).contains("July"))
+        XCTAssertTrue(TemplateVariables.DateFormat.iso.string(from: anchor).hasPrefix("2026-07-31"))
+        XCTAssertFalse(TemplateVariables.DateFormat.short.includesTime)
+        XCTAssertTrue(TemplateVariables.DateFormat.longTime.includesTime)
+        XCTAssertTrue(TemplateVariables.DateFormat.longTime.string(from: anchor).contains("July"))
+    }
+
+    func testMyFirstResolvesFromAccountName() {
+        let values = TemplateVariables.autoValues(to: [], myName: "Matt Blum")
+        XCTAssertEqual(values["my.first"], "Matt")
+        XCTAssertEqual(values["my.name"], "Matt Blum")
+    }
+
+    func testTriggerAliasLeadsSlashKeywords() {
+        var tpl = Template(id: UUID(), name: "Sales Intro")
+        tpl.trigger = "Hello"
+        XCTAssertEqual(tpl.slashKeywords, ["hello", "sales", "intro"])
+        tpl.trigger = "  "
+        XCTAssertEqual(tpl.slashKeywords, ["sales", "intro"])
+    }
+
+    func testTriggerToCcRoundTripThroughConfig() throws {
+        var tpl = Template(id: UUID(), name: "Standup")
+        tpl.trigger = "su"
+        tpl.to = "team@example.com, boss@example.com"
+        tpl.cc = "notes@example.com"
+        let back = try ConfigFile.parse(ConfigFile.jsonString(
+            MailConfig(servers: [], accounts: [], templates: [tpl]))).templates.first
+        XCTAssertEqual(back?.trigger, "su")
+        XCTAssertEqual(back?.to, "team@example.com, boss@example.com")
+        XCTAssertEqual(back?.cc, "notes@example.com")
+    }
+
+    func testParsedRecipientListSplitsAndTrims() {
+        let list = ComposeView.parsedRecipientList(" ada@example.com ,, Bob <bob@example.com> ")
+        XCTAssertEqual(list.map(\.address), ["ada@example.com", "bob@example.com"])
+    }
+
+    func testTemplateShareRoundTripsMetadataAndBody() throws {
+        var tpl = Template(id: UUID(), name: "Shared")
+        tpl.subject = "{{Project}} update"
+        tpl.trigger = "sh"
+        tpl.to = "a@b.c"
+        let body = NSMutableAttributedString(string: "rich {{Blank}}", attributes: [
+            .pmBlock: BlockStyle.body.rawValue, .font: EditorFont.body,
+        ])
+        let data = try XCTUnwrap(TemplateShare.exportData(for: tpl, body: body))
+        let back = try XCTUnwrap(TemplateShare.importTemplate(from: data))
+        XCTAssertEqual(back.template.name, "Shared")
+        XCTAssertEqual(back.template.subject, "{{Project}} update")
+        XCTAssertEqual(back.template.trigger, "sh")
+        XCTAssertEqual(back.template.to, "a@b.c")
+        XCTAssertNotEqual(back.template.id, tpl.id)   // fresh id — never collides
+        XCTAssertEqual(back.body.string, "rich {{Blank}}")
+        XCTAssertEqual(back.body.attribute(.pmBlock, at: 0, effectiveRange: nil) as? String,
+                       BlockStyle.body.rawValue)
+        // Garbage and future versions refuse politely.
+        XCTAssertNil(TemplateShare.importTemplate(from: Data("nope".utf8)))
     }
 
     func testParseTokenStringRejectsNonTokens() {

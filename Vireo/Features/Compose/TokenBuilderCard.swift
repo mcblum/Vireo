@@ -28,6 +28,7 @@ struct TokenBuilderCard: View {
     @State private var kind: KindChoice = .text
     @State private var defaultValue = ""
     @State private var options: [String] = []
+    @State private var dateFormat: TemplateVariables.DateFormat = .long
     /// The option list's OWN drag state — never the sidebar's (one live drag
     /// per state instance; the card's drags must not open sidebar gaps).
     @StateObject private var optionDrag = SidebarDragState()
@@ -60,6 +61,13 @@ struct TokenBuilderCard: View {
                     case .choice:
                         optionsEditor
                     case .date:
+                        // Format choice with live examples (ruled 2026-07-30 —
+                        // date+time variants included).
+                        LabeledPicker(label: "Format", selection: $dateFormat) {
+                            ForEach(TemplateVariables.DateFormat.allCases, id: \.self) { f in
+                                Text(f.label).tag(f)
+                            }
+                        }
                         Text("A date picker is offered when the template is used.")
                             .font(.caption).foregroundStyle(.secondary)
                             .padding(.leading, Self.labelWidth + 12)
@@ -152,7 +160,9 @@ struct TokenBuilderCard: View {
         switch initial.kind {
         case .text:      kind = .text
         case .multiline: kind = .multiline
-        case .date:      kind = .date
+        case .date(let format):
+            kind = .date
+            dateFormat = format
         case .choice(let opts):
             kind = .choice
             options = opts.isEmpty ? ["", ""] : opts
@@ -172,7 +182,7 @@ struct TokenBuilderCard: View {
             field = .init(name: trimmedName, kind: .multiline,
                           defaultValue: trimmedDefault.isEmpty ? nil : trimmedDefault)
         case .date:
-            field = .init(name: trimmedName, kind: .date)
+            field = .init(name: trimmedName, kind: .date(dateFormat))
         case .choice:
             let cleaned = options.map { $0.trimmingCharacters(in: .whitespaces) }
                 .filter { !$0.isEmpty && !$0.contains("|") && !$0.contains("{") && !$0.contains("}") }

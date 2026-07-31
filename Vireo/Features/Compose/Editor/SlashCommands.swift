@@ -158,6 +158,19 @@ extension RichTextController {
     /// the fresh values can improve; user-edited runs demote to prose. Whole-
     /// storage swap only when something actually changed (the pure seam
     /// returns nil otherwise), caret clamped.
+    /// The fill flow's rebuild (0.0.55 v2, the Back ruling): the whole body is
+    /// re-rendered from the session's base snapshot + committed values, so
+    /// stepping Back or re-answering an earlier field is a pure recompute —
+    /// no range bookkeeping. Only ever called while the pane is LOCKED (no
+    /// user edits can interleave), so wholesale replacement is safe.
+    func setFillBody(_ body: NSAttributedString) {
+        guard let tv = textView, let ts = tv.textStorage else { return }
+        clearTokenHighlight()
+        withEdit(ts, tv) { ts.setAttributedString(body) }
+        tv.setSelectedRange(NSRange(location: min(tv.selectedRange().location, ts.length), length: 0))
+        syncToDraft()
+    }
+
     func refreshAutoVars(_ values: [String: String]) {
         guard let tv = textView, let ts = tv.textStorage,
               let refreshed = TemplateVariables.refreshedAutoVars(in: ts, values: values)

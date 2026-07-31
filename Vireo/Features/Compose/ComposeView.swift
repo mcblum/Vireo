@@ -254,9 +254,16 @@ struct ComposeView: View {
     @State private var pendingScheduleDate: Date?
     @State private var showingCustomSchedule = false
     /// The footer fill flow for a template's unresolved {{variables}} (the
-    /// footer ruling — one field at a time, message pane locked).
+    /// footer ruling — one field at a time, message pane locked). v2 (the
+    /// Back ruling): the body REBUILDS from the session-start snapshot +
+    /// committed values on every step, so Back and re-answering are pure
+    /// recomputes — safe because the pane is locked for the whole session.
     @State private var fillSession: TemplateFillSession?
     @State private var fillIndex = 0
+    @State private var fillValues: [String: String] = [:]   // committed, by field id
+    @State private var fillDates: [String: Date] = [:]      // raw picks (Back prefill)
+    @State private var fillBase = NSAttributedString()      // body at session start
+    @State private var fillBaseSubject = ""
     @State private var confirmingPlaceholders = false
     @State private var discardHover = false
     @FocusState private var focusedField: Field?
@@ -332,8 +339,12 @@ struct ComposeView: View {
             .animation(.easeInOut(duration: 0.15), value: fillSession == nil)
             Divider()
             if let session = fillSession {
+                let fieldID = session.fields[fillIndex].id
                 TemplateFillBar(session: session, index: fillIndex,
-                                onCommit: { commitFill($0) },
+                                committedText: fillValues[fieldID],
+                                committedDate: fillDates[fieldID],
+                                onCommit: { commitFill($0, rawDate: $1) },
+                                onBack: { backFill() },
                                 onCancel: { endFill() })
                     // Identity keyed HERE, on the parent: the bar's @State
                     // (typed text, picked date, selection) must reset between
@@ -378,6 +389,18 @@ struct ComposeView: View {
         // what will send. Once resolved they're plain text; later recipient
         // changes don't rewrite prose (replaceToken no-ops without tokens).
         .onChange(of: draft.to) { resolveAutoTokens() }
+        // Message ▸ Insert Template: every live ComposeView sees the intent;
+        // only the composer in the KEY window consumes it (panel = main
+        // window; pop-outs = their own), so the menu always targets what the
+        // user is looking at.
+        .onChange(of: state.requestedTemplateInsertID) {
+            guard let id = state.requestedTemplateInsertID,
+                  let tpl = state.templates.first(where: { $0.id == id }),
+                  editor.textView?.window?.isKeyWindow == true,
+                  windowed || state.composeDraft?.id == draft.id else { return }
+            state.requestedTemplateInsertID = nil
+            insertTemplate(tpl, state: state, controller: editor)
+        }
     }
 
     private var title: String {
@@ -930,6 +953,16 @@ struct ComposeView: View {
         let auto = TemplateVariables.autoValues(to: draft.to, myName: account?.displayName)
         controller.insertTemplate(TemplateVariables.render(body, values: auto,
                                                            liveNames: Set(TemplateVariables.autoNames)))
+        // To/Cc prefill (Mimestream parity, ruled 2026-07-30): only fields
+        // that are still EMPTY fill — a template never overwrites recipients
+        // the user already chose.
+        if draft.to.isEmpty, let toList = tpl.to {
+            draft.to = Self.parsedRecipientList(toList)
+        }
+        if draft.cc.isEmpty, let ccList = tpl.cc {
+            draft.cc = Self.parsedRecipientList(ccList)
+            if !draft.cc.isEmpty { draft.showCc = true }
+        }
         var appliedSubject: String?
         if let subjectTemplate = tpl.subject,
            !subjectTemplate.trimmingCharacters(in: .whitespaces).isEmpty,
@@ -941,6 +974,12 @@ struct ComposeView: View {
                                                     body: body.string, auto: auto)
         guard !fields.isEmpty else { return }
         fillIndex = 0
+        fillValues = [:]
+        fillDates = [:]
+        // The rebuild base: the body/subject AS INSERTED (auto resolved +
+        // live-tagged, customs literal). Every commit re-renders from here.
+        fillBase = draft.body.copy() as? NSAttributedString ?? draft.body
+        fillBaseSubject = draft.subject
         fillSession = TemplateFillSession(templateName: tpl.name, fields: fields)
         controller.highlightToken(named: fields[0].name)
         // The slash commit refocuses the EDITOR after run() returns —
@@ -954,19 +993,20 @@ struct ComposeView: View {
         }
     }
 
-    /// One footer-fill commit: nil/empty = skip (the token stays literal —
-    /// the send-time placeholder confirm backstops), else every token with
-    /// this name is replaced in the body AND the subject.
-    private func commitFill(_ value: String?) {
+    /// One footer-fill commit: store (or clear) the value, REBUILD body and
+    /// subject from the session base, advance. nil/empty = skip — the token
+    /// stays literal (the send-time placeholder confirm backstops).
+    private func commitFill(_ value: String?, rawDate: Date? = nil) {
         guard let session = fillSession, fillIndex < session.fields.count else { return }
         let field = session.fields[fillIndex]
         if let value, !value.isEmpty {
-            editor.replaceToken(named: field.name, with: value)
-            if TemplateVariables.containsUnfilledToken(draft.subject) {
-                draft.subject = TemplateVariables.renderString(draft.subject,
-                                                               values: [field.name: value])
-            }
+            fillValues[field.id] = value
+            if let rawDate { fillDates[field.id] = rawDate }
+        } else {
+            fillValues.removeValue(forKey: field.id)
+            fillDates.removeValue(forKey: field.id)
         }
+        rebuildFill()
         if fillIndex + 1 < session.fields.count {
             fillIndex += 1
             editor.highlightToken(named: session.fields[fillIndex].name)
@@ -975,12 +1015,35 @@ struct ComposeView: View {
         }
     }
 
+    /// Step back one field (the Typeform Back, ruled 2026-07-30). The bar
+    /// prefills the previously committed answer; changing it re-renders on
+    /// the next commit, and everything after keeps its answers.
+    private func backFill() {
+        guard fillSession != nil, fillIndex > 0 else { return }
+        fillIndex -= 1
+        if let session = fillSession {
+            editor.highlightToken(named: session.fields[fillIndex].name)
+        }
+    }
+
+    /// Re-render body + subject from the session base with every committed
+    /// value. Values keyed by field id match tokens by parsed name, so all
+    /// decorations of one name fill together; unanswered names stay literal.
+    private func rebuildFill() {
+        editor.setFillBody(TemplateVariables.render(fillBase, values: fillValues))
+        draft.subject = TemplateVariables.renderString(fillBaseSubject, values: fillValues)
+    }
+
     /// The fill flow ends (finished or Esc): highlights clear, the pane
     /// unlocks, the caret returns to the editor. Skipped tokens stay visible.
     private func endFill() {
         editor.clearTokenHighlight()
         fillSession = nil
         fillIndex = 0
+        fillValues = [:]
+        fillDates = [:]
+        fillBase = NSAttributedString()
+        fillBaseSubject = ""
         editor.focus()
     }
 
@@ -1001,6 +1064,14 @@ struct ComposeView: View {
         if TemplateVariables.containsUnfilledToken(draft.subject) {
             draft.subject = TemplateVariables.renderString(draft.subject, values: auto)
         }
+    }
+
+    /// A template's comma-separated To/Cc prefill, parsed to chips. Pure.
+    static func parsedRecipientList(_ list: String) -> [EmailAddress] {
+        list.split(separator: ",")
+            .map { $0.trimmingCharacters(in: .whitespaces) }
+            .filter { !$0.isEmpty }
+            .map(EmailAddress.parse)
     }
 
     /// Fold typed-but-unchipped text into a recipient list. Whitespace/commas

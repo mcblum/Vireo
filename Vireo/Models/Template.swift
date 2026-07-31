@@ -21,6 +21,14 @@ struct Template: Identifiable, Hashable {
     /// One-level folder for the Templates pane's list (nil = top level).
     /// Purely organizational — the slash menu searches across all folders.
     var folder: String?
+    /// Optional slash-trigger alias ("intro" → /intro matches regardless of
+    /// the template's display name). Ruled 2026-07-30.
+    var trigger: String?
+    /// Optional To/Cc prefill (comma-separated addresses) — fills the draft's
+    /// recipient fields only where they're EMPTY at insertion (Mimestream
+    /// parity, ruled 2026-07-30).
+    var to: String?
+    var cc: String?
     /// Rich body — NOT part of the Codable form. Loaded from `TemplateStore`
     /// after the metadata decodes; empty until then (tolerant of a missing file).
     var body: NSAttributedString = NSAttributedString()
@@ -30,9 +38,13 @@ struct Template: Identifiable, Hashable {
     /// alphanumerics-only with a 24-char guard, so multi-word names match by
     /// any word (plus the title-substring fallback).
     var slashKeywords: [String] {
-        name.lowercased()
+        let nameWords = name.lowercased()
             .components(separatedBy: CharacterSet.alphanumerics.inverted)
             .filter { !$0.isEmpty }
+        // The trigger alias matches FIRST — it exists to beat name collisions.
+        guard let alias = trigger?.lowercased()
+            .trimmingCharacters(in: .whitespaces), !alias.isEmpty else { return nameWords }
+        return [alias] + nameWords
     }
 }
 
@@ -40,7 +52,7 @@ extension Template: Codable {
     // Only the metadata round-trips through config.json; the body is loaded
     // separately from its keyed-archive file. subject/folder decode
     // tolerantly — templates saved before they existed keep loading.
-    enum CodingKeys: String, CodingKey { case id, name, subject, folder }
+    enum CodingKeys: String, CodingKey { case id, name, subject, folder, trigger, to, cc }
 
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -48,6 +60,9 @@ extension Template: Codable {
         name = try c.decode(String.self, forKey: .name)
         subject = try c.decodeIfPresent(String.self, forKey: .subject)
         folder = try c.decodeIfPresent(String.self, forKey: .folder)
+        trigger = try c.decodeIfPresent(String.self, forKey: .trigger)
+        to = try c.decodeIfPresent(String.self, forKey: .to)
+        cc = try c.decodeIfPresent(String.self, forKey: .cc)
         body = NSAttributedString()
     }
 
@@ -57,5 +72,8 @@ extension Template: Codable {
         try c.encode(name, forKey: .name)
         try c.encodeIfPresent(subject, forKey: .subject)
         try c.encodeIfPresent(folder, forKey: .folder)
+        try c.encodeIfPresent(trigger, forKey: .trigger)
+        try c.encodeIfPresent(to, forKey: .to)
+        try c.encodeIfPresent(cc, forKey: .cc)
     }
 }
