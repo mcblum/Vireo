@@ -21,7 +21,8 @@ struct TokenBuilderCard: View {
         var id: String { rawValue }
     }
 
-    private static let labelWidth: CGFloat = 64
+    // Wide enough for "Default" + its help dot on ONE line (64 wrapped it).
+    private static let labelWidth: CGFloat = 78
 
     @State private var name = ""
     @State private var kind: KindChoice = .text

@@ -279,8 +279,10 @@ struct ComposeView: View {
         VStack(spacing: 0) {
             // Everything above the footer LOCKS during a template fill (the
             // footer ruling: the message pane shows the highlighted blank but
-            // can't be clicked into — filling happens in the footer bar).
-            Group {
+            // can't be clicked into — filling happens in the footer bar). A
+            // dim scrim makes the focus shift VISIBLE (field find: without
+            // it, the locked pane still read as the active surface).
+            VStack(spacing: 0) {
                 topBar
                 Divider()
                 headerFields
@@ -313,6 +315,14 @@ struct ComposeView: View {
                 }
             }
             .allowsHitTesting(fillSession == nil)
+            .overlay {
+                if fillSession != nil {
+                    Color.black.opacity(0.22)
+                        .transition(.opacity)
+                        .allowsHitTesting(false)
+                }
+            }
+            .animation(.easeInOut(duration: 0.15), value: fillSession == nil)
             Divider()
             if let session = fillSession {
                 TemplateFillBar(session: session, index: fillIndex,
@@ -923,6 +933,15 @@ struct ComposeView: View {
         fillIndex = 0
         fillSession = TemplateFillSession(templateName: tpl.name, fields: fields)
         controller.highlightToken(named: fields[0].name)
+        // The slash commit refocuses the EDITOR after run() returns —
+        // keyboard focus must land in the fill bar instead (field find: the
+        // locked pane kept focus, typing went into the body/To field and even
+        // popped the recipient autocomplete over the scrim). Resign on the
+        // next runloop turn, after commitSlash's makeFirstResponder fires;
+        // the bar's own autofocus then wins.
+        DispatchQueue.main.async {
+            controller.textView?.window?.makeFirstResponder(nil)
+        }
     }
 
     /// One footer-fill commit: nil/empty = skip (the token stays literal —

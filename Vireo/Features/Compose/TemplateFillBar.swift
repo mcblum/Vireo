@@ -38,14 +38,26 @@ struct TemplateFillBar: View {
             .frame(minWidth: 120, alignment: .leading)
 
             input
-                .frame(maxWidth: 340)
+                .frame(maxWidth: 340, alignment: .leading)
 
             Spacer(minLength: 8)
 
             Button("Skip") { onCommit(nil) }
-            Button("Next") { commit() }
-                .buttonStyle(.borderedProminent)
-                .disabled(!committable)
+            // Return advances: text kinds submit through the focused field's
+            // onSubmit; choice/date have no submitting field, so Next carries
+            // the default action THERE (never on text kinds — a focused
+            // field's Return would double-fire and skip a step).
+            switch field.kind {
+            case .choice, .date:
+                Button("Next") { commit() }
+                    .buttonStyle(.borderedProminent)
+                    .keyboardShortcut(.defaultAction)
+                    .disabled(!committable)
+            case .text, .multiline:
+                Button("Next") { commit() }
+                    .buttonStyle(.borderedProminent)
+                    .disabled(!committable)
+            }
             HoverIconButton(action: onCancel) {
                 Image(systemName: "xmark").font(.caption).foregroundStyle(.secondary)
             }
@@ -68,7 +80,10 @@ struct TemplateFillBar: View {
                 break
             }
             date = Date()
-            focused = true
+            // Autofocus must land AFTER the composer resigns its responder
+            // (same-turn focus assignment loses that race — the field find:
+            // the flow demanded the mouse).
+            DispatchQueue.main.async { focused = true }
         }
     }
 
