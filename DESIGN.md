@@ -425,7 +425,12 @@ DIALECT of the app's one double-brace grammar: same `{{…}}` shape as
 `WorkflowTemplate`, but phrase names are allowed (they ARE the field labels)
 and there are no fallback chains. Two tiers, the market-consensus design:
 auto variables (`{{to.first}}`, `{{to.name}}`, `{{my.name}}`, `{{date}}`)
-resolve silently from the draft at insertion; anything else is a FILL FIELD.
+resolve silently from the draft — and stay LIVE (owner ruling): the resolved
+run keeps a `PMAutoVar` payload under a soft accent wash, re-resolves when
+the recipient changes (body and subject), demotes to plain prose the moment
+the user edits it, and finalizes as ordinary text at send. Unresolvable auto
+tokens are NEVER fill fields — they wait visibly and resolve the moment the
+draft can answer. Anything else is a FILL FIELD.
 Typed fields are the TextExpander primitive set (owner ruling — no
 nested/optional sections yet): `{{Name}}` text, `{{Name:multiline}}`,
 `{{Name:choice:A|B|C}}` dropdown, `{{Name:date}}`; an unknown "type" keyword
