@@ -474,6 +474,8 @@ private struct TemplateEditor: View {
                 Divider()
                 TokenBuilderCard(
                     initial: editing.field,
+                    embeddableTemplates: state.templates
+                        .filter { $0.id != template.id }.map(\.name),
                     onApply: { field in
                         closeBuilder()
                         controller.rewriteToken(in: editing.range,
@@ -554,6 +556,11 @@ private struct TemplateEditor: View {
                         Button("Multi-line blank") { insertToken("Notes:multiline", thenEdit: true) }
                         Button("Choice (dropdown)") { insertToken("Choice:choice:Option 1|Option 2", thenEdit: true) }
                         Button("Date") { insertToken("When:date", thenEdit: true) }
+                        Button("Embedded template") {
+                            let first = state.templates.first { $0.id != template.id }?.name ?? "Template Name"
+                            insertToken("embed:" + first, thenEdit: true)
+                        }
+                        .disabled(state.templates.count < 2)
                     }
                 }
             }

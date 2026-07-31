@@ -77,7 +77,7 @@ struct TemplateFillBar: View {
                             .buttonStyle(.borderedProminent)
                             .keyboardShortcut(.defaultAction)
                             .disabled(!committable)
-                    case .text, .multiline:
+                    case .text, .multiline, .embed:
                         Button("Next") { commit() }
                             .buttonStyle(.borderedProminent)
                             .disabled(!committable)
@@ -104,6 +104,8 @@ struct TemplateFillBar: View {
                 text = committedText ?? options.first ?? ""   // first option preselected
             case .date:
                 date = committedDate ?? Date()
+            case .embed:
+                break   // never a fill field (customFields filters embeds)
             }
             // Autofocus must land AFTER the composer resigns its responder
             // (same-turn focus assignment loses that race).
@@ -164,6 +166,8 @@ struct TemplateFillBar: View {
                     .fixedSize()
                 Spacer(minLength: 0)
             }
+        case .embed:
+            EmptyView()   // filtered out of fill sessions
         }
     }
 
@@ -172,6 +176,7 @@ struct TemplateFillBar: View {
         case .text, .multiline: return !text.trimmingCharacters(in: .whitespaces).isEmpty
         case .choice:           return !text.isEmpty   // the preselected option
         case .date:             return true
+        case .embed:            return false
         }
     }
 
@@ -182,6 +187,8 @@ struct TemplateFillBar: View {
             onCommit(value.isEmpty ? nil : value, nil)
         case .date(let format):
             onCommit(format.string(from: date), date)
+        case .embed:
+            break
         }
     }
 

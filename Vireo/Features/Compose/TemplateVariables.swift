@@ -37,6 +37,13 @@ enum TemplateVariables {
             case multiline
             case choice([String])
             case date(DateFormat)
+            /// A PARTIAL — another template embedded by name ({{embed:Disclaimer}},
+            /// ruled 2026-07-30). Expanded BEFORE field derivation, so an
+            /// embedded template's own blanks join the fill flow like inline
+            /// ones. Never a fill field itself (customFields filters it); an
+            /// unexpandable reference (missing template / cycle) stays literal
+            /// and the send-time placeholder confirm catches it.
+            case embed(String)
         }
         let name: String
         let kind: Kind
@@ -98,6 +105,16 @@ enum TemplateVariables {
         let parts = inner.split(separator: ":", maxSplits: 2,
                                 omittingEmptySubsequences: false)
             .map { $0.trimmingCharacters(in: .whitespaces) }
+        // {{embed:Name}} — "embed" leads (a reference, not a name:type field).
+        // The remainder is the referenced template's NAME taken VERBATIM from
+        // the inner text (not reassembled from trimmed parts — that ate the
+        // space in "Re: Legal"), colons included.
+        if let firstColon = inner.firstIndex(of: ":"),
+           inner[..<firstColon].trimmingCharacters(in: .whitespaces).lowercased() == "embed" {
+            let ref = String(inner[inner.index(after: firstColon)...])
+                .trimmingCharacters(in: .whitespaces)
+            if !ref.isEmpty { return Field(name: ref, kind: .embed(ref)) }
+        }
         if parts.count >= 2, !parts[0].isEmpty {
             // The optional third segment: a DEFAULT for text kinds, the
             // option list for choice.
@@ -141,7 +158,40 @@ enum TemplateVariables {
         case .date(let format):
             return format == .long ? "{{\(field.name):date}}"
                                    : "{{\(field.name):date:\(format.rawValue)}}"
+        case .embed(let ref):
+            return "{{embed:\(ref)}}"
         }
+    }
+
+    /// Expand every {{embed:Name}} partial by splicing the referenced
+    /// template's rich body in place of the token (recursively — an embedded
+    /// template's own embeds expand too). Cycles and missing references stay
+    /// LITERAL (the send-time placeholder confirm is the backstop); depth is
+    /// capped as a belt against pathological chains. Pure; the caller
+    /// provides the name→body lookup (case-insensitive matching is the
+    /// caller's choice) and SEEDS `visited` with the ROOT template's own
+    /// lowercased name — the function can't know it, and without the seed an
+    /// A→B→A chain expands one level too deep before the guard bites.
+    static func expandingEmbeds(in body: NSAttributedString,
+                                lookup: (String) -> NSAttributedString?,
+                                visited: Set<String> = [],
+                                depth: Int = 0) -> NSAttributedString {
+        guard depth < 5, body.string.contains("{{"), let regex = tokenRegex else { return body }
+        let ns = body.string as NSString
+        let matches = regex.matches(in: body.string, range: NSRange(location: 0, length: ns.length))
+        let result = NSMutableAttributedString(attributedString: body)
+        var changed = false
+        for match in matches.reversed() {
+            let field = parseToken(ns.substring(with: match.range(at: 1)))
+            guard case .embed(let ref) = field.kind else { continue }
+            let key = ref.lowercased()
+            guard !visited.contains(key), let embedded = lookup(ref) else { continue }
+            let expanded = expandingEmbeds(in: embedded, lookup: lookup,
+                                           visited: visited.union([key]), depth: depth + 1)
+            result.replaceCharacters(in: match.range, with: expanded)
+            changed = true
+        }
+        return changed ? result : body
     }
 
     /// Parse a full "{{…}}" token string (the builder widget's input when a
@@ -233,6 +283,10 @@ enum TemplateVariables {
         let autoSet = Set(autoNames)
         return fields(in: (subject ?? "") + "\n" + body)
             .filter { !autoSet.contains($0.name.lowercased()) }
+            // Embeds are expanded BEFORE field derivation — one left literal
+            // means a missing/cyclic reference; never ask the user to "fill"
+            // it (the send-time confirm surfaces it instead).
+            .filter { if case .embed = $0.kind { return false } else { return true } }
     }
 
     /// Render a plain string: tokens whose PARSED (case-insensitive) name has

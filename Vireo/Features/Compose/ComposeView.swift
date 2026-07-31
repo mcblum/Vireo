@@ -948,7 +948,17 @@ struct ComposeView: View {
     /// locked message pane, Typeform-style advance below). The template's
     /// optional subject fills the subject field only when empty.
     private func insertTemplate(_ tpl: Template, state: AppState, controller: RichTextController) {
-        let body = state.templateBody(id: tpl.id) ?? NSAttributedString()
+        // Partials expand FIRST ({{embed:Name}} → that template's rich body,
+        // recursive, cycle-safe), so embedded blanks join the fill flow
+        // exactly like inline ones (ruled 2026-07-30).
+        let raw = state.templateBody(id: tpl.id) ?? NSAttributedString()
+        let body = TemplateVariables.expandingEmbeds(in: raw, lookup: { [weak state] name in
+            guard let state,
+                  let match = state.templates.first(where: {
+                      $0.name.caseInsensitiveCompare(name) == .orderedSame
+                  }) else { return nil }
+            return state.templateBody(id: match.id)
+        }, visited: [tpl.name.lowercased()])   // the root seeds the cycle guard
         let account = state.accounts.first { $0.id == draft.fromAddress } ?? state.sendingAccount
         let auto = TemplateVariables.autoValues(to: draft.to, myName: account?.displayName)
         controller.insertTemplate(TemplateVariables.render(body, values: auto,

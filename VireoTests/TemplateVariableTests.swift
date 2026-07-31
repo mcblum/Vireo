@@ -189,6 +189,66 @@ final class TemplateVariableTests: XCTestCase {
         XCTAssertNil(TemplateShare.importTemplate(from: Data("nope".utf8)))
     }
 
+    // MARK: - Partials ({{embed:Name}}, ruled 2026-07-30)
+
+    func testEmbedParsesAndSerializes() {
+        XCTAssertEqual(TemplateVariables.parseToken("embed:Disclaimer"),
+                       .init(name: "Disclaimer", kind: .embed("Disclaimer")))
+        XCTAssertEqual(TemplateVariables.parseToken("embed:Re: Legal"),
+                       .init(name: "Re: Legal", kind: .embed("Re: Legal")))   // colons in names ride
+        let token = TemplateVariables.tokenString(for: .init(name: "Disclaimer",
+                                                             kind: .embed("Disclaimer")))
+        XCTAssertEqual(token, "{{embed:Disclaimer}}")
+        XCTAssertEqual(TemplateVariables.parseTokenString(token)?.kind, .embed("Disclaimer"))
+    }
+
+    func testExpandingEmbedsSplicesRecursivelyWithAttributes() {
+        let disclaimer = NSMutableAttributedString(string: "legal {{Company}}", attributes: [
+            .pmBlock: BlockStyle.quote.rawValue, .font: EditorFont.body,
+        ])
+        let inner = NSAttributedString(string: "inner + {{embed:Disclaimer}}")
+        let outer = NSAttributedString(string: "Hi. {{embed:Inner}} Bye.")
+        let lookup: (String) -> NSAttributedString? = { name in
+            switch name.lowercased() {
+            case "disclaimer": return disclaimer
+            case "inner":      return inner
+            default:           return nil
+            }
+        }
+        let out = TemplateVariables.expandingEmbeds(in: outer, lookup: lookup)
+        XCTAssertEqual(out.string, "Hi. inner + legal {{Company}} Bye.")
+        // The spliced content keeps ITS OWN attributes.
+        let legalLoc = (out.string as NSString).range(of: "legal").location
+        XCTAssertEqual(out.attribute(.pmBlock, at: legalLoc, effectiveRange: nil) as? String,
+                       BlockStyle.quote.rawValue)
+        // …and the embedded blank joins the fill flow.
+        XCTAssertEqual(TemplateVariables.customFields(subject: nil, body: out.string,
+                                                      auto: [:]).map(\.name),
+                       ["Company"])
+    }
+
+    func testEmbedCycleAndMissingStayLiteral() {
+        let a = NSAttributedString(string: "A {{embed:B}}")
+        let b = NSAttributedString(string: "B {{embed:A}}")
+        let lookup: (String) -> NSAttributedString? = { name in
+            name == "A" ? a : (name == "B" ? b : nil)
+        }
+        // The CALLER seeds the root's own name (insertTemplate does the same).
+        let out = TemplateVariables.expandingEmbeds(in: a, lookup: lookup, visited: ["a"])
+        // B expands once; its back-reference to A stays literal (cycle guard).
+        XCTAssertEqual(out.string, "A B {{embed:A}}")
+        // Missing reference: untouched.
+        let missing = TemplateVariables.expandingEmbeds(
+            in: NSAttributedString(string: "x {{embed:Nope}}"), lookup: { _ in nil })
+        XCTAssertEqual(missing.string, "x {{embed:Nope}}")
+    }
+
+    func testEmbedIsNeverAFillField() {
+        let fields = TemplateVariables.customFields(
+            subject: nil, body: "x {{embed:Nope}} {{Real}}", auto: [:])
+        XCTAssertEqual(fields.map(\.name), ["Real"])
+    }
+
     func testParseTokenStringRejectsNonTokens() {
         XCTAssertNil(TemplateVariables.parseTokenString("{{1st}}"))
         XCTAssertNil(TemplateVariables.parseTokenString("{single}"))

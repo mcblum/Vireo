@@ -10,6 +10,10 @@ import SwiftUI
 struct TokenBuilderCard: View {
     /// What was clicked, parsed; Apply receives the rebuilt Field.
     let initial: TemplateVariables.Field
+    /// Other templates this one may EMBED ({{embed:Name}} partials, ruled
+    /// 2026-07-30) — the current template excluded (self-reference is
+    /// cycle-guarded anyway, but the picker shouldn't offer it).
+    var embeddableTemplates: [String] = []
     let onApply: (TemplateVariables.Field) -> Void
     let onCancel: () -> Void
 
@@ -18,6 +22,7 @@ struct TokenBuilderCard: View {
         case multiline = "Multi-line"
         case choice = "Choice"
         case date = "Date"
+        case embed = "Embedded"
         var id: String { rawValue }
     }
 
@@ -29,6 +34,7 @@ struct TokenBuilderCard: View {
     @State private var defaultValue = ""
     @State private var options: [String] = []
     @State private var dateFormat: TemplateVariables.DateFormat = .long
+    @State private var embedRef = ""
     /// The option list's OWN drag state — never the sidebar's (one live drag
     /// per state instance; the card's drags must not open sidebar gaps).
     @StateObject private var optionDrag = SidebarDragState()
@@ -45,13 +51,18 @@ struct TokenBuilderCard: View {
             Divider()
             ScrollView {
                 VStack(alignment: .leading, spacing: 14) {
-                    LabeledField(label: "Name", text: $name, labelWidth: Self.labelWidth)
-                        .focused($nameFocused)
+                    if kind != .embed {
+                        LabeledField(label: "Name", text: $name, labelWidth: Self.labelWidth)
+                            .focused($nameFocused)
+                    }
 
-                    // LabeledPicker, not segmented: four segments don't fit
-                    // the 280pt panel without truncating "Multi-line".
+                    // LabeledPicker, not segmented: the choices don't fit
+                    // the 280pt panel as segments. Embedded appears only
+                    // when there's another template to embed.
                     LabeledPicker(label: "Type", selection: $kind) {
-                        ForEach(KindChoice.allCases) { k in Text(k.rawValue).tag(k) }
+                        ForEach(KindChoice.allCases.filter {
+                            $0 != .embed || !embeddableTemplates.isEmpty || kind == .embed
+                        }) { k in Text(k.rawValue).tag(k) }
                     }
 
                     switch kind {
@@ -60,6 +71,16 @@ struct TokenBuilderCard: View {
                                      help: "Prefilled in the blank when the template is used — accept it with Return or type over it.")
                     case .choice:
                         optionsEditor
+                    case .embed:
+                        // The partial's target — a picker, never a hand-typed
+                        // name. Expanded at insertion; its blanks join the
+                        // fill flow.
+                        LabeledPicker(label: "Template", selection: $embedRef) {
+                            ForEach(embeddableTemplates, id: \.self) { Text($0).tag($0) }
+                        }
+                        Text("Inserted messages splice this template's content here. Its blanks are asked along with this template's.")
+                            .font(.caption).foregroundStyle(.secondary)
+                            .padding(.leading, Self.labelWidth + 12)
                     case .date:
                         // Format choice with live examples (ruled 2026-07-30 —
                         // date+time variants included).
@@ -144,6 +165,7 @@ struct TokenBuilderCard: View {
     // MARK: - Validation / seed / apply
 
     private var applicable: Bool {
+        if kind == .embed { return !embedRef.isEmpty }
         let trimmed = name.trimmingCharacters(in: .whitespaces)
         guard !trimmed.isEmpty, trimmed.first?.isLetter == true,
               !trimmed.contains("{"), !trimmed.contains("}"), !trimmed.contains(":"),
@@ -163,6 +185,11 @@ struct TokenBuilderCard: View {
         case .date(let format):
             kind = .date
             dateFormat = format
+        case .embed(let ref):
+            kind = .embed
+            embedRef = embeddableTemplates.first {
+                $0.caseInsensitiveCompare(ref) == .orderedSame
+            } ?? ref
         case .choice(let opts):
             kind = .choice
             options = opts.isEmpty ? ["", ""] : opts
@@ -183,6 +210,8 @@ struct TokenBuilderCard: View {
                           defaultValue: trimmedDefault.isEmpty ? nil : trimmedDefault)
         case .date:
             field = .init(name: trimmedName, kind: .date(dateFormat))
+        case .embed:
+            field = .init(name: embedRef, kind: .embed(embedRef))
         case .choice:
             let cleaned = options.map { $0.trimmingCharacters(in: .whitespaces) }
                 .filter { !$0.isEmpty && !$0.contains("|") && !$0.contains("{") && !$0.contains("}") }
