@@ -210,8 +210,8 @@ struct AppearanceSettings: View {
                         }
                     }
                     .frame(height: 160)
-                    .background(RoundedRectangle(cornerRadius: 6).fill(Color.secondary.opacity(0.06)))
-                    .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(Color.secondary.opacity(0.20)))
+                    .background(RoundedRectangle(cornerRadius: Theme.controlRadius).fill(Color.secondary.opacity(0.06)))
+                    .overlay(RoundedRectangle(cornerRadius: Theme.controlRadius).strokeBorder(Color.secondary.opacity(0.20)))
                 }
             }
 

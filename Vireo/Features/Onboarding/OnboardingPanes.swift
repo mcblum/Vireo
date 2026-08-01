@@ -332,8 +332,8 @@ struct DiagnosticsOptInPane: View {
                     .fixedSize(horizontal: false, vertical: true)
                     .padding(10)
                     .frame(maxWidth: .infinity)
-                    .background(RoundedRectangle(cornerRadius: 8).fill(Theme.accent.opacity(0.08)))
-                    .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(Theme.accent.opacity(0.20)))
+                    .background(RoundedRectangle(cornerRadius: Theme.radius).fill(Theme.accent.opacity(0.08)))
+                    .overlay(RoundedRectangle(cornerRadius: Theme.radius).strokeBorder(Theme.accent.opacity(0.20)))
 
                 Button("Turn On Crash Reports") { enable() }
                     .buttonStyle(.borderedProminent)

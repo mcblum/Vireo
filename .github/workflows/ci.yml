@@ -1,5 +1,8 @@
-# Vireo CI — GitHub Actions (authoritative once the repo migrates to GitHub;
-# .gitlab-ci.yml is the legacy starfish config and goes away after migration).
+# Vireo CI — GitHub Actions. Starfish (origin) is the source of truth and has
+# no macOS runner, so this repo is the CI MIRROR (ruled 2026-07-31): feature
+# branches are pushed here alongside the starfish copy, Actions runs on every
+# branch push, and the green run is the merge evidence linked in the starfish
+# MR. .gitlab-ci.yml is legacy and has never run.
 #
 # Two jobs, mirroring the CI-safe local layers (see CONTRIBUTING.md ▸ Testing):
 #   unit-tests  — the full VireoTests suite, ad-hoc signed
@@ -14,7 +17,7 @@ name: CI
 
 on:
   push:
-    branches: [main]
+    branches: ['**']   # every branch — starfish MRs cite the branch's run here
   pull_request:
 
 concurrency:

@@ -25,8 +25,8 @@ struct SlashCommandMenu: View {
             }
             .frame(width: 270, alignment: .leading)
             .padding(.vertical, 5)
-            .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 10))
-            .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(Color.secondary.opacity(0.18)))
+            .background(.regularMaterial, in: RoundedRectangle(cornerRadius: Theme.radius))
+            .overlay(RoundedRectangle(cornerRadius: Theme.radius).strokeBorder(Color.secondary.opacity(0.18)))
             .shadow(color: .black.opacity(0.18), radius: 14, y: 5)
             // Anchor just below the "/" caret. Origin matches the editor overlay's
             // top-leading; rect is in editor-content coordinates.
@@ -47,7 +47,7 @@ struct SlashCommandMenu: View {
             Spacer(minLength: 0)
         }
         .padding(.horizontal, 10).padding(.vertical, 6)
-        .background(RoundedRectangle(cornerRadius: 6)
+        .background(RoundedRectangle(cornerRadius: Theme.controlRadius)
             .fill(selected ? Theme.accent.opacity(0.16) : Color.clear))
         .padding(.horizontal, 5)
     }

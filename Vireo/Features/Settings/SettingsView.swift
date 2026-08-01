@@ -175,8 +175,8 @@ private struct GuidanceEditor: View {
                 .scrollContentBackground(.hidden)
                 .padding(8)
                 .frame(maxWidth: .infinity, minHeight: 150, maxHeight: 350)   // ~8 to ~20 lines; scrolls beyond
-                .background(RoundedRectangle(cornerRadius: 6).fill(Color(nsColor: .textBackgroundColor)))
-                .overlay(RoundedRectangle(cornerRadius: 6).stroke(Color(nsColor: .separatorColor)))
+                .background(RoundedRectangle(cornerRadius: Theme.controlRadius).fill(Color(nsColor: .textBackgroundColor)))
+                .overlay(RoundedRectangle(cornerRadius: Theme.controlRadius).stroke(Color(nsColor: .separatorColor)))
             if text.isEmpty {
                 // Same geometry as the editor's caret/text: the 8pt outer margin
                 // above, plus NSTextView's ~5pt line-fragment padding sideways.
@@ -267,8 +267,8 @@ private struct SenderRulesSection: View {
                     }
                 }
                 .frame(height: 160)
-                .background(RoundedRectangle(cornerRadius: 6).fill(Color.secondary.opacity(0.06)))
-                .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(Color.secondary.opacity(0.20)))
+                .background(RoundedRectangle(cornerRadius: Theme.controlRadius).fill(Color.secondary.opacity(0.06)))
+                .overlay(RoundedRectangle(cornerRadius: Theme.controlRadius).strokeBorder(Color.secondary.opacity(0.20)))
             }
         }
     }
@@ -374,8 +374,8 @@ private struct ScreeningOverridesSection: View {
                         Divider()
                     }
                 }
-                .background(RoundedRectangle(cornerRadius: 6).fill(Color.secondary.opacity(0.06)))
-                .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(Color.secondary.opacity(0.20)))
+                .background(RoundedRectangle(cornerRadius: Theme.controlRadius).fill(Color.secondary.opacity(0.06)))
+                .overlay(RoundedRectangle(cornerRadius: Theme.controlRadius).strokeBorder(Color.secondary.opacity(0.20)))
             }
         }
     }
