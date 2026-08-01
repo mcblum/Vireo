@@ -1,0 +1,218 @@
+import XCTest
+@testable import Vireo
+
+/// The reader linearization pass (field find 2026-08-01). Two real offenders:
+/// a VCA marketing email whose hidden "preheader" preview text — repeated a
+/// dozen times with inline hiding styles — UNHID because clean() strips the
+/// `style` attribute (the hiding) but keeps the text; and a Stripe Treasury
+/// email whose fixed-width table scaffolding survived as a ghost grid of
+/// stranded cells and voids. sanitize() now removes hidden content and
+/// flattens layout tables BEFORE clean() strips the evidence.
+final class ReaderLinearizeTests: XCTestCase {
+
+    // MARK: isHiddenStyle pins (pure)
+
+    func test_isHiddenStyle_hiddenDeclarations() {
+        XCTAssertTrue(HTMLSanitizer.isHiddenStyle("display:none"))
+        XCTAssertTrue(HTMLSanitizer.isHiddenStyle("display: none !important"))
+        XCTAssertTrue(HTMLSanitizer.isHiddenStyle("DISPLAY:NONE"))
+        XCTAssertTrue(HTMLSanitizer.isHiddenStyle("visibility:hidden"))
+        XCTAssertTrue(HTMLSanitizer.isHiddenStyle("mso-hide:all"))
+        XCTAssertTrue(HTMLSanitizer.isHiddenStyle("opacity:0"))
+        XCTAssertTrue(HTMLSanitizer.isHiddenStyle("opacity: 0.0"))
+        XCTAssertTrue(HTMLSanitizer.isHiddenStyle("max-height:0"))
+        XCTAssertTrue(HTMLSanitizer.isHiddenStyle("max-height: 0px; overflow:hidden"))
+        XCTAssertTrue(HTMLSanitizer.isHiddenStyle("height:0"))
+        XCTAssertTrue(HTMLSanitizer.isHiddenStyle("font-size:0"))
+        XCTAssertTrue(HTMLSanitizer.isHiddenStyle("font-size:1px"))
+        XCTAssertTrue(HTMLSanitizer.isHiddenStyle("text-indent:-9999px"))
+    }
+
+    func test_isHiddenStyle_visibleDeclarationsStayVisible() {
+        XCTAssertFalse(HTMLSanitizer.isHiddenStyle("color:red; font-weight:bold"))
+        XCTAssertFalse(HTMLSanitizer.isHiddenStyle("display:block"))
+        XCTAssertFalse(HTMLSanitizer.isHiddenStyle("opacity:0.9"))
+        XCTAssertFalse(HTMLSanitizer.isHiddenStyle("max-height:400px"))
+        XCTAssertFalse(HTMLSanitizer.isHiddenStyle("font-size:14px"))
+        XCTAssertFalse(HTMLSanitizer.isHiddenStyle("font-size:1em"))   // small ≠ hidden
+        XCTAssertFalse(HTMLSanitizer.isHiddenStyle("text-indent:2em"))
+        XCTAssertFalse(HTMLSanitizer.isHiddenStyle(""))
+    }
+
+    // MARK: stylesheet scanning pins (pure)
+
+    func test_hiddenSelectors_findsSimpleClassAndId() {
+        let css = ".preheader { display: none !important; } #ghost{visibility:hidden} .real { color: red; }"
+        let found = HTMLSanitizer.hiddenSelectors(inCSS: css)
+        XCTAssertEqual(found, [".preheader", "#ghost"])
+    }
+
+    func test_hiddenSelectors_ignoresMediaQueryRules() {
+        // Responsive swap: default hides .mobile, @media hides .desktop.
+        // Only the DEFAULT hide may fire, or both variants die.
+        let css = """
+        .mobile { display: none; }
+        @media only screen and (max-width: 600px) {
+          .desktop { display: none; }
+          .mobile { display: block; }
+        }
+        """
+        XCTAssertEqual(HTMLSanitizer.hiddenSelectors(inCSS: css), [".mobile"])
+    }
+
+    func test_hiddenSelectors_ignoresCompoundSelectorsAndComments() {
+        let css = "/* .commented { display:none } */ table.wrapper td { display: none; } .hide-a, .hide-b { display:none }"
+        XCTAssertEqual(HTMLSanitizer.hiddenSelectors(inCSS: css), [".hide-a", ".hide-b"])
+    }
+
+    func test_hiddenSelectors_importLineDoesNotPoisonNextRule() {
+        let css = "@import url(https://fonts.example.com/x.css); .gone { display:none }"
+        XCTAssertEqual(HTMLSanitizer.hiddenSelectors(inCSS: css), [".gone"])
+    }
+
+    // MARK: hidden content removal (sanitize)
+
+    func test_inlineHiddenPreheaderCopiesAllRemoved() {
+        // The VCA shape: the preview sentence repeated with assorted hiding.
+        let html = """
+        <html><body>
+        <div style="display:none;max-height:0;overflow:hidden">Plus, uncover the truth about itching</div>
+        <span style="font-size:1px;color:transparent">Plus, uncover the truth about itching</span>
+        <div style="mso-hide:all">Plus, uncover the truth about itching</div>
+        <div hidden>Plus, uncover the truth about itching</div>
+        <p>What's Tiger trying to say with his meows?</p>
+        </body></html>
+        """
+        let out = HTMLSanitizer.sanitize(html).html
+        XCTAssertFalse(out.contains("uncover the truth"))
+        XCTAssertTrue(out.contains("Tiger trying to say"))
+    }
+
+    func test_stylesheetHiddenClassRemoved_mediaVariantKept() {
+        let html = """
+        <html><head><style>
+        .preheader { display: none !important; }
+        @media only screen and (max-width: 600px) { .desktop { display: none; } }
+        </style></head><body>
+        <div class="preheader">Plus, uncover the truth about itching</div>
+        <div class="desktop">Desktop-only footer</div>
+        </body></html>
+        """
+        let out = HTMLSanitizer.sanitize(html).html
+        XCTAssertFalse(out.contains("uncover the truth"))
+        XCTAssertTrue(out.contains("Desktop-only footer"))
+    }
+
+    func test_transparentTextRemoved_imageWrapperKept() {
+        let html = """
+        <html><body>
+        <div style="color:transparent">ghost text</div>
+        <div style="color:transparent"><img src="cid:logo" alt="logo"></div>
+        </body></html>
+        """
+        let out = HTMLSanitizer.sanitize(html).html
+        XCTAssertFalse(out.contains("ghost text"))
+        XCTAssertTrue(out.contains("cid:logo"))
+    }
+
+    func test_normallyStyledContentSurvives() {
+        let html = #"<html><body><div style="color:red;font-size:18px">Keep me</div></body></html>"#
+        XCTAssertTrue(HTMLSanitizer.sanitize(html).html.contains("Keep me"))
+    }
+
+    func test_invisiblePaddingRunRemoved() {
+        let pad = String(repeating: "\u{200C}\u{00A0}", count: 40)
+        let html = "<html><body><div>Real sentence.</div><div>\(pad)</div></body></html>"
+        let out = HTMLSanitizer.sanitize(html).html
+        XCTAssertTrue(out.contains("Real sentence."))
+        XCTAssertFalse(out.contains("\u{200C}"))
+    }
+
+    // MARK: table flattening (sanitize)
+
+    func test_marketingScaffoldingFlattensToOneColumn() {
+        // The Stripe shape: role=presentation wrapper, nested content table,
+        // pixel-width spacer cells, a spacer GIF row.
+        let html = """
+        <html><body>
+        <table role="presentation" width="600"><tr>
+          <td width="30">&nbsp;</td>
+          <td><table width="540">
+            <tr><td><img src="https://cdn.example.com/logo.png" width="120" height="40" alt="Stripe"></td></tr>
+            <tr><td><h1>Get started with Stripe Treasury</h1><p>Store, send, and spend in your financial account.</p></td></tr>
+            <tr><td height="24"><img src="https://cdn.example.com/spacer.gif" width="1" height="1" alt=""></td></tr>
+            <tr><td><a href="https://example.com/fa">View your financial account</a></td></tr>
+          </table></td>
+          <td width="30">&nbsp;</td>
+        </tr></table>
+        </body></html>
+        """
+        let out = HTMLSanitizer.sanitize(html).html
+        XCTAssertFalse(out.contains("<table"), "scaffolding should flatten to divs")
+        XCTAssertFalse(out.contains("spacer.gif"), "1×1 shim removed")
+        XCTAssertTrue(out.contains("logo.png"), "real image kept")
+        // Document order preserved: logo → heading → link.
+        let logo = out.range(of: "logo.png")!.lowerBound
+        let heading = out.range(of: "Stripe Treasury")!.lowerBound
+        let link = out.range(of: "financial account.")!.lowerBound
+        XCTAssertLessThan(logo, heading)
+        XCTAssertLessThan(heading, link)
+    }
+
+    func test_dataTableWithHeadersKept() {
+        let html = """
+        <html><body><table>
+        <tr><th>Item</th><th>Price</th></tr>
+        <tr><td>Nest</td><td>$5</td></tr>
+        </table></body></html>
+        """
+        let out = HTMLSanitizer.sanitize(html).html
+        XCTAssertTrue(out.contains("<table"))
+        XCTAssertTrue(out.contains("<th>Item</th>"))
+    }
+
+    func test_plainTextGridKept_widthsStripped() {
+        let html = """
+        <html><body><table width="400">
+        <tr><td width="200">Mon</td><td>Closed</td></tr>
+        <tr><td>Tue</td><td>9-5</td></tr>
+        </table></body></html>
+        """
+        let out = HTMLSanitizer.sanitize(html).html
+        XCTAssertTrue(out.contains("<table"), "a real grid of short text is data")
+        XCTAssertFalse(out.contains("width="), "fixed pixel widths stripped")
+    }
+
+    func test_singleColumnTableFlattened() {
+        let html = "<html><body><table><tr><td><p>One</p><p>Two</p></td></tr></table></body></html>"
+        let out = HTMLSanitizer.sanitize(html).html
+        XCTAssertFalse(out.contains("<table"))
+        XCTAssertTrue(out.contains("One"))
+        XCTAssertTrue(out.contains("Two"))
+    }
+
+    func test_blockedImageCountExcludesRemovedImages() {
+        let html = """
+        <html><body>
+        <img src="https://cdn.example.com/hero.png" width="600" height="300" alt="">
+        <img src="https://cdn.example.com/track.gif" width="1" height="1" alt="">
+        <div style="display:none"><img src="https://cdn.example.com/hidden.png" alt=""></div>
+        </body></html>
+        """
+        XCTAssertEqual(HTMLSanitizer.sanitize(html).blockedRemoteImageCount, 1)
+    }
+
+    // MARK: view-only — outgoing mail is untouched
+
+    func test_forwardableHTMLKeepsHiddenContentAndTables() {
+        let html = """
+        <html><body>
+        <div style="display:none">preheader</div>
+        <table role="presentation"><tr><td>cell</td></tr></table>
+        </body></html>
+        """
+        let out = HTMLSanitizer.forwardableHTML(html)
+        XCTAssertTrue(out.contains("preheader"), "a forward goes out as received")
+        XCTAssertTrue(out.contains("<table"))
+    }
+}
