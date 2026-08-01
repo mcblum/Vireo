@@ -412,7 +412,7 @@ private struct MenuRow: View {
             .padding(.horizontal, 8).padding(.vertical, 4)
             .frame(maxWidth: .infinity, alignment: .leading)
             .contentShape(Rectangle())
-            .background(RoundedRectangle(cornerRadius: 5)
+            .background(RoundedRectangle(cornerRadius: Theme.controlRadius)
                 .fill(hovering ? Color.secondary.opacity(0.15) : .clear))
         }
         .buttonStyle(.plain)
@@ -1040,7 +1040,7 @@ private struct UnsubscribeAttemptsDetail: View {
                             Text(body).font(.caption2.monospaced()).textSelection(.enabled)
                                 .frame(maxWidth: .infinity, alignment: .leading)
                                 .padding(6)
-                                .background(Color.secondary.opacity(0.08), in: RoundedRectangle(cornerRadius: 5))
+                                .background(Color.secondary.opacity(0.08), in: RoundedRectangle(cornerRadius: Theme.controlRadius))
                         }
                     }
                 }

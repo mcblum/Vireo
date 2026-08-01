@@ -198,11 +198,11 @@ private struct MessageBlock: View {
         // Hover gets a faint wash; selection is just a thin brand outline (no fill),
         // so the body text keeps its exact position whether or not it's selected.
         .background(
-            RoundedRectangle(cornerRadius: 12)
+            RoundedRectangle(cornerRadius: Theme.cardRadius)
                 .fill(hovering && !selected ? Color.black.opacity(0.035) : Color.clear)
         )
         .overlay(
-            RoundedRectangle(cornerRadius: 12)
+            RoundedRectangle(cornerRadius: Theme.cardRadius)
                 .strokeBorder(selected ? Theme.accent : Color.clear, lineWidth: 1.5)
         )
         .contentShape(Rectangle())

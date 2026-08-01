@@ -10,6 +10,7 @@ enum Theme {
     // Corner radii — reference these, never a literal (see STYLEGUIDE.md).
     static let controlRadius: CGFloat = 6   // buttons, rows, inputs, small chips
     static let radius: CGFloat = 8          // larger container surfaces
+    static let cardRadius: CGFloat = 12     // large content cards (conversation message blocks)
 
     /// Height of the top toolbars (list search bar, reader action bar) so their
     /// bottom dividers line up across columns.

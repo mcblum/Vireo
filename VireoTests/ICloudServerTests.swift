@@ -47,8 +47,8 @@ final class ICloudServerTests: XCTestCase {
         XCTAssertEqual(IMAPClient.security(for: s), .implicitTLS)
     }
 
-    func test_builtins_areGmailAndICloud() {
-        XCTAssertEqual(MailServer.builtins.map(\.name), ["Gmail", "iCloud"])
+    func test_builtins_areGmailICloudYahooAOL() {
+        XCTAssertEqual(MailServer.builtins.map(\.name), ["Gmail", "iCloud", "Yahoo", "AOL"])
         XCTAssertEqual(MailServer.builtin(named: "iCloud")?.imapHost, "imap.mail.me.com")
         XCTAssertEqual(MailServer.builtin(named: "Gmail")?.imapHost, "imap.gmail.com")
         XCTAssertNil(MailServer.builtin(named: "Fastmail"))

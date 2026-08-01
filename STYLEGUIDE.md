@@ -61,7 +61,8 @@ Never hard-code these; reference `Theme`.
 |-------|-------|-----|
 | `Theme.gutter` | 16 | Standard content padding (reader metadata, compose fields). |
 | `Theme.controlRadius` | 6 | Corner radius for **buttons, rows, inputs, small chips**. |
-| `Theme.radius` | 8 | Corner radius for **larger container surfaces**. |
+| `Theme.radius` | 8 | Corner radius for **larger container surfaces** (incl. floating cards: slash palette, autocomplete). |
+| `Theme.cardRadius` | 12 | Corner radius for **large content cards** (conversation message blocks). |
 | `Theme.toolbarHeight` | 48 | Top toolbars (list search bar, reader action bar) — keeps cross-column dividers aligned. |
 | `Theme.bottomBarHeight` | 40 | Bottom bars (sidebar Settings row, list footer). |
 | `Theme.sidebarBottomInset` | 8 | Compensates for the Tahoe floating-sidebar inset. |
@@ -78,11 +79,12 @@ accent with the user's pick; `Theme.accentNSColor` is the AppKit form). Flag/sta
 White foreground only on an accent-filled surface. See `DESIGN.md` `## Typography &
 color`.
 
-**Corner radii are tokenized in the shared components** — a handful of
-feature-local `cornerRadius:` literals remain; convert them when you touch that
-code, and do not add more. Every control uses `Theme.controlRadius` (6); larger
-container boxes use `Theme.radius` (8). Add a new radius value only by adding a
-named token here first.
+**Corner radii are fully tokenized** — there are no hardcoded `cornerRadius:`
+literals in the app (re-trued 2026-07-31: a 19-literal drift was swept back to
+tokens). Every control uses `Theme.controlRadius` (6); larger container boxes
+and floating cards use `Theme.radius` (8); large content cards use
+`Theme.cardRadius` (12). Add a new radius value only by adding a named token
+here first.
 
 ---
 

@@ -122,8 +122,11 @@ final class IdleProtocolTests: XCTestCase {
             // The client must give up politely: LOGOUT, never a blind IDLE.
             let logout = try await server.readLine()
             XCTAssertTrue(logout.hasSuffix("LOGOUT"), "unexpected: \(logout)")
-            try await server.writeLine("* BYE so long")
-            try await server.writeLine("\(Self.tag(of: logout)) OK bye")
+            // The client fire-and-forgets LOGOUT (send, then throw — it never
+            // reads the reply), so it may close before these arrive. writeUnread
+            // tolerates losing that race; writeLine here flaked CI with EPIPE.
+            try await server.writeUnread("* BYE so long")
+            try await server.writeUnread("\(Self.tag(of: logout)) OK bye")
             server.close()
             do {
                 _ = try await runner.value
