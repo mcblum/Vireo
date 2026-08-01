@@ -8,8 +8,16 @@
 #   gitlab-runner register --url https://starfish.nationalmachine.io \
 #       --token <project runner token> --executor shell --tag-list macos
 #
-# Until a `macos` runner exists these jobs stay pending — that's expected. Meanwhile run
-# Packaging/smoke-test.sh locally after each Release build (see CLEAN-INSTALL-CHECKLIST.md).
+# Until a `macos` runner exists these jobs stay pending — so pipeline creation is
+# DISABLED below (the `workflow:` gate): every push was minting a forever-pending
+# pipeline that made each MR wear a stuck "pipeline pending" badge (Matt, 2026-08-01).
+# CI runs on the GitHub Actions mirror instead (.github/workflows/ci.yml) — link the
+# branch's green run in the MR. When a `macos` runner is registered, delete the
+# `workflow:` block and these jobs come back exactly as they are.
+
+workflow:
+  rules:
+    - when: never
 
 stages: [test, verify, release]
 
