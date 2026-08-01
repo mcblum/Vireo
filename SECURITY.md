@@ -132,17 +132,27 @@ Optionally
 (Settings ▸ MCP ▸ Require authentication, since 0.0.34) it also demands a
 Keychain-held bearer token on every request; see Known gap #4 for why that's
 opt-in rather than forced. Since 0.0.36 the MCP surface includes workflow
-tools (`list/upsert/delete/test/apply_workflow`) — an agent can PROPOSE a
-standing automation, but every MCP-created/updated workflow is saved
-**disabled + pending review** and cannot run until a human enables it in
-Settings ▸ Workflows (same posture as "no tool sends mail"); retroactive
-applies (`apply_workflow`) additionally require the workflow to be
-user-enabled — a disabled workflow gets a structured refusal, never a path
-around the enable gate — and a required, explicit `scope` (a message-count/
-age bound or an explicit id list) that composes with the condition via AND
-only, so an apply can never silently widen to "everything that matches".
-MCP-proposed workflows that add or change `llm` actions additionally lose
-their model-call approval — the human re-grants it at enable.
+tools (`list/upsert/delete/test/apply/enable/disable_workflow`) — an agent
+can PROPOSE a standing automation, but every MCP-created/updated workflow is
+saved **disabled + pending review** and cannot run until it is enabled: by a
+human in Settings ▸ Workflows, or — only for a workflow whose enabling
+requires NO new egress grant — via `enable_workflow`, only with the user's
+confirmation relayed from conversation (`confirm: true` is required, and the
+tool's refusal tells the model to ask the user first, never to confirm
+preemptively). Any enable that would grant new consent — a webhook host, a
+model-call budget — still happens only in Settings, where the app shows the
+user exactly what would leave the machine; `enable_workflow` returns a
+structured refusal there, never the grant (same posture as "no tool sends
+mail"). Retroactive applies (`apply_workflow`) additionally require the
+workflow to be enabled — a disabled workflow gets a structured refusal,
+never a path around the enable gate — plus the same relayed `confirm: true`
+handshake (an apply acts on existing mail, so the user's explicit go-ahead
+is asked for in conversation), and a required, explicit `scope` (a
+message-count/age bound or an explicit id list) that composes with the
+condition via AND only, so an apply can never silently widen to "everything
+that matches". MCP-proposed workflows that add or change `llm` actions
+additionally lose their model-call approval — the human re-grants it at
+enable.
 
 **Not in the app at all:** no analytics, no ad SDKs, no favicon or avatar
 fetching (contact photos come from your local macOS Contacts, with the

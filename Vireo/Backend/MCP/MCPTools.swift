@@ -150,8 +150,9 @@ enum MCPTools {
             The user's mail workflows (trigger → condition → actions): full definitions, \
             enabled/pending-review state, and recent firing counts. The flow: upsert_workflow \
             proposes → test_workflow previews the impact ("23 messages over the last 4 days") → \
-            the user reviews and enables it in Settings ▸ Workflows → apply_workflow runs it \
-            retroactively over a scoped slice of the existing matches.
+            the user reviews and enables it (Settings ▸ Workflows, or their explicit yes in chat \
+            via enable_workflow) → apply_workflow runs it retroactively over a scoped slice of \
+            the existing matches, again with their go-ahead.
             """,
             "inputSchema": ["type": "object", "properties": [String: Any]()],
         ],
@@ -192,13 +193,14 @@ enum MCPTools {
             cannot invent folders); same for tag names unless that tag action sets "freeform": true. \
             Batched/scheduled runs also provide {{count}} (matches this run) and {{matches}} (their \
             subjects, capped 10). \
-            The workflow is saved DISABLED and pending review — the user must enable it in Vireo's \
-            Settings ▸ Workflows; webhook hosts are authorized there too, and llm actions run only after \
-            the user grants a per-workflow daily model-call budget at enable (any upsert that adds or \
-            changes llm actions clears an existing grant). Use test_workflow first to check the \
-            condition and see its impact; once the user enables the workflow, apply_workflow can run it \
-            retroactively over a scoped slice of the existing matches — propose → test → user enables → \
-            apply.
+            The workflow is saved DISABLED and pending review — the user can enable it in Vireo's \
+            Settings ▸ Workflows, or tell YOU in chat to enable it, in which case call enable_workflow \
+            (confirm required) — unless it needs webhook or model consent, which only Settings can \
+            grant: webhook hosts are authorized there, and llm actions run only after the user grants \
+            a per-workflow daily model-call budget at enable (any upsert that adds or changes llm \
+            actions clears an existing grant). Use test_workflow first to check the condition and see \
+            its impact; once the workflow is enabled, apply_workflow can run it retroactively over a \
+            scoped slice of the existing matches — propose → test → user enables → apply.
             """,
             "inputSchema": [
                 "type": "object",
@@ -251,28 +253,73 @@ enum MCPTools {
             "name": "apply_workflow",
             "description": """
             Retroactively run an ALREADY-ENABLED workflow over a scoped slice of its matches — the \
-            last step of the flow (propose → test_workflow → the user enables in Settings ▸ \
-            Workflows → apply_workflow). Requires `scope`: at least one of max_messages (hard-capped \
-            at 2,000), newer_than_days, or message_ids (e.g. straight from a test_workflow sample) — \
-            scope composes with the workflow's condition via AND and can only narrow it, never widen \
-            it; an apply never silently means "everything that matches, forever". Refuses a workflow \
-            the user hasn't enabled with a structured refusal — Settings ▸ Workflows is also where \
-            webhook-host and model-call consent are granted at enable time, and there is no path \
-            around that alert from here. Runs through the SAME engine path a live arrival does \
-            (logged, undoable as one group with ⌘Z, seen-set marked so a later arrival never \
-            double-fires). The response reports: the true matched count in scope, how many actually \
-            ran (capped at 2,000 per apply — disclosed explicitly as "matched N, acting on the newest \
-            2000" if it truncated, never silent), per-action tallies, and skipped counts with reasons \
-            (webhook/llm caps, unauthorized host, budget exhausted) — the same numbers the activity \
-            log records.
+            last step of the flow (propose → test_workflow → the user enables → apply_workflow). \
+            Requires the user's explicit go-ahead IN CONVERSATION: relay what would run (test_workflow \
+            with the same scope is the dry run), get their yes, then pass "confirm": true — naming a \
+            scope is NOT the confirmation by itself. Requires `scope`: at least one of max_messages \
+            (hard-capped at 2,000), newer_than_days, or message_ids (e.g. straight from a \
+            test_workflow sample) — scope composes with the workflow's condition via AND and can only \
+            narrow it, never widen it; an apply never silently means "everything that matches, \
+            forever". Refuses a workflow the user hasn't enabled with a structured refusal — \
+            enable_workflow (with the user's relayed yes) or Settings ▸ Workflows is how it gets \
+            enabled; Settings is also where webhook-host and model-call consent are granted, and \
+            there is no path around that alert from here. Runs through the SAME engine path a live \
+            arrival does (logged, undoable as one group with ⌘Z, seen-set marked so a later arrival \
+            never double-fires). The response reports: the true matched count in scope, how many \
+            actually ran (capped at 2,000 per apply — disclosed explicitly as "matched N, acting on \
+            the newest 2000" if it truncated, never silent), per-action tallies, and skipped counts \
+            with reasons (webhook/llm caps, unauthorized host, budget exhausted) — the same numbers \
+            the activity log records.
             """,
             "inputSchema": [
                 "type": "object",
                 "properties": [
                     "id": ["type": "string", "description": "the workflow's id (from list_workflows)"],
                     "scope": workflowScopeSchema,
+                    "confirm": ["type": "boolean",
+                                "description": "must be true — and only after the user's explicit yes in conversation"],
                 ],
-                "required": ["id", "scope"],
+                "required": ["id", "scope", "confirm"],
+            ],
+        ],
+        [
+            "name": "enable_workflow",
+            "description": """
+            Turn ON a workflow the user has already said yes to — in conversation, right now. The \
+            contract: show the user the workflow's plain-English `summary` (from list_workflows or \
+            upsert_workflow's response), get their explicit yes, and only then call this with \
+            "confirm": true — never preemptively. Enabling starts standing automation on NEW \
+            matching mail from this moment forward; it never acts on existing mail (that's \
+            apply_workflow, which separately requires the user's go-ahead). Only a workflow that \
+            needs NO new grant can be enabled here: one that still needs a webhook-host \
+            authorization or a model-call budget gets a structured refusal — those grants are made \
+            only in Vireo's Settings ▸ Workflows at enable time, where the app shows the user \
+            exactly what would leave the machine.
+            """,
+            "inputSchema": [
+                "type": "object",
+                "properties": [
+                    "id": ["type": "string", "description": "the workflow's id (from list_workflows)"],
+                    "confirm": ["type": "boolean",
+                                "description": "must be true — and only after the user's explicit yes in conversation"],
+                ],
+                "required": ["id", "confirm"],
+            ],
+        ],
+        [
+            "name": "disable_workflow",
+            "description": """
+            Turn OFF a workflow — it stops firing immediately. Turning standing automation off is \
+            the conservative direction, so no confirm handshake is needed. Works on user- and \
+            MCP-created workflows alike; re-enabling later never fires retroactively over the \
+            disabled stretch.
+            """,
+            "inputSchema": [
+                "type": "object",
+                "properties": [
+                    "id": ["type": "string", "description": "the workflow's id (from list_workflows)"],
+                ],
+                "required": ["id"],
             ],
         ],
         [
@@ -390,6 +437,8 @@ enum MCPTools {
         case "delete_workflow": return try deleteWorkflow(args, state: state)
         case "test_workflow":   return try await testWorkflow(args, state: state)
         case "apply_workflow":  return try await applyWorkflow(args, state: state)
+        case "enable_workflow":  return try enableWorkflow(args, state: state)
+        case "disable_workflow": return try disableWorkflow(args, state: state)
         case "raw_message":     return try await rawMessage(args, state: state)
         case "manage_folder":   return try await manageFolder(args, state: state)
         case "list_reminders":  return try listReminders(state: state)
@@ -823,7 +872,7 @@ enum MCPTools {
             result["llm_note"] = "Model outputs aren't simulated in preview — templates that use them show their fallback."
         }
         if !workflow.enabled {
-            result["apply_requires"] = "apply_workflow needs this workflow enabled first — tell the user to review and enable it in Settings ▸ Workflows."
+            result["apply_requires"] = "apply_workflow needs this workflow enabled first — the user enables it in Settings ▸ Workflows, or tells you to (then call enable_workflow with confirm)."
         }
         return json(result)
     }
@@ -841,6 +890,11 @@ enum MCPTools {
         if let refusal = Self.applyWorkflowRefusal(for: workflow) { return json(refusal) }
         guard let scope = try parseWorkflowScope(args["scope"], requireBound: true) else {
             throw MCPToolError("scope is required — set at least one of max_messages, newer_than_days, message_ids")
+        }
+        // The user's explicit yes in conversation, relayed — a named scope
+        // alone is no longer the confirmation (delete_nest's confirm idiom).
+        guard args["confirm"] as? Bool == true else {
+            throw MCPToolError("retroactively applying a workflow acts on the user's existing mail — ask the user, then pass \"confirm\": true")
         }
 
         let outcome = await state.applyWorkflowRetroactively(workflow, scope: scope)
@@ -860,6 +914,92 @@ enum MCPTools {
         return json(result)
     }
 
+    /// The maintainer's ruling, verbatim: "a model should be able to enable a
+    /// workflow and apply it to prior messages, but it must not happen
+    /// automatically — the MCP must tell the model it needs to ask the user
+    /// first." So: `confirm` is the relayed yes, the blockers come from the
+    /// SAME rulebook Settings' toggle runs (`WorkflowEnableRule`), and any
+    /// enable that would expand egress consent (webhook host, model budget)
+    /// stays Settings-only — MCP can flip on only no-new-grant shapes.
+    private static func enableWorkflow(_ args: [String: Any], state: AppState) throws -> String {
+        guard let idString = args["id"] as? String, let id = UUID(uuidString: idString) else {
+            throw MCPToolError("id (a workflow UUID from list_workflows) is required")
+        }
+        guard let workflow = state.workflows.first(where: { $0.id == id }) else {
+            throw MCPToolError("no workflow with id \(idString) — see list_workflows")
+        }
+        guard args["confirm"] as? Bool == true else {
+            throw MCPToolError("enabling a workflow starts standing automation on the user's live mail — relay its summary, get their explicit yes in conversation, then pass \"confirm\": true. Never pass confirm preemptively.")
+        }
+        if workflow.enabled {
+            return json([
+                "status": "already enabled",
+                "workflow": workflow.name,
+                "note": "No change — \"\(workflow.name)\" was already running.",
+            ])
+        }
+        let blockers = WorkflowEnableRule.blockers(for: workflow,
+                                                   authorizedHosts: state.authorizedWebhookHosts)
+        if blockers.emptyActions {
+            throw MCPToolError("\"\(workflow.name)\" has no actions — there is nothing to enable. Add actions with upsert_workflow first.")
+        }
+        if blockers.needsNewerVireo {
+            throw MCPToolError("\"\(workflow.name)\" uses features this Vireo doesn't understand (it was written by a newer version) — it can't be enabled here or in Settings until Vireo is updated.")
+        }
+        if blockers.needsConsent {
+            // Enabling that expands egress consent stays Settings-only: the
+            // human sees the consent alert (what leaves, where, how much).
+            var refusal: [String: Any] = [
+                "refused": true,
+                "reason": "Enabling \"\(workflow.name)\" needs a consent grant this tool cannot make.",
+                "next_step": "These grants are made in Vireo → Settings → Workflows at enable time — the app shows the user exactly what would leave the machine. MCP cannot grant them.",
+            ]
+            if !blockers.missingHosts.isEmpty {
+                refusal["webhook_consent_needed"] = blockers.missingHosts
+            }
+            if blockers.needsLLMBudget { refusal["llm_consent_needed"] = true }
+            return json(refusal)
+        }
+        var w = workflow
+        w.enabled = true
+        w.pendingReview = false
+        state.updateWorkflow(w)   // primes the watermark silently — no retroactive firing
+        return json([
+            "status": "enabled",
+            "workflow": w.name,
+            "summary": w.summary,
+            "note": "Runs on NEW matching mail from now on — nothing retroactive happened. apply_workflow can now run it over existing matches, after asking the user.",
+        ])
+    }
+
+    /// Turning automation OFF is the conservative direction — no confirm.
+    /// Routed through `updateWorkflow` so the disable drops the workflow's
+    /// watermark (`workflowState.drop`): re-enabling re-primes, and the
+    /// disabled stretch never fires retroactively.
+    private static func disableWorkflow(_ args: [String: Any], state: AppState) throws -> String {
+        guard let idString = args["id"] as? String, let id = UUID(uuidString: idString) else {
+            throw MCPToolError("id (a workflow UUID from list_workflows) is required")
+        }
+        guard let workflow = state.workflows.first(where: { $0.id == id }) else {
+            throw MCPToolError("no workflow with id \(idString) — see list_workflows")
+        }
+        guard workflow.enabled else {
+            return json([
+                "status": "already disabled",
+                "workflow": workflow.name,
+                "note": "No change — \"\(workflow.name)\" wasn't running.",
+            ])
+        }
+        var w = workflow
+        w.enabled = false
+        state.updateWorkflow(w)
+        return json([
+            "status": "disabled",
+            "workflow": w.name,
+            "note": "It stops firing immediately. Mail it already acted on is untouched; the user (or you, with their yes) can re-enable it any time.",
+        ])
+    }
+
     /// Whether `apply_workflow` refuses a workflow outright (WORKFLOWS.md
     /// §MCP consent ruling): apply requires the workflow be user-enabled,
     /// full stop — a structured reply an agent can relay verbatim, never a
@@ -870,7 +1010,7 @@ enum MCPTools {
         return [
             "refused": true,
             "reason": "\"\(workflow.name)\" isn't enabled yet.",
-            "next_step": "Tell the user to review and enable it in Vireo → Settings → Workflows — that's also where webhook-host and model-call consent are granted. apply_workflow can't run a workflow the user hasn't enabled.",
+            "next_step": "The user enables it in Vireo → Settings → Workflows — or tells you to, in which case call enable_workflow (confirm required; webhook-host and model-call consent stays in Settings). apply_workflow can't run a workflow that isn't enabled.",
         ]
     }
 

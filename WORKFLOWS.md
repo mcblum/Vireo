@@ -47,8 +47,13 @@ and Claude creates it through the MCP server. You review and enable it.
 4. **Agents propose, the user disposes.** A workflow created via MCP arrives
    **disabled** with a pending-review flag. Vireo surfaces it (badge on
    Settings ▸ Workflows + a banner); the user reads the plain-English summary
-   and clicks Enable. No standing automation ever starts running because an
-   LLM said so. (Same posture as "agents can never send mail".)
+   and enables it — by clicking Enable in Settings, or by telling the agent
+   to in chat, in which case the agent relays the summary and calls
+   `enable_workflow` with `confirm: true` only after the user's explicit yes
+   (a workflow that still needs a webhook-host or model-call grant refuses:
+   those grants are Settings-only). No standing automation ever starts
+   running because an LLM said so — the yes is always the human's. (Same
+   posture as "agents can never send mail".)
 5. **Nothing leaves the machine without opt-in, ever.** The `webhook` action is
    the one egress: each distinct host is authorized once, explicitly, at
    enable time, and every firing is logged. SECURITY.md gains a row.
@@ -351,13 +356,17 @@ New tools (all behind the existing opt-in server + its auth token):
 | `upsert_workflow`  | Create/update. Validates schema, compiles the condition, resolves folder names, rejects unknown actions. **Created/updated workflows are DISABLED + pending-review** — the response says so and tells the agent to direct the user to Settings ▸ Workflows |
 | `delete_workflow`  | Only workflows with `source: "mcp"`; user-created ones refuse |
 | `test_workflow`    | Dry-run: evaluates the SAME condition × trigger slice a real firing sees (`workflowMatchSelector`) and returns the true total match count, a daily histogram (last 7 days + older), a small sample (date/from/subject), and the static action plan. No side effects. The agent's self-check loop — same evaluation the UI preview pane (§7) renders. Works on enabled AND disabled workflows |
-| `apply_workflow`   | v1.5, rescoped 0.0.38: retroactive apply over a scoped slice of existing matches (§9 item 2, §6.1 below). Requires the workflow to be USER-ENABLED already, and requires an explicit `scope` (max_messages / newer_than_days / message_ids) — no confirm handshake; naming the scope IS the confirmation |
+| `apply_workflow`   | v1.5, rescoped 0.0.38: retroactive apply over a scoped slice of existing matches (§9 item 2, §6.1 below). Requires the workflow to be ENABLED already, an explicit `scope` (max_messages / newer_than_days / message_ids), **and `confirm: true`** — the user's explicit go-ahead relayed from conversation. Naming the scope is no longer the confirmation by itself |
+| `enable_workflow`  | Flips an existing workflow ON — only with the user's relayed yes (`confirm: true` required; without it the error tells the model to ask the user first) and only when enabling needs NO new grant. A workflow still needing webhook-host or model-budget consent gets a structured refusal (`webhook_consent_needed` / `llm_consent_needed`) naming Settings ▸ Workflows — those grants are Settings-only. Enabling primes the watermark; nothing fires retroactively |
+| `disable_workflow` | Flips a workflow OFF — no confirm handshake (turning automation off is the conservative direction). Routes through the same state path as the Settings toggle, so the watermark drops and re-enabling never back-fires over the disabled stretch |
 | `run_workflow`     | Shipped 0.0.39: runs an ENABLED workflow on an explicit `message_ids` list — the manual "Run Workflow ▸" origin over MCP (macro semantics: condition not re-evaluated, repeatable, no seen-set; refuses disabled workflows, unlike the in-app context menu) |
 
 Authoring flow Claude follows: `test_workflow` the condition → refine →
-`upsert_workflow` → tell Matt "review and enable in Settings ▸ Workflows" →
-once enabled, `test_workflow` again (now scoped) to confirm impact →
-`apply_workflow` with that same scope.
+`upsert_workflow` → relay the summary; Matt enables in Settings ▸ Workflows,
+or says "turn it on" and Claude calls `enable_workflow` with `confirm: true`
+(webhook/model grants stay Settings-only) → once enabled, `test_workflow`
+again (now scoped) to confirm impact → ask Matt, then `apply_workflow` with
+that same scope and `confirm: true`.
 
 ### 6.1 MCP three-step flow (SHIPPED 0.0.38)
 
@@ -381,14 +390,19 @@ to run the workflow." The three MCP calls that answer that, in order:
    ids from step 1's `sample`) — "here's the dry run for exactly what I'm
    about to run." Same read-only contract; the selector is the identical one
    `apply_workflow` would use with that same scope object.
-3. **`apply_workflow`**, id + that same `scope` — runs it for real, through
-   `AppState.applyWorkflowRetroactively` (`origin: .apply`), the same
-   executor the Settings ▸ Workflows "Apply" button and the retroactive-apply
-   caps use (§9 item 2): 2,000 messages / 20 webhooks / 20 llm calls per apply,
-   daily llm budget respected, every firing logged. **Requires the workflow
-   to be enabled** — a disabled workflow gets a structured `refused` reply
-   naming Settings ▸ Workflows, never a way to apply around the enable
-   gate (that's also where webhook-host and model-call consent live). The
+3. **`apply_workflow`**, id + that same `scope` + `confirm: true` — runs it
+   for real, through `AppState.applyWorkflowRetroactively` (`origin: .apply`),
+   the same executor the Settings ▸ Workflows "Apply" button and the
+   retroactive-apply caps use (§9 item 2): 2,000 messages / 20 webhooks /
+   20 llm calls per apply, daily llm budget respected, every firing logged.
+   **Requires the user's explicit go-ahead in conversation** — without
+   `confirm: true` the tool refuses and tells the model to ask first; the
+   scope alone stopped being the confirmation when `enable_workflow` landed.
+   **Requires the workflow to be enabled** — a disabled workflow gets a
+   structured `refused` reply naming the enable paths (Settings ▸ Workflows,
+   or `enable_workflow` with the user's relayed yes), never a way to apply
+   around the enable gate (webhook-host and model-call consent live in
+   Settings only). The
    response states the true `matched_in_scope` count, `applied` (post-cap),
    per-action `action_tallies`, and `skipped` reasons — silent truncation is
    forbidden: a scope matching more than the cap says so explicitly

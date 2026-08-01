@@ -183,6 +183,7 @@ final class MCPServerTests: XCTestCase {
                               "list_mailboxes", "save_nest", "delete_nest", "compose_draft",
                               "list_workflows", "upsert_workflow", "delete_workflow",
                               "test_workflow", "apply_workflow",
+                              "enable_workflow", "disable_workflow",
                               // 0.0.39 surface completion:
                               "raw_message", "manage_folder",
                               "list_reminders", "set_reminder", "cancel_reminder",

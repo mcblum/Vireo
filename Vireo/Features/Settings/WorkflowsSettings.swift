@@ -884,14 +884,19 @@ struct WorkflowsSettings: View {
             state.updateWorkflow(w)
             return
         }
-        guard !workflow.actions.isEmpty else { return }
-        let missing = workflow.webhookHosts.filter { !state.authorizedWebhookHosts.contains($0) }
-        // Budget presence IS consent: enabling a workflow with llm actions
-        // and no stored budget must pass the alert first.
-        let llmAsk = workflow.hasLLMActions && workflow.llmBudget == nil
-        guard missing.isEmpty, !llmAsk else {
+        // One rulebook with MCP's enable_workflow (WorkflowEnableRule): hard
+        // blockers stay silent (the toggle is disabled for them anyway);
+        // consent blockers open the alert. Budget presence IS consent:
+        // enabling a workflow with llm actions and no stored budget must
+        // pass the alert first.
+        let blockers = WorkflowEnableRule.blockers(for: workflow,
+                                                   authorizedHosts: state.authorizedWebhookHosts)
+        guard !blockers.emptyActions, !blockers.needsNewerVireo else { return }
+        guard !blockers.needsConsent else {
             consentBudgetText = String(Workflow.defaultLLMBudget)
-            consentRequest = WorkflowConsentRequest(workflow: workflow, hosts: missing, llmAsk: llmAsk)
+            consentRequest = WorkflowConsentRequest(workflow: workflow,
+                                                    hosts: blockers.missingHosts,
+                                                    llmAsk: blockers.needsLLMBudget)
             return
         }
         enable(workflow)
