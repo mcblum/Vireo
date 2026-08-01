@@ -12,8 +12,9 @@ Phase A shipped exactly as designed except for the following, all intentional an
 all deferred to a later phase per BACKUPS-IMPL.md's stage logs:
 
 - **Retention picker deferred to Phase B.** §2.5's "keep forever / prune after N
-  years" control is not in the Settings ▸ Backups pane — nothing implements a pruning
-  sweep yet, so the control would be dead. Add it alongside the Phase B sweep.
+  years" control was left out of the Settings ▸ Backups pane — nothing implemented a
+  pruning sweep yet, so the control would have been dead. Since closed: picker + sweep
+  shipped in 0.0.55 (see the "Retention pruning + the §2.5 picker" bullet below).
 - **Bulk restore is chunked + resumable as of 0.0.53** (§2.4's DR-scale requirement).
   `restoreToInbox` now enqueues into the sidecar's `restore_queue` table and drains it
   `PurgatoryEngine.restoreChunkSize` (500) messages at a time. Three things are worth

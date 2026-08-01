@@ -17,7 +17,7 @@ docs for your task.
 | [ROADMAP.md](ROADMAP.md) | Planning/prioritizing. The current 3-month plan. |
 | [HANDOFF.md](HANDOFF.md) | Session start. Current-release state + hard-won gotchas. |
 
-**Ground truth for what has shipped:** `Features/WhatsNew/ReleaseNotes.swift`
+**Ground truth for what has shipped:** `Vireo/Features/WhatsNew/ReleaseNotes.swift`
 (one entry per version, newest first).
 
 ## Build / test
@@ -27,12 +27,19 @@ xcodegen generate                       # ALWAYS after adding/removing files
 xcodebuild -project Vireo.xcodeproj -scheme Vireo \
   -derivedDataPath build/dd build       # real build (WKWebView needs this)
 scripts/self-smoke.sh                   # CI-safe in-app smoke, ~2s
-# unit suite (~1,000 tests, no Docker): xcodebuild … test — see TESTING.md
+# unit suite (~1,700 tests, no Docker): xcodebuild … test — see TESTING.md
 scripts/integration-test.sh             # Docker Dovecot fixture (manual)
 scripts/ui-smoke.sh                     # XCUITest — NEVER auto-run (steals the desktop)
 ```
 
-Never run `Packaging/make-release.sh` casually (notarization ≈ 20 min).
+Local-green is NOT CI-green: the hosted runner has a smaller Swift type-check
+budget than local Xcode, and macOS-26-SDK-only symbols need compile-time
+guards (`#if compiler(>=6.2)` / `#if canImport`) — see TESTING.md ▸ CI.
+
+Never run `Packaging/make-release.sh` casually (notarization ≈ 20 min) — and
+never before the release commit is merged to `main` on starfish with GitHub
+Actions green on the synced mirror (merge → CI green → cut; the order is a
+rule, not a preference).
 Never launch a second Vireo against the real maildir (SingleInstanceLock exists
 because a dev build beside the release corrupted state once).
 
@@ -56,8 +63,13 @@ because a dev build beside the release corrupted state once).
    node (stacked alerts silently drop all but the last on macOS).
 9. New code ships with tests, isolated via the seams in TESTING.md — never
    against real config/mail. Run the unit suite before declaring done.
-10. **Matt pushes to git.** Commit locally when asked; never push. Both remotes
-    (starfish `origin` + `github`) are kept in sync by him.
+10. **Never commit to `main` — it is protected on starfish, the source of
+    truth.** Every change, including the maintainers', lands via a feature
+    branch + a **starfish merge request**, merged only after GitHub Actions
+    is green on the branch (`github` is the CI mirror — no runner on
+    starfish). Branch (`git switch -c <type>/<slug>`), commit, push the
+    branch to BOTH remotes (`origin` = starfish, `github`), open the MR on
+    starfish. After a merge, sync the mirror: `git push github main`.
 
 ## Conventions
 

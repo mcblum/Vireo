@@ -69,7 +69,7 @@ Never hard-code these; reference `Theme`.
 | `Theme.body` | system 14 | Body text. |
 | `Theme.subject` | system 14 semibold | Subjects / emphasized row text. |
 | `Theme.title` | system 20 semibold | Reader subject, large titles. |
-| `Theme.listBody/listSubject/listDetail/listSummary/listCaption(ts)` | bases 14/14sb/11/12/10, × Text Size | Message-list row type, scaled by the user's Text Size setting (`TextSize`, 0.85/1.0/1.15). Row height scales in step via `Theme.listRowHeight`. |
+| `Theme.listBody/listSender/listDetail/listSummary/listCaption(ts)` | bases 14/15/11/12/10, × Text Size | Message-list row type, scaled by the user's Text Size setting (`TextSize`, 0.85/1.0/1.15). `listSender` takes an `unread:` flag (semibold only when unread). Row height scales in step via `Theme.listRowHeight`. |
 | `Theme.cssVariables(for:textSize:)` | ink/muted/surface/line/accent + `--body-size` | The reader HTML color ramp + body type size (`reader.css`). |
 
 **Color conventions:** accent = **`Theme.accent`** (selection, active, focus) — the
@@ -97,7 +97,9 @@ here first.
 | **`HoverIconButton`** | `UI/HoverIconButton.swift` | Any **icon-only action button** in a toolbar. The default. |
 | **`HoverIconMenu`** | `UI/HoverIconMenu.swift` | A **pull-down with the `HoverIconButton` contract** (faint box, hover deepen, hand cursor) so a menu sits flush in a toolbar cluster (search bar save/overflow menus). Gotchas baked in: `.menuStyle(.button)` + `.buttonStyle(.plain)` render the label verbatim, and an explicit `.tint(Color.secondary)` counters the app root's accent tint. |
 | **`TriageButton`** | `UI/TriageButton.swift` | **Compact icon actions in a tight cluster** (message triage; the reader's right-side icon row). |
+| **`TriageMenu`** | `UI/TriageButton.swift` | A **pull-down with the `TriageButton` contract** (same faint chip, hover deepen, hand cursor) so a menu sits flush in a triage cluster (reader toolbar folding, `CalendarInviteCard` RSVP change). Gotcha baked in: the menu's `.tint` must match `activeTint`. |
 | **`FilterChip`** | `UI/FilterChip.swift` | A **toggleable pill** (icon + label) for filters. |
+| **`TextPillButton`** | `UI/TextPillButton.swift` | A **small text pill action** (filled/unfilled variants) — RSVP rows, toasts, settings. |
 | **`HoverLinkText`** | `UI/HoverLinkText.swift` | An **inline text link** — plain text, no fill/chip; hover = underline + hand cursor. |
 
 **`HoverIconButton`** — configurable size (default 34×32), `RoundedRectangle`
@@ -124,7 +126,7 @@ chip read as a second sender). *Examples: contact-card email links, the
 reader header's Unsubscribe beside the sender chip.*
 
 **`FilterChip`** — `Capsule`, icon + `.fixedSize()` label (never wraps), padding
-9×4. Off = `secondary` 0.08 (0.16 hover), secondary text. Active = `accentColor`
+9×4. Off = `secondary` 0.08 (0.16 hover), secondary text. Active = `Theme.accent`
 fill, white text. Pointer cursor. Below `ListColumnLayout.compactWidth` pass
 `iconOnly: true`: the label drops, the icon steps up to `.caption`, and the
 `.help` tooltip carries the filter name — hover/active/cursor unchanged. The
@@ -154,9 +156,12 @@ stack (notice above undo) in the message list's bottom overlay slot.
 accent fill); hover = `secondary` ~0.12; trailing controls fade in on hover only
 (reserve their space); pointer cursor when tappable.
 
-**`SidebarRow`** — full-bleed accent selection (no side margin), hover `secondary`
-0.14, content leads at 16 + indent, optional disclosure chevron and hover ⋯ menu,
-pointer cursor.
+**`SidebarRow`** — full-bleed neutral-grey selection (no side margin): `secondary`
+0.30 (0.36 hovered; soft/active-context 0.18), with semibold text + accent-tinted
+icon carrying the "you are here". Deliberately NOT an accent fill — custom icon
+colors and the accent unread pill must stay legible on the selected row. Hover
+`secondary` 0.14, content leads at 16 + indent, optional disclosure chevron and
+hover ⋯ menu, pointer cursor.
 
 ### Inputs (forms)
 
@@ -165,11 +170,15 @@ pointer cursor.
 | **`FieldRowHitArea`** (`.fieldRowHitArea`) | `UI/FieldRowHitArea.swift` | Wrap any label-left text-input ROW (compose To/Cc/Bcc/Subject): the whole band — label, padding, trailing space — focuses the field on click, with a row-wide I-beam so the target reads before the click. Apply AFTER the row's padding. Clickable children (pills, buttons) keep precedence and show their own pointing hand. |
 | **`LabeledField`** | `UI/LabeledField.swift` | Every form text/secure field. Label-left, input right-justified in a rounded box. |
 | **`LabeledPicker`** | `UI/LabeledField.swift` | The dropdown row, matching `LabeledField`'s layout (optional `help:` ⓘ, like `LabeledField`). |
+| **`DateTimeForm`** | `UI/DateTimeForm.swift` | The app's ONE pick-a-date-and-time form (Snooze/Remind Me custom, Send Later custom): `CalendarMonthView` day + stepper time field + past-time validation + Cancel/verb footer, 340pt wide, optional footnote. Never build a per-surface date picker. |
 | `RecipientTokenField` | `Features/Compose/RecipientTokenField.swift` | Compose To/Cc recipient pills + entry. Compose-local. |
 
 **`LabeledField`** — left label (no bg); input inside `RoundedRectangle` `Theme.controlRadius`
 fill `secondary` 0.10 → 0.20 focused, accent border when focused; whole box focuses
-the field; I-beam cursor on hover. Never use a bare `TextField` whose placeholder
+the field; I-beam cursor on hover. Input box min-width defaults to 150
+(`inputMinWidth`); dense multi-field rows (the template header's Trigger/To/Cc)
+pass a smaller floor so the row compresses instead of pushing split-view columns
+off-window. Never use a bare `TextField` whose placeholder
 doubles as the label.
 
 ### Layout & affordances
@@ -177,8 +186,10 @@ doubles as the label.
 | Component | File | Use it for |
 |-----------|------|-----------|
 | **`AttachmentChip`** | `UI/AttachmentChip.swift` | A file attachment (icon + filename + size). Tap opens; context menu Save As; draggable out to the Desktop/Finder/another app (lazy file promise via `AttachmentDragItem`). Hover chip + pointer. Lay out in a `FlowLayout` so they wrap. |
+| **`AddressChipMenu`** | `UI/AddressChipMenu.swift` | The **shared right-click verb set for ANY email-address chip** (compose recipient pill, reader header chip): Copy Address / Copy Name and Address / New Message / Filter Mail Involving Them. Surface-specific verbs go AFTER it (compose adds Remove, reader adds Show Contact Card); actions route through the contact card's AppState intents. |
 | **`CalendarInviteCard`** | `Features/Reader/CalendarInviteBar.swift` | The reader's calendar EVENT CARD for a message's `text/calendar`/.ics part: date tile + title/when/where/notes + RSVP. Feature-local (one mount, the reader). |
 | **`FlowLayout`** | `UI/FlowLayout.swift` | Pills/tokens that should **wrap as whole items** when space is tight (filter chips, recipient tokens, attachment chips). Children keep natural size; text never wraps inside. `fitsWidth: true` (the chip strips) additionally measures children against the container width — so a nested `FlowLayout` "field group" box wraps internally instead of bleeding off the edge — and hugs the used width. Leave it off where a child stretches under a width proposal (the compose header's input field). |
+| **`InspectorResizeHandle`** | `VireoApp.swift` | The **drag handle between the reader and any right-side sibling panel** (assistant inspector, template builder): an AppKit cursor-rect resize view (SwiftUI `onHover` push/pop is unreliable beside a `WKWebView` — the 0.0.37 layout-saga lesson), writes the persisted width clamped to bounds. Reuse for any future resizable side panel; should migrate to `UI/`. |
 | **`VireoBirdMark`** | `UI/VireoBird.swift` | The brand bird — the app icon's line art as vector strokes, traced on as one continuous looping stroke (body → wing → legs → twig → leaf; beak/eye fade in mid-trace; hold, fade, repeat). Core Animation (`strokeEnd` in the render server) on purpose — a main-thread Canvas stutters exactly when this shows (launch). Any size (keep ~458:406 aspect), any color, `weight:` <1 for lighter line work, `animated: false` = static mark. Decorative, non-interactive (Rule #0 n/a). Use for long-running waits, not instant ones. |
 | **`BirdOnWireEmptyState`** | `UI/BirdOnWire.swift` | **The reader pane's empty state** (nothing selected / multi-select). One per window — the list uses `NestEmptyState` so two panes never show the same art side by side. The perchless brand bird (`VireoBirdMark(perch: false)`, `.secondary`, 42pt) on a 1px wire (`secondary.opacity(0.35)`) that sits in the **bottom fifth** of the pane and runs in from the pane's **right border** — the bird perches near the free end, a **third of the pane** out, with a stroked `Theme.radius` speech bubble (tail over the beak) carrying a short factual `message`; optional `detail` line centered below the wire. Easter egg: hover tints the bird `Theme.accent` + a two-bounce hop (skipped under reduced motion). Decorative, non-interactive (Rule #0 n/a — no pointer cursor). NOT for setup prompts with buttons ("No mail accounts", "AI assistant is off") — those stay `ContentUnavailableView` with actions. Keep bubble copy short and plain; the cuteness is the bird, not the writing. |
 | **`NestEmptyState`** | `UI/EmptyNest.swift` | **The message list's empty state** ("No messages", "No matching messages"). A small line-art empty nest (96×60, `NestArt` on a 448×280 grid, 2.4pt round-cap `.secondary` strokes — same vocabulary as the bird), centered in the pane, `message` below it (`Theme.body`, `.secondary`), optional `detail` under that (`.callout`, `.tertiary`). Decorative, non-interactive (Rule #0 n/a). Same carve-out as the bird: setup prompts with buttons stay `ContentUnavailableView` with actions. |
@@ -187,6 +198,8 @@ doubles as the label.
 | Step dots | `Features/Onboarding/OnboardingView.swift` | Wizard progress: 6pt circles, 8pt spacing, `Theme.accent` current / `secondary.opacity(0.25)` rest. Decorative, non-interactive (Rule #0 n/a, same category as `VireoBirdMark`). |
 | `ShortcutsView` | `Features/Shortcuts/ShortcutsView.swift` | The **Keyboard Shortcuts reference** (Edit ▸ Keyboard Shortcuts…, ⌘/): a fixed-size window rendering `ShortcutCatalog` as quiet-headed sections of two-column rows — action label left (`Theme.body`), key combo right as **plain styled text** (`Theme.body` medium, `.secondary`; no keycap chrome, DESIGN.md sparse rule). Static reference content, so a sectioned VStack in a ScrollView — NOT a data table (the NSTableView rule is for scrollable data lists). Non-interactive rows (Rule #0 n/a). The catalog cites, per entry, the code that implements the binding — keep both in step. |
 | `DraftPill` | `Features/Compose/ComposeView.swift` | A minimized compose draft. |
+| `TokenBuilderCard` | `Features/Compose/TokenBuilderCard.swift` | Structural editor card for a clicked `{{token}}` in the template editor: name field, type picker, option-list editor (reuses the sidebar insertion-line drag pattern). Feature-local. |
+| `TemplateFillBar` | `Features/Compose/TemplateFillBar.swift` | The compose-footer template fill session bar: progress + typed inputs per field kind; Return advances, Back revisits, Esc bows out. Feature-local. |
 | Thread-count pill | `Features/MessageList/MessageListView.swift` | The "› N" expand control on a thread row (feature-local one-off). |
 | `AssistantPill` | `Features/MessageList/AssistantBadge.swift` | The mark beside a list row's subject. Three shapes for three categories: a **verdict capsule** (OK / Trusted / Flag? / Spam / Error / sparkles, `display.color.opacity(0.18)` fill, reason on hover); a **waiting dot** (7pt hollow circle, `secondary.opacity(0.45)` 1pt stroke, no capsule) while the message sits in the assistant's queue; and a **working glyph** (bare pulsing `sparkles`, 0.8s ease-in-out) while a call is in flight. Decorative, non-interactive (Rule #0 n/a). **Only live or actionable states get a mark** — *done* and *skipped* deliberately render nothing (the summary line is the success signal, and mail past the backlog cap is skipped forever, so a permanent dot on most of a mailbox would be unactionable noise). Precedence lives in `AssistantBadge.forRow`, not in the view. |
 
@@ -243,8 +256,11 @@ don't wrap them in hover components. The hover-chip components are only for
   `NSCursor.pointingHand` on hover. Built into every component above. (Text inputs
   use the I-beam instead.) A bare `Button`/`Image` you add yourself won't have it —
   another reason to use a component.
-- **Selection:** accent fill (`accentColor` ~0.18, or full-bleed accent in the
-  sidebar). One selection highlight per list — let `List(selection:)` draw it.
+- **Selection:** message list = solid `Theme.accentNSColor` full-width fill,
+  drawn by the NSTableView row view (`BrandSelectionRowView`; dimmed to 0.5
+  alpha when not key). Sidebar = full-bleed neutral grey via `SidebarRow`.
+  Settings/utility rows = `HoverRow`'s grey 0.30. One selection highlight per
+  list.
 - **Hover background:** subtle `secondary` fill, fading in ~0.12s.
 - **Narrow list column (compact header):** below `ListColumnLayout.compactWidth`
   (440pt of *column* width, measured on the column — never the window) the list

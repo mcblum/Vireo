@@ -100,7 +100,7 @@ notmuch DB, logs):
 scripts/clean-run.sh      # build + launch as a fresh install (onboarding wizard)
 ```
 
-See the "Fresh-install testing" section of `README.md` for the details and
+See `TESTING.md` (the `VIREO_DATA_DIR` isolation section) for the details and
 caveats (UserDefaults, Keychain, "Set as Default").
 
 ## Testing
@@ -108,7 +108,7 @@ caveats (UserDefaults, Keychain, "Set as Default").
 Four layers, from cheapest to heaviest (full details in **`TESTING.md`**):
 
 ```bash
-# 1. Unit tests (300+ pure logic tests — no network, no Docker, no setup)
+# 1. Unit tests (1,600+ pure logic tests — no network, no Docker, no setup)
 xcodegen generate
 xcodebuild -project Vireo.xcodeproj -scheme Vireo -configuration Debug \
   -derivedDataPath build/dd -clonedSourcePackagesDirPath build/spm \
@@ -154,6 +154,12 @@ Commit messages follow conventional commits (`feat:`, `fix:`, `polish:`,
 ## Submitting changes
 
 Vireo's public home is GitHub — contributions come in as pull requests.
+`main` is protected: every change, including the maintainers', lands via a
+feature branch + review, merged only after GitHub Actions CI (unit tests +
+self-smoke, `.github/workflows/ci.yml`) is green on the branch. (Core
+developers with access to the canonical repo work via merge requests there —
+GitHub is the public home and the CI mirror; see `TESTING.md` ▸ CI. Outside
+contributions come in exactly as below.)
 
 1. Fork the repo and branch from `main`.
 2. Make the change; add or update tests for anything behavioral.
@@ -166,13 +172,21 @@ Vireo's public home is GitHub — contributions come in as pull requests.
 5. Expect review against `DESIGN.md`/`ARCHITECTURE.md` — pointing at the rule
    you followed speeds things up.
 
+> **CI runner notes:** the hosted macos-15 runner has a smaller Swift
+> type-check budget than local Xcode — a big SwiftUI modifier chain that
+> builds locally can fail CI type-checking; split it into sub-expressions or
+> properties. And macOS-26-SDK-only symbols need compile-time guards
+> (`#if compiler(>=6.2)` or `#if canImport`) — `#available` only gates
+> runtime. Details in `TESTING.md`'s CI section.
+
 ## What makes a good first contribution
 
 Small, verifiable, and inside the existing architecture:
 
 - A unit test reproducing a bug you hit (even without the fix).
-- One of the "Smaller" items in `README.md`'s TODO list (e.g. numbered lists
-  in compose, contact frequency ranking, `tag:attachment` wiring).
+- A starter-sized wishlist item (e.g. numbered lists in compose, contact
+  frequency ranking, `tag:attachment` wiring) — or anything labeled
+  "good first issue" on GitHub.
 - Porting a manual step from `RELEASE_CHECKLIST.md` onto the Dovecot fixture
   (`scripts/integration-test.sh`) — explicitly wanted.
 - Docs fixes where these instructions didn't match reality.
