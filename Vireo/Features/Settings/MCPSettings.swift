@@ -105,7 +105,7 @@ struct MCPSettings: View {
                             .fixedSize(horizontal: false, vertical: true)
                     }
 
-                    Tip("Tools: search_mail (Vireo's search syntax, including is:human), read_thread, triage (archive/trash/flag/spam/move — all undoable), list_mailboxes, save_nest, compose_draft, plus workflows (list/upsert/delete/test/apply — a workflow an agent creates stays OFF until you enable it in Settings ▸ Workflows).", icon: "wrench.and.screwdriver")
+                    Tip("Tools: search_mail (Vireo's search syntax, including is:human), read_thread, triage (archive/trash/flag/spam/move — all undoable), list_mailboxes, save_nest (create or update)/delete_nest, compose_draft, plus workflows (list/upsert/delete/test/apply — a workflow an agent creates stays OFF until you enable it in Settings ▸ Workflows).", icon: "wrench.and.screwdriver")
                 }
             }
         }

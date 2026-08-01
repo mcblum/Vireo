@@ -100,14 +100,33 @@ enum MCPTools {
         ],
         [
             "name": "save_nest",
-            "description": "Pin a search to Vireo's sidebar as a Nest (saved search). Takes the same friendly syntax as search_mail.",
+            "description": """
+            Pin a search to Vireo's sidebar as a Nest (saved search). Takes the same friendly \
+            syntax as search_mail. Refuses an existing name unless replace=true, which updates \
+            that Nest's definition in place — same sidebar position, icon, color, and toggles; \
+            only the query changes (the response echoes the old one).
+            """,
             "inputSchema": [
                 "type": "object",
                 "properties": [
                     "name": ["type": "string", "description": "sidebar label"],
                     "query": ["type": "string", "description": "the search to save (friendly syntax)"],
+                    "replace": ["type": "boolean",
+                                "description": "update an existing Nest with this name in place (default false)"],
                 ],
                 "required": ["name", "query"],
+            ],
+        ],
+        [
+            "name": "delete_nest",
+            "description": "Remove a Nest (saved search) from Vireo's sidebar. The mail is untouched — only the pinned search goes. Not undoable — ask the user first; requires confirm=true. The response echoes the deleted definition.",
+            "inputSchema": [
+                "type": "object",
+                "properties": [
+                    "name": ["type": "string", "description": "the Nest's sidebar label (from list_mailboxes)"],
+                    "confirm": ["type": "boolean"],
+                ],
+                "required": ["name", "confirm"],
             ],
         ],
         [
@@ -364,6 +383,7 @@ enum MCPTools {
         case "triage":         return try await triage(args, state: state)
         case "list_mailboxes": return try listMailboxes(state: state)
         case "save_nest":      return try saveNest(args, state: state)
+        case "delete_nest":    return try deleteNest(args, state: state)
         case "compose_draft":  return try composeDraft(args, state: state)
         case "list_workflows":  return try listWorkflows(state: state)
         case "upsert_workflow": return try await upsertWorkflow(args, state: state)
@@ -520,16 +540,50 @@ enum MCPTools {
         guard let query = args["query"] as? String, !query.isEmpty else {
             throw MCPToolError("query is required")
         }
-        guard !state.savedSearches.contains(where: { $0.name == name }) else {
-            throw MCPToolError("a Nest named \"\(name)\" already exists")
-        }
         let compiled = SearchQueryTranslator.translate(query, newsletterSenders: state.newsletterSenders)
+        if let i = state.savedSearches.firstIndex(where: { $0.name == name }) {
+            guard args["replace"] as? Bool == true else {
+                throw MCPToolError("a Nest named \"\(name)\" already exists — pass \"replace\": true to update it, or delete_nest to remove it")
+            }
+            // In-place: sidebar position, icon, color, and the inboxOnly/notify
+            // toggles are presentation — only the definition changes. Structured
+            // chips described the OLD query; clear them so the entry reads as a
+            // text definition (the save-new shape below).
+            let previous = state.savedSearches[i].text.isEmpty
+                ? state.savedSearches[i].query : state.savedSearches[i].text
+            state.savedSearches[i].query = compiled
+            state.savedSearches[i].text = query
+            state.savedSearches[i].chips = []
+            state.savedSearches[i].groupOps = [:]
+            state.saveConfig()
+            state.refreshUnreadCounts()
+            return "Updated Nest \"\(name)\" to \(compiled) (was: \(previous))."
+        }
         // Stored with the friendly text as the editable definition (like a
         // legacy/raw entry): selecting the nest puts the query in the bar.
         state.savedSearches.append(SavedSearch(name: name, query: compiled, text: query))
         state.saveConfig()
         state.refreshUnreadCounts()
         return "Saved Nest \"\(name)\" (\(compiled)). It's now in Vireo's sidebar."
+    }
+
+    private static func deleteNest(_ args: [String: Any], state: AppState) throws -> String {
+        guard let name = (args["name"] as? String)?.trimmingCharacters(in: .whitespaces), !name.isEmpty
+        else { throw MCPToolError("name is required") }
+        guard let nest = state.savedSearches.first(where: { $0.name == name }) else {
+            throw MCPToolError("no Nest named \"\(name)\" — see list_mailboxes")
+        }
+        guard args["confirm"] as? Bool == true else {
+            throw MCPToolError("deleting a Nest is not undoable — ask the user, then pass \"confirm\": true")
+        }
+        state.deleteSavedSearch(name)   // the sidebar's own path: selection cleanup + save
+        state.refreshUnreadCounts()
+        // Echo the definition — the transcript is the undo.
+        return json([
+            "deleted": name,
+            "definition": nest.text.isEmpty ? nest.query : nest.text,
+            "compiled": nest.query,
+        ])
     }
 
     private static func composeDraft(_ args: [String: Any], state: AppState) throws -> String {
