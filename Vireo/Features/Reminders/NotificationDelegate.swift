@@ -122,7 +122,15 @@ final class NotificationDelegate: NSObject, NSApplicationDelegate, UNUserNotific
 
             NSApp.activate(ignoringOtherApps: true)
             if let nestID = userInfo["nestID"] as? String {
-                state.sidebarSelection = nestID
+                // Resolve defensively: nest ids are uuid-keyed, but a banner
+                // delivered by a pre-uuid Vireo carries "saved:<Name>" — match
+                // by id, then by legacy name; an unresolvable id is dropped
+                // (never set a selection nothing can answer to).
+                let legacyName = String(nestID.dropFirst("saved:".count))
+                if let nest = state.savedSearches.first(where: { $0.id == nestID })
+                    ?? state.savedSearches.first(where: { nestID.hasPrefix("saved:") && $0.name == legacyName }) {
+                    state.sidebarSelection = nest.id
+                }
                 return
             }
             if let query = userInfo["pipelineQuery"] as? String {

@@ -5,9 +5,37 @@ import XCTest
 /// tolerant decode of configs written before the feature existed.
 final class SavedSearchTests: XCTestCase {
 
-    func test_sidebarID_isNameKeyed() {
-        XCTAssertEqual(SavedSearch(name: "Big attachments", query: "tag:attachment").id,
-                       "saved:Big attachments")
+    func test_sidebarID_isUUIDKeyed() {
+        let saved = SavedSearch(name: "Big attachments", query: "tag:attachment")
+        XCTAssertEqual(saved.id, "saved:\(saved.uuid.uuidString)",
+                       "the name is a label — identity (and the sidebar id) is the uuid")
+    }
+
+    func test_legacyEntriesWithoutUUID_mintDistinctIdentities() throws {
+        let decoded = try ConfigFile.parse(
+            #"{"servers": [], "accounts": [], "savedSearches": [{"name": "A", "query": "tag:flagged"}, {"name": "B", "query": "tag:unread"}]}"#)
+        let uuids = decoded.savedSearches.map(\.uuid)
+        XCTAssertEqual(Set(uuids).count, 2, "each legacy entry mints its own uuid")
+        XCTAssertTrue(decoded.savedSearches.allSatisfy(\.uuidWasMinted),
+                      "minted identities are flagged so loadConfig persists them promptly")
+    }
+
+    func test_explicitUUID_roundTripsUnchanged() throws {
+        let uuid = UUID()
+        let json = #"{"servers": [], "accounts": [], "savedSearches": [{"uuid": ""# + uuid.uuidString +
+            #"", "name": "N", "query": "tag:flagged"}]}"#
+        let decoded = try ConfigFile.parse(json)
+        XCTAssertEqual(decoded.savedSearches.first?.uuid, uuid)
+        XCTAssertFalse(decoded.savedSearches.first?.uuidWasMinted ?? true)
+    }
+
+    func test_configRoundTrip_preservesUUID() throws {
+        // Encode must be UNCONDITIONAL — a minted uuid that doesn't round-trip
+        // means the sidebar id changes every launch.
+        let saved = SavedSearch(name: "N", query: "tag:flagged")
+        let cfg = MailConfig(servers: [], accounts: [], savedSearches: [saved])
+        let decoded = try ConfigFile.parse(ConfigFile.jsonString(cfg))
+        XCTAssertEqual(decoded.savedSearches.first?.uuid, saved.uuid)
     }
 
     func test_configRoundTrip_preservesSavedSearches() throws {
@@ -94,5 +122,81 @@ final class SavedSearchTests: XCTestCase {
         let decoded = try ConfigFile.parse(
             #"{"servers": [], "accounts": [], "savedSearches": [{"name": "N", "query": "tag:flagged", "inboxOnly": true}]}"#)
         XCTAssertEqual(decoded.savedSearches.first?.inboxOnly, true)
+    }
+}
+
+/// The uuid migration seams on AppState: minted identities persist promptly,
+/// a legacy name-keyed selection remaps onto the uuid id, and renaming the
+/// selected nest no longer strands the active-search state.
+///
+/// Isolated via `supportDirectoryOverride`; the real UserDefaults
+/// "sidebarSelection" key is saved/restored (the didSet persists there).
+@MainActor
+final class SavedSearchUUIDMigrationTests: XCTestCase {
+    private var tempRoot: URL!
+    private var storedSelection: String?
+
+    override func setUpWithError() throws {
+        storedSelection = UserDefaults.standard.string(forKey: "sidebarSelection")
+        tempRoot = FileManager.default.temporaryDirectory
+            .appendingPathComponent("nest-uuid-tests-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: tempRoot, withIntermediateDirectories: true)
+        BundledTools.supportDirectoryOverride = tempRoot
+        // A pre-uuid config: the nest entry has no "uuid" key.
+        try Data(#"{"servers": [], "accounts": [], "savedSearches": [{"name": "Old", "query": "tag:flagged"}]}"#.utf8)
+            .write(to: tempRoot.appendingPathComponent("config.json"))
+    }
+
+    override func tearDownWithError() throws {
+        if let storedSelection {
+            UserDefaults.standard.set(storedSelection, forKey: "sidebarSelection")
+        } else {
+            UserDefaults.standard.removeObject(forKey: "sidebarSelection")
+        }
+        BundledTools.supportDirectoryOverride = nil
+        try? FileManager.default.removeItem(at: tempRoot)
+    }
+
+    func test_loadConfig_persistsMintedUUIDs() throws {
+        let state = AppState()
+        let uuid = try XCTUnwrap(state.savedSearches.first?.uuid)
+        // The migration save materialized the minted uuid on disk.
+        let onDisk = try ConfigFile.parse(String(
+            decoding: Data(contentsOf: tempRoot.appendingPathComponent("config.json")),
+            as: UTF8.self))
+        XCTAssertEqual(onDisk.savedSearches.first?.uuid, uuid)
+        XCTAssertEqual(onDisk.savedSearches.first?.uuidWasMinted, false,
+                       "re-decoding the migrated config must not mint again")
+    }
+
+    func test_legacyNameKeyedSelection_remapsToUUIDID_andActivates() throws {
+        let state = AppState()
+        let nest = try XCTUnwrap(state.savedSearches.first)
+        // A selection stored by a pre-uuid Vireo (init lands on the inbox, so
+        // drive loadConfig's migration directly — same code path as launch).
+        state.sidebarSelection = "saved:Old"
+        state.loadConfig()
+        XCTAssertEqual(state.sidebarSelection, nest.id, "name-keyed selection remaps onto the uuid id")
+        XCTAssertEqual(state.activeSavedSearchName, "Old", "the remapped nest is ACTIVE, not just selected")
+    }
+
+    func test_unknownLegacySelection_fallsBackToInbox() {
+        let state = AppState()
+        state.sidebarSelection = "saved:Nope"
+        state.loadConfig()
+        XCTAssertEqual(state.sidebarSelection, "inbox")
+    }
+
+    func test_renamingSelectedNest_keepsSelectionAndActiveState() throws {
+        let state = AppState()
+        let nest = try XCTUnwrap(state.savedSearches.first)
+        state.sidebarSelection = nest.id   // didSet loads it as active
+        XCTAssertEqual(state.activeSavedSearchName, "Old")
+        state.renameSavedSearch("Old", to: "New")
+        XCTAssertEqual(state.sidebarSelection, nest.id,
+                       "the uuid id is rename-stable — no selection rewrite needed")
+        XCTAssertEqual(state.activeSavedSearchName, "New",
+                       "active state follows the rename (the old name-keyed state went stale here)")
+        XCTAssertFalse(state.activeSavedSearchIsDirty)
     }
 }

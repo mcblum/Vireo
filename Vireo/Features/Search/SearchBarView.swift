@@ -130,7 +130,7 @@ struct SearchBarView: View {
 
     /// Shared between the standalone save menu and the compact overflow menu.
     @ViewBuilder private var saveMenuItems: some View {
-        if let name = state.activeSavedSearch {
+        if let name = state.activeSavedSearchName {
             Button("Save Changes to “\(name)”") { state.updateActiveSavedSearch() }
                 .disabled(!state.activeSavedSearchIsDirty)
             Button("Save As New Nest…") { mailboxName = ""; namingMailbox = true }
@@ -152,7 +152,7 @@ struct SearchBarView: View {
     /// pick the actions. Created disabled; nothing runs until enabled there.
     private var createWorkflowButton: some View {
         Button("Create Workflow from Search…") {
-            let name = state.activeSavedSearch.map { "\($0) workflow" } ?? "Search workflow"
+            let name = state.activeSavedSearchName.map { "\($0) workflow" } ?? "Search workflow"
             state.createWorkflow(named: name, condition: state.currentSearchQueryString,
                                  chips: state.searchChips, text: state.searchText,
                                  groupOps: state.searchGroupOps)
@@ -222,7 +222,7 @@ struct SearchBarView: View {
     }
 
     private var saveMenuHelp: String {
-        guard let name = state.activeSavedSearch else { return "Save as Nest" }
+        guard let name = state.activeSavedSearchName else { return "Save as Nest" }
         return state.activeSavedSearchIsDirty ? "Nest “\(name)” has unsaved changes" : "Nest “\(name)”"
     }
 

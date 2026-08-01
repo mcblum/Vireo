@@ -12,8 +12,12 @@ import XCTest
 @MainActor
 final class MCPNestToolsTests: XCTestCase {
     private var tempRoot: URL!
+    private var storedSelection: String?
 
     override func setUpWithError() throws {
+        // Selection tests write through sidebarSelection's didSet, which
+        // persists to the REAL UserDefaults — save/restore around each test.
+        storedSelection = UserDefaults.standard.string(forKey: "sidebarSelection")
         tempRoot = FileManager.default.temporaryDirectory
             .appendingPathComponent("mcp-nest-tests-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: tempRoot, withIntermediateDirectories: true)
@@ -25,6 +29,11 @@ final class MCPNestToolsTests: XCTestCase {
     }
 
     override func tearDownWithError() throws {
+        if let storedSelection {
+            UserDefaults.standard.set(storedSelection, forKey: "sidebarSelection")
+        } else {
+            UserDefaults.standard.removeObject(forKey: "sidebarSelection")
+        }
         BundledTools.supportDirectoryOverride = nil
         try? FileManager.default.removeItem(at: tempRoot)
     }
@@ -99,6 +108,148 @@ final class MCPNestToolsTests: XCTestCase {
                        "replace on a missing name is an upsert, not an error")
     }
 
+    func test_saveNest_replace_preservesUUID() async throws {
+        let state = AppState()
+        state.savedSearches = [SavedSearch(name: "Chewy", query: "from:/.*chewy.*/")]
+        let uuid = state.savedSearches[0].uuid
+        _ = try await call("save_nest",
+                           ["name": "Chewy", "query": "folder:*Chewy", "replace": true],
+                           state: state)
+        XCTAssertEqual(state.savedSearches[0].uuid, uuid,
+                       "replace is in-place — identity (and the sidebar id) must survive")
+    }
+
+    // MARK: save_nest — rename_to
+
+    func test_saveNest_renameTo_renamesAndPreservesUUID() async throws {
+        let state = AppState()
+        state.savedSearches = [SavedSearch(name: "Chewy", query: "from:/.*chewy.*/")]
+        let uuid = state.savedSearches[0].uuid
+        let out = try await call("save_nest",
+                                 ["name": "Chewy", "query": "from:*chewy*", "replace": true,
+                                  "rename_to": "Pets"],
+                                 state: state)
+        XCTAssertEqual(state.savedSearches.map(\.name), ["Pets"])
+        XCTAssertEqual(state.savedSearches[0].uuid, uuid, "rename never changes identity")
+        XCTAssertTrue(out.contains("Chewy") && out.contains("Pets"),
+                      "the response must echo old and new names: \(out)")
+    }
+
+    func test_saveNest_renameTo_refusesCollision() async throws {
+        let state = AppState()
+        state.savedSearches = [SavedSearch(name: "Chewy", query: "tag:flagged"),
+                               SavedSearch(name: "Pets", query: "tag:unread")]
+        do {
+            _ = try await call("save_nest",
+                               ["name": "Chewy", "query": "from:*chewy*", "replace": true,
+                                "rename_to": "Pets"],
+                               state: state)
+            XCTFail("rename_to onto an existing name must refuse")
+        } catch {
+            XCTAssertTrue(String(describing: error).contains("Pets"),
+                          "the error must name the conflict: \(error)")
+        }
+        XCTAssertEqual(state.savedSearches.map(\.name), ["Chewy", "Pets"],
+                       "a refused rename must not touch either nest")
+    }
+
+    func test_saveNest_renameTo_withoutReplace_refuses() async throws {
+        let state = AppState()
+        await XCTAssertThrowsErrorAsync(
+            try await self.call("save_nest",
+                                ["name": "New", "query": "tag:flagged", "rename_to": "Newer"],
+                                state: state))
+        XCTAssertTrue(state.savedSearches.isEmpty, "a refused call must not create anything")
+    }
+
+    func test_saveNest_renameTo_keepsSidebarSelectionOnTheNest() async throws {
+        let state = AppState()
+        state.savedSearches = [SavedSearch(name: "Chewy", query: "tag:flagged")]
+        let id = state.savedSearches[0].id
+        state.sidebarSelection = id
+        _ = try await call("save_nest",
+                           ["name": "Chewy", "query": "from:*chewy*", "replace": true,
+                            "rename_to": "Pets"],
+                           state: state)
+        XCTAssertEqual(state.sidebarSelection, id,
+                       "the uuid id is rename-stable — selection must not move")
+        XCTAssertEqual(state.savedSearches.first(where: { $0.id == state.sidebarSelection })?.name,
+                       "Pets", "and it still resolves to the renamed nest")
+    }
+
+    // MARK: save_nest — presentation params
+
+    func test_saveNest_create_setsIconColorAndToggles() async throws {
+        let state = AppState()
+        _ = try await call("save_nest",
+                           ["name": "School", "query": "from:*@school.org",
+                            "icon": "graduationcap", "color": "teal",
+                            "inbox_only": true, "notify": true],
+                           state: state)
+        let nest = try XCTUnwrap(state.savedSearches.first)
+        XCTAssertEqual(nest.icon, "graduationcap")
+        XCTAssertEqual(nest.color, "teal")
+        XCTAssertTrue(nest.inboxOnly)
+        XCTAssertTrue(nest.notify)
+    }
+
+    func test_saveNest_invalidIcon_refusesLoudly() async throws {
+        let state = AppState()
+        do {
+            _ = try await call("save_nest",
+                               ["name": "N", "query": "tag:flagged", "icon": "not.a.symbol"],
+                               state: state)
+            XCTFail("an unknown symbol must refuse, not degrade")
+        } catch {
+            XCTAssertTrue(String(describing: error).contains("not a recognized symbol"),
+                          "the refusal must say what's wrong: \(error)")
+        }
+        XCTAssertTrue(state.savedSearches.isEmpty)
+    }
+
+    func test_saveNest_invalidColor_refusesAndListsValidKeys() async throws {
+        let state = AppState()
+        do {
+            _ = try await call("save_nest",
+                               ["name": "N", "query": "tag:flagged", "color": "chartreuse"],
+                               state: state)
+            XCTFail("an unknown palette key must refuse — the UI's silent grey degrade is not an MCP answer")
+        } catch {
+            let message = String(describing: error)
+            XCTAssertTrue(message.contains("teal") && message.contains("violet"),
+                          "the error must list the valid keys: \(message)")
+        }
+        XCTAssertTrue(state.savedSearches.isEmpty)
+    }
+
+    func test_saveNest_emptyIconAndColor_clearToDefaults() async throws {
+        let state = AppState()
+        state.savedSearches = [SavedSearch(name: "N", query: "tag:flagged",
+                                           icon: "pawprint", color: "orange")]
+        _ = try await call("save_nest",
+                           ["name": "N", "query": "tag:flagged", "replace": true,
+                            "icon": "", "color": ""],
+                           state: state)
+        XCTAssertNil(state.savedSearches[0].icon, "\"\" clears to the default bird")
+        XCTAssertNil(state.savedSearches[0].color, "\"\" clears to the default grey")
+    }
+
+    func test_saveNest_replace_omittedParamsPreserve_providedOnesUpdate() async throws {
+        let state = AppState()
+        state.savedSearches = [SavedSearch(name: "N", query: "tag:flagged",
+                                           icon: "pawprint", color: "orange",
+                                           inboxOnly: true, notify: true)]
+        _ = try await call("save_nest",
+                           ["name": "N", "query": "tag:unread", "replace": true,
+                            "color": "blue", "notify": false],
+                           state: state)
+        let nest = state.savedSearches[0]
+        XCTAssertEqual(nest.icon, "pawprint", "omitted icon preserves")
+        XCTAssertEqual(nest.color, "blue", "provided color updates")
+        XCTAssertTrue(nest.inboxOnly, "omitted inbox_only preserves")
+        XCTAssertFalse(nest.notify, "provided notify updates")
+    }
+
     // MARK: delete_nest
 
     func test_deleteNest_withoutConfirm_refusesAndKeepsNest() async throws {
@@ -124,7 +275,7 @@ final class MCPNestToolsTests: XCTestCase {
     func test_deleteNest_selectedInSidebar_selectionFallsBackToInbox() async throws {
         let state = AppState()
         state.savedSearches = [SavedSearch(name: "Medium", query: "tag:flagged")]
-        state.sidebarSelection = "saved:Medium"
+        state.sidebarSelection = state.savedSearches[0].id
         _ = try await call("delete_nest", ["name": "Medium", "confirm": true], state: state)
         XCTAssertEqual(state.sidebarSelection, "inbox",
                        "delete must ride the sidebar's own path, selection cleanup included")

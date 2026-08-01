@@ -103,16 +103,29 @@ enum MCPTools {
             "description": """
             Pin a search to Vireo's sidebar as a Nest (saved search). Takes the same friendly \
             syntax as search_mail. Refuses an existing name unless replace=true, which updates \
-            that Nest's definition in place — same sidebar position, icon, color, and toggles; \
-            only the query changes (the response echoes the old one).
+            that Nest in place — same sidebar position and identity; omitted params keep their \
+            current values, provided ones update (the response echoes the old query). \
+            rename_to (replace only) gives the Nest a new label; icon/color/inbox_only/notify \
+            set its presentation.
             """,
             "inputSchema": [
                 "type": "object",
                 "properties": [
-                    "name": ["type": "string", "description": "sidebar label"],
+                    "name": ["type": "string", "description": "sidebar label (the handle for replace)"],
                     "query": ["type": "string", "description": "the search to save (friendly syntax)"],
                     "replace": ["type": "boolean",
                                 "description": "update an existing Nest with this name in place (default false)"],
+                    "rename_to": ["type": "string",
+                                  "description": "with replace: the Nest's new sidebar label (refused if taken)"],
+                    "icon": ["type": "string",
+                             "description": "SF Symbol from Vireo's Nest icon set; \"\" clears to the default bird"],
+                    "color": ["type": "string",
+                              "enum": ["violet", "raspberry", "amber", "teal", "blue", "green", "orange", ""],
+                              "description": "Nest palette key; \"\" clears to the default grey"],
+                    "inbox_only": ["type": "boolean",
+                                   "description": "narrow the Nest (list + badge) to the inbox"],
+                    "notify": ["type": "boolean",
+                               "description": "system banner when new mail matches"],
                 ],
                 "required": ["name", "query"],
             ],
@@ -576,11 +589,38 @@ enum MCPTools {
         let groups: [[String: Any]] = state.groups.map {
             ["name": $0.name, "accounts": $0.accounts, "unread_inbox": state.unreadCounter.groupUnread[$0.name] ?? 0]
         }
-        let nests: [[String: Any]] = state.savedSearches.map {
-            ["name": $0.name, "query": $0.query, "inbox_only": $0.inboxOnly,
-             "unread": state.unreadCounter.savedSearchUnread[$0.name] ?? 0]
+        let nests: [[String: Any]] = state.savedSearches.map { nest in
+            var row: [String: Any] = ["name": nest.name, "query": nest.query,
+                                      "inbox_only": nest.inboxOnly, "notify": nest.notify,
+                                      "unread": state.unreadCounter.savedSearchUnread[nest.name] ?? 0]
+            if let icon = nest.icon { row["icon"] = icon }
+            if let color = nest.color { row["color"] = color }
+            return row
         }
         return json(["accounts": accounts, "groups": groups, "nests": nests])
+    }
+
+    /// save_nest's `icon`/`color` args, validated LOUDLY (the UI silently
+    /// degrades an unknown key to grey — an agent must be told, not degraded).
+    /// Outer nil = not provided (preserve); `.some(nil)` = "" (clear to default).
+    private static func nestIconArg(_ args: [String: Any]) throws -> String?? {
+        guard let raw = args["icon"] as? String else { return nil }
+        let symbol = raw.trimmingCharacters(in: .whitespaces)
+        if symbol.isEmpty { return .some(nil) }
+        guard NestStyle.symbols.contains(symbol) else {
+            throw MCPToolError("\"\(symbol)\" is not a recognized symbol name — use a symbol from Vireo's Nest icon set, or \"\" to clear")
+        }
+        return .some(symbol)
+    }
+
+    private static func nestColorArg(_ args: [String: Any]) throws -> String?? {
+        guard let raw = args["color"] as? String else { return nil }
+        let key = raw.trimmingCharacters(in: .whitespaces).lowercased()
+        if key.isEmpty { return .some(nil) }
+        guard NestStyle.palette.contains(where: { $0.key == key }) else {
+            throw MCPToolError("\"\(raw)\" is not a Nest color — valid keys: \(NestStyle.palette.map(\.key).joined(separator: ", ")), or \"\" to clear")
+        }
+        return .some(key)
     }
 
     private static func saveNest(_ args: [String: Any], state: AppState) throws -> String {
@@ -589,28 +629,59 @@ enum MCPTools {
         guard let query = args["query"] as? String, !query.isEmpty else {
             throw MCPToolError("query is required")
         }
+        let icon = try nestIconArg(args)
+        let color = try nestColorArg(args)
+        let inboxOnly = args["inbox_only"] as? Bool
+        let notify = args["notify"] as? Bool
+        let renameTo = (args["rename_to"] as? String)?.trimmingCharacters(in: .whitespaces)
         let compiled = SearchQueryTranslator.translate(query, newsletterSenders: state.newsletterSenders)
         if let i = state.savedSearches.firstIndex(where: { $0.name == name }) {
             guard args["replace"] as? Bool == true else {
                 throw MCPToolError("a Nest named \"\(name)\" already exists — pass \"replace\": true to update it, or delete_nest to remove it")
             }
-            // In-place: sidebar position, icon, color, and the inboxOnly/notify
-            // toggles are presentation — only the definition changes. Structured
-            // chips described the OLD query; clear them so the entry reads as a
-            // text definition (the save-new shape below).
+            // rename_to rides the same dup-guard rule as the sidebar's Rename.
+            if let renameTo, !renameTo.isEmpty, renameTo != name,
+               state.savedSearches.contains(where: { $0.name == renameTo }) {
+                throw MCPToolError("can't rename to \"\(renameTo)\" — a Nest with that name already exists")
+            }
+            // In-place: sidebar position and identity (uuid) are stable; omitted
+            // presentation params PRESERVE current values, provided ones update.
+            // Structured chips described the OLD query; clear them so the entry
+            // reads as a text definition (the save-new shape below).
             let previous = state.savedSearches[i].text.isEmpty
                 ? state.savedSearches[i].query : state.savedSearches[i].text
             state.savedSearches[i].query = compiled
             state.savedSearches[i].text = query
             state.savedSearches[i].chips = []
             state.savedSearches[i].groupOps = [:]
+            if let icon { state.savedSearches[i].icon = icon }
+            if let color { state.savedSearches[i].color = color }
+            if let inboxOnly { state.savedSearches[i].inboxOnly = inboxOnly }
+            if let notify {
+                state.savedSearches[i].notify = notify
+                if notify { Task { _ = await ReminderStore.ensureAuthorized() } }   // same kick as the sidebar toggle
+            }
             state.saveConfig()
+            var response = "Updated Nest \"\(name)\" to \(compiled) (was: \(previous))."
+            if let renameTo, !renameTo.isEmpty, renameTo != name {
+                state.renameSavedSearch(name, to: renameTo)   // the sidebar's own rulebook
+                response = "Updated Nest \"\(name)\" (renamed to \"\(renameTo)\") to \(compiled) (was: \(previous))."
+            }
             state.refreshUnreadCounts()
-            return "Updated Nest \"\(name)\" to \(compiled) (was: \(previous))."
+            return response
+        }
+        if let renameTo, !renameTo.isEmpty {
+            throw MCPToolError("rename_to needs an existing Nest and \"replace\": true — to create one under a new name, just pass it as name")
         }
         // Stored with the friendly text as the editable definition (like a
         // legacy/raw entry): selecting the nest puts the query in the bar.
-        state.savedSearches.append(SavedSearch(name: name, query: compiled, text: query))
+        var nest = SavedSearch(name: name, query: compiled, text: query)
+        nest.icon = icon ?? nil
+        nest.color = color ?? nil
+        nest.inboxOnly = inboxOnly ?? false
+        nest.notify = notify ?? false
+        state.savedSearches.append(nest)
+        if nest.notify { Task { _ = await ReminderStore.ensureAuthorized() } }   // same kick as the sidebar toggle
         state.saveConfig()
         state.refreshUnreadCounts()
         return "Saved Nest \"\(name)\" (\(compiled)). It's now in Vireo's sidebar."

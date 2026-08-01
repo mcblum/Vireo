@@ -19,8 +19,8 @@ struct QueryBuilder {
     let accounts: [Account]
     let savedSearches: [SavedSearch]
     let sidebarSelection: String?
-    /// The saved search whose definition currently occupies the search bar.
-    let activeSavedSearch: String?
+    /// The saved search whose definition currently occupies the search bar (uuid-keyed).
+    let activeSavedSearch: UUID?
     /// The search narrowing as the QUERY layer sees it — compiled chips +
     /// debounced text (`AppState.queryLayerSearchString`).
     let searchTerms: String
@@ -59,13 +59,12 @@ struct QueryBuilder {
         // query — the scope must be all-mail, or edited chips would AND against
         // the stale stored snapshot. Action paths (badges, Mark All as Read) use
         // query(forSidebarID:) directly and keep the stored snapshot.
-        if let name = activeSavedSearch, sidebarSelection == "saved:\(name)" {
+        if let active = activeSavedSearch,
+           let saved = savedSearches.first(where: { $0.uuid == active }),
+           sidebarSelection == saved.id {
             // A nest's terms live in the search bar; the scope is all mail —
             // unless the nest is marked Inbox Only, which narrows the scope.
-            if let saved = savedSearches.first(where: { $0.name == name }), saved.inboxOnly {
-                return .tag("inbox")
-            }
-            return .freeText("*")
+            return saved.inboxOnly ? .tag("inbox") : .freeText("*")
         }
         return query(forSidebarID: sidebarSelection)
     }
@@ -89,7 +88,7 @@ struct QueryBuilder {
         // inbox when the nest is marked Inbox Only — badges and Mark All as
         // Read must agree with what the list shows).
         if let sel = id, sel.hasPrefix("saved:"),
-           let saved = savedSearches.first(where: { $0.name == String(sel.dropFirst("saved:".count)) }) {
+           let saved = savedSearches.first(where: { $0.id == sel }) {
             let base = NotmuchQuery.freeText(saved.query)
             return saved.inboxOnly ? base.and(.tag("inbox")) : base
         }
@@ -154,7 +153,7 @@ struct QueryBuilder {
         // this closes the tag/folder-disagreement gap (a stranded move left a
         // Trash file untagged and it haunted a nest as phantom unread).
         if let sel = sidebarSelection, sel.hasPrefix("saved:"),
-           let saved = savedSearches.first(where: { $0.name == String(sel.dropFirst("saved:".count)) }),
+           let saved = savedSearches.first(where: { $0.id == sel }),
            !saved.inboxOnly,
            let exclusion = allMailFolderExclusion(unless: q.string) {
             q = q.and(.freeText(exclusion))

@@ -999,13 +999,25 @@ final class AppState: ObservableObject {
             accounts = migration.accounts
             signatures = migration.signatures
         }
-        if !existed || hadBuiltinServer || migration.changed || pipelineMigration.changed { saveConfig() }   // materialize seed / drop stored built-ins / drop legacy signatures / fold pipelines into workflows
+        // Pre-uuid configs mint nest identities at decode — persist them now,
+        // or the sidebar ids (and any persisted selection) change every launch.
+        let mintedNestUUIDs = savedSearches.contains(where: \.uuidWasMinted)
+        if !existed || hadBuiltinServer || migration.changed || pipelineMigration.changed || mintedNestUUIDs { saveConfig() }   // materialize seed / drop stored built-ins / drop legacy signatures / fold pipelines into workflows / persist minted nest uuids
         // A restored nest selection must re-activate: the property initializer
         // (UserDefaults) doesn't fire didSet, and the nests weren't loaded yet
-        // anyway. A nest that no longer exists falls back to the inbox.
+        // anyway. A selection stored by a pre-uuid Vireo is name-keyed
+        // ("saved:<Name>") — remap it onto the nest's uuid id (the
+        // purgatory→fallen shape). A nest that no longer exists falls back to
+        // the inbox.
         if let sel = sidebarSelection, sel.hasPrefix("saved:") {
-            if let saved = savedSearches.first(where: { $0.id == sel }) {
-                loadSavedSearch(saved)
+            let legacyName = String(sel.dropFirst("saved:".count))
+            if let saved = savedSearches.first(where: { $0.id == sel })
+                ?? savedSearches.first(where: { $0.name == legacyName }) {
+                if sidebarSelection != saved.id {
+                    sidebarSelection = saved.id   // didSet re-persists + loads the nest
+                } else {
+                    loadSavedSearch(saved)   // equal value: didSet won't fire — activate directly
+                }
             } else {
                 sidebarSelection = "inbox"
             }
@@ -1894,8 +1906,14 @@ final class AppState: ObservableObject {
 
     /// The saved search whose definition currently occupies the search bar
     /// (set by selecting it in the sidebar). Drives the Save / Save As… / Revert
-    /// affordances.
-    @Published var activeSavedSearch: String?
+    /// affordances. Keyed by uuid (not name) so renaming the active nest can't
+    /// strand this — not persisted, so no migration.
+    @Published var activeSavedSearch: UUID?
+
+    /// Display name for the active saved search (SearchBarView's labels).
+    var activeSavedSearchName: String? {
+        savedSearches.first { $0.uuid == activeSavedSearch }?.name
+    }
 
     /// Load a saved search's definition into the bar. Legacy entries (compiled
     /// string only) load as raw query text — still editable, and re-saving
@@ -1905,21 +1923,21 @@ final class AppState: ObservableObject {
         searchGroupOps = saved.groupOps
         searchText = (saved.chips.isEmpty && saved.text.isEmpty) ? saved.query : saved.text
         commitSearchTextNow()
-        activeSavedSearch = saved.name
+        activeSavedSearch = saved.uuid
     }
 
     /// The bar has diverged from the active saved search's stored definition.
     var activeSavedSearchIsDirty: Bool {
-        guard let name = activeSavedSearch,
-              let saved = savedSearches.first(where: { $0.name == name }) else { return false }
+        guard let uuid = activeSavedSearch,
+              let saved = savedSearches.first(where: { $0.uuid == uuid }) else { return false }
         return currentSearchQueryString != saved.query
     }
 
     /// Datadog's "Save current view": overwrite the active saved search with
     /// what's in the bar now.
     func updateActiveSavedSearch() {
-        guard let name = activeSavedSearch,
-              let i = savedSearches.firstIndex(where: { $0.name == name }) else { return }
+        guard let uuid = activeSavedSearch,
+              let i = savedSearches.firstIndex(where: { $0.uuid == uuid }) else { return }
         savedSearches[i].chips = searchChips
         savedSearches[i].text = searchText
         savedSearches[i].groupOps = searchGroupOps
@@ -1930,8 +1948,8 @@ final class AppState: ObservableObject {
 
     /// Throw away bar edits and reload the active saved search's definition.
     func revertActiveSavedSearch() {
-        guard let name = activeSavedSearch,
-              let saved = savedSearches.first(where: { $0.name == name }) else { return }
+        guard let uuid = activeSavedSearch,
+              let saved = savedSearches.first(where: { $0.uuid == uuid }) else { return }
         loadSavedSearch(saved)
     }
 
@@ -1946,18 +1964,20 @@ final class AppState: ObservableObject {
         let query = currentSearchQueryString
         guard !trimmed.isEmpty, !query.isEmpty,
               !savedSearches.contains(where: { $0.name == trimmed }) else { return false }
-        savedSearches.append(SavedSearch(name: trimmed, query: query, chips: searchChips,
-                                         text: searchText, groupOps: searchGroupOps))
+        let nest = SavedSearch(name: trimmed, query: query, chips: searchChips,
+                               text: searchText, groupOps: searchGroupOps)
+        savedSearches.append(nest)
         saveConfig()
-        sidebarSelection = "saved:\(trimmed)"   // didSet loads it back as active
+        sidebarSelection = nest.id   // didSet loads it back as active
         refreshUnreadCounts()
         return true
     }
 
     func deleteSavedSearch(_ name: String) {
-        savedSearches.removeAll { $0.name == name }
-        if activeSavedSearch == name { activeSavedSearch = nil; clearSearch() }
-        if sidebarSelection == "saved:\(name)" { sidebarSelection = "inbox" }
+        guard let nest = savedSearches.first(where: { $0.name == name }) else { return }
+        savedSearches.removeAll { $0.uuid == nest.uuid }
+        if activeSavedSearch == nest.uuid { activeSavedSearch = nil; clearSearch() }
+        if sidebarSelection == nest.id { sidebarSelection = "inbox" }
         saveConfig()
     }
 
@@ -2145,7 +2165,7 @@ final class AppState: ObservableObject {
         savedSearches[i].inboxOnly = on
         saveConfig()
         refreshUnreadCounts()
-        if activeSavedSearch == name { inboxVersion += 1 }   // re-query the visible list
+        if activeSavedSearch == savedSearches[i].uuid { inboxVersion += 1 }   // re-query the visible list
     }
 
     /// Account-row "Change Icon…". Same nil semantics as the nest version.
@@ -2170,7 +2190,9 @@ final class AppState: ObservableObject {
               !savedSearches.contains(where: { $0.name == trimmed }),
               let i = savedSearches.firstIndex(where: { $0.name == oldName }) else { return }
         savedSearches[i].name = trimmed
-        if sidebarSelection == "saved:\(oldName)" { sidebarSelection = "saved:\(trimmed)" }
+        // No selection rewrite needed: the sidebar id and activeSavedSearch key
+        // on the uuid, so a selected/active nest follows its rename for free
+        // (the old name-keyed id left Save/Revert dead after a rename).
         saveConfig()
     }
 
