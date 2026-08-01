@@ -72,19 +72,27 @@ scripts/integration-test.sh --server
 
 ## CI (GitHub Actions)
 
-`.github/workflows/ci.yml` runs two jobs on `macos-15` for every pull request
-and every push to `main`: **unit-tests** (the full `VireoTests` suite via
-`test -only-testing:VireoTests`, ad-hoc signed) and **self-smoke**
-(`scripts/self-smoke.sh`). Deliberately absent: the Docker integration suite
-(no Docker on hosted runners — those tests self-skip), the XCUITest ui-smoke
-suite (no interactive desktop), and release signing (secrets never go to
-hosted runners).
+`.github/workflows/ci.yml` runs two jobs on `macos-15` for every branch push
+to the `github` remote (and any pull request): **unit-tests** (the full
+`VireoTests` suite via `test -only-testing:VireoTests`, ad-hoc signed) and
+**self-smoke** (`scripts/self-smoke.sh`). Deliberately absent: the Docker
+integration suite (no Docker on hosted runners — those tests self-skip), the
+XCUITest ui-smoke suite (no interactive desktop), and release signing
+(secrets never go to hosted runners).
 
-**CI is the merge gate and the release gate.** `main` is protected — every
-change, including the maintainers', lands via a feature branch + pull request
-on GitHub, merged only after Actions CI is green. Releases are cut only AFTER
-the release commit is on `main` with GitHub Actions green: push → CI green →
-then `Packaging/make-release.sh`. Never cut from an unpushed or red tree.
+**Where things live (ruled 2026-07-31):** starfish (`origin`) is the source
+of truth — `main` is protected there, and every change lands via a **starfish
+merge request**. GitHub is the **CI mirror**: starfish has no macOS runner
+(`.gitlab-ci.yml` has never run), so pushing your feature branch to BOTH
+remotes is what produces CI evidence — Actions runs on the `github` branch
+push; link that run in your MR. After a merge, sync the mirror
+(`git push github main`); the resulting `main` run is the release gate.
+
+**CI is the merge gate and the release gate.** An MR merges only after
+Actions is green on its branch. Releases are cut only AFTER the release
+commit is merged to starfish `main` and the synced mirror's Actions run is
+green: merge → sync → CI green → then `Packaging/make-release.sh`. Never cut
+from an unmerged or red tree.
 
 **Runner traps — local-green is NOT CI-green:**
 

@@ -155,8 +155,11 @@ Commit messages follow conventional commits (`feat:`, `fix:`, `polish:`,
 
 Vireo's public home is GitHub — contributions come in as pull requests.
 `main` is protected: every change, including the maintainers', lands via a
-feature branch + pull request, merged only after GitHub Actions CI (unit
-tests + self-smoke, `.github/workflows/ci.yml`) is green.
+feature branch + review, merged only after GitHub Actions CI (unit tests +
+self-smoke, `.github/workflows/ci.yml`) is green on the branch. (Core
+developers with access to the canonical repo work via merge requests there —
+GitHub is the public home and the CI mirror; see `TESTING.md` ▸ CI. Outside
+contributions come in exactly as below.)
 
 1. Fork the repo and branch from `main`.
 2. Make the change; add or update tests for anything behavioral.

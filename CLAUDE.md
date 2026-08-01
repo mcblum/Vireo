@@ -37,8 +37,9 @@ budget than local Xcode, and macOS-26-SDK-only symbols need compile-time
 guards (`#if compiler(>=6.2)` / `#if canImport`) — see TESTING.md ▸ CI.
 
 Never run `Packaging/make-release.sh` casually (notarization ≈ 20 min) — and
-never before the release commit is on `main` with GitHub Actions green
-(push → CI green → cut; the order is a rule, not a preference).
+never before the release commit is merged to `main` on starfish with GitHub
+Actions green on the synced mirror (merge → CI green → cut; the order is a
+rule, not a preference).
 Never launch a second Vireo against the real maildir (SingleInstanceLock exists
 because a dev build beside the release corrupted state once).
 
@@ -62,11 +63,13 @@ because a dev build beside the release corrupted state once).
    node (stacked alerts silently drop all but the last on macOS).
 9. New code ships with tests, isolated via the seams in TESTING.md — never
    against real config/mail. Run the unit suite before declaring done.
-10. **Never commit to `main` — it is protected.** Every change, including the
-    maintainers', lands via a feature branch + pull request on GitHub, merged
-    only after Actions CI is green. Branch (`git switch -c <type>/<slug>`),
-    commit there, push the branch, `gh pr create`. Both remotes exist
-    (starfish `origin` + `github`); PRs and CI live on `github`.
+10. **Never commit to `main` — it is protected on starfish, the source of
+    truth.** Every change, including the maintainers', lands via a feature
+    branch + a **starfish merge request**, merged only after GitHub Actions
+    is green on the branch (`github` is the CI mirror — no runner on
+    starfish). Branch (`git switch -c <type>/<slug>`), commit, push the
+    branch to BOTH remotes (`origin` = starfish, `github`), open the MR on
+    starfish. After a merge, sync the mirror: `git push github main`.
 
 ## Conventions
 
