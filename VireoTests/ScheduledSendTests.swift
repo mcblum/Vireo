@@ -33,9 +33,13 @@ final class ScheduledSendEngineTests: XCTestCase {
     }
 
     /// Poll for an async condition (H4: poll, never sleep-guess) — the fire
-    /// hook runs on a MainActor Task the engine spawns.
+    /// hook runs on a MainActor Task the engine spawns. Deadline 10s: polls
+    /// return the moment the condition holds, so a generous ceiling costs
+    /// nothing on success — the old 2s ceiling flaked once on a heavily
+    /// loaded machine during the 0.0.55 cut.
     private func waitUntil(_ cond: () -> Bool) async {
-        for _ in 0..<400 where !cond() {
+        let deadline = Date().addingTimeInterval(10)
+        while !cond() && Date() < deadline {
             try? await Task.sleep(nanoseconds: 5_000_000)
         }
         XCTAssertTrue(cond(), "condition never became true")

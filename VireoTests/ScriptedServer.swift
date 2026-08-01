@@ -124,6 +124,22 @@ final class ScriptedServer: @unchecked Sendable {
         }
     }
 
+    /// Send a reply the client is NOT obliged to read — the response to a
+    /// command the peer fire-and-forgets (LOGOUT: the client may close the
+    /// socket without waiting for BYE, and IdleEngine does exactly that).
+    /// The peer winning that race manifests here as EPIPE/ECONNRESET on the
+    /// send; that is the dialogue ending the LEGAL way, not a script failure
+    /// (flaked on the CI runner 2026-07-31 — the runner's timing lets the
+    /// close land first far more often than local). Every other error still
+    /// throws; use writeLine everywhere the client reads the reply.
+    func writeUnread(_ line: String) async throws {
+        do { try await writeLine(line) }
+        catch let error as NWError {
+            guard case .posix(let code) = error,
+                  code == .EPIPE || code == .ECONNRESET || code == .ECANCELED else { throw error }
+        }
+    }
+
     /// Read exactly `count` bytes, accumulating across TCP segments.
     func read(count: Int) async throws -> Data {
         while true {
