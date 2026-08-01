@@ -22,8 +22,8 @@ struct LinkEntryField: View {
                     .disabled(url.trimmingCharacters(in: .whitespaces).isEmpty)
             }
             .padding(.horizontal, 11).padding(.vertical, 8)
-            .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 8))
-            .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(Color.secondary.opacity(0.18)))
+            .background(.regularMaterial, in: RoundedRectangle(cornerRadius: Theme.radius))
+            .overlay(RoundedRectangle(cornerRadius: Theme.radius).strokeBorder(Color.secondary.opacity(0.18)))
             .shadow(color: .black.opacity(0.18), radius: 14, y: 5)
             .offset(x: rect.minX, y: rect.maxY + 6)
             .onExitCommand { controller.dismissLinkEntry() }   // Esc (fallback path)
