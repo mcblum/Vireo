@@ -69,7 +69,10 @@ because a dev build beside the release corrupted state once).
     is green on the branch (`github` is the CI mirror — no runner on
     starfish). Branch (`git switch -c <type>/<slug>`), commit, push the
     branch to BOTH remotes (`origin` = starfish, `github`), open the MR on
-    starfish. After a merge, sync the mirror: `git push github main`.
+    starfish. MRs **squash to one commit** onto a **fast-forward-only** linear
+    `main` — put the full rationale in the MR description (the squash message
+    defaults to the MR title), and rebase if the branch falls behind. After a
+    merge, sync the mirror: `git push github main`.
 
 ## Conventions
 

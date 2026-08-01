@@ -88,6 +88,14 @@ remotes is what produces CI evidence — Actions runs on the `github` branch
 push; link that run in your MR. After a merge, sync the mirror
 (`git push github main`); the resulting `main` run is the release gate.
 
+**Merge mechanics (ruled 2026-08-01): squash by default, fast-forward only.**
+MRs squash to one commit on a linear `main` (the squash checkbox is pre-ticked;
+untick only when a stacked history is deliberately the point). Two consequences:
+the squash message defaults to the MR title alone, so put the full rationale in
+the MR **description** and curate the squash message at merge time — this repo's
+commit bodies are load-bearing; and a branch behind `main` must be rebased
+before it can merge (GitLab's Rebase button does it in-place).
+
 **CI is the merge gate and the release gate.** An MR merges only after
 Actions is green on its branch. Releases are cut only AFTER the release
 commit is merged to starfish `main` and the synced mirror's Actions run is
