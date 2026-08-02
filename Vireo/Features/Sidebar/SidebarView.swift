@@ -106,6 +106,10 @@ struct SidebarView: View {
     // chain type-checks as its own expression.
     private var core: some View {
         VStack(spacing: 0) {
+        // The scroll content claims AT LEAST the viewport height, so the
+        // empty-space context menu works anywhere below the last row — no
+        // invisible 400pt line to know about (owner request 2026-08-02).
+        GeometryReader { viewport in
         ScrollView {
             VStack(alignment: .leading, spacing: 1) {
                 // Sections render in the user's order — drag a header to
@@ -124,7 +128,7 @@ struct SidebarView: View {
                             })
             }
             .padding(.vertical, 6)
-            .frame(maxWidth: .infinity, minHeight: 400, alignment: .top)
+            .frame(maxWidth: .infinity, minHeight: max(400, viewport.size.height), alignment: .top)
             .contentShape(Rectangle())
             .contextMenu {
                 // Two group kinds exist now — the labels must say which.
@@ -134,6 +138,7 @@ struct SidebarView: View {
                 Divider()
                 Button("Settings…") { openWindow(id: "settings") }
             }
+        }
         }
             // Pinned to the bottom of the sidebar — always reachable. Fixed height
             // so its top divider lines up with the message list's footer.

@@ -307,7 +307,15 @@ final class MCPWorkflowTrashSpamSelectorTests: XCTestCase {
                                   maildir: "acct", keychainService: "test.t@x.example")
 
     override func setUpWithError() throws {
-        tempRoot = FileManager.default.temporaryDirectory
+        // Resolve the tmp root FIRST (the VaultKeeperTests lesson): the
+        // enumerator returns /private/… resolved paths, and an unresolved
+        // /var/folders/… maildirRootOverride silently scans to ZERO folders.
+        let resolvedTmp: String = {
+            guard let real = realpath(NSTemporaryDirectory(), nil) else { return NSTemporaryDirectory() }
+            defer { free(real) }
+            return String(cString: real)
+        }()
+        tempRoot = URL(fileURLWithPath: resolvedTmp, isDirectory: true)
             .appendingPathComponent("mcp-trashspam-tests-\(UUID().uuidString)")
         // A scannable maildir: folder = any dir with a `cur` child.
         for folder in ["INBOX", "Trash", "Spam"] {
