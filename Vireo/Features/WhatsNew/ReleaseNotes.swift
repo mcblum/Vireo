@@ -20,6 +20,20 @@ struct ReleaseNote: Identifiable {
 enum ReleaseNotes {
     static let all: [ReleaseNote] = [
         ReleaseNote(
+            version: "0.0.56",
+            date: "August 2026",
+            headline: "Group your nests \u{2014} and your agent can set up everything",
+            changes: [
+                "Nest groups. Gather related nests under a named group in the sidebar \u{2014} give it an icon and a color, drag nests in and out, and drop the group itself anywhere among your top-level nests. Click a group to see all its members\u{2019} mail as one combined view, with one badge counting the lot. Right-click empty sidebar space for New Nest Group.",
+                "The sidebar had a design day: everything sits flush left with the disclosure chevron after the name (\u{201C}Personal \u{203A}\u{201D}, rotating smoothly when it opens), group members step in just a touch instead of a full column, row spacing is even everywhere, and a new Appearance setting can hide the icons on accounts inside groups for a tighter list.",
+                "Search can finally see into Spam and Trash \u{2014} when you ask. Those folders have always been hidden from search results; now in:spam and in:trash search only there, and with:spam / with:trash run a normal search that includes them (\u{201C}from:boss with:spam\u{201D} finds the mail the filter grabbed). These work in the search bar, in saved Nests \u{2014} pin a rescue nest for an important sender whose mail keeps getting spam-filed \u{2014} and in workflow conditions.",
+                "Workflows leave your Trash and Spam alone. A workflow condition never matches mail sitting in those folders unless it says in:trash or in:spam explicitly \u{2014} running a rule over your existing mail can no longer resurrect things you (or your server) threw away.",
+                "For agents, the MCP server can now set up basically everything: create, update, rename, restyle, group, and delete Nests; create templates with fillable blanks and open drafts from them; enable or disable a workflow \u{2014} only after asking you in the conversation, and never one that would grant new webhook or model access (that stays in Settings); apply a workflow to existing mail or delete one, also only with your say-so; trigger a sync and wait for it; and see scheduled sends. Everything an agent does that touches your mail stays undoable with \u{2318}Z.",
+                "Retroactive workflow runs now actually move old mail. Two long-standing bugs surfaced the first time an agent filed thousands of messages: backed-up (vaulted) messages could be mistaken for living in the backup rather than their real folder, and servers that separate folders with dots (very common) rejected moves involving nested folders. Both fixed \u{2014} bulk filing works against the whole store now.",
+                "New account presets: Proton Mail (via Proton Mail Bridge), Yahoo, and AOL \u{2014} pick the provider and Vireo fills in the servers.",
+                "Renaming things is safer: a renamed nest keeps its identity everywhere \u{2014} the sidebar selection follows, saved views stay attached, and nothing goes stale.",
+            ]),
+        ReleaseNote(
             version: "0.0.55",
             date: "July 2026",
             headline: "Everything you send looks right, whenever you want it sent",
