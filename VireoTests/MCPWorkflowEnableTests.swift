@@ -220,6 +220,46 @@ final class MCPWorkflowEnableTests: XCTestCase {
             try await self.call("disable_workflow", ["id": UUID().uuidString], state: state))
     }
 
+    // MARK: - delete_workflow: the confirm gate (owner ruling 2026-08-02 —
+    // the user may have edited an agent-created workflow since; agents ask
+    // before destroying anything)
+
+    func test_delete_withoutConfirm_refusesAndKeepsWorkflow() async throws {
+        let state = AppState()
+        let workflow = cleanWorkflow()
+        add(workflow, to: state)
+        do {
+            _ = try await call("delete_workflow", ["id": workflow.id.uuidString], state: state)
+            XCTFail("delete without confirm must refuse")
+        } catch {
+            XCTAssertTrue(String(describing: error).contains("confirm"),
+                          "the refusal must teach the fix: \(error)")
+        }
+        XCTAssertEqual(state.workflows.count, 1, "a refused delete must not touch the workflow")
+    }
+
+    func test_delete_confirmed_deletes() async throws {
+        let state = AppState()
+        let workflow = cleanWorkflow()
+        add(workflow, to: state)
+        _ = try await call("delete_workflow",
+                           ["id": workflow.id.uuidString, "confirm": true], state: state)
+        XCTAssertTrue(state.workflows.isEmpty)
+    }
+
+    func test_delete_userWorkflow_refusesBeforeTheConfirmGate() async throws {
+        // Provenance outranks confirm: a user-created workflow refuses even
+        // WITH confirm — Settings is the only delete path for those.
+        let state = AppState()
+        var workflow = cleanWorkflow()
+        workflow.source = .user
+        add(workflow, to: state)
+        await XCTAssertThrowsErrorAsync(
+            try await self.call("delete_workflow",
+                                ["id": workflow.id.uuidString, "confirm": true], state: state))
+        XCTAssertEqual(state.workflows.count, 1)
+    }
+
     // MARK: - apply_workflow: the new confirm gate
 
     func test_apply_withoutConfirm_refuses() async throws {

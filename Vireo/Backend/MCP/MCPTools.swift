@@ -320,13 +320,14 @@ enum MCPTools {
         ],
         [
             "name": "delete_workflow",
-            "description": "Delete a workflow this server created (source \"mcp\"). User-created workflows refuse — the user deletes those in Settings ▸ Workflows.",
+            "description": "Delete a workflow this server created (source \"mcp\"). User-created workflows refuse — the user deletes those in Settings ▸ Workflows. Not undoable, and the user may have edited the workflow since it was created — ask them first; requires confirm=true.",
             "inputSchema": [
                 "type": "object",
                 "properties": [
                     "id": ["type": "string", "description": "the workflow's id (from list_workflows)"],
+                    "confirm": ["type": "boolean"],
                 ],
-                "required": ["id"],
+                "required": ["id", "confirm"],
             ],
         ],
         [
@@ -1336,6 +1337,12 @@ enum MCPTools {
         }
         guard workflow.source == .mcp else {
             throw MCPToolError("\"\(workflow.name)\" was created by the user — only they can delete it (Settings ▸ Workflows)")
+        }
+        // The user may have edited an agent-created workflow since — deleting
+        // discards THEIR work, not just the agent's proposal (owner ruling
+        // 2026-08-02: agents ask before destroying anything).
+        guard args["confirm"] as? Bool == true else {
+            throw MCPToolError("deleting a workflow is not undoable — ask the user, then pass \"confirm\": true")
         }
         state.removeWorkflow(id)
         return "Deleted workflow \"\(workflow.name)\"."
