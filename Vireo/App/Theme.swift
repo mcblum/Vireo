@@ -7,6 +7,11 @@ enum Theme {
     // Spacing scale (keep it small and consistent).
     static let gutter: CGFloat = 16
 
+    /// Leading indent for rows INSIDE an expanded sidebar group (account
+    /// members, nest members). Deliberately subtle — Notion-style: one clear
+    /// step against the 18pt icon column, not a full column's worth.
+    static let sidebarMemberIndent: CGFloat = 10
+
     // Corner radii — reference these, never a literal (see STYLEGUIDE.md).
     static let controlRadius: CGFloat = 6   // buttons, rows, inputs, small chips
     static let radius: CGFloat = 8          // larger container surfaces

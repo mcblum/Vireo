@@ -712,7 +712,26 @@ enum MCPTools {
         let groups: [[String: Any]] = state.groups.map {
             ["name": $0.name, "accounts": $0.accounts, "unread_inbox": state.unreadCounter.groupUnread[$0.name] ?? 0]
         }
-        let nests: [[String: Any]] = state.savedSearches.map { nest in
+        // Both arrays emit in the sidebar's REAL sequence — the unified
+        // top-level order (loose nests and group headers interleaved), a
+        // group's members following their header — so agents see exactly
+        // what the user sees.
+        let mergedOrder = state.nestSidebarDisplayOrder
+        let orderedNests: [SavedSearch] = {
+            var out: [SavedSearch] = []
+            for id in mergedOrder {
+                if id.hasPrefix("nestgroup:") {
+                    let name = String(id.dropFirst("nestgroup:".count))
+                    out += state.savedSearches.filter { $0.group == name }
+                } else if let nest = state.savedSearches.first(where: { $0.id == id }) {
+                    out.append(nest)
+                }
+            }
+            // Defensive: anything the merge somehow missed still lists.
+            out += state.savedSearches.filter { nest in !out.contains(where: { $0.uuid == nest.uuid }) }
+            return out
+        }()
+        let nests: [[String: Any]] = orderedNests.map { nest in
             var row: [String: Any] = ["name": nest.name, "query": nest.query,
                                       "inbox_only": nest.inboxOnly, "notify": nest.notify,
                                       "unread": state.unreadCounter.savedSearchUnread[nest.name] ?? 0]
@@ -721,14 +740,16 @@ enum MCPTools {
             if let group = nest.group { row["group"] = group }
             return row
         }
-        // Sidebar Nest groups, in display order (an empty group still lists —
-        // first-class, like the sidebar renders it).
-        let nestGroups: [[String: Any]] = state.nestGroups.map { group in
-            var row: [String: Any] = ["name": group.name]
-            if let icon = group.icon { row["icon"] = icon }
-            if let color = group.color { row["color"] = color }
-            return row
-        }
+        // Sidebar Nest groups, in the same merged display order (an empty
+        // group still lists — first-class, like the sidebar renders it).
+        let nestGroups: [[String: Any]] = mergedOrder
+            .compactMap { id in state.nestGroups.first(where: { $0.id == id }) }
+            .map { group in
+                var row: [String: Any] = ["name": group.name]
+                if let icon = group.icon { row["icon"] = icon }
+                if let color = group.color { row["color"] = color }
+                return row
+            }
         return json(["accounts": accounts, "groups": groups, "nests": nests,
                      "nest_groups": nestGroups])
     }

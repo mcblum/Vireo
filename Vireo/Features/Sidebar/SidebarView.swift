@@ -309,7 +309,7 @@ struct SidebarView: View {
                     if expanded.contains(group.name) {
                         let members = state.accounts(in: group)
                         ForEach(Array(members.enumerated()), id: \.element.id) { i, account in
-                            accountRow(account, indent: 18, container: .group(group.name), index: i)
+                            accountRow(account, indent: Theme.sidebarMemberIndent, container: .group(group.name), index: i)
                         }
                         tailZone(.group(group.name), index: members.count)
                     }
@@ -564,36 +564,17 @@ struct SidebarView: View {
                         Button("Clear Fallen…", role: .destructive) { clearingFallen = true }
                     }
                 }
-                // Top-level nests first, then the group strip (the account-
-                // section shape: ungrouped, then groups with indented members).
-                let topLevel = state.topLevelSavedSearches
-                ForEach(Array(topLevel.enumerated()), id: \.element.id) { i, saved in
-                    nestRow(saved, container: .nests, index: i)
+                // ONE unified top-level sequence: loose nests and group
+                // headers interleave (nestSidebarOrder) — a group can sit
+                // anywhere among the nests. Gap indexes are merged-list
+                // positions; both drag kinds target the `.nests` container.
+                let order = state.nestSidebarDisplayOrder
+                ForEach(Array(order.enumerated()), id: \.element) { i, id in
+                    nestOrderEntry(id, index: i)
                 }
-                ReorderTail(container: .nests, count: topLevel.count, drag: dragState,
-                            accepts: isNestDragID,
+                ReorderTail(container: .nests, count: order.count, drag: dragState,
+                            accepts: isTopLevelNestDragID,
                             onMove: handleNestReorder)
-                ForEach(Array(state.nestGroups.enumerated()), id: \.element.id) { gi, group in
-                    nestGroupRow(group, index: gi)
-                    if nestExpanded.contains(group.name) {
-                        let members = state.savedSearches(inNestGroup: group.name)
-                        ForEach(Array(members.enumerated()), id: \.element.id) { i, saved in
-                            nestRow(saved, indent: 18,
-                                    container: .nestGroup(group.name), index: i)
-                        }
-                        ReorderTail(container: .nestGroup(group.name), count: members.count,
-                                    drag: dragState,
-                                    accepts: isNestDragID,
-                                    onMove: handleNestReorder)
-                    }
-                }
-                if !state.nestGroups.isEmpty {
-                    ReorderTail(container: .nestGroups, count: state.nestGroups.count, drag: dragState,
-                                accepts: { $0.hasPrefix("nestgroup:") },
-                                onMove: { id, _, idx in
-                                    state.moveNestGroup(named: String(id.dropFirst("nestgroup:".count)), toIndex: idx)
-                                })
-                }
             }
             .opacity(dragState.draggedID == "section:nests" ? 0.35 : 1)
             // Its own view node for the group alerts — the header above
@@ -610,6 +591,31 @@ struct SidebarView: View {
         }
     }
 
+    /// One entry of the unified NESTS order: a "nestgroup:" id renders the
+    /// group header (+ expanded members and their tail); anything else is a
+    /// loose nest's row. `index` is the entry's merged-list position — the
+    /// gap/drop slot for BOTH drag kinds.
+    @ViewBuilder private func nestOrderEntry(_ id: String, index i: Int) -> some View {
+        if id.hasPrefix("nestgroup:") {
+            if let group = state.nestGroups.first(where: { $0.id == id }) {
+                nestGroupRow(group, index: i)
+                if nestExpanded.contains(group.name) {
+                    let members = state.savedSearches(inNestGroup: group.name)
+                    ForEach(Array(members.enumerated()), id: \.element.id) { j, saved in
+                        nestRow(saved, indent: Theme.sidebarMemberIndent,
+                                container: .nestGroup(group.name), index: j)
+                    }
+                    ReorderTail(container: .nestGroup(group.name), count: members.count,
+                                drag: dragState,
+                                accepts: isNestDragID,
+                                onMove: handleNestReorder)
+                }
+            }
+        } else if let saved = state.savedSearches.first(where: { $0.id == id }) {
+            nestRow(saved, container: .nests, index: i)
+        }
+    }
+
     /// A NEST drag id ("nest:<name>") — and never a Nest-GROUP header drag
     /// ("nestgroup:<name>", which does NOT share the "nest:" prefix but is
     /// excluded defensively anyway).
@@ -617,17 +623,29 @@ struct SidebarView: View {
         id.hasPrefix("nest:") && !id.hasPrefix("nestgroup:")
     }
 
-    /// Slot-aware nest move: within the top level, within a group, or across —
-    /// container tells the section, index the insertion slot (SidebarDnD).
+    /// What the unified top-level container accepts: nests AND group headers —
+    /// they interleave in one sequence.
+    private func isTopLevelNestDragID(_ id: String) -> Bool {
+        isNestDragID(id) || id.hasPrefix("nestgroup:")
+    }
+
+    /// Slot-aware move within the NESTS section. `.nests` slots are positions
+    /// in the UNIFIED sequence and take both drag kinds; `.nestGroup` slots
+    /// are member positions and take nests only (the accepts filters).
     private func handleNestReorder(_ id: String, _ container: DropContainer, _ index: Int) {
-        let name = String(id.dropFirst("nest:".count))
         switch container {
         case .nests:
-            state.moveSavedSearch(named: name, toGroup: nil, atIndex: index)
+            if id.hasPrefix("nestgroup:") {
+                state.moveNestGroup(named: String(id.dropFirst("nestgroup:".count)), toIndex: index)
+            } else {
+                state.moveSavedSearch(named: String(id.dropFirst("nest:".count)),
+                                      toGroup: nil, atIndex: index)
+            }
         case .nestGroup(let group):
-            state.moveSavedSearch(named: name, toGroup: group, atIndex: index)
+            state.moveSavedSearch(named: String(id.dropFirst("nest:".count)),
+                                  toGroup: group, atIndex: index)
             nestExpanded.insert(group)
-        case .topLevel, .group, .groups, .folders, .nestGroups, .sections, .smart,
+        case .topLevel, .group, .groups, .folders, .sections, .smart,
              .tokenOptions, .templates, .templateFolders:
             break   // nest drops never target these (accepts filter)
         }
@@ -669,9 +687,10 @@ struct SidebarView: View {
         }
         .overlay { containerRing(.nestGroup(group.name)) }
         // Two drag roles on one row (one routing delegate — stacked onDrops
-        // shadow each other): drag the GROUP to reorder the strip, or drop a
-        // NEST into it (ring + append) — the account-group row pattern.
-        .modifier(ReorderGapVisuals(id: "nestgroup:\(group.name)", container: .nestGroups,
+        // shadow each other): drag the GROUP to any UNIFIED top-level slot
+        // (interleaved among loose nests), or drop a NEST into it (ring +
+        // append) — the account-group row pattern.
+        .modifier(ReorderGapVisuals(id: "nestgroup:\(group.name)", container: .nests,
                                     index: index, drag: dragState))
         .onDrop(of: [.text], delegate: NestGroupRowDropDelegate(
             groupName: group.name, index: index, drag: dragState,
@@ -731,10 +750,12 @@ struct SidebarView: View {
                 state.setSavedSearchStyle(saved.name, icon: icon, color: color)
             }
         }
-        // Placeholder-gap reorder: rows part to show where this nest lands.
+        // Placeholder-gap reorder: rows part to show where the drag lands. A
+        // TOP-LEVEL row also opens gaps for GROUP drags (one unified
+        // sequence); member rows take nests only.
         .reorderable(id: "nest:\(saved.name)", container: container, index: index,
                      drag: dragState,
-                     accepts: isNestDragID,
+                     accepts: container == .nests ? isTopLevelNestDragID : isNestDragID,
                      onMove: handleNestReorder)
         .contextMenu { nestMenuItems(saved) }
     }
@@ -1003,7 +1024,7 @@ struct SidebarView: View {
         case .group(let name):
             state.moveAccount(address, toGroup: name, at: index)
             expanded.insert(name)
-        case .folders, .nests, .nestGroup, .nestGroups, .groups, .sections, .smart, .tokenOptions, .templates, .templateFolders:
+        case .folders, .nests, .nestGroup, .groups, .sections, .smart, .tokenOptions, .templates, .templateFolders:
             break   // account drops never target these (accepts filter)
         }
     }
@@ -1013,7 +1034,7 @@ struct SidebarView: View {
         switch container {
         case .topLevel: state.moveAccount(address, toGroup: nil)
         case .group(let name): state.moveAccount(address, toGroup: name); expanded.insert(name)
-        case .folders, .nests, .nestGroup, .nestGroups, .groups, .sections, .smart, .tokenOptions, .templates, .templateFolders:
+        case .folders, .nests, .nestGroup, .groups, .sections, .smart, .tokenOptions, .templates, .templateFolders:
             break   // never a move-into target
         }
     }

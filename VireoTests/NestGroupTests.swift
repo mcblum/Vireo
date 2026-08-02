@@ -18,7 +18,7 @@ final class NestGroupModelTests: XCTestCase {
                                           NestGroup(name: "Home")])
         let decoded = try ConfigFile.parse(ConfigFile.jsonString(cfg))
         XCTAssertEqual(decoded.nestGroups.map(\.name), ["Work", "Home"],
-                       "array order IS the display order")
+                       "the array round-trips in order (display order itself lives in nestSidebarOrder)")
         XCTAssertEqual(decoded.nestGroups.first?.icon, "briefcase")
         XCTAssertEqual(decoded.nestGroups.first?.color, "teal")
         XCTAssertNil(decoded.nestGroups.last?.icon, "unstyled groups decode to the stock look")
@@ -130,6 +130,63 @@ final class NestGroupModelTests: XCTestCase {
         XCTAssertNil(out.first(where: { $0.name == "W1" })?.group,
                      "a blank group name normalizes to top level (the Template.folder rule)")
     }
+
+    // MARK: unified sidebar order (pure — mergedNestSidebarOrder / reorderedNestSidebarOrder)
+
+    func test_mergedOrder_emptyStored_rendersTodaysLayout() {
+        let a = SavedSearch(name: "A", query: "q")
+        let b = SavedSearch(name: "B", query: "q")
+        let w = SavedSearch(name: "W", query: "q", group: "Work")
+        let merged = AppState.mergedNestSidebarOrder(
+            [], nests: [a, w, b],
+            groups: [NestGroup(name: "Work"), NestGroup(name: "Home")])
+        XCTAssertEqual(merged, [a.id, b.id, "nestgroup:Work", "nestgroup:Home"],
+                       "no stored order = loose nests in array order, then groups — a pre-unification config renders exactly as before")
+    }
+
+    func test_mergedOrder_dropsStaleGroupedAndDupes_appendsMissing() {
+        let a = SavedSearch(name: "A", query: "q")
+        let b = SavedSearch(name: "B", query: "q")
+        let w = SavedSearch(name: "W", query: "q", group: "Work")
+        let merged = AppState.mergedNestSidebarOrder(
+            ["nestgroup:Work", w.id, "saved:GONE", a.id, a.id, "nestgroup:Ghost"],
+            nests: [a, b, w], groups: [NestGroup(name: "Work")])
+        XCTAssertEqual(merged, ["nestgroup:Work", a.id, b.id],
+                       "grouped nests, deleted ids, unknown groups, and duplicates drop; missing loose nests append")
+    }
+
+    func test_mergedOrder_keepsInterleavedPositions() {
+        let a = SavedSearch(name: "A", query: "q")
+        let b = SavedSearch(name: "B", query: "q")
+        let stored = [a.id, "nestgroup:Work", b.id]
+        XCTAssertEqual(AppState.mergedNestSidebarOrder(stored, nests: [a, b],
+                                                       groups: [NestGroup(name: "Work")]),
+                       stored, "a group sits ANYWHERE among loose nests — the whole point")
+    }
+
+    func test_reorderedOrder_movesWithOwnRemovalAdjustment() {
+        XCTAssertEqual(AppState.reorderedNestSidebarOrder(["a", "b", "c"], moving: "a", toIndex: 2),
+                       ["b", "a", "c"],
+                       "the insertion slot counts the dragged row's own pre-removal position")
+        XCTAssertEqual(AppState.reorderedNestSidebarOrder(["a", "b", "c"], moving: "c", toIndex: 0),
+                       ["c", "a", "b"])
+    }
+
+    func test_reorderedOrder_insertsAbsentIDAtSlot() {
+        XCTAssertEqual(AppState.reorderedNestSidebarOrder(["a", "b"], moving: "x", toIndex: 1),
+                       ["a", "x", "b"],
+                       "a nest dragged OUT of its group lands straight at the drop slot")
+    }
+
+    func test_nestSidebarOrder_roundTrips_andDecodesTolerantly() throws {
+        let cfg = MailConfig(servers: [], accounts: [],
+                             nestSidebarOrder: ["saved:X", "nestgroup:Work"])
+        let decoded = try ConfigFile.parse(ConfigFile.jsonString(cfg))
+        XCTAssertEqual(decoded.nestSidebarOrder, ["saved:X", "nestgroup:Work"])
+        let old = try ConfigFile.parse(#"{"servers": [], "accounts": []}"#)
+        XCTAssertEqual(old.nestSidebarOrder, [],
+                       "configs without the key decode empty — the merge then renders the old layout")
+    }
 }
 
 /// The AppState intents (create/rename/delete/style/move) and the
@@ -222,11 +279,60 @@ final class NestGroupStateTests: XCTestCase {
         XCTAssertNil(state.nestGroups.first?.color)
     }
 
-    func test_moveNestGroup_reordersStrip() {
+    /// DELIBERATE update (2026-08-02): the old two-strip pin asserted the
+    /// `nestGroups` ARRAY order — display order now lives in the unified
+    /// `nestSidebarOrder`, where groups interleave among loose nests.
+    func test_moveNestGroup_interleavesInUnifiedOrder() throws {
         let state = seeded()
         _ = state.createNestGroup(named: "Home")
+        let chewyID = try XCTUnwrap(state.savedSearches.first(where: { $0.name == "Chewy" })).id
+        XCTAssertEqual(state.nestSidebarDisplayOrder,
+                       [chewyID, "nestgroup:Work", "nestgroup:Home"],
+                       "default merge = the pre-unification layout")
         state.moveNestGroup(named: "Home", toIndex: 0)
-        XCTAssertEqual(state.nestGroups.map(\.name), ["Home", "Work"])
+        XCTAssertEqual(state.nestSidebarDisplayOrder,
+                       ["nestgroup:Home", chewyID, "nestgroup:Work"],
+                       "a group drops to ANY unified position — above loose nests included")
+        XCTAssertEqual(state.nestGroups.map(\.name), ["Work", "Home"],
+                       "the array itself no longer encodes display order and stays put")
+    }
+
+    func test_moveSavedSearch_intoGroup_leavesTheTopLevelOrder() throws {
+        let state = seeded()
+        let chewyID = try XCTUnwrap(state.savedSearches.first(where: { $0.name == "Chewy" })).id
+        state.moveSavedSearch(named: "Chewy", toGroup: "Work")
+        XCTAssertEqual(state.nestSidebarDisplayOrder, ["nestgroup:Work"])
+        XCTAssertFalse(state.nestSidebarOrder.contains(chewyID),
+                       "a grouped nest's id leaves the unified top-level sequence")
+    }
+
+    func test_moveSavedSearch_outOfGroup_landsAtTheUnifiedSlot() throws {
+        let state = seeded()
+        state.moveSavedSearch(named: "Standup", toGroup: nil, atIndex: 0)
+        let standupID = try XCTUnwrap(state.savedSearches.first(where: { $0.name == "Standup" })).id
+        XCTAssertNil(state.savedSearches.first(where: { $0.name == "Standup" })?.group)
+        XCTAssertEqual(state.nestSidebarDisplayOrder.first, standupID,
+                       "dragged out of its group, the nest lands exactly at the drop slot")
+        XCTAssertEqual(state.nestSidebarDisplayOrder.count, 3)   // Standup, Chewy, Work
+    }
+
+    func test_renameNestGroup_keepsItsUnifiedSlot() {
+        let state = seeded()
+        state.moveNestGroup(named: "Work", toIndex: 0)   // group ABOVE the loose nest
+        state.renameNestGroup("Work", to: "Job")
+        XCTAssertEqual(state.nestSidebarDisplayOrder.first, "nestgroup:Job",
+                       "the rename rewrites the order id in place — the slot survives")
+    }
+
+    func test_deleteNestGroup_membersExpandAtTheGroupsPosition() throws {
+        let state = seeded()
+        state.moveNestGroup(named: "Work", toIndex: 0)   // group ABOVE the loose nest
+        let standupID = try XCTUnwrap(state.savedSearches.first(where: { $0.name == "Standup" })).id
+        let reportsID = try XCTUnwrap(state.savedSearches.first(where: { $0.name == "Reports" })).id
+        let chewyID = try XCTUnwrap(state.savedSearches.first(where: { $0.name == "Chewy" })).id
+        state.deleteNestGroup("Work")
+        XCTAssertEqual(state.nestSidebarDisplayOrder, [standupID, reportsID, chewyID],
+                       "members land WHERE THE GROUP SAT (locality), not appended at the end")
     }
 
     func test_moveSavedSearch_canonicalizesGroupCase() {

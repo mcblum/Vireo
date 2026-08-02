@@ -139,6 +139,14 @@ final class AppState: ObservableObject {
     /// and extensions can't add stored properties. Intents live in
     /// AppState+NestGroups.swift.
     @Published var nestGroups: [NestGroup] = []
+    /// The NESTS section's unified top-level display order — mixed
+    /// "saved:<uuid>" / "nestgroup:<name>" ids, so groups interleave among
+    /// loose nests. Justified on the root exactly like `nestGroups` /
+    /// `templateFolderOrder`: a config-store display-order array (extensions
+    /// can't add stored properties). Always read through
+    /// `nestSidebarDisplayOrder`, which reconciles it against the live
+    /// nests/groups. Intents live in AppState+NestGroups.swift.
+    @Published var nestSidebarOrder: [String] = []
     /// The signature library (Settings ▸ Signatures). Metadata {id, name}
     /// persists in config.json; rich bodies are keyed-archive files
     /// (`SignatureStore`), hydrated here on load. Accounts reference by id.
@@ -981,6 +989,11 @@ final class AppState: ObservableObject {
         // entry) so every grouped nest actually renders — the templateFolders
         // adopt-and-append idiom.
         nestGroups = Self.adoptedNestGroups(cfg.nestGroups, members: cfg.savedSearches)
+        // Reconcile the unified NESTS order against what actually exists — a
+        // config without the key (or with stale ids) renders exactly as the
+        // old two-strip layout did: loose nests first, then groups.
+        nestSidebarOrder = Self.mergedNestSidebarOrder(cfg.nestSidebarOrder,
+                                                       nests: savedSearches, groups: nestGroups)
         signatures = hydratedSignatures(cfg.signatures)
         templates = hydratedTemplates(cfg.templates)
         templateFolderOrder = cfg.templateFolderOrder
@@ -1041,6 +1054,9 @@ final class AppState: ObservableObject {
     private var currentConfig: MailConfig {
         MailConfig(servers: servers, accounts: accounts, groups: groups,
                    savedSearches: savedSearches, nestGroups: nestGroups,
+                   // Serialize the RECONCILED order — config.json always
+                   // carries the full explicit sequence, never stale ids.
+                   nestSidebarOrder: nestSidebarDisplayOrder,
                    signatures: signatures,
                    templates: templates, templateFolderOrder: templateFolderOrder,
                    pipelines: [],   // §8: pipelines now live in `workflows` (marked .pipeline)
@@ -1068,6 +1084,8 @@ final class AppState: ObservableObject {
         groups = cfg.groups
         savedSearches = cfg.savedSearches
         nestGroups = Self.adoptedNestGroups(cfg.nestGroups, members: cfg.savedSearches)
+        nestSidebarOrder = Self.mergedNestSidebarOrder(cfg.nestSidebarOrder,
+                                                       nests: savedSearches, groups: nestGroups)
         signatures = hydratedSignatures(cfg.signatures)
         templates = hydratedTemplates(cfg.templates)
         templateFolderOrder = cfg.templateFolderOrder

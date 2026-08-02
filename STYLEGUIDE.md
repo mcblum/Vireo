@@ -163,7 +163,9 @@ colors and the accent unread pill must stay legible on the selected row. Hover
 `secondary` 0.14, content leads at 16 + indent, optional disclosure chevron and
 hover ⋯ menu, pointer cursor. The disclosure chevron TRAILS the label
 ("Personal ›", tertiary caption) — never a leading slot — so every row's icon
-starts at the same left edge; group members sit one `indent` (18) deeper.
+starts at the same left edge; group members sit one `indent` deeper
+(`Theme.sidebarMemberIndent`, 10 — a subtle Notion-style step, not a full
+column).
 
 ### Inputs (forms)
 

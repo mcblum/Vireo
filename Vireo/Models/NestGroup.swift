@@ -1,10 +1,11 @@
 import Foundation
 
 /// A visual GROUP of Nests in the sidebar ("Work things") — purely
-/// presentational, the MailGroup idiom: it stores only a name, optional
-/// icon/color styling, and its slot in the strip (the `MailConfig.nestGroups`
-/// array order IS the display order). Membership lives on the nests
-/// themselves (`SavedSearch.group`, name-keyed — the Template.folder shape),
+/// presentational, the MailGroup idiom: it stores only a name and optional
+/// icon/color styling. Its sidebar position lives in
+/// `MailConfig.nestSidebarOrder`, the unified top-level sequence where groups
+/// interleave among loose nests. Membership lives on the nests themselves
+/// (`SavedSearch.group`, name-keyed — the Template.folder shape),
 /// so a group never owns a nest's query, identity, badge, or settings.
 /// An entry with no members still renders (first-class empty groups, the
 /// createTemplateFolder precedent). One level deep — no nesting.

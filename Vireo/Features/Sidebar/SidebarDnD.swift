@@ -27,11 +27,12 @@ enum DropContainer: Equatable, Hashable {
     case groups
     case folders(String)   // account id
     case smart
+    /// The NESTS section's ONE unified top-level sequence — loose nests and
+    /// group headers interleave, so both nest and nestgroup drags target it
+    /// (indexes are merged-list positions).
     case nests
     /// A named Nest group's members (indented under its header row).
     case nestGroup(String)
-    /// The Nest-group STRIP itself (groups reordering among each other).
-    case nestGroups
     case sections
     /// The token builder's choice-option list (TokenBuilderCard) — its own
     /// SidebarDragState instance, so its drags never touch the sidebar's.
@@ -470,12 +471,13 @@ struct GroupRowDropDelegate: DropDelegate {
 
 /// Nest-group rows serve TWO drags at once, exactly like account-group rows
 /// (one routing delegate — stacked `.onDrop`s shadow each other): a
-/// NESTGROUP drag reorders the group strip (gap UX, `.nestGroups` container),
-/// while a NEST drag drops INTO the group (highlight ring + append — the
+/// NESTGROUP drag reorders within the UNIFIED top-level sequence (gap UX,
+/// `.nests` container — groups interleave among loose nests), while a NEST
+/// drag drops INTO the group (highlight ring + append — the
 /// TemplateFolderHeaderDelegate shape).
 struct NestGroupRowDropDelegate: DropDelegate {
     let groupName: String
-    let index: Int                       // this group's index in the strip
+    let index: Int                       // this row's index in the MERGED top-level list
     let drag: SidebarDragState
     @Binding var containerActive: DropContainer?
     let onMoveNestIn: (String, String) -> Void          // (nest drag id, group name)
@@ -497,7 +499,7 @@ struct NestGroupRowDropDelegate: DropDelegate {
 
     func dropUpdated(info: DropInfo) -> DropProposal? {
         if isGroupDrag {
-            proposeRowSlot(container: .nestGroups, index: index, location: info.location, drag: drag)
+            proposeRowSlot(container: .nests, index: index, location: info.location, drag: drag)
             return DropProposal(operation: .move)
         }
         if isNestDrag { return DropProposal(operation: .move) }
@@ -510,7 +512,7 @@ struct NestGroupRowDropDelegate: DropDelegate {
 
     func performDrop(info: DropInfo) -> Bool {
         guard let provider = info.itemProviders(for: [.text]).first else { return false }
-        let target = drag.slot ?? DropSlot(container: .nestGroups, index: index)
+        let target = drag.slot ?? DropSlot(container: .nests, index: index)
         let groupName = self.groupName
         let onMoveNestIn = self.onMoveNestIn
         let onMoveGroup = self.onMoveGroup
