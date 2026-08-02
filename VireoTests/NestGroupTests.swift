@@ -96,7 +96,9 @@ final class NestGroupModelTests: XCTestCase {
         let out = try XCTUnwrap(AppState.reorderedSavedSearches(nests, moving: "W1",
                                                                 toGroup: nil, atIndex: nil))
         XCTAssertNil(out.first(where: { $0.name == "W1" })?.group)
-        XCTAssertEqual(out.map(\.name), ["A", "B", "W2", "W1"],
+        // After B, not after W2 — the array keeps sections contiguous, so a
+        // nest leaving a group lands at the END OF THE TOP-LEVEL SECTION.
+        XCTAssertEqual(out.map(\.name), ["A", "B", "W1", "W2"],
                        "cleared membership appends to the top-level section")
     }
 
