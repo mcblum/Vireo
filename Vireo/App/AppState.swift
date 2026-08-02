@@ -3836,7 +3836,7 @@ final class AppState: ObservableObject {
             return nil
         }
         stashCurrent()
-        let file = m.filenames.first
+        let file = MaildirMessage.locatableFile(m.filenames)
         let headers = file.flatMap { MaildirMessage.rawHeaders(atPath: $0) } ?? [:]
         let draft = DraftOpener.compose(
             from: m,
@@ -3889,7 +3889,7 @@ final class AppState: ObservableObject {
             discard(live)
             return
         }
-        let file = m.filenames.first
+        let file = MaildirMessage.locatableFile(m.filenames)
         let headers = file.flatMap { MaildirMessage.rawHeaders(atPath: $0) } ?? [:]
         discard(DraftOpener.compose(
             from: m,

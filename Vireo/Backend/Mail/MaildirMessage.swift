@@ -30,12 +30,27 @@ enum MaildirMessage {
 
     /// (account maildir, IMAP folder) from a maildir file path — no UID needed.
     /// `<root>/<acct>/<folder…>/{cur|new}/<name>`
+    ///
+    /// Vault hardlinks (`<root>/Vault/…`) resolve nil: a vault copy is a backup,
+    /// not a mailbox location — parsing it would yield a phantom "Vault" account.
+    /// (Field find 2026-08-01: `notmuch files` can list the vault copy FIRST for
+    /// vaulted mail, so a retroactive workflow apply resolved every message to
+    /// account "Vault" and the move's auto-create never fired.)
     static func folderLocation(_ path: String) -> (accountMaildir: String, folder: String)? {
         let root = MbsyncConfig.maildirRoot + "/"
         guard path.hasPrefix(root) else { return nil }
         let comps = path.dropFirst(root.count).split(separator: "/").map(String.init)
-        guard comps.count >= 3, let box = comps.lastIndex(where: { $0 == "cur" || $0 == "new" }), box >= 2 else { return nil }
+        guard comps.count >= 3, let box = comps.lastIndex(where: { $0 == "cur" || $0 == "new" }), box >= 2,
+              comps[0] != "Vault" else { return nil }
         return (comps[0], comps[1..<box].joined(separator: "/"))
+    }
+
+    /// The first of a message's files that resolves to a real mailbox location —
+    /// vault copies and foreign paths skipped. Use this wherever ONE file stands
+    /// in for "where does this message live" (`filenames.first` is a trap: file
+    /// order is arbitrary and a vault hardlink may come first).
+    static func locatableFile(_ files: [String]) -> String? {
+        files.first(where: { folderLocation($0) != nil }) ?? files.first
     }
 
     /// Of a message's files, only those physically inside one of the junk

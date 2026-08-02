@@ -758,8 +758,13 @@ extension AppState {
             meta.from = t.authors
             meta.date = t.date
         }
-        if let file = (try? await notmuch.files(matching: NotmuchClient.idTerm(messageID),
-                                                limit: 1, lane: .background))?.first {
+        // Several files, not one: a vaulted message's FIRST file can be its
+        // Vault hardlink, which locates nowhere — the move action then failed
+        // "couldn't find or create folder" for every retroactively-applied
+        // message (field find 2026-08-01, the Chewy/Medium apply).
+        if let files = try? await notmuch.files(matching: NotmuchClient.idTerm(messageID),
+                                                limit: 8, lane: .background),
+           let file = MaildirMessage.locatableFile(files) {
             meta.fromAddress = MailSender.address(file: file) ?? ""
             meta.accountMaildir = MaildirMessage.folderLocation(file)?.accountMaildir
         }
