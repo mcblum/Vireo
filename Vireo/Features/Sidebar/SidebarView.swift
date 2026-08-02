@@ -61,6 +61,7 @@ struct SidebarView: View {
     @State private var pendingNewGroupAccount: String?   // account awaiting a new group name
     @State private var newGroupName = ""
     @State private var showNewGroupPrompt = false        // standalone (context menu)
+    @State private var showNewNestGroupPrompt = false    // standalone (context menu)
     @State private var renamingAccount: String?          // account being renamed
     @State private var renameText = ""
     @State private var renamingGroup: String?            // group being renamed
@@ -126,7 +127,9 @@ struct SidebarView: View {
             .frame(maxWidth: .infinity, minHeight: 400, alignment: .top)
             .contentShape(Rectangle())
             .contextMenu {
-                Button("New Group") { newGroupName = ""; showNewGroupPrompt = true }
+                // Two group kinds exist now — the labels must say which.
+                Button("New Account Group") { newGroupName = ""; showNewGroupPrompt = true }
+                Button("New Nest Group") { newNestGroupName = ""; showNewNestGroupPrompt = true }
                 Button("New Account") { state.presentAddAccount = true }
                 Divider()
                 Button("Settings…") { openWindow(id: "settings") }
@@ -595,7 +598,8 @@ struct SidebarView: View {
                 state: state,
                 renamingGroup: $renamingNestGroup, renameText: $nestGroupRenameText,
                 deletingGroup: $deletingNestGroup,
-                pendingNewGroupNest: $pendingNewNestGroupNest, newGroupName: $newNestGroupName,
+                pendingNewGroupNest: $pendingNewNestGroupNest,
+                showStandalonePrompt: $showNewNestGroupPrompt, newGroupName: $newNestGroupName,
                 expand: { nestExpanded.insert($0) }))
             }
         }

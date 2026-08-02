@@ -13,6 +13,9 @@ struct NestGroupAlerts: ViewModifier {
     /// The nest that asked for "New Group…" — on Create the group is made and
     /// the nest moves into it (the pendingNewGroupAccount pattern).
     @Binding var pendingNewGroupNest: String?
+    /// The sidebar's empty-space "New Nest Group" — creates an EMPTY group
+    /// (first-class: it renders memberless until nests are dragged in).
+    @Binding var showStandalonePrompt: Bool
     @Binding var newGroupName: String
     /// Expands a freshly created group so the moved nest is visible.
     let expand: (String) -> Void
@@ -57,5 +60,14 @@ struct NestGroupAlerts: ViewModifier {
                 }
                 Button("Cancel", role: .cancel) { pendingNewGroupNest = nil; newGroupName = "" }
             } message: { Text("Name a new group for this nest.") }
+            .alert("New Nest Group", isPresented: $showStandalonePrompt) {
+                TextField("Group name", text: $newGroupName)
+                Button("Create") {
+                    let trimmed = newGroupName.trimmingCharacters(in: .whitespaces)
+                    if state.createNestGroup(named: trimmed) { expand(trimmed) }
+                    newGroupName = ""
+                }
+                Button("Cancel", role: .cancel) { newGroupName = "" }
+            } message: { Text("Drag nests into the group, or use a nest's Move to Group menu.") }
     }
 }
