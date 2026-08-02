@@ -426,7 +426,7 @@ struct SidebarView: View {
             selected: false,
             softSelected: isGroupSelected(group),
             badge: unreadCounter.groupUnread[group.name],
-            chevron: isOpen ? "chevron.down" : "chevron.right",
+            chevron: "chevron.right", chevronRotated: isOpen,
             menu: AnyView(groupMenu(group))
         ) {
             // Default a group to its INBOX (not all of its mail), and highlight that
@@ -666,7 +666,7 @@ struct SidebarView: View {
             iconColor: NestStyle.color(forKey: group.color),
             selected: state.sidebarSelection == group.id,
             badge: unread,
-            chevron: isOpen ? "chevron.down" : "chevron.right",
+            chevron: "chevron.right", chevronRotated: isOpen,
             menu: AnyView(nestGroupMenu(group))
         ) {
             state.sidebarSelection = group.id   // the members' union view
@@ -1274,6 +1274,10 @@ private struct SidebarRow: View {
     var badge: Int? = nil            // unread count → trailing pill
     var indent: CGFloat = 0
     var chevron: String? = nil
+    /// Rotates the chevron 90° (expanded) with a quick spring — one glyph,
+    /// animated, instead of a down/right swap (the 0.57 sweetness pass's
+    /// first item, folded into the nest-groups branch).
+    var chevronRotated: Bool = false
     var menu: AnyView? = nil
     let onTap: () -> Void
 
@@ -1297,6 +1301,8 @@ private struct SidebarRow: View {
             if let chevron {
                 Image(systemName: chevron).font(.caption2)
                     .foregroundStyle(.tertiary)
+                    .rotationEffect(.degrees(chevronRotated ? 90 : 0))
+                    .animation(SidebarDnD.spring, value: chevronRotated)
             }
             Spacer(minLength: 4)
             // ⋯ sits to the LEFT of the count so hovering never shifts the pill.
