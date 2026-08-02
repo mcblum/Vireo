@@ -250,6 +250,105 @@ final class MCPNestToolsTests: XCTestCase {
         XCTAssertFalse(nest.notify, "provided notify updates")
     }
 
+    // MARK: save_nest — group (visual sidebar grouping)
+
+    func test_saveNest_withGroup_createsGroupAndMembership() async throws {
+        let state = AppState()
+        _ = try await call("save_nest",
+                           ["name": "Standup", "query": "tag:flagged", "group": "Work"],
+                           state: state)
+        XCTAssertEqual(state.nestGroups.map(\.name), ["Work"],
+                       "a new group name creates the group")
+        XCTAssertEqual(state.savedSearches.first?.group, "Work")
+        XCTAssertEqual(state.savedSearches.first?.text, "tag:flagged",
+                       "grouping is visual only — the definition is untouched")
+    }
+
+    func test_saveNest_replace_omittedGroupPreserves_emptyStringClears() async throws {
+        let state = AppState()
+        state.savedSearches = [SavedSearch(name: "N", query: "tag:flagged", group: "Work")]
+        state.nestGroups = [NestGroup(name: "Work")]
+        _ = try await call("save_nest",
+                           ["name": "N", "query": "tag:unread", "replace": true],
+                           state: state)
+        XCTAssertEqual(state.savedSearches[0].group, "Work",
+                       "omitted group preserves — the established param contract")
+        _ = try await call("save_nest",
+                           ["name": "N", "query": "tag:unread", "replace": true, "group": ""],
+                           state: state)
+        XCTAssertNil(state.savedSearches.first(where: { $0.name == "N" })?.group,
+                     "\"\" moves the nest back to the top level")
+        XCTAssertEqual(state.nestGroups.map(\.name), ["Work"],
+                       "the now-empty group still exists (first-class empty groups)")
+    }
+
+    func test_saveNest_groupIconAndColor_applyToTheGroup() async throws {
+        let state = AppState()
+        _ = try await call("save_nest",
+                           ["name": "Standup", "query": "tag:flagged", "group": "Work",
+                            "group_icon": "briefcase", "group_color": "teal"],
+                           state: state)
+        XCTAssertEqual(state.nestGroups.first?.icon, "briefcase")
+        XCTAssertEqual(state.nestGroups.first?.color, "teal")
+    }
+
+    func test_saveNest_invalidGroupIconOrColor_refusesBeforeMutating() async throws {
+        let state = AppState()
+        await XCTAssertThrowsErrorAsync(
+            try await self.call("save_nest",
+                                ["name": "N", "query": "tag:flagged", "group": "Work",
+                                 "group_icon": "not.a.symbol"],
+                                state: state))
+        await XCTAssertThrowsErrorAsync(
+            try await self.call("save_nest",
+                                ["name": "N", "query": "tag:flagged", "group": "Work",
+                                 "group_color": "chartreuse"],
+                                state: state))
+        XCTAssertTrue(state.savedSearches.isEmpty, "a refusal must not half-apply")
+        XCTAssertTrue(state.nestGroups.isEmpty)
+    }
+
+    func test_saveNest_groupStyleWithoutAnyGroup_refuses() async throws {
+        let state = AppState()
+        await XCTAssertThrowsErrorAsync(
+            try await self.call("save_nest",
+                                ["name": "N", "query": "tag:flagged", "group_icon": "briefcase"],
+                                state: state))
+        XCTAssertTrue(state.savedSearches.isEmpty)
+    }
+
+    func test_saveNest_replace_groupStyleLandsOnCurrentGroup() async throws {
+        let state = AppState()
+        state.savedSearches = [SavedSearch(name: "N", query: "tag:flagged", group: "Work")]
+        state.nestGroups = [NestGroup(name: "Work")]
+        _ = try await call("save_nest",
+                           ["name": "N", "query": "tag:flagged", "replace": true,
+                            "group_color": "orange"],
+                           state: state)
+        XCTAssertEqual(state.nestGroups.first?.color, "orange",
+                       "on replace, style without `group` targets the nest's current group")
+    }
+
+    func test_listMailboxes_reflectsGroupsAndMembership() async throws {
+        let state = AppState()
+        state.savedSearches = [SavedSearch(name: "Standup", query: "tag:flagged", group: "Work"),
+                               SavedSearch(name: "Chewy", query: "from:chewy")]
+        state.nestGroups = [NestGroup(name: "Work", icon: "briefcase", color: "teal"),
+                            NestGroup(name: "Empty")]
+        let out = try await call("list_mailboxes", [:], state: state)
+        let parsed = try XCTUnwrap(try JSONSerialization.jsonObject(with: Data(out.utf8)) as? [String: Any])
+        let nests = try XCTUnwrap(parsed["nests"] as? [[String: Any]])
+        XCTAssertEqual(nests.first(where: { $0["name"] as? String == "Standup" })?["group"] as? String,
+                       "Work")
+        XCTAssertNil(nests.first(where: { $0["name"] as? String == "Chewy" })?["group"],
+                     "top-level nests carry no group key")
+        let groups = try XCTUnwrap(parsed["nest_groups"] as? [[String: Any]])
+        XCTAssertEqual(groups.map { $0["name"] as? String }, ["Work", "Empty"],
+                       "nest_groups lists ALL groups in display order — empty ones included")
+        XCTAssertEqual(groups.first?["icon"] as? String, "briefcase")
+        XCTAssertEqual(groups.first?["color"] as? String, "teal")
+    }
+
     // MARK: delete_nest
 
     func test_deleteNest_withoutConfirm_refusesAndKeepsNest() async throws {

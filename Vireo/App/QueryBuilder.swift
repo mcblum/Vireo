@@ -18,6 +18,9 @@ struct QueryBuilder {
 
     let accounts: [Account]
     let savedSearches: [SavedSearch]
+    /// Nest groups (visual grouping; a `nestgroup:` selection unions the
+    /// members' stored compiled queries at resolve time — never stored).
+    let nestGroups: [NestGroup]
     let sidebarSelection: String?
     /// The saved search whose definition currently occupies the search bar (uuid-keyed).
     let activeSavedSearch: UUID?
@@ -92,6 +95,25 @@ struct QueryBuilder {
             let base = NotmuchQuery.freeText(saved.query)
             return saved.inboxOnly ? base.and(.tag("inbox")) : base
         }
+        // A Nest group: the members' stored compiled queries, unioned at
+        // resolve time (each arm keeps its own Inbox Only narrowing, so the
+        // union agrees with the members' badges and Mark All as Read). An
+        // EXISTING but member-less group resolves to a never-matching id term
+        // (the Reminders empty-list idiom) — an empty list is the truthful
+        // view of an empty group; the inbox fallback below stays reserved for
+        // a STALE id (group deleted on another launch).
+        if let sel = id, sel.hasPrefix("nestgroup:") {
+            let name = String(sel.dropFirst("nestgroup:".count))
+            if nestGroups.contains(where: { $0.name == name }) {
+                let members = savedSearches.filter { $0.group == name }
+                guard !members.isEmpty else { return .freeText("id:vireo-empty-nest-group") }
+                return .anyOf(members.map { member in
+                    let base = NotmuchQuery.freeText(member.query)
+                    return member.inboxOnly ? base.and(.tag("inbox")) : base
+                })
+            }
+            return .inbox   // stale selection — the deleted-folder/nest rule
+        }
         // A group's common folder, unioned across members: "gfolder:<Common>:<group>".
         if let sel = id, sel.hasPrefix("gfolder:") {
             let rest = sel.dropFirst("gfolder:".count)
@@ -157,6 +179,16 @@ struct QueryBuilder {
            !saved.inboxOnly,
            let exclusion = allMailFolderExclusion(unless: q.string) {
             q = q.and(.freeText(exclusion))
+        }
+        // A Nest-group union view is an all-mail view whenever any member is —
+        // same guard (a member's stray Trash-folder copy must not haunt the
+        // group any more than it may haunt the nest itself).
+        if let sel = sidebarSelection, sel.hasPrefix("nestgroup:") {
+            let name = String(sel.dropFirst("nestgroup:".count))
+            if savedSearches.contains(where: { $0.group == name && !$0.inboxOnly }),
+               let exclusion = allMailFolderExclusion(unless: q.string) {
+                q = q.and(.freeText(exclusion))
+            }
         }
         return q
     }

@@ -8,6 +8,7 @@ struct MailConfig: Codable {
     var accounts: [Account]
     var groups: [MailGroup]
     var savedSearches: [SavedSearch]
+    var nestGroups: [NestGroup]   // sidebar Nest groups; ARRAY ORDER = display order (an empty group still renders)
     var signatures: [Signature]   // {id, name} metadata only — bodies are keyed-archive files (SignatureStore)
     var templates: [Template]     // metadata only — bodies are keyed-archive files (TemplateStore); ARRAY ORDER = display order within each folder
     var templateFolderOrder: [String]   // display order of template folders (names; unlisted append alphabetically)
@@ -20,7 +21,8 @@ struct MailConfig: Codable {
     var diagnostics: DiagnosticsConfig?   // crash/error reporting opt-in (nil = off)
 
     init(servers: [MailServer], accounts: [Account], groups: [MailGroup] = [],
-         savedSearches: [SavedSearch] = [], signatures: [Signature] = [],
+         savedSearches: [SavedSearch] = [], nestGroups: [NestGroup] = [],
+         signatures: [Signature] = [],
          templates: [Template] = [], templateFolderOrder: [String] = [],
          pipelines: [NotificationPipeline] = [], workflows: [Workflow] = [],
          authorizedWebhookHosts: [String] = [],
@@ -30,6 +32,7 @@ struct MailConfig: Codable {
         self.accounts = accounts
         self.groups = groups
         self.savedSearches = savedSearches
+        self.nestGroups = nestGroups
         self.signatures = signatures
         self.templates = templates
         self.templateFolderOrder = templateFolderOrder
@@ -43,13 +46,14 @@ struct MailConfig: Codable {
     }
 
     // Decode tolerantly so older config.json (no "groups"/"llm"/… key) still loads.
-    enum CodingKeys: String, CodingKey { case servers, accounts, groups, savedSearches, signatures, templates, templateFolderOrder, pipelines, workflows, authorizedWebhookHosts, defaultAccount, llm, mcp, diagnostics }
+    enum CodingKeys: String, CodingKey { case servers, accounts, groups, savedSearches, nestGroups, signatures, templates, templateFolderOrder, pipelines, workflows, authorizedWebhookHosts, defaultAccount, llm, mcp, diagnostics }
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         servers = try c.decodeIfPresent([MailServer].self, forKey: .servers) ?? []
         accounts = try c.decodeIfPresent([Account].self, forKey: .accounts) ?? []
         groups = try c.decodeIfPresent([MailGroup].self, forKey: .groups) ?? []
         savedSearches = try c.decodeIfPresent([SavedSearch].self, forKey: .savedSearches) ?? []
+        nestGroups = try c.decodeIfPresent([NestGroup].self, forKey: .nestGroups) ?? []
         signatures = try c.decodeIfPresent([Signature].self, forKey: .signatures) ?? []
         templates = try c.decodeIfPresent([Template].self, forKey: .templates) ?? []
         templateFolderOrder = try c.decodeIfPresent([String].self, forKey: .templateFolderOrder) ?? []

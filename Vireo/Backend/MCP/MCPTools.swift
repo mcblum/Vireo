@@ -101,7 +101,7 @@ enum MCPTools {
         ],
         [
             "name": "list_mailboxes",
-            "description": "The user's accounts (with folders and unread counts), account groups, and Nests (saved searches). Folder `path` values are what triage's move action takes.",
+            "description": "The user's accounts (with folders and unread counts), account groups, Nests (saved searches — each with its sidebar `group` when grouped), and `nest_groups` (the sidebar Nest groups, in display order). Folder `path` values are what triage's move action takes.",
             "inputSchema": ["type": "object", "properties": [String: Any]()],
         ],
         [
@@ -114,7 +114,9 @@ enum MCPTools {
             that Nest in place — same sidebar position and identity; omitted params keep their \
             current values, provided ones update (the response echoes the old query). \
             rename_to (replace only) gives the Nest a new label; icon/color/inbox_only/notify \
-            set its presentation.
+            set its presentation. `group` files the Nest under a sidebar Nest group (visual \
+            only — the query and identity are untouched; a new name creates the group, "" moves \
+            it back to the top level, omitted preserves); group_icon/group_color style that group.
             """,
             "inputSchema": [
                 "type": "object",
@@ -134,6 +136,13 @@ enum MCPTools {
                                    "description": "narrow the Nest (list + badge) to the inbox"],
                     "notify": ["type": "boolean",
                                "description": "system banner when new mail matches"],
+                    "group": ["type": "string",
+                              "description": "sidebar Nest group to file this Nest under (visual only; creates the group if new; \"\" = top level; omitted preserves on replace)"],
+                    "group_icon": ["type": "string",
+                                   "description": "SF Symbol from Vireo's Nest icon set for the group; \"\" clears to the default"],
+                    "group_color": ["type": "string",
+                                    "enum": ["violet", "raspberry", "amber", "teal", "blue", "green", "orange", ""],
+                                    "description": "palette key for the group; \"\" clears to the default grey"],
                 ],
                 "required": ["name", "query"],
             ],
@@ -708,16 +717,26 @@ enum MCPTools {
                                       "unread": state.unreadCounter.savedSearchUnread[nest.name] ?? 0]
             if let icon = nest.icon { row["icon"] = icon }
             if let color = nest.color { row["color"] = color }
+            if let group = nest.group { row["group"] = group }
             return row
         }
-        return json(["accounts": accounts, "groups": groups, "nests": nests])
+        // Sidebar Nest groups, in display order (an empty group still lists —
+        // first-class, like the sidebar renders it).
+        let nestGroups: [[String: Any]] = state.nestGroups.map { group in
+            var row: [String: Any] = ["name": group.name]
+            if let icon = group.icon { row["icon"] = icon }
+            if let color = group.color { row["color"] = color }
+            return row
+        }
+        return json(["accounts": accounts, "groups": groups, "nests": nests,
+                     "nest_groups": nestGroups])
     }
 
     /// save_nest's `icon`/`color` args, validated LOUDLY (the UI silently
     /// degrades an unknown key to grey — an agent must be told, not degraded).
     /// Outer nil = not provided (preserve); `.some(nil)` = "" (clear to default).
-    private static func nestIconArg(_ args: [String: Any]) throws -> String?? {
-        guard let raw = args["icon"] as? String else { return nil }
+    private static func nestIconArg(_ args: [String: Any], key: String = "icon") throws -> String?? {
+        guard let raw = args[key] as? String else { return nil }
         let symbol = raw.trimmingCharacters(in: .whitespaces)
         if symbol.isEmpty { return .some(nil) }
         guard NestStyle.symbols.contains(symbol) else {
@@ -726,14 +745,40 @@ enum MCPTools {
         return .some(symbol)
     }
 
-    private static func nestColorArg(_ args: [String: Any]) throws -> String?? {
-        guard let raw = args["color"] as? String else { return nil }
-        let key = raw.trimmingCharacters(in: .whitespaces).lowercased()
-        if key.isEmpty { return .some(nil) }
-        guard NestStyle.palette.contains(where: { $0.key == key }) else {
+    private static func nestColorArg(_ args: [String: Any], key: String = "color") throws -> String?? {
+        guard let raw = args[key] as? String else { return nil }
+        let colorKey = raw.trimmingCharacters(in: .whitespaces).lowercased()
+        if colorKey.isEmpty { return .some(nil) }
+        guard NestStyle.palette.contains(where: { $0.key == colorKey }) else {
             throw MCPToolError("\"\(raw)\" is not a Nest color — valid keys: \(NestStyle.palette.map(\.key).joined(separator: ", ")), or \"\" to clear")
         }
-        return .some(key)
+        return .some(colorKey)
+    }
+
+    /// save_nest's `group` arg. Outer nil = not provided (preserve on replace,
+    /// top level on create); `.some(nil)` = "" (move to the top level);
+    /// `.some(name)` = file under that group (created when new — the
+    /// established param contract, validated for a non-blank name).
+    private static func nestGroupArg(_ args: [String: Any]) throws -> String?? {
+        guard let raw = args["group"] as? String else { return nil }
+        let name = raw.trimmingCharacters(in: .whitespaces)
+        return name.isEmpty ? .some(nil) : .some(name)
+    }
+
+    /// Apply pre-validated `group_icon`/`group_color` to the effective group of
+    /// this save (omitted halves preserve the group's current value — the same
+    /// preserve-unless-passed contract the nest params follow).
+    private static func applyNestGroupStyle(icon: String??, color: String??,
+                                            groupName: String?, state: AppState) {
+        guard icon != nil || color != nil, let groupName,
+              let existing = state.nestGroups.first(where: {
+                  $0.name.caseInsensitiveCompare(groupName) == .orderedSame   // the move path canonicalizes case
+              }) else { return }
+        // `?? ` on the OUTER optional: not-provided → preserve; `.some(nil)`
+        // ("") → clear to the default — the nestIconArg contract.
+        state.setNestGroupStyle(existing.name,
+                                icon: icon ?? existing.icon,
+                                color: color ?? existing.color)
     }
 
     private static func saveNest(_ args: [String: Any], state: AppState) throws -> String {
@@ -747,6 +792,10 @@ enum MCPTools {
         let inboxOnly = args["inbox_only"] as? Bool
         let notify = args["notify"] as? Bool
         let renameTo = (args["rename_to"] as? String)?.trimmingCharacters(in: .whitespaces)
+        // Group params, validated UP FRONT (a refusal must not half-apply).
+        let group = try nestGroupArg(args)
+        let groupIcon = try nestIconArg(args, key: "group_icon")
+        let groupColor = try nestColorArg(args, key: "group_color")
         let compiled = SearchQueryTranslator.translate(query, newsletterSenders: state.newsletterSenders,
                                                        trashFolderPaths: state.trashFolderPaths(),
                                                        junkFolderPaths: state.junkFolderPaths())
@@ -758,6 +807,13 @@ enum MCPTools {
             if let renameTo, !renameTo.isEmpty, renameTo != name,
                state.savedSearches.contains(where: { $0.name == renameTo }) {
                 throw MCPToolError("can't rename to \"\(renameTo)\" — a Nest with that name already exists")
+            }
+            // The group the style params land on: the provided `group`, else
+            // (preserved-unless-passed) the nest's current one. Styling with
+            // no group anywhere to land on is refused BEFORE any mutation.
+            let effectiveGroup = group ?? state.savedSearches[i].group
+            if (groupIcon != nil || groupColor != nil) && effectiveGroup == nil {
+                throw MCPToolError("group_icon/group_color style a Nest group — pass `group` too (or use them on a replace of a Nest that's already grouped)")
             }
             // In-place: sidebar position and identity (uuid) are stable; omitted
             // presentation params PRESERVE current values, provided ones update.
@@ -777,6 +833,11 @@ enum MCPTools {
                 if notify { Task { _ = await ReminderStore.ensureAuthorized() } }   // same kick as the sidebar toggle
             }
             state.saveConfig()
+            // Membership: provided moves ("" = top level; a new name creates
+            // the group — moveSavedSearch adopts + persists); omitted preserves.
+            if let group { state.moveSavedSearch(named: name, toGroup: group) }
+            applyNestGroupStyle(icon: groupIcon, color: groupColor,
+                                groupName: effectiveGroup, state: state)
             var response = "Updated Nest \"\(name)\" to \(compiled) (was: \(previous))."
             if let renameTo, !renameTo.isEmpty, renameTo != name {
                 state.renameSavedSearch(name, to: renameTo)   // the sidebar's own rulebook
@@ -788,6 +849,11 @@ enum MCPTools {
         if let renameTo, !renameTo.isEmpty {
             throw MCPToolError("rename_to needs an existing Nest and \"replace\": true — to create one under a new name, just pass it as name")
         }
+        // On create the style params can only land on the `group` arg.
+        let createGroup = group ?? nil
+        if (groupIcon != nil || groupColor != nil) && createGroup == nil {
+            throw MCPToolError("group_icon/group_color style a Nest group — pass `group` too")
+        }
         // Stored with the friendly text as the editable definition (like a
         // legacy/raw entry): selecting the nest puts the query in the bar.
         var nest = SavedSearch(name: name, query: compiled, text: query)
@@ -798,6 +864,12 @@ enum MCPTools {
         state.savedSearches.append(nest)
         if nest.notify { Task { _ = await ReminderStore.ensureAuthorized() } }   // same kick as the sidebar toggle
         state.saveConfig()
+        if let createGroup {
+            // Visual filing only (creates the group when new; adopt + persist).
+            state.moveSavedSearch(named: name, toGroup: createGroup)
+            applyNestGroupStyle(icon: groupIcon, color: groupColor,
+                                groupName: createGroup, state: state)
+        }
         state.refreshUnreadCounts()
         return "Saved Nest \"\(name)\" (\(compiled)). It's now in Vireo's sidebar."
     }

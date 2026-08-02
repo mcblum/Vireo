@@ -133,6 +133,12 @@ final class AppState: ObservableObject {
     @Published var defaultAccount: String?
     @Published var groups: [MailGroup] = []
     @Published var savedSearches: [SavedSearch] = []
+    /// Sidebar Nest groups (visual grouping only; membership = each nest's
+    /// `group` field). Justified on the root: it's a config-store array like
+    /// `groups`/`templateFolderOrder` — the config store IS AppState's domain,
+    /// and extensions can't add stored properties. Intents live in
+    /// AppState+NestGroups.swift.
+    @Published var nestGroups: [NestGroup] = []
     /// The signature library (Settings ▸ Signatures). Metadata {id, name}
     /// persists in config.json; rich bodies are keyed-archive files
     /// (`SignatureStore`), hydrated here on load. Accounts reference by id.
@@ -971,6 +977,10 @@ final class AppState: ObservableObject {
         accounts = cfg.accounts
         groups = cfg.groups
         savedSearches = cfg.savedSearches
+        // Adopt orphan memberships (a hand-edited nest naming a group with no
+        // entry) so every grouped nest actually renders — the templateFolders
+        // adopt-and-append idiom.
+        nestGroups = Self.adoptedNestGroups(cfg.nestGroups, members: cfg.savedSearches)
         signatures = hydratedSignatures(cfg.signatures)
         templates = hydratedTemplates(cfg.templates)
         templateFolderOrder = cfg.templateFolderOrder
@@ -1030,7 +1040,8 @@ final class AppState: ObservableObject {
 
     private var currentConfig: MailConfig {
         MailConfig(servers: servers, accounts: accounts, groups: groups,
-                   savedSearches: savedSearches, signatures: signatures,
+                   savedSearches: savedSearches, nestGroups: nestGroups,
+                   signatures: signatures,
                    templates: templates, templateFolderOrder: templateFolderOrder,
                    pipelines: [],   // §8: pipelines now live in `workflows` (marked .pipeline)
                    workflows: workflows,
@@ -1056,6 +1067,7 @@ final class AppState: ObservableObject {
         accounts = cfg.accounts
         groups = cfg.groups
         savedSearches = cfg.savedSearches
+        nestGroups = Self.adoptedNestGroups(cfg.nestGroups, members: cfg.savedSearches)
         signatures = hydratedSignatures(cfg.signatures)
         templates = hydratedTemplates(cfg.templates)
         templateFolderOrder = cfg.templateFolderOrder
@@ -1718,6 +1730,7 @@ final class AppState: ObservableObject {
         QueryBuilder(
             accounts: accounts,
             savedSearches: savedSearches,
+            nestGroups: nestGroups,
             sidebarSelection: sidebarSelection,
             activeSavedSearch: activeSavedSearch,
             searchTerms: queryLayerSearchString,
@@ -2144,16 +2157,9 @@ final class AppState: ObservableObject {
         commitSearchTextNow()
     }
 
-    /// Reorder a nest in the sidebar (drag-and-drop). `index` is the insertion
-    /// slot in the pre-move array (same convention as moveFolder). Persists —
-    /// the NESTS section order is the savedSearches array order.
-    func moveSavedSearch(named name: String, toIndex index: Int) {
-        guard let from = savedSearches.firstIndex(where: { $0.name == name }) else { return }
-        let moved = savedSearches.remove(at: from)
-        let dest = min(max(from < index ? index - 1 : index, 0), savedSearches.count)
-        savedSearches.insert(moved, at: dest)
-        saveConfig()
-    }
+    // (moveSavedSearch lives in AppState+NestGroups.swift — since Nest groups
+    // it is a section-aware move: `savedSearches` array order is the display
+    // order WITHIN each group section, the Template idiom.)
 
     /// Toggle a nest's new-mail notification. Authorization is requested on
     /// first enable — the moment of expressed intent.
