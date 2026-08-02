@@ -1256,25 +1256,20 @@ private struct SidebarRow: View {
 
     var body: some View {
         HStack(spacing: 6) {
-            // The chevron slot is ALWAYS reserved (empty on chevron-less rows)
-            // so group headers and loose top-level rows share one left edge —
-            // member rows read deeper via their `indent` alone.
-            if let chevron {
-                Image(systemName: chevron).font(.caption2)
-                    .frame(width: Theme.sidebarChevronWidth)
-                    .foregroundStyle(.secondary)
-            } else {
-                // Height MUST be pinned too: a bare Color.clear has infinite
-                // ideal size, and width-only framing let every chevron-less
-                // row balloon vertically (field find 2026-08-02).
-                Color.clear.frame(width: Theme.sidebarChevronWidth, height: 1)
-            }
+            // No leading chevron slot at all: every row's icon starts at the
+            // same left edge, and expandable rows read "Personal ›" — the
+            // chevron TRAILS the label (owner ruling 2026-08-02; member rows
+            // still read deeper via their `indent` alone).
             Image(systemName: icon)
                 .frame(width: 18)
                 .foregroundStyle(iconColor ?? .secondary)
             Text(title).lineLimit(1)
                 .fontWeight(selected ? .semibold : .regular)
                 .foregroundStyle(.primary)
+            if let chevron {
+                Image(systemName: chevron).font(.caption2)
+                    .foregroundStyle(.tertiary)
+            }
             Spacer(minLength: 4)
             // ⋯ sits to the LEFT of the count so hovering never shifts the pill.
             if hovering, let menu {
