@@ -1264,7 +1264,10 @@ private struct SidebarRow: View {
                     .frame(width: Theme.sidebarChevronWidth)
                     .foregroundStyle(.secondary)
             } else {
-                Color.clear.frame(width: Theme.sidebarChevronWidth)
+                // Height MUST be pinned too: a bare Color.clear has infinite
+                // ideal size, and width-only framing let every chevron-less
+                // row balloon vertically (field find 2026-08-02).
+                Color.clear.frame(width: Theme.sidebarChevronWidth, height: 1)
             }
             Image(systemName: icon)
                 .frame(width: 18)
