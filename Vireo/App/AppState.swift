@@ -1804,7 +1804,9 @@ final class AppState: ObservableObject {
     private var queryLayerSearchString: String {
         SearchSuggestionEngine.compile(
             chips: searchChips, typedText: debouncedSearchText,
-            newsletterSenders: newsletterSenders, groupOperators: searchGroupOps)
+            newsletterSenders: newsletterSenders,
+            trashFolderPaths: trashFolderPaths(), junkFolderPaths: junkFolderPaths(),
+            groupOperators: searchGroupOps)
     }
 
     /// The effective query = selected sidebar item, narrowed by the search chips +
@@ -1890,6 +1892,8 @@ final class AppState: ObservableObject {
     var currentSearchQueryString: String {
         SearchSuggestionEngine.compile(chips: searchChips, typedText: searchText,
                                        newsletterSenders: newsletterSenders,
+                                       trashFolderPaths: trashFolderPaths(),
+                                       junkFolderPaths: junkFolderPaths(),
                                        groupOperators: searchGroupOps)
     }
 
@@ -2074,6 +2078,8 @@ final class AppState: ObservableObject {
                                    groupOps: [String: String]) -> String {
         SearchSuggestionEngine.compile(chips: chips, typedText: text,
                                        newsletterSenders: newsletterSenders,
+                                       trashFolderPaths: trashFolderPaths(),
+                                       junkFolderPaths: junkFolderPaths(),
                                        groupOperators: groupOps)
     }
 
@@ -2585,7 +2591,9 @@ final class AppState: ObservableObject {
     func count(accepting chip: SearchChip) async -> Int? {
         let terms = SearchSuggestionEngine.projectedQueryTerms(
             accepting: chip, currentChips: searchChips, typedText: searchText,
-            newsletterSenders: newsletterSenders, groupOperators: searchGroupOps)
+            newsletterSenders: newsletterSenders,
+            trashFolderPaths: trashFolderPaths(), junkFolderPaths: junkFolderPaths(),
+            groupOperators: searchGroupOps)
         let key = SuggestionCountCache.key(terms: terms, scope: selectedQuery.string,
                                            includeSnoozed: isExplicitSearch)
         if let cached = suggestionCounts.value(for: key) { return cached }
@@ -2603,6 +2611,8 @@ final class AppState: ObservableObject {
         let head = SearchSuggestionEngine.head(of: text)
         let terms = SearchSuggestionEngine.compile(chips: chips + [chip], typedText: head,
                                                    newsletterSenders: newsletterSenders,
+                                                   trashFolderPaths: trashFolderPaths(),
+                                                   junkFolderPaths: junkFolderPaths(),
                                                    groupOperators: groupOps)
         guard !terms.isEmpty else { return nil }
         let key = SuggestionCountCache.key(terms: terms, scope: "workflow", includeSnoozed: false)
@@ -2619,6 +2629,8 @@ final class AppState: ObservableObject {
         let remaining = searchChips.filter { $0.id != chip.id }
         let terms = SearchSuggestionEngine.compile(chips: remaining, typedText: searchText,
                                                    newsletterSenders: newsletterSenders,
+                                                   trashFolderPaths: trashFolderPaths(),
+                                                   junkFolderPaths: junkFolderPaths(),
                                                    groupOperators: searchGroupOps)
         let q = terms.isEmpty ? selectedQuery : selectedQuery.and(.freeText(terms))
         return try? await notmuch.count(q, includeSnoozed: isExplicitSearch)
@@ -3078,11 +3090,13 @@ final class AppState: ObservableObject {
         markSpam(messageID: mid, reason: reason)
     }
 
-    // Role-derived folder paths — forwarded to the store.
+    // Role-derived folder paths — forwarded to the store. trash/junk are
+    // internal (not private): the workflow engine's trash/spam guard and the
+    // MCP search path inject them into SearchQueryTranslator.
     private func draftsFolderPaths() -> [String] { folderStore.draftsFolderPaths() }
     private func sentFolderPaths() -> [String] { folderStore.sentFolderPaths() }
-    private func trashFolderPaths() -> [String] { folderStore.trashFolderPaths() }
-    private func junkFolderPaths() -> [String] { folderStore.junkFolderPaths() }
+    func trashFolderPaths() -> [String] { folderStore.trashFolderPaths() }
+    func junkFolderPaths() -> [String] { folderStore.junkFolderPaths() }
     private func inboxFolderClause() -> String { folderStore.inboxFolderClause() }
     func sentFolderClause() -> String { folderStore.sentFolderClause() }
 

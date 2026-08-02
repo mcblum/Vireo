@@ -101,7 +101,7 @@ final class SearchQueryTranslatorTests: XCTestCase {
     func test_isUnread() { XCTAssertEqual(t("is:unread"), "tag:unread") }
     func test_isStarred() { XCTAssertEqual(t("is:starred"), "tag:flagged") }
     func test_hasAttachment() { XCTAssertEqual(t("has:attachment"), "tag:attachment") }
-    func test_inSpam() { XCTAssertEqual(t("in:spam"), "tag:spam") }
+    func test_inSomethingElse_staysTagSugar() { XCTAssertEqual(t("in:snoozed"), "tag:snoozed") }
 
     func test_isRead_isAbsenceOfUnreadTag() {
         XCTAssertEqual(t("is:read"), "not tag:unread")
@@ -174,6 +174,108 @@ final class SearchQueryTranslatorTests: XCTestCase {
     func test_isNewsletter_withNoData_matchesNothing() {
         // An empty subscription store must not silently match ALL mail.
         XCTAssertEqual(t("is:newsletter"), "tag:vireo-impossible")
+    }
+
+    // MARK: in:trash / in:spam (folder-role scoping — RULED 2026-08-01)
+
+    /// Translate with the injected folder-role context (mirrors how AppState
+    /// injects `trashFolderPaths()`/`junkFolderPaths()` from the FolderStore).
+    private func tf(_ s: String,
+                    trash: [String] = ["acct/Trash", "acct/Deleted Messages"],
+                    junk: [String] = ["acct/Spam", "gmail/[Gmail]/Spam"]) -> String {
+        SearchQueryTranslator.translate(s, trashFolderPaths: trash, junkFolderPaths: junk)
+    }
+
+    func test_inTrash_scopesToTrashFoldersOrTag() {
+        // The tag arm catches locally-deleted mail; the folder arms catch
+        // EXTERNALLY-deleted mail (no local tag — the resurrection case), and
+        // naming tag:deleted lifts notmuch's exclude_tags (the mention rule).
+        XCTAssertEqual(tf("in:trash"),
+                       "(folder:\"acct/Trash\" or folder:\"acct/Deleted Messages\" or tag:deleted)")
+    }
+
+    func test_inSpam_scopesToJunkFoldersOrTag() {
+        XCTAssertEqual(tf("in:spam"),
+                       "(folder:\"acct/Spam\" or folder:\"gmail/[Gmail]/Spam\" or tag:spam)")
+    }
+
+    func test_inJunk_isAnAliasForInSpam() {
+        XCTAssertEqual(tf("in:junk"), tf("in:spam"))
+    }
+
+    func test_inTrash_caseInsensitive() {
+        XCTAssertEqual(tf("IN:TRASH"), tf("in:trash"))
+        XCTAssertEqual(tf("In:Spam"), tf("in:spam"))
+    }
+
+    func test_inTrash_noFoldersKnown_tagArmAloneStillFindsTaggedMail() {
+        // An account set with no trash/junk-role folders yet must still find
+        // TAGGED mail (and never silently match everything).
+        XCTAssertEqual(tf("in:trash", trash: [], junk: []), "tag:deleted")
+        XCTAssertEqual(tf("in:spam", trash: [], junk: []), "tag:spam")
+        XCTAssertEqual(t("in:trash"), "tag:deleted", "no context at all → same fallback")
+    }
+
+    func test_inSpam_composesWithOtherTerms() {
+        XCTAssertEqual(tf("from:chewy* in:spam", junk: ["acct/Spam"]),
+                       "from:chewy* (folder:\"acct/Spam\" or tag:spam)")
+    }
+
+    func test_inTrash_negated() {
+        XCTAssertEqual(tf("-in:trash", trash: ["acct/Trash"]),
+                       "not (folder:\"acct/Trash\" or tag:deleted)")
+        XCTAssertEqual(tf("-in:trash", trash: [], junk: []), "not tag:deleted",
+                       "a single arm stays bare so the negation reads cleanly")
+    }
+
+    // MARK: with:trash / with:spam (reveal-only — lift the exclusion, keep the scope)
+
+    func test_withSpam_isATautologyThatNamesTheTag() {
+        // Always true, so it narrows nothing — but mentioning tag:spam lifts
+        // the exclusion in BOTH layers (NotmuchClient.excluding's mention
+        // regex and notmuch's own search.exclude_tags; same trick as
+        // NotmuchClient.unexcludedSelector, verified live: count 0 → 7511).
+        XCTAssertEqual(t("with:spam"), "(tag:spam or not tag:spam)")
+    }
+
+    func test_withTrash_likewiseForDeleted() {
+        XCTAssertEqual(t("with:trash"), "(tag:deleted or not tag:deleted)")
+    }
+
+    func test_withJunk_isAnAliasForWithSpam() {
+        XCTAssertEqual(t("with:junk"), t("with:spam"))
+    }
+
+    func test_with_caseInsensitive() {
+        XCTAssertEqual(t("WITH:SPAM"), t("with:spam"))
+        XCTAssertEqual(t("With:Trash"), t("with:trash"))
+    }
+
+    func test_with_needsNoFolderContext() {
+        // Reveal-only is pure tag mention — identical with or without paths.
+        XCTAssertEqual(tf("with:spam"), t("with:spam"))
+    }
+
+    func test_fromAlone_neverMentionsSpam_withSpamDoes() {
+        // The false-negative shape: `from:X` alone must NOT mention tag:spam
+        // (spam-filed mail stays hidden), `from:X with:spam` must (revealed).
+        XCTAssertFalse(t("from:boss@x.com").contains("tag:spam"))
+        XCTAssertEqual(t("from:boss@x.com with:spam"),
+                       "from:boss@x.com (tag:spam or not tag:spam)")
+        XCTAssertEqual(t("from:boss@x.com with:trash"),
+                       "from:boss@x.com (tag:deleted or not tag:deleted)")
+    }
+
+    func test_with_composesWithIn() {
+        // `in:trash with:spam` — scope to the trash folders AND also reveal
+        // spam-tagged mail hiding there.
+        XCTAssertEqual(tf("in:trash with:spam", trash: ["acct/Trash"]),
+                       "(folder:\"acct/Trash\" or tag:deleted) (tag:spam or not tag:spam)")
+    }
+
+    func test_withSomethingElse_staysTagSugar() {
+        XCTAssertEqual(t("with:attachment"), "tag:attachment")
+        XCTAssertEqual(t("with:flagged"), "tag:flagged")
     }
 
     // MARK: is:human / is:stranger / is:automated (SenderScreener verdict tags)

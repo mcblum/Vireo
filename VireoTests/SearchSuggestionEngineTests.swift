@@ -176,12 +176,27 @@ final class SearchSuggestionEngineTests: XCTestCase {
         XCTAssertFalse(labels.contains("tag:spam-checked"), "*-checked is bookkeeping")
     }
 
-    func test_inField_mapsToTagChips() throws {
-        let s = try XCTUnwrap(suggest("in:sp").first)
-        XCTAssertEqual(s.label, "tag:spam")
+    func test_inField_leadsWithThePlaces_thenTags() throws {
+        // `in:` now means PLACES first (in:trash / in:spam scope to the
+        // trash-/junk-role folders — SearchQueryTranslator), then the tags.
+        let suggestions = suggest("in:sp")
+        let s = try XCTUnwrap(suggestions.first)
+        XCTAssertEqual(s.label, "in:spam")
         guard case .addChip(let chip) = s.action else { return XCTFail("expected addChip") }
-        XCTAssertEqual(chip.field, "tag")
+        XCTAssertEqual(chip.field, "in")
         XCTAssertEqual(chip.value, "spam")
+        XCTAssertTrue(suggestions.map(\.label).contains("tag:spam"),
+                      "the tag rows still follow (a tag literally named spam exists)")
+    }
+
+    func test_inField_offersTrash() throws {
+        let s = try XCTUnwrap(suggest("in:tr").first)
+        XCTAssertEqual(s.label, "in:trash")
+    }
+
+    func test_tagField_doesNotOfferThePlaces() {
+        XCTAssertFalse(suggest("tag:tr").map(\.label).contains("in:trash"),
+                       "places are in:'s vocabulary, not tag:'s")
     }
 
     // MARK: is: values

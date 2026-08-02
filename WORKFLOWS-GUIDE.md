@@ -53,6 +53,16 @@ trigger except "A reminder fires" (which is scoped to the one message that
 woke) and "Run Workflow ▸" (which is scoped to your selection) evaluates this
 condition to decide what to act on.
 
+One safety rail: **a condition never matches mail sitting in your Trash or
+Spam folders** — a broad workflow can't drag deleted or spam-filed messages
+back out. If you *want* a workflow to reach in there, say so in the
+condition: name a folder (`folder:…`), scope with `in:trash` / `in:spam`
+("only mail in that place"), or add `with:trash` / `with:spam` ("normal
+search, but include the mail that's usually hidden"). The same terms work in
+the search bar and in Nests — `from:boss@example.com with:spam` makes a Nest
+that keeps showing an important sender even when the spam filter eats their
+mail.
+
 ## Actions — what a workflow does
 
 Actions run in order, on the messages the trigger found. All the basics ride

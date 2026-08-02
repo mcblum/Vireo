@@ -67,6 +67,40 @@ final class NotmuchQueryTests: XCTestCase {
         XCTAssertTrue(q.contains("not tag:deleted"))
     }
 
+    // MARK: - in:/with: reveal terms survive the client's exclusion wrap
+
+    func test_excluding_translatedWithSpam_liftsOnlySpam() {
+        // The whole point of `with:spam` (reveal-only): its tautology names
+        // tag:spam, so the wrap must NOT re-strip spam — a spam-filed message
+        // from the searched sender stays findable. Trash stays hidden.
+        let q = NotmuchClient.excluding(
+            .freeText(SearchQueryTranslator.translate("from:boss@x.com with:spam")))
+        // The tautology itself contains "or not tag:spam" — what must be
+        // absent is the wrap's APPENDED strip (" and not tag:spam").
+        XCTAssertFalse(q.contains(" and not tag:spam"))
+        XCTAssertTrue(q.contains(" and not tag:deleted"))
+    }
+
+    func test_excluding_plainFrom_keepsSpamAndTrashHidden() {
+        // The control: without with:/in:, the same search stays excluded —
+        // that pair (this test + the one above) is the findable/not-findable
+        // contract at the string level.
+        let q = NotmuchClient.excluding(
+            .freeText(SearchQueryTranslator.translate("from:boss@x.com")))
+        XCTAssertTrue(q.contains(" and not tag:spam"))
+        XCTAssertTrue(q.contains(" and not tag:deleted"))
+    }
+
+    func test_excluding_translatedInTrash_liftsDeleted() {
+        // `in:trash` scopes to the trash folders OR tag:deleted — the tag
+        // mention must survive the wrap or the scope would strip its own mail.
+        let q = NotmuchClient.excluding(
+            .freeText(SearchQueryTranslator.translate("in:trash",
+                                                      trashFolderPaths: ["acct/Trash"])))
+        XCTAssertFalse(q.contains(" and not tag:deleted"))
+        XCTAssertTrue(q.contains(" and not tag:spam"))
+    }
+
     // MARK: - Fallen (BACKUPS.md §2.2 — vault-only mail hidden everywhere
     // except a query that names the tag explicitly)
 

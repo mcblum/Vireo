@@ -252,3 +252,94 @@ final class MCPWorkflowEnableTests: XCTestCase {
         XCTAssertNotNil(result["next_step"] as? String)
     }
 }
+
+/// The trash/spam guard IN the compiled selector (RULED 2026-08-01): what
+/// `workflowMatchSelector` actually emits — the string upsert validation
+/// compiles, test_workflow/apply_workflow evaluate, and every automatic
+/// trigger fires on. Isolated AppState + a real (temp) maildir scan, so the
+/// trash/junk-ROLE paths flow from the same FolderStore derivation production
+/// uses.
+@MainActor
+final class MCPWorkflowTrashSpamSelectorTests: XCTestCase {
+    private var tempRoot: URL!
+    private let account = Account(displayName: "T", address: "t@x.example",
+                                  username: "t@x.example", server: "srv",
+                                  maildir: "acct", keychainService: "test.t@x.example")
+
+    override func setUpWithError() throws {
+        tempRoot = FileManager.default.temporaryDirectory
+            .appendingPathComponent("mcp-trashspam-tests-\(UUID().uuidString)")
+        // A scannable maildir: folder = any dir with a `cur` child.
+        for folder in ["INBOX", "Trash", "Spam"] {
+            try FileManager.default.createDirectory(
+                at: tempRoot.appendingPathComponent("mail/acct/\(folder)/cur"),
+                withIntermediateDirectories: true)
+        }
+        MbsyncConfig.maildirRootOverride = tempRoot.appendingPathComponent("mail").path
+        BundledTools.supportDirectoryOverride = tempRoot
+        try Data(#"{"servers": [], "accounts": []}"#.utf8)
+            .write(to: tempRoot.appendingPathComponent("config.json"))
+    }
+
+    override func tearDownWithError() throws {
+        MbsyncConfig.maildirRootOverride = nil
+        BundledTools.supportDirectoryOverride = nil
+        try? FileManager.default.removeItem(at: tempRoot)
+    }
+
+    /// An isolated AppState whose FolderStore has REALLY scanned the temp
+    /// maildir (the scan is async — poll it in, bounded).
+    private func stateWithScannedFolders() async throws -> AppState {
+        let state = AppState()
+        state.accounts.append(account)
+        state.folderStore.loadFolders(for: account)
+        for _ in 0..<250 where state.folderStore.folders(forAccountID: account.id).isEmpty {
+            try await Task.sleep(nanoseconds: 20_000_000)
+        }
+        XCTAssertEqual(state.trashFolderPaths(), ["acct/Trash"])
+        XCTAssertEqual(state.junkFolderPaths(), ["acct/Spam"])
+        return state
+    }
+
+    func test_selector_withoutOptIn_excludesTrashAndSpamFolders() async throws {
+        let state = try await stateWithScannedFolders()
+        let wf = Workflow(name: "w", condition: "from:*chewy*", actions: [.archive])
+        let selector = state.workflowMatchSelector(wf)
+        XCTAssertTrue(selector.contains("not (folder:\"acct/Trash\" or folder:\"acct/Spam\")"),
+                      "the resurrection guard must be in the compiled selector: \(selector)")
+    }
+
+    func test_selector_withInTrash_liftsTheGuardAndScopesToTrash() async throws {
+        let state = try await stateWithScannedFolders()
+        let wf = Workflow(name: "w", condition: "from:*chewy* in:trash", actions: [.archive])
+        let selector = state.workflowMatchSelector(wf)
+        XCTAssertFalse(selector.contains("not (folder:\"acct/Trash\""),
+                       "in:trash is the explicit opt-in — no guard: \(selector)")
+        XCTAssertTrue(selector.contains("(folder:\"acct/Trash\" or tag:deleted)"),
+                      "the condition itself scopes to the trash folders: \(selector)")
+    }
+
+    func test_selector_withWithSpam_liftsTheGuardAndTheSpamStrip() async throws {
+        let state = try await stateWithScannedFolders()
+        let wf = Workflow(name: "w", condition: "from:boss@x.com with:spam", actions: [.flag])
+        let selector = state.workflowMatchSelector(wf)
+        XCTAssertFalse(selector.contains("not (folder:\"acct/Trash\""), "with:spam opts out of the guard")
+        XCTAssertFalse(selector.contains(" and not tag:spam"),
+                       "the reveal tautology must survive excluding()'s wrap: \(selector)")
+    }
+
+    func test_nestSavedWithWithSpam_storesTheRevealInItsCompiledQuery() async throws {
+        // The maintainer's nest case: `from:boss@x.com with:spam` pinned to the
+        // sidebar. Nests store the COMPILED string, and the unread counter /
+        // message list wrap it with excluding() — the reveal must be IN the
+        // stored query and must keep the wrap from re-stripping spam.
+        let state = try await stateWithScannedFolders()
+        _ = try await MCPTools.call("save_nest",
+                                    arguments: ["name": "Boss", "query": "from:boss@x.com with:spam"],
+                                    state: state)
+        let nest = try XCTUnwrap(state.savedSearches.first(where: { $0.name == "Boss" }))
+        XCTAssertTrue(nest.query.contains("(tag:spam or not tag:spam)"), nest.query)
+        XCTAssertFalse(NotmuchClient.excluding(.freeText(nest.query)).contains(" and not tag:spam"),
+                       "the counter's wrap must not hide the nest's own spam-filed mail")
+    }
+}

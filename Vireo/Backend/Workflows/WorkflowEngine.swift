@@ -284,11 +284,52 @@ extension AppState {
     /// test_workflow, and retroactive apply all see the same slice.
     func workflowMatchSelector(_ workflow: Workflow) -> String {
         let compiled = SearchQueryTranslator.translate(workflow.condition,
-                                                       newsletterSenders: newsletterSenders)
-        let scoped = Self.workflowScopedSelector(compiledCondition: compiled,
+                                                       newsletterSenders: newsletterSenders,
+                                                       trashFolderPaths: trashFolderPaths(),
+                                                       junkFolderPaths: junkFolderPaths())
+        var scoped = Self.workflowScopedSelector(compiledCondition: compiled,
                                                  trigger: workflow.trigger,
                                                  sentClause: sentFolderClause())
+        // RULED 2026-08-01: workflows never touch mail that LIVES in a Trash or
+        // Spam/Junk folder unless the condition opts in (see trashSpamExclusion).
+        // Composed here — the one place every automatic trigger slice, the
+        // preview pane, MCP test_workflow, and retroactive apply share.
+        if scoped != Self.workflowMatchNothing,
+           let guardClause = Self.trashSpamExclusion(condition: workflow.condition,
+                                                     trashPaths: trashFolderPaths(),
+                                                     junkPaths: junkFolderPaths()) {
+            scoped += " and \(guardClause)"
+        }
         return NotmuchClient.excluding(.freeText(scoped))
+    }
+
+    /// The trash/spam guard's decision (pure, tested — the codebase's seam
+    /// habit): the `not (folder:…)` clause excluding every trash-/junk-role
+    /// folder, or nil when the guard must NOT apply. RULED 2026-08-01 after a
+    /// retroactive `from:*chewy*` apply resurrected never-read mail out of
+    /// Trash: mail deleted by OTHER clients or server rules carries no notmuch
+    /// `deleted` tag (the externally-deleted case), so the standard TAG
+    /// exclusions never catch it — only its physical folder identifies it.
+    /// Same shape as `QueryBuilder.allMailFolderExclusion` (the nest guard) and
+    /// TriageEngine's "must not resurrect" rule — but WITHOUT sentPaths: the
+    /// messageSent trigger needs sent-role mail.
+    ///
+    /// Opt-out: a condition that explicitly names a place — `folder:`/`path:`,
+    /// the scoping `in:trash`/`in:spam`/`in:junk`, or the reveal-only
+    /// `with:trash`/`with:spam`/`with:junk` — is the workflow "specifically
+    /// stating" it wants that mail (case-insensitive, on the RAW condition
+    /// text before translation). No trash/junk folders known yet → nil
+    /// (nothing to exclude).
+    nonisolated static func trashSpamExclusion(condition: String,
+                                               trashPaths: [String],
+                                               junkPaths: [String]) -> String? {
+        let optIns = ["folder:", "path:", "in:trash", "in:spam", "in:junk",
+                      "with:trash", "with:spam", "with:junk"]
+        let lowered = condition.lowercased()
+        guard !optIns.contains(where: lowered.contains) else { return nil }
+        let paths = trashPaths + junkPaths
+        guard !paths.isEmpty else { return nil }
+        return "not (" + paths.map { "folder:\"\($0)\"" }.joined(separator: " or ") + ")"
     }
 
     /// A query term that matches no message — how a trigger whose scope can't

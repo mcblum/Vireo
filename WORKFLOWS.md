@@ -37,6 +37,19 @@ and Claude creates it through the MCP server. You review and enable it.
    MCP tools use. It already does AND/OR/NOT/parens/regex, and every LLM that
    can drive Vireo's `search_mail` can already write one. Testability for free:
    paste the condition into the search bar and SEE what matches.
+   **Conditions never match mail living in a Trash or Spam/Junk folder unless
+   they explicitly opt in** (RULED 2026-08-01, after a retroactive
+   `from:*chewy*` apply resurrected never-read mail out of Trash — externally
+   deleted mail carries no `deleted` tag, so only its folder identifies it).
+   The opt-in is the condition "specifically stating" it wants that mail:
+   naming a folder (`folder:`/`path:`), scoping with `in:trash`/`in:spam`
+   (only that place), or revealing with `with:trash`/`with:spam` (normal
+   scope plus the normally-hidden mail). The guard is a folder exclusion
+   composed once in `workflowMatchSelector`
+   (`AppState.trashSpamExclusion` — pure, tested), so every automatic
+   trigger slice, the preview pane, MCP `test_workflow`, and retroactive
+   apply all share it. Sent-role folders are deliberately NOT excluded — the
+   `messageSent` trigger lives there.
 2. **Actions are the existing verbs.** Move/archive/tag/flag/read run through
    AppState's triage machinery on the mail-events bus — undo, spam training,
    assistant reconcile, and the activity log all keep working. A workflow is
@@ -156,10 +169,13 @@ executor, never the index tick):
   `schedule` key means the deterministic fallback (daily 09:00), and a missing
   `kind` means daily. UI: the trigger picker's "Every day at a time" + an At
   field; MCP `upsert_workflow` validates kind and time.
-- **Store slice: the whole store.** A scheduled evaluation re-asks the
-  CONDITION (which carries its own constraints — `is:unread`, `date:..7d`);
-  no arrival scoping, because a retention sweep's whole point is matching mail
-  that arrived long ago. Standard exclusions (deleted/spam) still apply.
+- **Store slice: the whole store** — minus Trash/Spam folders. A scheduled
+  evaluation re-asks the CONDITION (which carries its own constraints —
+  `is:unread`, `date:..7d`); no arrival scoping, because a retention sweep's
+  whole point is matching mail that arrived long ago. Standard exclusions
+  (deleted/spam tags) still apply, and so does the trash/spam FOLDER guard
+  (§1): a sweep never touches mail living in Trash or Spam unless its
+  condition opts in with `folder:`/`in:trash`/`in:spam`/`with:…`.
 - **At-most-once per window, dedupe BY window.** Each run covers one slot
   (that day's fire time). The slot is recorded — and the per-window acted ring
   reset — BEFORE acting (`WorkflowStateStore.beginScheduledRun`), so a
@@ -411,6 +427,10 @@ to run the workflow." The three MCP calls that answer that, in order:
 `scope` composes with the workflow's condition via **AND only** — it can
 narrow what runs, never widen it. `message_ids` still has to pass the
 condition (an id that no longer matches is dropped, not force-run).
+An apply also rides the trash/spam folder guard (§1): a retroactive run
+never drags mail out of Trash or Spam folders unless the condition opted in
+(`folder:`/`in:trash`/`in:spam`/`with:…`) — the resurrection incident that
+ruled this was precisely an apply.
 `max_messages` is a ceiling on the query's `limit`, not a match filter, so
 `test_workflow`'s `total_matches` (unbounded by `max_messages`) and
 `apply_workflow`'s `matched_in_scope` can legitimately exceed what actually

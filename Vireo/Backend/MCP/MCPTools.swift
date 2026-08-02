@@ -46,7 +46,13 @@ enum MCPTools {
             (human-shaped but unknown — cold mail and junk), `is:automated`, `is:newsletter`, \
             `has:attachment`; \
             `after:`/`before:` dates (2026-01-31 or 7d); `from:(a OR b)` groups; raw notmuch \
-            syntax passes through. Returns matching conversations, newest first.
+            syntax passes through. Returns matching conversations, newest first. \
+            Mail in Trash or Spam is HIDDEN from results by default — a plain query returns \
+            zero of it, so don't report "no such mail" on cleanup tasks without checking. \
+            `in:trash` / `in:spam` scopes to ONLY that place (the accounts' trash/junk \
+            folders plus tagged mail); `with:trash` / `with:spam` keeps the normal scope \
+            but INCLUDES the normally-hidden mail ("find everything from X wherever it is" \
+            = `from:X with:spam with:trash`). Both also work in save_nest queries.
             """,
             "inputSchema": [
                 "type": "object",
@@ -102,7 +108,9 @@ enum MCPTools {
             "name": "save_nest",
             "description": """
             Pin a search to Vireo's sidebar as a Nest (saved search). Takes the same friendly \
-            syntax as search_mail. Refuses an existing name unless replace=true, which updates \
+            syntax as search_mail — including `with:spam`/`with:trash` (a nest like \
+            "from:boss@x.com with:spam" surfaces an important sender's mail even when the spam \
+            filter keeps eating it). Refuses an existing name unless replace=true, which updates \
             that Nest in place — same sidebar position and identity; omitted params keep their \
             current values, provided ones update (the response echoes the old query). \
             rename_to (replace only) gives the Nest a new label; icon/color/inbox_only/notify \
@@ -257,7 +265,12 @@ enum MCPTools {
             e.g. "a reminder on mail from the client fires → also hit the webhook that pages me"; scope \
             is that one message, never a schedule or the whole store, and it can fire again if the same \
             reminder is re-snoozed and wakes again later). The condition is \
-            search_mail's friendly syntax; actions run in order, each \
+            search_mail's friendly syntax. Conditions NEVER match mail living in Trash or \
+            Spam/Junk folders unless the condition explicitly opts in — by naming a folder \
+            (`folder:`/`path:`), scoping with `in:trash`/`in:spam` (only that place), or \
+            revealing with `with:trash`/`with:spam` (normal scope plus the normally-hidden \
+            mail) — so a broad condition can never resurrect deleted or spam-filed messages. \
+            Actions run in order, each \
             {"type": "move"|"archive"|"trash"|"markSpam"|"markRead"|"flag"|"tag"|"notify"|"setReminder"|"webhook"|"llm", …} \
             (move: folder; tag: add/remove arrays; notify: priority timeSensitive/standard/quiet + \
             templated body; setReminder: after "2h" or at "18:00"/"2026-07-20" (a date fires 09:00 local) \
@@ -581,7 +594,9 @@ enum MCPTools {
         }
         let limit = min(args["limit"] as? Int ?? 30, 200)
         let offset = args["offset"] as? Int ?? 0
-        let translated = SearchQueryTranslator.translate(query, newsletterSenders: state.newsletterSenders)
+        let translated = SearchQueryTranslator.translate(query, newsletterSenders: state.newsletterSenders,
+                                                         trashFolderPaths: state.trashFolderPaths(),
+                                                         junkFolderPaths: state.junkFolderPaths())
         let threads = try await state.notmuch.search(.freeText(translated), limit: limit, offset: offset, includeSnoozed: true)
         let rows: [[String: Any]] = threads.map { t in
             [
@@ -732,7 +747,9 @@ enum MCPTools {
         let inboxOnly = args["inbox_only"] as? Bool
         let notify = args["notify"] as? Bool
         let renameTo = (args["rename_to"] as? String)?.trimmingCharacters(in: .whitespaces)
-        let compiled = SearchQueryTranslator.translate(query, newsletterSenders: state.newsletterSenders)
+        let compiled = SearchQueryTranslator.translate(query, newsletterSenders: state.newsletterSenders,
+                                                       trashFolderPaths: state.trashFolderPaths(),
+                                                       junkFolderPaths: state.junkFolderPaths())
         if let i = state.savedSearches.firstIndex(where: { $0.name == name }) {
             guard args["replace"] as? Bool == true else {
                 throw MCPToolError("a Nest named \"\(name)\" already exists — pass \"replace\": true to update it, or delete_nest to remove it")
