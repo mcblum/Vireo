@@ -144,17 +144,90 @@ enum MCPTools {
         ],
         [
             "name": "compose_draft",
-            "description": "Open a draft in Vireo's composer, prefilled, for the USER to review and send. This tool never sends mail — sending is always a human action in the app.",
+            "description": """
+            Open a draft in Vireo's composer, prefilled, for the USER to review and send. This \
+            tool never sends mail — sending is always a human action in the app. Pass `template` \
+            (a name or id from list_templates) to insert that template through the composer's own \
+            insertion path: {{embed:…}} partials expand, auto-variables (to.first/to.name/\
+            my.first/my.name/date) resolve, and the template's subject/To/Cc prefill only the \
+            fields left empty here. Custom {{blanks}} stay LITERAL — the user fills them in the \
+            composer's footer fill bar; this tool never fills blanks and never sends.
+            """,
             "inputSchema": [
                 "type": "object",
                 "properties": [
-                    "to": ["type": "array", "items": ["type": "string"]],
+                    "to": ["type": "array", "items": ["type": "string"],
+                           "description": "required unless `template` is passed (a template's own To prefill fills an empty field)"],
                     "cc": ["type": "array", "items": ["type": "string"]],
                     "bcc": ["type": "array", "items": ["type": "string"]],
                     "subject": ["type": "string"],
-                    "body": ["type": "string", "description": "plain-text body"],
+                    "body": ["type": "string", "description": "plain-text body (not with `template` — the template is the body)"],
+                    "template": ["type": "string",
+                                 "description": "a template name or id (from list_templates) to insert into the fresh draft"],
                 ],
-                "required": ["to"],
+            ],
+        ],
+        [
+            "name": "list_templates",
+            "description": """
+            The user's compose templates (Settings ▸ Templates): id, name, folder, trigger \
+            (slash-menu alias), subject, To/Cc prefill, `body` as plain text with {{embed:Name}} \
+            partials already spliced in, and `fields` — the fill-in blanks exactly as the \
+            composer's fill flow derives them. Token grammar (double braces): {{Name}} free \
+            text, {{Name:multiline}}, {{Name:choice:A|B}}, {{Name:date:short}}, \
+            {{embed:Other Template}}; an unknown type keyword is BY DESIGN just a phrase name \
+            ("{{Re: the thing}}" is legal). Auto-variables — to.first, to.name, my.first, \
+            my.name, date — resolve automatically at insertion and are never fill fields. \
+            Also returns the template folder list.
+            """,
+            "inputSchema": ["type": "object", "properties": [String: Any]()],
+        ],
+        [
+            "name": "upsert_template",
+            "description": """
+            Create or update a compose template. Create: name + body (plain text; may carry \
+            {{tokens}} and {{embed:Name}} partials — list_templates documents the grammar). \
+            Refuses an existing name unless replace=true (updates in place, same id), or `id` \
+            targets the template directly; on update, omitted params keep their current values \
+            (body included). rename_to (with replace or id) renames, refusing a taken name. \
+            to/cc are address arrays that prefill EMPTY recipient fields at insertion; subject \
+            fills an empty subject line (may carry {{tokens}}); folder files the template \
+            (created if new, \"\" moves to top level); trigger is the slash alias. The response \
+            echoes the derived fill `fields` — CHECK THEM: a typo like {{Name:choise:A|B}} \
+            silently parses as a phrase name. Blanks are always filled by the USER in the \
+            composer — this tool never fills anything and never sends.
+            """,
+            "inputSchema": [
+                "type": "object",
+                "properties": [
+                    "name": ["type": "string", "description": "the template's name (the handle for replace)"],
+                    "body": ["type": "string",
+                             "description": "plain-text body; {{tokens}} and {{embed:Name}} allowed. Required when creating; omitted on update = keep"],
+                    "subject": ["type": "string", "description": "subject prefill (may carry {{tokens}}); \"\" clears"],
+                    "folder": ["type": "string", "description": "one-level folder (created if new); \"\" moves to top level"],
+                    "trigger": ["type": "string", "description": "slash-menu alias (\"intro\" → /intro); \"\" clears"],
+                    "to": ["type": "array", "items": ["type": "string"], "description": "To prefill addresses; [] clears"],
+                    "cc": ["type": "array", "items": ["type": "string"], "description": "Cc prefill addresses; [] clears"],
+                    "id": ["type": "string", "description": "an existing template's id (from list_templates) to update directly"],
+                    "replace": ["type": "boolean",
+                                "description": "update the existing template with this name in place (default false)"],
+                    "rename_to": ["type": "string",
+                                  "description": "with replace or id: the template's new name (refused if taken)"],
+                ],
+                "required": ["name"],
+            ],
+        ],
+        [
+            "name": "delete_template",
+            "description": "Delete a compose template from the user's library — its stored body file goes too. Not undoable — ask the user first; requires confirm=true. The response echoes the deleted metadata and plain body text (the transcript is the undo). Pass id or name from list_templates.",
+            "inputSchema": [
+                "type": "object",
+                "properties": [
+                    "id": ["type": "string", "description": "the template's id (from list_templates)"],
+                    "name": ["type": "string", "description": "or its name"],
+                    "confirm": ["type": "boolean"],
+                ],
+                "required": ["confirm"],
             ],
         ],
         [
@@ -445,6 +518,9 @@ enum MCPTools {
         case "save_nest":      return try saveNest(args, state: state)
         case "delete_nest":    return try deleteNest(args, state: state)
         case "compose_draft":  return try composeDraft(args, state: state)
+        case "list_templates":  return try listTemplates(state: state)
+        case "upsert_template": return try upsertTemplate(args, state: state)
+        case "delete_template": return try deleteTemplate(args, state: state)
         case "list_workflows":  return try listWorkflows(state: state)
         case "upsert_workflow": return try await upsertWorkflow(args, state: state)
         case "delete_workflow": return try deleteWorkflow(args, state: state)
@@ -707,6 +783,12 @@ enum MCPTools {
     }
 
     private static func composeDraft(_ args: [String: Any], state: AppState) throws -> String {
+        // Template path: a DIRECT ComposeDraft (the newDraft() construction),
+        // never the mailto flattening below — the insertion itself runs in
+        // ComposeView through the composer's own insertTemplate path.
+        if let ref = (args["template"] as? String)?.trimmingCharacters(in: .whitespaces), !ref.isEmpty {
+            return try composeDraftWithTemplate(ref, args, state: state)
+        }
         guard let to = args["to"] as? [String], !to.isEmpty else { throw MCPToolError("to is required") }
         guard !state.accounts.isEmpty else { throw MCPToolError("Vireo has no accounts configured") }
         // Reuses the mailto: path (same prefill rules as clicking a mail link).
@@ -730,6 +812,270 @@ enum MCPTools {
         guard let url = comps.url else { throw MCPToolError("could not build the draft") }
         state.openMailto(url)
         return "Draft opened in Vireo's composer. The user reviews and sends it — this tool cannot send."
+    }
+
+    // MARK: - Compose templates (the 0.0.55 library's MCP surface)
+
+    /// compose_draft's `template` branch: build the draft the way `newDraft()`
+    /// does and stamp the template as a PENDING insertion — ComposeView's
+    /// onAppear performs it through the composer's own `insertTemplate` path
+    /// (embeds, auto-vars, only-empty-field To/Cc/subject prefill, the footer
+    /// fill flow), so MCP and the slash menu share one insertion rulebook.
+    /// Recipients/subject args are respected; the template prefills only what
+    /// stays empty. Deliberately NOT `requestedTemplateInsertID` — that
+    /// onChange requires the key window, which is racy from an MCP call.
+    private static func composeDraftWithTemplate(_ ref: String, _ args: [String: Any],
+                                                 state: AppState) throws -> String {
+        guard !state.accounts.isEmpty else { throw MCPToolError("Vireo has no accounts configured") }
+        if let body = args["body"] as? String, !body.isEmpty {
+            throw MCPToolError("body and template don't combine — the template is the body; omit one")
+        }
+        let tpl = try template(matching: ref, state: state)
+        state.newDraft(applying: tpl,
+                       to: (args["to"] as? [String] ?? []).map(EmailAddress.parse),
+                       cc: (args["cc"] as? [String] ?? []).map(EmailAddress.parse),
+                       bcc: (args["bcc"] as? [String] ?? []).map(EmailAddress.parse),
+                       subject: args["subject"] as? String ?? "")
+        return json([
+            "ok": true,
+            "template": tpl.name,
+            "fields": templateFields(tpl, state: state),
+            "note": "Draft opened in Vireo's composer with the template inserted. Custom {{blanks}} stay literal — the USER fills them in the composer's fill bar and sends; this tool cannot fill or send.",
+        ])
+    }
+
+    /// A template's body with {{embed:Name}} partials spliced in (recursive,
+    /// cycle-safe) — the SAME expansion the composer runs before field
+    /// derivation, so the `fields` the tools echo are exactly what the fill
+    /// flow will ask the user.
+    private static func expandedTemplateBody(_ tpl: Template, state: AppState) -> NSAttributedString {
+        let raw = state.templateBody(id: tpl.id) ?? NSAttributedString()
+        return TemplateVariables.expandingEmbeds(in: raw, lookup: { name in
+            state.templates.first { $0.name.caseInsensitiveCompare(name) == .orderedSame }
+                .flatMap { state.templateBody(id: $0.id) }
+        }, visited: [tpl.name.lowercased()])   // the root seeds the cycle guard
+    }
+
+    /// The fill-flow blanks for a template, serialized — the agent's feedback
+    /// loop for token typos ({{Name:choise:A|B}} parses as a phrase name, by
+    /// the grammar's own design; echoing the derivation makes that visible).
+    private static func templateFields(_ tpl: Template, state: AppState) -> [[String: Any]] {
+        let expanded = expandedTemplateBody(tpl, state: state)
+        // customFields' `auto` parameter is unused in the derivation — [:]
+        // matches the fill flow's own call shape.
+        return TemplateVariables.customFields(subject: tpl.subject, body: expanded.string, auto: [:])
+            .map(fieldRow)
+    }
+
+    private static func fieldRow(_ field: TemplateVariables.Field) -> [String: Any] {
+        var row: [String: Any] = ["name": field.name]
+        switch field.kind {
+        case .text:                row["kind"] = "text"
+        case .multiline:           row["kind"] = "multiline"
+        case .choice(let options): row["kind"] = "choice"; row["options"] = options
+        case .date(let format):    row["kind"] = "date"; row["date_format"] = format.rawValue
+        // customFields filters embeds out — kept for switch exhaustiveness.
+        case .embed(let name):     row["kind"] = "embed"; row["embeds"] = name
+        }
+        if let d = field.defaultValue, !d.isEmpty { row["default"] = d }
+        return row
+    }
+
+    /// A template's comma-separated To/Cc prefill as the array the tools speak.
+    private static func splitAddressList(_ list: String) -> [String] {
+        list.split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
+    }
+
+    private static func listTemplates(state: AppState) throws -> String {
+        let rows: [[String: Any]] = state.templates.map { tpl in
+            var row: [String: Any] = [
+                "id": tpl.id.uuidString,
+                "name": tpl.name,
+                "body": expandedTemplateBody(tpl, state: state).string,
+                "fields": templateFields(tpl, state: state),
+            ]
+            if let folder = tpl.folder { row["folder"] = folder }
+            if let trigger = tpl.trigger { row["trigger"] = trigger }
+            if let subject = tpl.subject { row["subject"] = subject }
+            if let to = tpl.to { row["to"] = splitAddressList(to) }
+            if let cc = tpl.cc { row["cc"] = splitAddressList(cc) }
+            return row
+        }
+        return json(["templates": rows, "count": rows.count, "folders": state.templateFolders])
+    }
+
+    private static func upsertTemplate(_ args: [String: Any], state: AppState) throws -> String {
+        guard let name = (args["name"] as? String)?.trimmingCharacters(in: .whitespaces), !name.isEmpty
+        else { throw MCPToolError("name is required") }
+        let renameTo = (args["rename_to"] as? String)?.trimmingCharacters(in: .whitespaces)
+        let bodyText = args["body"] as? String
+        // Arrays join to the model's comma-separated form (the Templates
+        // pane's own storage shape); [] joins to "" which normalizes to nil.
+        let toList = (args["to"] as? [String]).map { $0.joined(separator: ", ") }
+        let ccList = (args["cc"] as? [String]).map { $0.joined(separator: ", ") }
+
+        // Resolve an update target: `id` directly, or name + replace — the
+        // save_nest rulebook: a same-name upsert without replace refuses and
+        // teaches the fix, never silently unique-ifies (importTemplate's
+        // uniqueName can't kick in on this path because of this pre-check).
+        var existing: Template?
+        if let idString = args["id"] as? String, !idString.isEmpty {
+            guard let id = UUID(uuidString: idString) else {
+                throw MCPToolError("id must be a template UUID from list_templates")
+            }
+            guard let found = state.templates.first(where: { $0.id == id }) else {
+                throw MCPToolError("no template with id \(idString) — see list_templates")
+            }
+            existing = found
+        } else if let match = state.templates.first(where: {
+            $0.name.caseInsensitiveCompare(name) == .orderedSame
+        }) {
+            guard args["replace"] as? Bool == true else {
+                throw MCPToolError("a template named \"\(match.name)\" already exists — pass \"replace\": true to update it in place, or delete_template to remove it")
+            }
+            existing = match
+        }
+
+        if let existing {
+            // rename_to rides a LOUD collision refusal — renameTemplate itself
+            // silently rejects blank/duplicate names, so the pre-check is the
+            // agent's only honest signal.
+            if let renameTo, !renameTo.isEmpty, renameTo != existing.name {
+                if state.templates.contains(where: {
+                    $0.id != existing.id && $0.name.caseInsensitiveCompare(renameTo) == .orderedSame
+                }) {
+                    throw MCPToolError("can't rename to \"\(renameTo)\" — a template with that name already exists")
+                }
+                state.renameTemplate(existing.id, to: renameTo)
+            }
+            // Omitted meta params PRESERVE current values; "" clears (the
+            // updateTemplateMeta empty→nil normalization).
+            state.updateTemplateMeta(existing.id,
+                                     subject: (args["subject"] as? String) ?? existing.subject,
+                                     trigger: (args["trigger"] as? String) ?? existing.trigger,
+                                     to: toList ?? existing.to,
+                                     cc: ccList ?? existing.cc)
+            if let bodyText {
+                state.updateTemplateBody(existing.id, body: NSAttributedString(
+                    string: bodyText, attributes: DraftBody.bodyAttributes))
+                // The editor's 500ms debounce must not outlive this tool call —
+                // the file has to be on disk when the response goes out.
+                state.flushTemplateBodySave()
+            }
+            if let folderRaw = args["folder"] as? String {
+                let folder = folderRaw.trimmingCharacters(in: .whitespaces)
+                if folder.isEmpty {
+                    state.moveTemplate(existing.id, toFolder: nil)
+                } else {
+                    state.createTemplateFolder(folder)   // no-op when it exists
+                    state.moveTemplate(existing.id, toFolder: folder)
+                }
+            }
+            guard let updated = state.templates.first(where: { $0.id == existing.id }) else {
+                throw MCPToolError("template vanished mid-update — retry")
+            }
+            return json(templateResponse("updated", updated, state: state))
+        }
+
+        // Create.
+        if let renameTo, !renameTo.isEmpty {
+            throw MCPToolError("rename_to needs an existing template (id, or name with \"replace\": true) — to create one under a new name, just pass it as name")
+        }
+        guard let bodyText else { throw MCPToolError("body is required when creating a template") }
+        func norm(_ s: String?) -> String? {
+            let t = s?.trimmingCharacters(in: .whitespaces)
+            return (t?.isEmpty ?? true) ? nil : t
+        }
+        var template = Template(id: UUID(), name: name)
+        template.subject = norm(args["subject"] as? String)
+        template.trigger = norm(args["trigger"] as? String)
+        template.to = norm(toList)
+        template.cc = norm(ccList)
+        // The adoption seam (name unique-ify + body save + saveConfig) — the
+        // duplicate pre-check above means the name rides through unchanged.
+        let adopted = state.importTemplate(template, body: NSAttributedString(
+            string: bodyText, attributes: DraftBody.bodyAttributes))
+        if let folder = norm(args["folder"] as? String) {
+            state.createTemplateFolder(folder)   // no-op when it exists
+            state.moveTemplate(adopted.id, toFolder: folder)   // the ONLY folder setter
+        }
+        guard let saved = state.templates.first(where: { $0.id == adopted.id }) else {
+            throw MCPToolError("template vanished mid-create — retry")
+        }
+        return json(templateResponse("created", saved, state: state))
+    }
+
+    /// The upsert response ALWAYS echoes the derived fill fields — the
+    /// agent's chance to catch a token typo before a human ever sees it.
+    private static func templateResponse(_ verb: String, _ tpl: Template,
+                                         state: AppState) -> [String: Any] {
+        var result: [String: Any] = [
+            "status": verb,
+            "id": tpl.id.uuidString,
+            "name": tpl.name,
+            "fields": templateFields(tpl, state: state),
+            "note": "Check `fields` matches your intent — a mistyped type keyword parses as a plain phrase name. Blanks are filled by the USER in the composer's fill bar, never by a tool.",
+        ]
+        if let folder = tpl.folder { result["folder"] = folder }
+        return result
+    }
+
+    private static func deleteTemplate(_ args: [String: Any], state: AppState) throws -> String {
+        let tpl = try resolveTemplate(args, state: state)
+        guard args["confirm"] as? Bool == true else {
+            throw MCPToolError("deleting a template is not undoable — ask the user, then pass \"confirm\": true")
+        }
+        // Echo BEFORE deleting (delete clears the body cache and the file) —
+        // the transcript is the undo.
+        var echoed: [String: Any] = [
+            "deleted": tpl.name,
+            "id": tpl.id.uuidString,
+            "body": (state.templateBody(id: tpl.id) ?? NSAttributedString()).string,
+        ]
+        if let subject = tpl.subject { echoed["subject"] = subject }
+        if let folder = tpl.folder { echoed["folder"] = folder }
+        if let trigger = tpl.trigger { echoed["trigger"] = trigger }
+        if let to = tpl.to { echoed["to"] = splitAddressList(to) }
+        if let cc = tpl.cc { echoed["cc"] = splitAddressList(cc) }
+        state.deleteTemplate(tpl.id)
+        return json(echoed)
+    }
+
+    /// delete_template's id-or-name resolution: `id` must be a valid UUID
+    /// when given; `name` matches case-insensitively.
+    private static func resolveTemplate(_ args: [String: Any], state: AppState) throws -> Template {
+        if let idString = args["id"] as? String, !idString.isEmpty {
+            guard let id = UUID(uuidString: idString) else {
+                throw MCPToolError("id must be a template UUID from list_templates")
+            }
+            guard let tpl = state.templates.first(where: { $0.id == id }) else {
+                throw MCPToolError("no template with id \(idString) — see list_templates")
+            }
+            return tpl
+        }
+        if let name = (args["name"] as? String)?.trimmingCharacters(in: .whitespaces), !name.isEmpty {
+            guard let tpl = state.templates.first(where: {
+                $0.name.caseInsensitiveCompare(name) == .orderedSame
+            }) else {
+                throw MCPToolError("no template named \"\(name)\" — see list_templates")
+            }
+            return tpl
+        }
+        throw MCPToolError("pass a template id or name (from list_templates)")
+    }
+
+    /// compose_draft's one-string `template` arg: an id when it parses and
+    /// resolves as one, else a (case-insensitive) name.
+    private static func template(matching ref: String, state: AppState) throws -> Template {
+        if let id = UUID(uuidString: ref), let tpl = state.templates.first(where: { $0.id == id }) {
+            return tpl
+        }
+        guard let tpl = state.templates.first(where: {
+            $0.name.caseInsensitiveCompare(ref) == .orderedSame
+        }) else {
+            throw MCPToolError("no template named \"\(ref)\" — see list_templates")
+        }
+        return tpl
     }
 
     // MARK: - Workflows (WORKFLOWS.md §6 — agents propose, the user disposes)

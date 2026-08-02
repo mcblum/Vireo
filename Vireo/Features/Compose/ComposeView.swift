@@ -71,6 +71,12 @@ final class ComposeDraft: ObservableObject, Identifiable {
     /// creation. The blank-send check compares against this. Nil = unknown
     /// (a draft resumed from disk): only a genuinely empty body reads as blank.
     var prefillFurniturePlain: String? { didSet { refreshAttachmentReminder() } }
+    /// A template queued for insertion when the composer appears — the MCP
+    /// compose-with-template path (`AppState.newDraft(applying:)`). Transient
+    /// and non-Codable like `prefillFurniturePlain`: a draft saved and resumed
+    /// mid-flight simply loses the pending insert. ComposeView's onAppear
+    /// consumes it through the shipped `insertTemplate` path.
+    var pendingTemplateID: UUID?
     /// Attachments staged by the prefill (a forward's carried files). Not "new"
     /// to the blank-send check — only user-added files rescue a textless send.
     var prefillAttachmentIDs: Set<UUID> = []
@@ -363,6 +369,20 @@ struct ComposeView: View {
             // New message → cursor in To. Reply/Forward (To prefilled) → body.
             DispatchQueue.main.async {
                 if draft.to.isEmpty { focusedField = .to } else { editor.focus() }
+                // MCP compose-with-template (AppState.newDraft(applying:)):
+                // the deferred insert runs HERE, after the focus hop and after
+                // slashTemplateProvider injection below, through the SAME
+                // insertTemplate path the slash menu uses — embeds, auto-vars,
+                // only-empty prefill rules, and the footer fill flow all
+                // apply. Deliberately NOT requestedTemplateInsertID: that
+                // onChange demands the key window, racy for an MCP-opened
+                // draft. Cleared first so a re-appear never double-inserts.
+                if let pending = draft.pendingTemplateID {
+                    draft.pendingTemplateID = nil
+                    if let tpl = state.templates.first(where: { $0.id == pending }) {
+                        insertTemplate(tpl, state: state, controller: editor)
+                    }
+                }
             }
             // Compose templates ride the slash menu (0.0.55) — injected HERE,
             // composer-only: the Signature/Template editors build their own

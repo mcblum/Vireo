@@ -3514,6 +3514,25 @@ final class AppState: ObservableObject {
         startNewDraft(draft)
     }
 
+    /// MCP compose-with-template: a fresh draft built the way `newDraft()`
+    /// builds one (signature body, prefill baseline), carrying the template as
+    /// a PENDING insertion — ComposeView's onAppear performs it through the
+    /// composer's own `insertTemplate` path (embeds, auto-vars, only-empty
+    /// To/Cc/subject prefill, the footer fill flow), so MCP and the slash menu
+    /// share one insertion rulebook. Routed through `startNewDraft` so the
+    /// windowed-vs-panel preference holds.
+    func newDraft(applying template: Template, to: [EmailAddress] = [],
+                  cc: [EmailAddress] = [], bcc: [EmailAddress] = [],
+                  subject: String = "") {
+        let account = sendingAccount
+        let draft = ComposeDraft(to: to, cc: cc, bcc: bcc, subject: subject,
+                                 body: DraftBody.newMessage(signature: signatureBody(for: account)),
+                                 fromAddress: account?.address)
+        draft.markBodyAsPrefill()
+        draft.pendingTemplateID = template.id
+        startNewDraft(draft)
+    }
+
     /// Start a new message addressed to one person (contact-card action).
     func composeNew(to recipient: EmailAddress) {
         let account = sendingAccount
