@@ -84,6 +84,19 @@ final class FolderStore: ObservableObject {
         }
     }
 
+    /// Await-able cache warm — `loadFolders`' exact scan+order path, but the
+    /// caller resumes only AFTER the cache holds the result. A test seam
+    /// (TESTING.md): production callers stay on the fire-and-forget
+    /// `loadFolders` (the 2026-07-08 launch-crash rule — never block on a
+    /// folder scan), but a test asserting on role-derived paths must be able
+    /// to SEE the warm land deterministically instead of polling for it.
+    func warmFolderCache(for account: Account) async {
+        let scanned = await Task.detached(priority: .userInitiated) {
+            FolderScanner.folders(accountMaildir: account.maildir)
+        }.value
+        accountFolders[account.id] = applyFolderOrder(scanned, accountID: account.id)
+    }
+
     /// Refresh folders for every account we've already loaded (e.g. after a sync
     /// brings a new folder, or one we created is mirrored back).
     func refreshLoadedFolders() {

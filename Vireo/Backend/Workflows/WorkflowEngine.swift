@@ -319,7 +319,10 @@ extension AppState {
     /// `with:trash`/`with:spam`/`with:junk` — is the workflow "specifically
     /// stating" it wants that mail (case-insensitive, on the RAW condition
     /// text before translation). No trash/junk folders known yet → nil
-    /// (nothing to exclude).
+    /// (nothing to exclude) — including the cold-cache window right after
+    /// launch, before the async folder-cache warm lands: the guard is simply
+    /// not appended for that tick, the same deliberate fail-open posture as
+    /// `QueryBuilder.allMailFolderExclusion` (not a bug).
     nonisolated static func trashSpamExclusion(condition: String,
                                                trashPaths: [String],
                                                junkPaths: [String]) -> String? {

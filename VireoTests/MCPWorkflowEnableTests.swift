@@ -288,14 +288,13 @@ final class MCPWorkflowTrashSpamSelectorTests: XCTestCase {
     }
 
     /// An isolated AppState whose FolderStore has REALLY scanned the temp
-    /// maildir (the scan is async — poll it in, bounded).
+    /// maildir. The production cache warms fire-and-forget by design (never
+    /// block on a folder scan) — `warmFolderCache` is the awaitable test seam
+    /// that lets us resume only after the paths exist.
     private func stateWithScannedFolders() async throws -> AppState {
         let state = AppState()
         state.accounts.append(account)
-        state.folderStore.loadFolders(for: account)
-        for _ in 0..<250 where state.folderStore.folders(forAccountID: account.id).isEmpty {
-            try await Task.sleep(nanoseconds: 20_000_000)
-        }
+        await state.folderStore.warmFolderCache(for: account)
         XCTAssertEqual(state.trashFolderPaths(), ["acct/Trash"])
         XCTAssertEqual(state.junkFolderPaths(), ["acct/Spam"])
         return state

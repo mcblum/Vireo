@@ -267,3 +267,7 @@ flake.
   tests serially, and both are reset in tearDown.
 - `AppState.startAutoSync` no-ops under XCTest (the hosted app must not sync
   the developer's real accounts underneath a test run).
+- `FolderStore.warmFolderCache(for:)` — the awaitable folder-cache warm.
+  Production stays on the fire-and-forget `loadFolders` (never block on a
+  scan); a test asserting on role-derived paths (trash/junk/sent) awaits this
+  against a temp maildir instead of polling for the async warm to land.
