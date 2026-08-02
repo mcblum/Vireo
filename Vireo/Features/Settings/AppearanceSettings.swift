@@ -22,6 +22,7 @@ struct AppearanceSettings: View {
     @AppStorage("pmListPreview") private var listPreview = "summary"
     @AppStorage("pmListPreviewChars") private var listPreviewChars = 120
     @AppStorage("pmShowAssistantBadges") private var showAssistantBadges = true
+    @AppStorage("pmShowGroupedAccountIcons") private var showGroupedAccountIcons = true
     @AppStorage(ReaderView.showSummaryInReaderKey) private var showSummaryInReader = true
     @AppStorage(ReaderView.defaultModeKey) private var readerDefaultMode = ReaderView.Mode.reader.rawValue
     @AppStorage(ReaderView.keepModeAcrossMessagesKey) private var readerKeepMode = false
@@ -126,6 +127,10 @@ struct AppearanceSettings: View {
                 // preview stays governed by "Preview line" above.
                 Toggle("Summary in message view", isOn: $showSummaryInReader)
                 Toggle("Assistant badges", isOn: $showAssistantBadges)
+                // Grouped sidebar rows can drop their icons for a tighter
+                // list — the group header carries the identity. Loose
+                // top-level accounts always keep theirs.
+                Toggle("Show icons for accounts in groups", isOn: $showGroupedAccountIcons)
                 HStack(spacing: 12) {
                     Text("Emails to load")
                     Spacer(minLength: 12)

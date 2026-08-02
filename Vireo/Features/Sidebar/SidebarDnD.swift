@@ -205,7 +205,11 @@ struct ReorderTail: View {
 
     var body: some View {
         Color.clear
-            .frame(height: active ? SidebarDnD.gapHeight : 10)
+            // At rest the tail is visually silent (2pt) — a standing 10pt strip
+            // read as uneven row spacing between loose items and groups (owner
+            // find 2026-08-02). It fattens to a catchable target only while a
+            // drag is actually live.
+            .frame(height: active ? SidebarDnD.gapHeight : (drag.draggedID != nil ? 10 : 2))
             .overlay { if active { ReorderPlaceholder().frame(height: SidebarDnD.gapHeight - 4) } }
             .contentShape(Rectangle())
             .onDrop(of: [.text], delegate: TailDropDelegate(

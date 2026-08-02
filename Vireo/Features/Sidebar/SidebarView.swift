@@ -94,6 +94,10 @@ struct SidebarView: View {
     @State private var emptyTarget: FolderConfirm?       // folder awaiting empty confirm (+count)
     @State private var deleteTarget: FolderConfirm?      // folder awaiting delete confirm (+count)
     @State private var clearingFallen = false         // "Clear Fallen…" pending confirm
+    /// Appearance ▸ "Show icons for accounts in groups" — grouped rows can drop
+    /// their icon so the member list reads tighter (the group header carries
+    /// the visual identity). Loose top-level accounts always keep theirs.
+    @AppStorage("pmShowGroupedAccountIcons") private var showGroupedAccountIcons = true
 
     var body: some View {
         core
@@ -327,7 +331,8 @@ struct SidebarView: View {
     private func accountRow(_ account: Account, indent: CGFloat,
                             container: DropContainer, index: Int) -> some View {
         SidebarRow(title: account.displayName,
-                   icon: account.icon ?? "person.crop.circle",
+                   icon: (indent > 0 && !showGroupedAccountIcons)
+                       ? nil : (account.icon ?? "person.crop.circle"),
                    iconColor: NestStyle.color(forKey: account.color),
                    selected: state.sidebarSelection == account.id,
                    badge: unreadCounter.accountUnread[account.id], indent: indent,
@@ -1241,7 +1246,7 @@ private struct UpdatePill: View {
 
 private struct SidebarRow: View {
     let title: String
-    let icon: String
+    let icon: String?                // nil = no icon (grouped accounts w/ icons off)
     var iconColor: Color? = nil      // custom tint (Nest icons); nil = the default grey
     let selected: Bool
     var softSelected: Bool = false   // active context (e.g. the group you're viewing) — subtle, not the full accent
@@ -1260,9 +1265,11 @@ private struct SidebarRow: View {
             // same left edge, and expandable rows read "Personal ›" — the
             // chevron TRAILS the label (owner ruling 2026-08-02; member rows
             // still read deeper via their `indent` alone).
-            Image(systemName: icon)
-                .frame(width: 18)
-                .foregroundStyle(iconColor ?? .secondary)
+            if let icon {
+                Image(systemName: icon)
+                    .frame(width: 18)
+                    .foregroundStyle(iconColor ?? .secondary)
+            }
             Text(title).lineLimit(1)
                 .fontWeight(selected ? .semibold : .regular)
                 .foregroundStyle(.primary)
