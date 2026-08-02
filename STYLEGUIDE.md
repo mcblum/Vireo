@@ -161,7 +161,10 @@ accent fill); hover = `secondary` ~0.12; trailing controls fade in on hover only
 icon carrying the "you are here". Deliberately NOT an accent fill — custom icon
 colors and the accent unread pill must stay legible on the selected row. Hover
 `secondary` 0.14, content leads at 16 + indent, optional disclosure chevron and
-hover ⋯ menu, pointer cursor.
+hover ⋯ menu, pointer cursor. Every row reserves the chevron slot
+(`Theme.sidebarChevronWidth`) whether or not it draws one, so group headers and
+loose top-level rows share one left edge; group members sit one `indent` (18)
+deeper.
 
 ### Inputs (forms)
 

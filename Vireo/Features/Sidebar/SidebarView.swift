@@ -432,6 +432,18 @@ struct SidebarView: View {
             // Load members' folders so the Folders section can show common ones.
             for account in state.accounts(in: group) { state.loadFolders(for: account) }
         }
+        // Icon-picker popover DIRECTLY on the row, below the drag/drop
+        // modifiers (the accountRow arrangement — above them, presentation
+        // deferred to the next click; same fix as nestGroupRow).
+        .popover(isPresented: Binding(
+            get: { iconPickingGroup == group.name },
+            set: { if !$0 { iconPickingGroup = nil } }
+        ), arrowEdge: .trailing) {
+            NestIconPicker(icon: group.icon, color: group.color,
+                           defaultIcon: "rectangle.3.group") { icon, color in
+                state.setGroupStyle(group.name, icon: icon, color: color)
+            }
+        }
         .overlay { containerRing(.group(group.name)) }
         // Two drag roles on one row (one routing delegate — stacked onDrops
         // shadow each other): drag the GROUP to reorder the strip, or drop an
@@ -446,15 +458,6 @@ struct SidebarView: View {
                 state.moveGroup(named: String(id.dropFirst("group:".count)), toIndex: idx)
             }))
         .contextMenu { groupMenuItems(group) }   // most-specific menu wins
-        .popover(isPresented: Binding(
-            get: { iconPickingGroup == group.name },
-            set: { if !$0 { iconPickingGroup = nil } }
-        ), arrowEdge: .trailing) {
-            NestIconPicker(icon: group.icon, color: group.color,
-                           defaultIcon: "rectangle.3.group") { icon, color in
-                state.setGroupStyle(group.name, icon: icon, color: color)
-            }
-        }
     }
 
     @ViewBuilder private func groupMenuItems(_ group: MailGroup) -> some View {
@@ -560,11 +563,7 @@ struct SidebarView: View {
                 // section shape: ungrouped, then groups with indented members).
                 let topLevel = state.topLevelSavedSearches
                 ForEach(Array(topLevel.enumerated()), id: \.element.id) { i, saved in
-                    nestRow(saved)
-                        .reorderable(id: "nest:\(saved.name)", container: .nests, index: i,
-                                     drag: dragState,
-                                     accepts: isNestDragID,
-                                     onMove: handleNestReorder)
+                    nestRow(saved, container: .nests, index: i)
                 }
                 ReorderTail(container: .nests, count: topLevel.count, drag: dragState,
                             accepts: isNestDragID,
@@ -574,12 +573,8 @@ struct SidebarView: View {
                     if nestExpanded.contains(group.name) {
                         let members = state.savedSearches(inNestGroup: group.name)
                         ForEach(Array(members.enumerated()), id: \.element.id) { i, saved in
-                            nestRow(saved, indent: 18)
-                                .reorderable(id: "nest:\(saved.name)",
-                                             container: .nestGroup(group.name), index: i,
-                                             drag: dragState,
-                                             accepts: isNestDragID,
-                                             onMove: handleNestReorder)
+                            nestRow(saved, indent: 18,
+                                    container: .nestGroup(group.name), index: i)
                         }
                         ReorderTail(container: .nestGroup(group.name), count: members.count,
                                     drag: dragState,
@@ -633,8 +628,9 @@ struct SidebarView: View {
         }
     }
 
-    /// One Nest-group row: chevron (its own hit target) + name + summed unread
-    /// badge; click SELECTS the group (union view), the chevron toggles.
+    /// One Nest-group row: chevron + name + summed unread badge; a row click
+    /// toggles expansion AND selects the group's union view — exactly the
+    /// account-group row behavior (adjacent sections must behave identically).
     private func nestGroupRow(_ group: NestGroup, index: Int) -> some View {
         let isOpen = nestExpanded.contains(group.name)
         // Summed in the view from the members' existing per-nest counts — the
@@ -648,10 +644,23 @@ struct SidebarView: View {
             selected: state.sidebarSelection == group.id,
             badge: unread,
             chevron: isOpen ? "chevron.down" : "chevron.right",
-            onChevronTap: { toggleNestGroup(group.name) },
             menu: AnyView(nestGroupMenu(group))
         ) {
             state.sidebarSelection = group.id   // the members' union view
+            toggleNestGroup(group.name)         // expand/collapse the member list
+        }
+        // The icon-picker popover anchors DIRECTLY on the row, below the
+        // drag/drop modifiers — the accountRow arrangement. Attached above
+        // ReorderGapVisuals/.onDrop it presented one runloop late (the picker
+        // appeared only after the next click somewhere else).
+        .popover(isPresented: Binding(
+            get: { iconPickingNestGroup == group.name },
+            set: { if !$0 { iconPickingNestGroup = nil } }
+        ), arrowEdge: .trailing) {
+            NestIconPicker(icon: group.icon, color: group.color,
+                           defaultIcon: "rectangle.3.group") { icon, color in
+                state.setNestGroupStyle(group.name, icon: icon, color: color)
+            }
         }
         .overlay { containerRing(.nestGroup(group.name)) }
         // Two drag roles on one row (one routing delegate — stacked onDrops
@@ -671,15 +680,6 @@ struct SidebarView: View {
                 state.moveNestGroup(named: String(id.dropFirst("nestgroup:".count)), toIndex: idx)
             }))
         .contextMenu { nestGroupMenuItems(group) }   // most-specific menu wins
-        .popover(isPresented: Binding(
-            get: { iconPickingNestGroup == group.name },
-            set: { if !$0 { iconPickingNestGroup = nil } }
-        ), arrowEdge: .trailing) {
-            NestIconPicker(icon: group.icon, color: group.color,
-                           defaultIcon: "rectangle.3.group") { icon, color in
-                state.setNestGroupStyle(group.name, icon: icon, color: color)
-            }
-        }
     }
 
     @ViewBuilder private func nestGroupMenuItems(_ group: NestGroup) -> some View {
@@ -705,7 +705,12 @@ struct SidebarView: View {
 
     /// One Nest row: custom icon/color (Notion-style), context menu, and the
     /// icon-picker popover (anchored here so "Change Icon…" opens beside the row).
-    private func nestRow(_ saved: SavedSearch, indent: CGFloat = 0) -> some View {
+    /// Modifier ORDER is the accountRow order — row, popover, `reorderable`,
+    /// contextMenu LAST. With the (eager-built) context menu inside the drag
+    /// source instead, the drag preview snapshots the menu-hosting wrapper:
+    /// the hang, jerky tracking, and drop "double view" of 2026-08-02.
+    private func nestRow(_ saved: SavedSearch, indent: CGFloat = 0,
+                         container: DropContainer, index: Int) -> some View {
         SidebarRow(title: saved.name, icon: saved.icon ?? NestStyle.defaultIcon,
                    iconColor: NestStyle.color(forKey: saved.color),
                    selected: state.sidebarSelection == saved.id,
@@ -713,7 +718,24 @@ struct SidebarView: View {
                    indent: indent) {
             state.sidebarSelection = saved.id
         }
-        .contextMenu {
+        .popover(isPresented: Binding(
+            get: { iconPickingSearch == saved.name },
+            set: { if !$0 { iconPickingSearch = nil } }
+        ), arrowEdge: .trailing) {
+            NestIconPicker(icon: saved.icon, color: saved.color) { icon, color in
+                state.setSavedSearchStyle(saved.name, icon: icon, color: color)
+            }
+        }
+        // Placeholder-gap reorder: rows part to show where this nest lands.
+        .reorderable(id: "nest:\(saved.name)", container: container, index: index,
+                     drag: dragState,
+                     accepts: isNestDragID,
+                     onMove: handleNestReorder)
+        .contextMenu { nestMenuItems(saved) }
+    }
+
+    /// The nest actions (the right-click menu).
+    @ViewBuilder private func nestMenuItems(_ saved: SavedSearch) -> some View {
             Button("Rename\u{2026}") { searchRenameText = saved.name; renamingSearch = saved.name }
             Button("Change Icon\u{2026}") { iconPickingSearch = saved.name }
             Button("Mark All as Read") { state.markAllRead(sidebarID: saved.id) }
@@ -757,15 +779,6 @@ struct SidebarView: View {
             }
             Divider()
             Button("Delete", role: .destructive) { deletingSearch = saved.name }
-        }
-        .popover(isPresented: Binding(
-            get: { iconPickingSearch == saved.name },
-            set: { if !$0 { iconPickingSearch = nil } }
-        ), arrowEdge: .trailing) {
-            NestIconPicker(icon: saved.icon, color: saved.color) { icon, color in
-                state.setSavedSearchStyle(saved.name, icon: icon, color: color)
-            }
-        }
     }
 
     private func sectionHeader(_ text: String) -> some View {
@@ -1235,10 +1248,6 @@ private struct SidebarRow: View {
     var badge: Int? = nil            // unread count → trailing pill
     var indent: CGFloat = 0
     var chevron: String? = nil
-    /// When set, the chevron is its own hit target (toggles expansion) and the
-    /// row tap stays a pure SELECT — the Nest-group split. nil = the account-
-    /// group behavior (chevron is decoration; the row tap does everything).
-    var onChevronTap: (() -> Void)? = nil
     var menu: AnyView? = nil
     let onTap: () -> Void
 
@@ -1247,20 +1256,15 @@ private struct SidebarRow: View {
 
     var body: some View {
         HStack(spacing: 6) {
+            // The chevron slot is ALWAYS reserved (empty on chevron-less rows)
+            // so group headers and loose top-level rows share one left edge —
+            // member rows read deeper via their `indent` alone.
             if let chevron {
-                // Rule #0 note: the enclosing row already paints the hover
-                // background and pushes the hand cursor for this hit target.
-                if let onChevronTap {
-                    Button(action: onChevronTap) {
-                        Image(systemName: chevron).font(.caption2).frame(width: 12)
-                            .foregroundStyle(.secondary)
-                            .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain)
-                } else {
-                    Image(systemName: chevron).font(.caption2).frame(width: 12)
-                        .foregroundStyle(.secondary)
-                }
+                Image(systemName: chevron).font(.caption2)
+                    .frame(width: Theme.sidebarChevronWidth)
+                    .foregroundStyle(.secondary)
+            } else {
+                Color.clear.frame(width: Theme.sidebarChevronWidth)
             }
             Image(systemName: icon)
                 .frame(width: 18)
@@ -1278,7 +1282,8 @@ private struct SidebarRow: View {
         .padding(.leading, 16 + indent).padding(.trailing, 10).padding(.vertical, 5)
         .frame(maxWidth: .infinity, alignment: .leading)
         // Full-bleed selection/hover fill — no margin to the window edge (matches
-        // the list/reader). Content leads at 16 to line up with the headers.
+        // the list/reader). Content leads at 16 (the chevron slot) to line up
+        // with the headers.
         .background(rowBackground)
         .contentShape(Rectangle())
         .onTapGesture(perform: onTap)

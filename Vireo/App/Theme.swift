@@ -7,6 +7,11 @@ enum Theme {
     // Spacing scale (keep it small and consistent).
     static let gutter: CGFloat = 16
 
+    /// Width of the sidebar rows' disclosure-chevron slot. EVERY SidebarRow
+    /// reserves it (chevron or not), so group headers and loose top-level rows
+    /// share one left edge — members add their `indent` on top of it.
+    static let sidebarChevronWidth: CGFloat = 12
+
     // Corner radii — reference these, never a literal (see STYLEGUIDE.md).
     static let controlRadius: CGFloat = 6   // buttons, rows, inputs, small chips
     static let radius: CGFloat = 8          // larger container surfaces
