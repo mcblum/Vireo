@@ -153,7 +153,9 @@ is per data dir, so `--smoke`/test runs with `VIREO_DATA_DIR` never collide.
    the timer, the ↻ button, the queue's drain, the IDLE doorbell (IdleEngine —
    an IMAP server push requests a sync through the same serialized chain,
    scoped to the ringing account's INBOX and promoted to a full pass on
-   multi-account bursts), and (rarely) explicit user flows like adding an
+   multi-account bursts), the MCP `sync_now` tool (an explicit user-driven
+   flow relayed by an agent — it joins or awaits the same serialized chain,
+   never a parallel pass), and (rarely) explicit user flows like adding an
    account, spam retrain, or Empty Trash. (Send does NOT sync: it appends the
    sent copy to the local Sent maildir and reindexes — see OutboxEngine.) If
    you think you need a sync "so the change shows up", what you actually need

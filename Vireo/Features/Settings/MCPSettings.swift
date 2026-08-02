@@ -105,7 +105,7 @@ struct MCPSettings: View {
                             .fixedSize(horizontal: false, vertical: true)
                     }
 
-                    Tip("Tools: search_mail (Vireo's search syntax, including is:human), read_thread, triage (archive/trash/flag/spam/move — all undoable), list_mailboxes, save_nest (create or update)/delete_nest, compose_draft (optionally inserting one of your templates), templates (list/upsert/delete — an agent can stock the library, but fill-in blanks are always yours in the composer), plus workflows (list/upsert/delete/test/apply/enable/disable — a workflow an agent creates stays OFF until you approve it: in Settings ▸ Workflows, or by telling your agent to enable it. Webhook and model consent stays in Settings).", icon: "wrench.and.screwdriver")
+                    Tip("Tools: search_mail (Vireo's search syntax, including is:human), read_thread, triage (archive/trash/flag/spam/move — all undoable), sync_now (check for new mail now and wait for the pass to finish), list_mailboxes, save_nest (create or update)/delete_nest, compose_draft (optionally inserting one of your templates), templates (list/upsert/delete — an agent can stock the library, but fill-in blanks are always yours in the composer), plus workflows (list/upsert/delete/test/apply/enable/disable — a workflow an agent creates stays OFF until you approve it: in Settings ▸ Workflows, or by telling your agent to enable it. Webhook and model consent stays in Settings).", icon: "wrench.and.screwdriver")
                 }
             }
         }

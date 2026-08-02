@@ -190,6 +190,8 @@ final class MCPServerTests: XCTestCase {
                               "raw_message", "manage_folder",
                               "list_reminders", "set_reminder", "cancel_reminder",
                               "list_drafts", "open_draft", "discard_draft",
-                              "run_workflow"])
+                              "run_workflow",
+                              // 0.0.56 sync surface:
+                              "sync_now"])
     }
 }

@@ -466,7 +466,14 @@ enum MCPTools {
         ],
         [
             "name": "list_drafts",
-            "description": "The user's open/minimized/saved local drafts: id, subject, recipients. Draft ids feed open_draft/discard_draft.",
+            "description": """
+            The user's open/minimized/saved local drafts: id, subject, recipients, attachment \
+            filenames — including scheduled sends (kind "scheduled", `scheduled_for` = the \
+            booked fire time) and parked scheduled-send failures (kind "parked", `send_failure` \
+            = why; never auto-retried). Cancel/reschedule stays in the composer: open_draft \
+            brings a scheduled draft back with its schedule intact. Draft ids feed \
+            open_draft/discard_draft.
+            """,
             "inputSchema": ["type": "object", "properties": [String: Any]()],
         ],
         [
@@ -505,6 +512,20 @@ enum MCPTools {
                 "required": ["id", "message_ids"],
             ],
         ],
+        [
+            "name": "sync_now",
+            "description": """
+            Fetch and index new mail NOW, returning when the full pass over every account has \
+            finished — the ↻ button as an awaitable tool, for "I'm expecting an email, check \
+            for it". May take tens of seconds with many accounts or a slow server: budget the \
+            client timeout accordingly; there is no progress stream and no cancellation. A \
+            sync already running is JOINED, not duplicated. `new_mail` is a boolean — did \
+            indexing actually surface anything new — with no per-message counts. If mail \
+            you're expecting hasn't landed yet (new_mail false), wait and call again — poll \
+            every minute or two, don't hammer.
+            """,
+            "inputSchema": ["type": "object", "properties": [String: Any]()],
+        ],
     ]
 
     // MARK: - Execution (tools/call)
@@ -537,6 +558,7 @@ enum MCPTools {
         case "open_draft":      return try openDraft(args, state: state)
         case "discard_draft":   return try discardDraft(args, state: state)
         case "run_workflow":    return try await runWorkflow(args, state: state)
+        case "sync_now":        return await syncNow(state: state)
         default: throw MCPToolError("unknown tool: \(name)")
         }
     }
@@ -1632,12 +1654,55 @@ enum MCPTools {
         return json(["ok": true, "cancelled": reminder.kind.rawValue, "subject": reminder.subject])
     }
 
+    // MARK: - sync_now (the ↻ button as an awaitable tool)
+
+    /// Run — or join — a full sync and report when it's done. One of the
+    /// sanctioned sync triggers (ARCHITECTURE.md "Rules for new features" #3):
+    /// an explicit user-driven flow relayed by an agent, awaiting the SAME
+    /// serialized chain as the timer/↻/doorbell, never a parallel pass.
+    ///
+    /// Full passes only, deliberately: `syncScoped` exists but is INBOX-only
+    /// and silently coalesces into imminent/pending full passes, so a
+    /// per-account arg would lie about what actually ran — skipped for v1.
+    ///
+    /// Joining an in-flight chain (`pendingSync`) instead of queuing another
+    /// keeps an eager agent from stacking redundant mbsync runs behind the one
+    /// already answering its question. `mailArrived` increments only when
+    /// indexing actually changed something, so before/after is a boolean-grade
+    /// "new mail" signal — the sync path keeps no per-message counts.
+    private static func syncNow(state: AppState) async -> String {
+        let before = state.mailArrived
+        let started = Date()
+        if let inFlight = state.syncEngine.pendingSync {
+            await inFlight.value
+        } else {
+            await state.syncEngine.sync().value
+        }
+        let failure: String? = {
+            if case .failed(let message) = state.syncEngine.status { return message }
+            return nil
+        }()
+        var result: [String: Any] = [
+            "ok": failure == nil,
+            "status": failure.map { "failed: \($0)" } ?? "synced",
+            "new_mail": state.mailArrived > before,
+            "elapsed_seconds": Int(Date().timeIntervalSince(started)),
+        ]
+        if let last = state.syncEngine.lastSyncDate { result["last_sync"] = iso.string(from: last) }
+        return json(result)
+    }
+
     /// Every draft the app knows: the open composer, minimized pills, windowed
-    /// composers, and the persisted store — deduped by id (live wins).
+    /// composers, the scheduled-send engine's live mirror, and the persisted
+    /// store — deduped by id (live wins). The engine's instances MUST be in
+    /// the live set: a scheduled draft surfacing as its store COPY would let
+    /// open_draft stale the engine's mirror (same object graph rule as the
+    /// composer's own paths).
     private static func allDrafts(state: AppState) -> [ComposeDraft] {
         var seen = Set<UUID>()
         var out: [ComposeDraft] = []
-        let live = [state.composeDraft].compactMap { $0 } + state.minimizedDrafts + Array(state.windowedDrafts.values)
+        let live = [state.composeDraft].compactMap { $0 } + state.minimizedDrafts
+            + Array(state.windowedDrafts.values) + state.scheduledSends.drafts
         for d in live + state.draftStore.loadAll() where !d.isEmpty && seen.insert(d.id).inserted {
             out.append(d)
         }
@@ -1646,11 +1711,29 @@ enum MCPTools {
 
     private static func listDrafts(state: AppState) throws -> String {
         let rows: [[String: Any]] = allDrafts(state: state).map { d in
-            ["draft_id": d.id.uuidString,
-             "subject": d.subject.isEmpty ? "(no subject)" : d.subject,
-             "to": d.to.map(rfc), "cc": d.cc.map(rfc)]
+            // Parked (sendError set) outranks scheduled: a parked failure is
+            // never auto-refired — Send Now in the Scheduled nest is the
+            // deliberate retry, so the agent must see it as needing the user.
+            // Edge, accepted: a draft MID-FIRE has scheduledAt claimed nil
+            // (the crash-safety claim before the 5s hold), so it can briefly
+            // read as a plain "draft" here.
+            var row: [String: Any] = [
+                "draft_id": d.id.uuidString,
+                "subject": d.subject.isEmpty ? "(no subject)" : d.subject,
+                "to": d.to.map(rfc), "cc": d.cc.map(rfc),
+                "kind": d.sendError != nil ? "parked"
+                        : (d.scheduledAt != nil ? "scheduled" : "draft"),
+            ]
+            if let fireDate = d.scheduledAt { row["scheduled_for"] = iso.string(from: fireDate) }
+            if let failure = d.sendError { row["send_failure"] = failure; row["parked"] = true }
+            if !d.attachments.isEmpty { row["attachments"] = d.attachments.map(\.filename) }
+            return row
         }
-        return json(["drafts": rows, "count": rows.count])
+        // The engine's live mirror, not AppState's @Published sidebar count —
+        // that equality-guarded mirror is armed only in startAutoSync, so the
+        // engine is the always-fresh truth the badge itself follows.
+        return json(["drafts": rows, "count": rows.count,
+                     "scheduled_count": state.scheduledSends.drafts.count])
     }
 
     private static func draft(_ args: [String: Any], state: AppState) throws -> ComposeDraft {
@@ -1665,6 +1748,17 @@ enum MCPTools {
 
     private static func openDraft(_ args: [String: Any], state: AppState) throws -> String {
         let d = try draft(args, state: state)
+        // A scheduled draft opens through the engine's own path: the entry
+        // stays booked (fires defer while it's open — the 2026-07-30 ruling
+        // that editing keeps the schedule), and the composer gets the
+        // engine's OWN instance, never a store copy that would stale the
+        // running mirror.
+        if state.scheduledSends.drafts.contains(where: { $0.id == d.id }) {
+            state.openScheduledDraft(d.id)
+            return json(["ok": true, "opened": d.subject.isEmpty ? "(no subject)" : d.subject,
+                         "scheduled": true,
+                         "note": "the draft is in the composer WITH ITS SCHEDULE INTACT — the send stays booked and defers while open; Send Now / Cancel Send live in the composer footer, for the user"])
+        }
         state.reopen(d)
         return json(["ok": true, "opened": d.subject.isEmpty ? "(no subject)" : d.subject,
                      "note": "the draft is in the composer for the user to review — nothing was sent"])
