@@ -163,6 +163,18 @@ struct MessageMenuItems: View {
                 Label(actions.unsubscribeAction.label, systemImage: actions.unsubscribeAction.systemImage)
             }
         }
+        // Report Spam — the tier BELOW unsubscribe, for mail whose unsubscribe
+        // is dead or was never real. Opens the review sheet; nothing is sent
+        // until the user clicks Send there. Greyed when the forensics already
+        // know there is nowhere real to send a report (everything spoofed).
+        if actions.showsReportAbuse {
+            if !actions.showsUnsubscribe { Divider() }
+            Button { state.reportAbuse(messageID: message.id) } label: {
+                Label(actions.reportAbuseAction.label,
+                      systemImage: actions.reportAbuseAction.systemImage)
+            }
+            .disabled(!actions.reportAbuseEnabled)
+        }
     }
 
     /// Headers, body, MIME structure exactly as stored — see RawSourceView.

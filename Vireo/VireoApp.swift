@@ -59,6 +59,7 @@ struct VireoApp: App {
                 .environmentObject(state.undoModel)    // undo stack/toast churn, isolated the same way
                 .environmentObject(state.readerFind)   // ⌘F find-bar churn, isolated the same way
                 .environmentObject(state.unsubscribeEngine) // blocked-sheet request, isolated from AppState
+                .environmentObject(state.abuseReportEngine) // report sheet, same isolation
                 .environmentObject(appUpdater)          // drives the sidebar "Relaunch to update" pill
                 // Floor only; the real min (WindowFloors) is enforced
                 // authoritatively on the window in WindowStatePersistence.
@@ -1095,5 +1096,8 @@ private struct RootSheets: ViewModifier {
             // DNS-blocked unsubscribe hand-off (Pi-hole & friends). The host
             // observes the UnsubscribeEngine from the environment.
             .background { UnsubscribeBlockedSheetHost() }
+            // The abuse-report review sheet (0.0.57), on its own node for the
+            // same reason — one sheet-family modifier per node.
+            .background { AbuseReportSheetHost() }
     }
 }

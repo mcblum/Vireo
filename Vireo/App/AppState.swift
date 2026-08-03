@@ -760,6 +760,9 @@ final class AppState: ObservableObject {
     /// Mailing lists the user is on (harvested from List-Unsubscribe headers as mail
     /// is opened) — drives the Subscriptions screen + one-click unsubscribe.
     let subscriptions = SubscriptionStore()
+    /// Audit log of abuse reports sent (0.0.57) — read by the report sheet
+    /// ("you've reported this sender before") and Settings ▸ Subscriptions.
+    let abuseReports = AbuseReportStore()
     /// The user's RSVP per calendar invite (keyed by invite UID) — its own
     /// ObservableObject so only the reader's invite bar observes the churn,
     /// never the root store. See `rsvp(_:to:in:)`.
@@ -3324,6 +3327,12 @@ final class AppState: ObservableObject {
                        scope: scope,
                        hasKnownSubscription: sub != nil,
                        isUnsubscribed: sub?.unsubscribed == true,
+                       // The reader always has exactly one real message in hand —
+                       // the abuse report needs its raw bytes.
+                       isSingleMessage: true,
+                       // Grey Report Spam… when the forensics already know there is
+                       // nowhere real to send one (nil = unknown → stays enabled).
+                       reportAbuseEnabled: abuseReportEngine.reportability(for: m) ?? true,
                        pendingHandOffNote: sub.flatMap { unsubscribeEngine.acknowledgedHandOffs[$0.id]?.label })
     }
 
@@ -3346,6 +3355,15 @@ final class AppState: ObservableObject {
                        count: count,
                        hasKnownSubscription: sub != nil,
                        isUnsubscribed: sub?.unsubscribed == true,
+                       // A one-message thread DOES name one message: `topMessageID`.
+                       // Only a multi-message thread is ambiguous about whose
+                       // headers would be reported.
+                       isSingleMessage: count == 1 && t.total == 1,
+                       // Cache-only here (a summary row carries no file path); a
+                       // miss kicks a background resolve and stays enabled.
+                       reportAbuseEnabled: count == 1 && t.total == 1
+                           ? (abuseReportEngine.reportability(messageID: t.topMessageID) ?? true)
+                           : true,
                        pendingHandOffNote: sub.flatMap { unsubscribeEngine.acknowledgedHandOffs[$0.id]?.label })
     }
 
@@ -3635,6 +3653,28 @@ final class AppState: ObservableObject {
             presentDraft: { [weak self] in self?.composeDraft = $0 },
             sendingAccountAddress: { [weak self] in self?.sendingAccount?.address },
             openInBrowser: { NSWorkspace.shared.open($0) }))
+
+    /// The abuse-report subsystem (0.0.57) — the tier below unsubscribe, for
+    /// mail whose unsubscribe is dead. Like the unsubscribe engine it owns its
+    /// own sheet request, so a report invalidates one sheet node rather than
+    /// every AppState observer (`.environmentObject(state.abuseReportEngine)`).
+    private(set) lazy var abuseReportEngine = AbuseReportEngine(
+        notmuch: notmuch,
+        store: abuseReports,
+        hooks: .init(
+            accounts: { [weak self] in self?.accounts ?? [] },
+            mailServer: { [weak self] in self?.mailServer(for: $0) },
+            smtpAuth: { [weak self] account, server in
+                guard let self else { throw AbuseReportEngine.AppGoneError() }
+                return try await self.outbox.smtpAuth(for: account, server: server)
+            },
+            spamCopAddress: { SpamCopSubmission.Setting.address }))
+
+    /// Open the review sheet for a message. Local reads only — nothing is sent
+    /// until the sheet's Send button (SECURITY.md egress row 13).
+    func reportAbuse(messageID id: String) {
+        Task { await abuseReportEngine.prepareReport(messageID: id) }
+    }
 
     // Verb forwarders to the engine (DESIGN.md blesses these) — the reader,
     // list, and Subscriptions tab keep dispatching through AppState.

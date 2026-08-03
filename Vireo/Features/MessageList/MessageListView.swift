@@ -1380,6 +1380,20 @@ struct MessageListView: View {
                 Label(actions.unsubscribeAction.label, systemImage: actions.unsubscribeAction.systemImage)
             }
         }
+        // Report Spam — the tier below unsubscribe. The oracle allows it only on
+        // a single-message thread, where `topMessageID` names the ONE message
+        // whose headers get reported. This is the surface that matters: the Spam
+        // folder is a LIST, and scoping the verb to the reader alone made it
+        // invisible exactly where a user goes to act on junk (field find
+        // 2026-08-02).
+        if actions.showsReportAbuse {
+            if !actions.showsUnsubscribe { Divider() }
+            Button { state.reportAbuse(messageID: thread.topMessageID) } label: {
+                Label(actions.reportAbuseAction.label,
+                      systemImage: actions.reportAbuseAction.systemImage)
+            }
+            .disabled(!actions.reportAbuseEnabled)
+        }
     }
 
     /// Turn this row's sender (or sender domain) into a search chip — the

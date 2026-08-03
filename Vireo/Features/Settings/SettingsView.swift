@@ -954,7 +954,9 @@ private struct SubscriptionsSettings: View {
     @AppStorage(UnsubscribeDNS.storageKey) private var unsubscribeDNSRaw = UnsubscribeDNS.system.rawValue
     // Read by the blocked-page sheet via UnsubscribeWebhook.url.
     @AppStorage(UnsubscribeWebhook.storageKey) private var blockedWebhookRaw = ""
-
+    // Read by AbuseReportEngine via SpamCopSubmission.Setting.address. Empty
+    // hides the SpamCop option on the report sheet entirely.
+    @AppStorage(SpamCopSubmission.Setting.storageKey) private var spamCopRaw = ""
 
     var body: some View {
         Form {
@@ -985,6 +987,20 @@ private struct SubscriptionsSettings: View {
                         .frame(maxWidth: .infinity, alignment: .leading)
                         .background(RoundedRectangle(cornerRadius: Theme.controlRadius).fill(Color.secondary.opacity(0.06)))
                         .overlay(RoundedRectangle(cornerRadius: Theme.controlRadius).stroke(.quaternary))
+                }
+            }
+            Section("Reporting spam") {
+                VStack(alignment: .leading, spacing: 6) {
+                    TextField("SpamCop submit address", text: $spamCopRaw,
+                              prompt: Text("submit.xxxxx@spam.spamcop.net"))
+                        .autocorrectionDisabled()
+                    if !spamCopRaw.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+                       !SpamCopSubmission.looksLikeSubmitAddress(spamCopRaw) {
+                        Text("That doesn't look like a SpamCop submit address.")
+                            .font(.caption).foregroundStyle(.orange)
+                    }
+                    Tip("When a sender's unsubscribe doesn't work, Report Spam… on a message sends an abuse report to the mail host that actually sent it — Vireo works out who that is from the message's own headers, and shows you the report before anything is sent. If you have a SpamCop account, put your personal submit address here and the report sheet will offer to copy them too. Leave it empty and the option never appears.",
+                        icon: "exclamationmark.shield")
                 }
             }
         }

@@ -386,12 +386,18 @@ final class TriageEngine {
                     DebugLog.log("ops: restore found \(unresolved.count) message(s) not yet visible in \(trash) — reconcile will retry")
                 }
             case .routeSpam:
+                // THE path a user's "Mark as Spam" takes (`routeSpamFiles` is only
+                // the reconcile's retry for stranded moves) — so the `$Junk` stamp
+                // belongs here first. Field find 2026-08-02: instrumenting only the
+                // reconcile meant a normal spam filing never stamped at all.
                 let dest = folders.spamFolderName(for: account) ?? "Spam"
                 try await client.move(locations: locations, toMailbox: dest,
-                                      username: account.username, auth: auth)
+                                      username: account.username, auth: auth,
+                                      stampingJunk: .junk)
             case .rescueSpam:
                 try await client.move(locations: locations, toMailbox: "INBOX",
-                                      username: account.username, auth: auth)
+                                      username: account.username, auth: auth,
+                                      stampingJunk: .notJunk)
             case .moveTo(let folder):
                 try await client.move(locations: locations, toMailbox: folder,
                                       username: account.username, auth: auth)
@@ -473,9 +479,14 @@ final class TriageEngine {
             guard !pending.isEmpty else { continue }
             do {
                 let auth = try await hooks.smtpAuth(account, server)
+                // Stamp the server's spam keyword as the message moves: the folder
+                // move alone is the whole report on Gmail, but Dovecot/Fastmail/
+                // Zimbra/Proton read `$Junk`/`$NotJunk` instead. Fail-open inside
+                // the client — a server that refuses the keyword still gets the move.
                 let unresolved = try await IMAPClient(server: server)
                     .move(locations: pending.map { ($0.folder, $0.messageID) },
-                          toMailbox: dest, username: account.username, auth: auth)
+                          toMailbox: dest, username: account.username, auth: auth,
+                          stampingJunk: toSpam ? .junk : .notJunk)
                 if unresolved.count < pending.count { movedAny = true }
                 // The server answered and definitively lacks these in their source
                 // folder — the local files are stale ghosts (another client moved or

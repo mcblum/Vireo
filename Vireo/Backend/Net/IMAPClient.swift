@@ -207,14 +207,61 @@ actor IMAPClient {
     /// folder (already moved/expunged elsewhere). Connection/transient failures
     /// throw instead, so a returned location is a fact about server state, not a
     /// guess — the spam reconcile uses it to purge stale local orphans.
+    /// `stampingJunk` additionally reports the message to the SERVER's spam
+    /// filter as it is filed — see `JunkKeyword`. Nil (the default) for an
+    /// ordinary move-to-folder, which is not a spam judgment.
     @discardableResult
     func move(locations: [(folder: String, messageID: String)],
               toMailbox destination: String, username: String,
-              auth: SMTPClient.Auth) async throws -> [(folder: String, messageID: String)] {
+              auth: SMTPClient.Auth,
+              stampingJunk: JunkKeyword? = nil) async throws -> [(folder: String, messageID: String)] {
         guard !locations.isEmpty, !destination.isEmpty else { return [] }
         let connection = try await openSession(username: username, auth: auth)
         defer { connection.cancel(); conn = nil; buffer.removeAll(); tagSeq = 0 }
-        return try await moveLocations(locations, to: destination)
+        return try await moveLocations(locations, to: destination, stampingJunk: stampingJunk)
+    }
+
+    /// IMAP has no standard "report spam" verb. `$Junk` / `$NotJunk` (RFC 5788
+    /// keyword registry) are what Dovecot's antispam plugin, Fastmail, Zimbra,
+    /// and Proton Bridge read as the user's report; Gmail ignores them
+    /// harmlessly, where the folder move alone IS the report. Stamping costs
+    /// one STORE per batch and is the difference between "I filed this" and
+    /// "I told the server this was spam".
+    enum JunkKeyword {
+        case junk, notJunk
+
+        /// The keyword this stamps, and the one it must clear. They are
+        /// mutually exclusive: a rescued message still carrying `$Junk` leaves
+        /// the server's filter reading a contradiction, so every stamp clears
+        /// its opposite first.
+        var setFlag: String { self == .junk ? "$Junk" : "$NotJunk" }
+        var clearFlag: String { self == .junk ? "$NotJunk" : "$Junk" }
+    }
+
+    /// The STORE commands for a junk stamp, in order (clear the opposite, then
+    /// set). Pure — the tests pin the wire strings, since a live assertion
+    /// needs a server that permits custom keywords.
+    nonisolated static func junkStoreCommands(uidSet: String, keyword: JunkKeyword) -> [String] {
+        ["UID STORE \(uidSet) -FLAGS.SILENT (\(keyword.clearFlag))",
+         "UID STORE \(uidSet) +FLAGS.SILENT (\(keyword.setFlag))"]
+    }
+
+    /// Does this mailbox accept arbitrary keywords? A SELECT response advertises
+    /// `* OK [PERMANENTFLAGS (\Answered … \*)]`, and the `\*` is the server
+    /// saying "you may create new keywords here" (RFC 3501 §6.3.1). Without it,
+    /// `$Junk` will not persist — some servers say NO, others answer OK and
+    /// silently drop it, which is why the flag's absence can't be inferred from
+    /// the STORE result alone.
+    ///
+    /// Pure so it's testable; the caller only uses it to LOG, never to skip the
+    /// attempt — a server that under-advertises still gets its stamp tried.
+    nonisolated static func permitsCustomKeywords(_ selectResponse: [String]) -> Bool {
+        for line in selectResponse where line.uppercased().contains("PERMANENTFLAGS") {
+            guard let open = line.range(of: "PERMANENTFLAGS", options: .caseInsensitive),
+                  let close = line[open.upperBound...].firstIndex(of: ")") else { continue }
+            if line[open.upperBound..<close].contains("\\*") { return true }
+        }
+        return false
     }
 
     /// The mailboxes the account is SUBSCRIBED to (IMAP LSUB), so the sidebar can hide
@@ -283,15 +330,22 @@ actor IMAPClient {
     /// `destination` (COPY + mark-deleted fallback for servers without RFC 6851
     /// MOVE). Skips locations already in `destination`. Returns the locations
     /// whose Message-ID resolved to no UID in their source folder (see `move`).
+    /// `stampingJunk` writes the `$Junk`/`$NotJunk` keyword BEFORE the move, so
+    /// the flag rides along with the message (both `UID MOVE` and the `UID COPY`
+    /// fallback carry flags to the destination). **Fail-open on purpose:** custom
+    /// keywords are only storable when the mailbox's `PERMANENTFLAGS` advertises
+    /// `\*`, and a server that refuses one must not cost us the move — which is
+    /// the load-bearing half of filing spam.
     @discardableResult
     private func moveLocations(_ locations: [(folder: String, messageID: String)],
-                               to destination: String) async throws -> [(folder: String, messageID: String)] {
+                               to destination: String,
+                               stampingJunk: JunkKeyword? = nil) async throws -> [(folder: String, messageID: String)] {
         var unresolved: [(folder: String, messageID: String)] = []
         var destinationEnsured = false   // CREATE the destination at most once, lazily on [TRYCREATE]
         let dest = await serverMailboxName(destination)
         let byFolder = Dictionary(grouping: locations, by: { $0.folder })
         for (folder, locs) in byFolder where folder.caseInsensitiveCompare(destination) != .orderedSame {
-            try await run("SELECT \(quote(await serverMailboxName(folder)))")
+            let selectResponse = try await run("SELECT \(quote(await serverMailboxName(folder)))")
             var uids: [String] = []
             for loc in locs {
                 if let uid = try await uid(forMessageID: loc.messageID) { uids.append(uid) }
@@ -299,6 +353,26 @@ actor IMAPClient {
             }
             guard !uids.isEmpty else { continue }
             let set = uids.joined(separator: ",")
+            if let stampingJunk {
+                // Fail-open (see the doc comment) but never SILENT: a spam
+                // judgment the server quietly discarded is exactly the class of
+                // thing TriageEngine logs rather than swallows. The
+                // PERMANENTFLAGS note is the decisive half — a server can answer
+                // OK to the STORE and still drop an unsupported keyword.
+                let permitted = Self.permitsCustomKeywords(selectResponse)
+                var refusal: String?
+                for command in Self.junkStoreCommands(uidSet: set, keyword: stampingJunk) {
+                    do { _ = try await run(command) }
+                    catch { refusal = error.localizedDescription }
+                }
+                if let refusal {
+                    DebugLog.log("imap: \(stampingJunk.setFlag) REFUSED on \(folder) "
+                                 + "(\(uids.count) msg, permanentflags \\* = \(permitted)) — \(refusal)")
+                } else {
+                    DebugLog.log("imap: stamped \(stampingJunk.setFlag) on \(uids.count) msg in "
+                                 + "\(folder) (server accepts custom keywords: \(permitted))")
+                }
+            }
             do {
                 try await moveOrCopy(set, to: dest)
             } catch {
