@@ -74,9 +74,25 @@ struct MessageActions {
     // MARK: - State-toggling verbs
 
     /// Read/unread toggle. `markUnread` is the action the button performs.
+    /// SINGLE-message surfaces only — for a multi-select, use the explicit
+    /// pair below (`showsBothReadActions`).
     var readToggle: (label: String, systemImage: String, markUnread: Bool) {
         isUnread ? ("Mark as Read", "envelope.open", false)
                  : ("Mark as Unread", "envelope.badge", true)
+    }
+
+    /// A multi-selection gets BOTH read verbs, unconditionally (owner ruling
+    /// 2026-08-03). A selection can be mixed, and the clicked row's state
+    /// routinely misrepresents the rest — worse, the old menu's label came
+    /// from the clicked row while the batched action took its own vote
+    /// ("any unread → mark all read"), so the menu could SAY "Mark as
+    /// Unread" and DO mark-all-read. Two explicit verbs cannot lie.
+    var showsBothReadActions: Bool { count > 1 }
+    var markReadAction: (label: String, systemImage: String) {
+        ("Mark \(count) as Read", "envelope.open")
+    }
+    var markUnreadAction: (label: String, systemImage: String) {
+        ("Mark \(count) as Unread", "envelope.badge")
     }
 
     /// Flag/unflag toggle. `flag` is the action the button performs.

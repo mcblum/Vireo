@@ -1010,7 +1010,7 @@ struct MessageListView: View {
 
     // MARK: - Triage actions
 
-    private enum Action { case archive, trash, restore, restoreFromFallen, restoreFromFallenToOriginal, move(MailFolder), markSpam, notSpam, toggleFlag, toggleUnread, reply, replyAll, forward, snooze(Date), remind(Date) }
+    private enum Action { case archive, trash, restore, restoreFromFallen, restoreFromFallenToOriginal, move(MailFolder), markSpam, notSpam, toggleFlag, toggleUnread, setUnread(Bool), reply, replyAll, forward, snooze(Date), remind(Date) }
 
     /// Run a triage verb on one or more threads (a single row, the whole
     /// selection, or a right-click target set). For actions that remove threads
@@ -1061,7 +1061,13 @@ struct MessageListView: View {
             // One batched write, not N concurrent ones (which collide on notmuch's
             // single-writer lock and silently fail). The whole selection takes one
             // state: if any are unread, mark all read; otherwise mark all unread.
+            // Reached only from label-less surfaces (the `u` key) since the menu
+            // moved to explicit verbs — a label can't contradict what this does.
             state.setUnread(!targets.contains { $0.isUnread }, threads: targets)
+        case .setUnread(let unread):
+            // The explicit direction from the menu's paired verbs — same single
+            // batched write, no vote.
+            state.setUnread(unread, threads: targets)
         case .snooze(let date):
             // Leaves every view until the wake (like archive, but with a return
             // ticket) — hide optimistically like the other removals.
@@ -1167,8 +1173,22 @@ struct MessageListView: View {
         Button { perform(.toggleFlag, on: targets) } label: {
             Label(actions.flagToggle.label, systemImage: actions.flagToggle.systemImage)
         }
-        Button { perform(.toggleUnread, on: targets) } label: {
-            Label(actions.readToggle.label, systemImage: actions.readToggle.systemImage)
+        // Read state: a single row gets the live toggle; a multi-select gets
+        // BOTH explicit verbs — the old single toggle labeled itself from the
+        // clicked row while the batched action took its own any-unread vote,
+        // so on a mixed selection the menu could say one thing and do the
+        // other (field find 2026-08-03; the oracle decides, rule #6).
+        if actions.showsBothReadActions {
+            Button { perform(.setUnread(false), on: targets) } label: {
+                Label(actions.markReadAction.label, systemImage: actions.markReadAction.systemImage)
+            }
+            Button { perform(.setUnread(true), on: targets) } label: {
+                Label(actions.markUnreadAction.label, systemImage: actions.markUnreadAction.systemImage)
+            }
+        } else {
+            Button { perform(.toggleUnread, on: targets) } label: {
+                Label(actions.readToggle.label, systemImage: actions.readToggle.systemImage)
+            }
         }
         if n == 1 {
             Divider()

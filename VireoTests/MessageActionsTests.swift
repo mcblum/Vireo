@@ -37,6 +37,21 @@ final class MessageActionsTests: XCTestCase {
 
     // MARK: - Pure decisions
 
+    func test_multiSelect_getsBothReadVerbs_unconditionally() {
+        // Owner ruling 2026-08-03: a selection can be MIXED, and the old single
+        // toggle labeled itself from the clicked row while the batched action
+        // took its own any-unread vote — the menu could SAY "Mark as Unread"
+        // and DO mark-all-read. Two explicit verbs cannot lie.
+        XCTAssertFalse(oracle().showsBothReadActions, "a single message keeps the live toggle")
+        for unread in [true, false] {
+            let multi = oracle(unread: unread, count: 3)
+            XCTAssertTrue(multi.showsBothReadActions,
+                          "both verbs regardless of the clicked row's state (unread=\(unread))")
+            XCTAssertEqual(multi.markReadAction.label, "Mark 3 as Read")
+            XCTAssertEqual(multi.markUnreadAction.label, "Mark 3 as Unread")
+        }
+    }
+
     func test_readToggle_previewsTheResult() {
         let unread = oracle(unread: true).readToggle
         XCTAssertEqual(unread.label, "Mark as Read")
