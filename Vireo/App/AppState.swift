@@ -465,6 +465,17 @@ final class AppState: ObservableObject {
     /// as a "Sending — Undo" toast at the bottom of the window.
     @Published var pendingSends: [PendingSend] = []
 
+    /// The Send Later booking ceremony (STYLEGUIDE ▸ Toasts): shown for ~2.5s
+    /// after `scheduleSend`. Root-level `@Published` justified (DESIGN.md
+    /// "AppState stays spare"): the composer closes at booking, so the
+    /// ceremony must outlive the view that caused it — the same cross-window
+    /// overlay shape as `pendingSends`, with no engine to own it.
+    struct ScheduledToast: Identifiable, Equatable {
+        let id: UUID
+        let fireDate: Date
+    }
+    @Published var scheduledToast: ScheduledToast?
+
     /// Harvested contacts live on ContactStore (cut #8); non-observing
     /// convenience for internal logic. Views observe the store.
     var contacts: [Contact] { contactStore.contacts }
@@ -1426,6 +1437,16 @@ final class AppState: ObservableObject {
         // hygiene, watermarked, cheap no-op steady-state.
         let adopted = await inboxAdoption.reconcile()
         if changed {
+            // The pre-render visibility sweep (no-flash workflow filing): file
+            // this tick's workflow-matched arrivals BEFORE the version bump so
+            // they never appear in the inbox — Apple Mail files rules before
+            // the inbox ever shows the message; so do we. Same shape as the
+            // awaited retagAfterIndex above (spam filing already never
+            // flashes). Bounded: llm workflows and backfill-sized ticks defer
+            // wholesale to the detached pass below, and the sweep skips rather
+            // than wait if a pass is mid-flight — it delays the render only by
+            // its own tag writes, never by a model, a webhook, or a backlog.
+            await sweepWorkflows()
             await notmuch.clearThreadCache()
             mailArrived += 1              // new mail → the list does a full re-query (not a scoped reconcile)
             inboxVersion += 1              // surface new mail NOW — never blocked on the LLM
@@ -1434,6 +1455,29 @@ final class AppState: ObservableObject {
             // message dropped out of the inbox) — the list must re-query to show it.
             await notmuch.clearThreadCache()   // row tags are baked into cached summaries
             inboxVersion += 1
+        }
+        // The detached tail, in deliberate order: workflow tick FIRST so its
+        // discovery queries enter the background lane ahead of the unbounded
+        // screening/assistant backfills (the 2026-07-16 class of delay — a
+        // firing queued minutes behind a backlog — shrinks to "behind
+        // nothing"; matters even for the tag/notify workflows the sweep never
+        // covers). Best-effort ordering, not a guarantee: the filing
+        // GUARANTEE for visibility verbs is the sweep above.
+        //
+        // Workflows (incl. §8 notification pipelines): evaluate the lastmod
+        // window, at-most-once per message per workflow (durable seen-watermark),
+        // notify banners batched per workflow per tick. Detached; overlapped
+        // ticks coalesce into a follow-up pass. Runs on QUIET passes too
+        // (near-free: one revision read when nothing moved) so an arrival
+        // missed under an overlap is caught within one sync interval, not at
+        // the whim of the next changed pass. Also the completion pass for
+        // everything the sweep deferred (llm workflows, backfills, overlaps).
+        Task { await runWorkflows() }
+        // Nest notifications: announce new unread matches. Detached; the first
+        // pass after launch primes silently. After workflows so a swept-away
+        // arrival is less likely to banner for a nest it just left.
+        if changed {
+            Task { await nestNotifier.check(nests: savedSearches, notmuch: notmuch) }
         }
         // The assistant's LLM review is the slow part (model calls), so run it DETACHED:
         // the list already shows the mail; verdict badges fill in when it finishes.
@@ -1446,19 +1490,6 @@ final class AppState: ObservableObject {
         // and even steady-state it must never delay new mail appearing. Runs on quiet
         // passes too (cheap no-op once the backlog is clear). Self-guarded.
         Task { await screenSenders() }
-        // Nest notifications: announce new unread matches. Detached; the first
-        // pass after launch primes silently.
-        if changed {
-            Task { await nestNotifier.check(nests: savedSearches, notmuch: notmuch) }
-        }
-        // Workflows (incl. §8 notification pipelines): evaluate the lastmod
-        // window, at-most-once per message per workflow (durable seen-watermark),
-        // notify banners batched per workflow per tick. Detached like the nest
-        // notifier; overlapped ticks coalesce into a follow-up pass. Runs on
-        // QUIET passes too (near-free: one revision read when nothing moved) so
-        // an arrival missed under an overlap is caught within one sync interval,
-        // not at the whim of the next changed pass.
-        Task { await runWorkflows() }
     }
 
     /// Reconcile the index when the reader hits a stale path (a message file renamed/moved
@@ -2718,7 +2749,8 @@ final class AppState: ObservableObject {
     // pure logic off the root store (DESIGN.md: "AppState stays spare").
 
     /// Apply a tag edit to a selector, then refresh the list (forwarded).
-    private func applyTags(add: [String] = [], remove: [String] = [], to selector: String) {
+    @discardableResult
+    private func applyTags(add: [String] = [], remove: [String] = [], to selector: String) -> Task<Void, Never> {
         triage.applyTags(add: add, remove: remove, to: selector)
     }
 
@@ -2797,12 +2829,18 @@ final class AppState: ObservableObject {
 
     // Message-level (reader, single-message focus). `source` defaults to the
     // user; the workflow engine passes `.workflow` so events attribute (undo
-    // grouping, loop safety) without a second mutation path.
-    func archive(messageID id: String, source: MailEventSource = .user) {
-        archiveWithMove(selector: selector(message: id), source: source)
+    // grouping, loop safety) without a second mutation path. The returned Task
+    // (discardable) is the tag write's completion — awaited only by the
+    // pre-render sweep, which also passes `captureRetry: false`.
+    @discardableResult
+    func archive(messageID id: String, source: MailEventSource = .user,
+                 captureRetry: Bool = true) -> Task<Void, Never> {
+        archiveWithMove(selector: selector(message: id), source: source, captureRetry: captureRetry)
     }
-    func trash(messageID id: String, source: MailEventSource = .user) {
-        trashWithMove(selector: selector(message: id), source: source)
+    @discardableResult
+    func trash(messageID id: String, source: MailEventSource = .user,
+               captureRetry: Bool = true) -> Task<Void, Never> {
+        trashWithMove(selector: selector(message: id), source: source, captureRetry: captureRetry)
     }
     /// Un-delete a trashed message back to the Inbox. Scoped to the trash-side
     /// copies: locally soft-deleted (`tag:deleted` — named, which also lifts
@@ -2908,13 +2946,15 @@ final class AppState: ObservableObject {
             await self.fallenEngine.deleteForever(ids: ids)
         }
     }
-    func move(messageID id: String, to folder: MailFolder, source: MailEventSource = .user) {
+    @discardableResult
+    func move(messageID id: String, to folder: MailFolder, source: MailEventSource = .user) -> Task<Void, Never> {
         moveToFolder(selector: selector(message: id), to: folder, source: source)
     }
     /// Raw notmuch tag edit on one message — the workflow `tag` action
     /// (power users; feeds nests/queries). Same path as flag/read: tag-only,
     /// not undoable, mbsync propagates flags on the normal cadence.
-    func setWorkflowTags(add: [String], remove: [String], messageID id: String) {
+    @discardableResult
+    func setWorkflowTags(add: [String], remove: [String], messageID id: String) -> Task<Void, Never> {
         applyTags(add: add, remove: remove, to: selector(message: id))
     }
 
@@ -3164,8 +3204,11 @@ final class AppState: ObservableObject {
     /// Mark message(s) as spam: tag locally + relocate to the server Spam folder, then
     /// publish the decision so every listener reacts (classifiers train, the assistant
     /// syncs). `source: .automatic` is for the app's own auto-filing (skips training).
-    func markSpam(messageID id: String, reason: String? = nil, source: MailEventSource = .user) {
-        applySpamLabel(selector: NotmuchClient.idTerm(id), spam: true, reason: reason, source: source)
+    @discardableResult
+    func markSpam(messageID id: String, reason: String? = nil, source: MailEventSource = .user,
+                  captureRetry: Bool = true) -> Task<Void, Never> {
+        applySpamLabel(selector: NotmuchClient.idTerm(id), spam: true, reason: reason,
+                       source: source, captureRetry: captureRetry)
     }
     /// Thread-level: only the received copies in an INBOX folder — never the user's
     /// own Sent copy of a thread they replied to.
@@ -3252,22 +3295,34 @@ final class AppState: ObservableObject {
     var mailOps: MailOpQueue { triage.mailOps }
 
     // Verb cores forwarded to the engine (the wrappers below keep their shape).
-    private func trashWithMove(selector: String, source: MailEventSource = .user) {
-        triage.trashWithMove(selector: selector, source: source)
+    // Each forwards the engine's inner Task so the workflow sweep can await the
+    // tag write pre-render; every other call site stays fire-and-forget.
+    // `captureRetry: false` = the sweep's in-sync-chain mode (see TriageEngine).
+    @discardableResult
+    private func trashWithMove(selector: String, source: MailEventSource = .user,
+                               captureRetry: Bool = true) -> Task<Void, Never> {
+        triage.trashWithMove(selector: selector, source: source, captureRetry: captureRetry)
     }
-    private func restoreWithMove(selector: String, source: MailEventSource = .user) {
+    @discardableResult
+    private func restoreWithMove(selector: String, source: MailEventSource = .user) -> Task<Void, Never> {
         triage.restoreWithMove(selector: selector, source: source)
     }
-    private func archiveWithMove(selector: String, source: MailEventSource = .user) {
-        triage.archiveWithMove(selector: selector, source: source)
+    @discardableResult
+    private func archiveWithMove(selector: String, source: MailEventSource = .user,
+                                 captureRetry: Bool = true) -> Task<Void, Never> {
+        triage.archiveWithMove(selector: selector, source: source, captureRetry: captureRetry)
     }
+    @discardableResult
     private func moveToFolder(selector: String, to folder: MailFolder,
-                              source: MailEventSource = .user) {
+                              source: MailEventSource = .user) -> Task<Void, Never> {
         triage.moveToFolder(selector: selector, to: folder, source: source)
     }
+    @discardableResult
     private func applySpamLabel(selector: String, spam: Bool, reason: String? = nil,
-                                source: MailEventSource = .user) {
-        triage.applySpamLabel(selector: selector, spam: spam, reason: reason, source: source)
+                                source: MailEventSource = .user,
+                                captureRetry: Bool = true) -> Task<Void, Never> {
+        triage.applySpamLabel(selector: selector, spam: spam, reason: reason,
+                              source: source, captureRetry: captureRetry)
     }
 
     /// Reverse the most recent reversible op (⌘Z / the list toast's Undo). LIFO.
@@ -3285,9 +3340,10 @@ final class AppState: ObservableObject {
         Task { for o in ops { await self.triage.applyInverse(o) } }
     }
 
-    func setFlag(_ on: Bool, messageID id: String) {
+    @discardableResult
+    func setFlag(_ on: Bool, messageID id: String) -> Task<Void, Never> {
         optimisticFlagState[id] = on   // menus read the effective state before notmuch commits
-        applyTags(add: on ? ["flagged"] : [], remove: on ? [] : ["flagged"], to: selector(message: id))
+        return applyTags(add: on ? ["flagged"] : [], remove: on ? [] : ["flagged"], to: selector(message: id))
     }
 
     // MARK: - Live message-action state (the oracle's inputs)
@@ -3381,9 +3437,10 @@ final class AppState: ObservableObject {
     func knownSubscription(for t: ThreadSummary) -> Subscription? {
         subscriptions.all.first { t.authors.localizedCaseInsensitiveContains($0.senderName) }
     }
-    func setUnread(_ on: Bool, messageID id: String) {
+    @discardableResult
+    func setUnread(_ on: Bool, messageID id: String) -> Task<Void, Never> {
         if on { optimisticallyRead.remove(id) }   // explicit "mark unread" wins over an optimistic read
-        applyTags(add: on ? ["unread"] : [], remove: on ? [] : ["unread"], to: selector(message: id))
+        return applyTags(add: on ? ["unread"] : [], remove: on ? [] : ["unread"], to: selector(message: id))
     }
 
     /// Mark the opened message's whole thread read (called when the reader opens it).
@@ -3811,13 +3868,16 @@ final class AppState: ObservableObject {
         draft.markBodyAsPrefill()
         composeDraft = draft
         loadCarriedInlineImages(into: draft, from: m)
-        // A forward carries the original's file attachments (inline images the
-        // quoted body renders are already excluded from `attachments`). Bytes
-        // load async via notmuch; the draft is a reference type, so the chips
-        // appear as they land — same staging as a manual attach.
-        guard !m.attachments.isEmpty else { return }
+        // A forward carries the original's files: the chips PLUS orphan images
+        // (no Content-ID — the iPhone-photo shape; before 0.0.57 these were in
+        // neither list, so the forward of a photo mail went out empty — the
+        // 2026-08-03 field find). Bytes load async via notmuch; the draft is a
+        // reference type, so the chips appear as they land — same staging as a
+        // manual attach.
+        let carried = m.forwardableAttachments
+        guard !carried.isEmpty else { return }
         Task {
-            let attachments = await Self.forwardedAttachments(of: m) { id, part in
+            let attachments = await Self.forwardedAttachments(of: carried, messageID: m.id) { id, part in
                 try await notmuch.attachmentData(messageID: id, partID: part)
             }
             // Carried files are prefill, not user content — a comment-less
@@ -3853,16 +3913,17 @@ final class AppState: ObservableObject {
     }
 
     /// Assemble a forward's staged attachments: filename/MIME carried over from
-    /// the original's parts, bytes loaded per part (the same notmuch path the
-    /// attachment chips use). A part whose bytes can't load is skipped — never
-    /// attach an empty file — and order is preserved.
+    /// the original's parts (chips + synthetic-named orphan images — see
+    /// `ParsedMessage.forwardableAttachments`), bytes loaded per part (the
+    /// same notmuch path the attachment chips use). A part whose bytes can't
+    /// load is skipped — never attach an empty file — and order is preserved.
     nonisolated static func forwardedAttachments(
-        of m: ParsedMessage,
+        of attachments: [Attachment], messageID: String,
         dataFor: (String, Int) async throws -> Data
     ) async -> [ComposeAttachment] {
         var result: [ComposeAttachment] = []
-        for att in m.attachments {
-            guard let data = try? await dataFor(m.id, att.partID), !data.isEmpty else { continue }
+        for att in attachments {
+            guard let data = try? await dataFor(messageID, att.partID), !data.isEmpty else { continue }
             result.append(ComposeAttachment(filename: att.filename, mimeType: att.mimeType, data: data))
         }
         return result
@@ -3879,8 +3940,9 @@ final class AppState: ObservableObject {
     ) async -> [ForwardedOriginal.InlineImage] {
         var result: [ForwardedOriginal.InlineImage] = []
         var seen = Set<String>()
+        let lower = html.lowercased()
         for part in m.inlineParts
-        where html.contains("cid:\(part.contentID)") && seen.insert(part.contentID).inserted {
+        where lower.contains("cid:\(part.contentID.lowercased())") && seen.insert(part.contentID).inserted {
             guard let data = try? await dataFor(m.id, part.partID), !data.isEmpty else { continue }
             result.append(ForwardedOriginal.InlineImage(cid: part.contentID,
                                                         mimeType: part.mimeType, data: data))
@@ -4135,6 +4197,15 @@ final class AppState: ObservableObject {
         minimizedDrafts.removeAll { $0.id == draft.id }
         stopDraftAutosave(draft.id)     // closed for editing; the engine owns it now
         scheduledSends.schedule(draft, at: date)
+        // The booking ceremony — the only confirmation the user gets, since
+        // the composer just closed. Auto-dismisses; a fresh booking replaces
+        // a lingering toast (the id check keeps the old task from clearing it).
+        let toast = ScheduledToast(id: UUID(), fireDate: date)
+        scheduledToast = toast
+        Task { [weak self] in
+            try? await Task.sleep(for: .seconds(2.5))
+            if self?.scheduledToast?.id == toast.id { self?.scheduledToast = nil }
+        }
     }
 
     /// Cancel a scheduled send back to an editable draft. `toComposer` opens

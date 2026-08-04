@@ -95,7 +95,22 @@ final class ContactStore: ObservableObject {
     /// float to the top of autocomplete, above one-off senders / newsletters.
     private var sentQuery: NotmuchQuery { .anyOf(hooks.accounts().map { .from($0.address) }) }
 
+    /// Neither scan may run against an unprimed account list: with no
+    /// accounts, `sentQuery` compiles empty and the harvest can't tell "mail
+    /// you sent" from anything — the 2026-08-03 poisoning ran exactly this
+    /// race at launch and marked ~20k strangers as correspondents. Skipping
+    /// does NOT stamp the scan watermark, so `refreshAfterSync` retries as
+    /// soon as accounts are loaded.
+    private var canScan: Bool {
+        if hooks.accounts().isEmpty {
+            DebugLog.log("contacts: scan skipped — accounts not loaded yet (retries next sync)")
+            return false
+        }
+        return true
+    }
+
     private func fullScan() async {
+        guard canScan else { return }
         hooks.backgroundWork("Updating contacts…")
         defer { hooks.backgroundWork(nil) }
         // lane: .background — a whole-store `notmuch address` pass takes tens of
@@ -122,6 +137,7 @@ final class ContactStore: ObservableObject {
     }
 
     private func incrementalScan() async {
+        guard canScan else { return }
         let watermark = UserDefaults.standard.object(forKey: Self.watermarkKey) as? Date
             ?? Date(timeIntervalSinceNow: -7 * 24 * 3600)
         // Overlap an hour so clock skew / mid-sync arrivals can't slip through;

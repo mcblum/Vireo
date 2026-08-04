@@ -137,9 +137,11 @@ struct MessageMenuItems: View {
             Label("Move to Folder", systemImage: "folder")
         }
         Button {
-            state.messageActions(for: message).spamAction.isRescue
-                ? state.markNotSpam(messageID: message.id)
-                : state.markSpam(messageID: message.id)
+            if state.messageActions(for: message).spamAction.isRescue {
+                state.markNotSpam(messageID: message.id)
+            } else {
+                state.markSpam(messageID: message.id)
+            }
         } label: {
             let spam = state.messageActions(for: message).spamAction
             Label(spam.label, systemImage: spam.systemImage)

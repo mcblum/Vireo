@@ -44,6 +44,64 @@ struct ParsedMessage: Identifiable, Hashable {
         let mimeType: String
     }
 
+    /// Image parts with NO Content-ID — the iPhone-photo shape
+    /// (`Content-Disposition: inline`, often on a plain-text message). Nothing
+    /// can reference them, so before 0.0.57 they satisfied neither visibility
+    /// gate (not a chip: disposition inline; not a body image: no cid) and
+    /// were INVISIBLE — no chip, no render, no placeholder (field find
+    /// 2026-08-03: "her phone renders it fine"). `contentID` is synthetic
+    /// (`vireo-orphan-<part>`), the key the reader serves their bytes under.
+    var orphanImageParts: [InlinePart] = []
+
+    /// Does the HTML body reference this part via `cid:`? Tolerant where the
+    /// old exact `contains` was not (2026-08-03 image audit): case-insensitive
+    /// scheme and id (`CID:`, mixed-case Content-IDs), and bracketed
+    /// references — literal `cid:<id>` or percent-encoded `cid:%3Cid%3E`.
+    func references(_ part: InlinePart) -> Bool {
+        guard isHTML else { return false }
+        let lower = body.lowercased()
+        let c = part.contentID.lowercased()
+        return lower.contains("cid:\(c)")
+            || lower.contains("cid:<\(c)>")
+            || lower.contains("cid:%3c\(c)%3e")
+    }
+
+    /// Every image part the rendered body will NOT display via a `cid:`
+    /// reference — the orphans above plus cid-bearing image parts the body
+    /// never cites (and, for a plain-text body, every cid image). The reader
+    /// appends these below the body, Apple Mail-style; `resolveInlineImages`
+    /// fetches their bytes. Pure derivation so ReaderHTML's cache stays valid.
+    var unrenderedImageParts: [InlinePart] {
+        var out = orphanImageParts
+        let cidImages = inlineParts.filter { $0.mimeType.lowercased().hasPrefix("image/") }
+        out += cidImages.filter { !references($0) }
+        return out
+    }
+
+    /// What a forward should carry as files: the chips plus any orphan image
+    /// that ISN'T already a chip (no filename → synthesized), deduped by part.
+    var forwardableAttachments: [Attachment] {
+        let chipParts = Set(attachments.map(\.partID))
+        let extras = orphanImageParts.filter { !chipParts.contains($0.partID) }.map { part in
+            Attachment(partID: part.partID,
+                       filename: "image-\(part.partID).\(Self.fileExtension(for: part.mimeType))",
+                       mimeType: part.mimeType, byteSize: nil)
+        }
+        return attachments + extras
+    }
+
+    private static func fileExtension(for mime: String) -> String {
+        switch mime.lowercased() {
+        case "image/jpeg": return "jpg"
+        case "image/png": return "png"
+        case "image/gif": return "gif"
+        case "image/webp": return "webp"
+        case "image/heic", "image/heif": return "heic"
+        case "image/tiff": return "tiff"
+        default: return "img"
+        }
+    }
+
     /// The maildir file(s) backing this message. notmuch dedups by Message-ID, so
     /// a message can have several files (e.g. a draft re-saved to the server before
     /// the old copy was expunged) — and `body` comes from only ONE of them.

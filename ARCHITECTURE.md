@@ -37,7 +37,10 @@ notmuch database.**
 ├───────────────────────────────────────────────────────────────────────────┤
 │ L3  SYNC + RECONCILE                                        post-drain     │
 │     syncMail (serialized chain) → retagAfterIndex → inbox adoption →       │
-│     the self-heal matrix:                                                  │
+│     workflow visibility sweep (0.0.57 no-flash filing: non-llm workflow    │
+│     firings complete BEFORE the inboxVersion bump; capped + skip-never-    │
+│     wait) → version bump → detached tail in order:                         │
+│     workflows → nests → assistant → screening — then the self-heal matrix: │
 │     reconcileSpamRouting / NotSpam / Restore / Trash (incl. orphan purge)  │
 │     ONE sync per queue drain — never one per click. Reconciles run after   │
 │     each OK sync and re-route anything the server didn't hear about.      │

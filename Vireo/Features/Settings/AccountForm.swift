@@ -105,10 +105,9 @@ struct AccountForm: View {
                 Text(isNew ? "Add Account" : "Edit Account").font(.title3.weight(.semibold)).padding()
                 Divider()
             }
-            Picker("", selection: $accountType) {
-                ForEach(AccountType.allCases, id: \.self) { Text($0.rawValue).tag($0) }
+            CapsulePicker(selection: $accountType, options: Array(AccountType.allCases)) {
+                Text($0.rawValue)
             }
-            .pickerStyle(.segmented).labelsHidden()
             .padding(.horizontal, 20).padding(.vertical, 12)
             Divider()
             VStack(spacing: 12) {

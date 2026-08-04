@@ -25,6 +25,15 @@ enum Theme {
     /// so their top dividers line up across columns.
     static let bottomBarHeight: CGFloat = 40
 
+    // Motion tokens (STYLEGUIDE ▸ Motion). Reference these, never inline
+    // curves: motion is only ever a response to the user's own action.
+    /// The micro-interaction spring — same curve as `SidebarDnD.spring` (the
+    /// sidebar chevron/reorder motion), promoted app-wide for the sweetness
+    /// pass (capsule slide, star pop, toast entry).
+    static let spring = Animation.spring(response: 0.28, dampingFraction: 0.85)
+    /// One-shot draw-on strokes (the checkmark ceremony). Short and done.
+    static let draw = Animation.easeOut(duration: 0.35)
+
     /// The macOS 26 (Tahoe) sidebar floats with a small bottom inset, so the list
     /// footer (anchored to the window edge) must be this much taller for its top
     /// divider to meet the sidebar's bottom row. Tune here if the OS changes it.

@@ -209,10 +209,17 @@ actor NotmuchClient {
 
     /// The recipients of mail matching `query` — scoped to mail *you* sent, this is the
     /// set of people you actually correspond with, used to rank To: autocomplete.
+    ///
+    /// An EMPTY query returns [] — never "*". The old fallback widened an
+    /// unprimed sentQuery (accounts not loaded yet at a launch-time contact
+    /// scan) to the WHOLE STORE, marking every To/Cc address in the mailbox
+    /// "someone you've emailed" (~20k), which poisoned derived trust, the spam
+    /// filter, and the is:human screening in one stroke (field find
+    /// 2026-08-03: 19,944 of 29,121 cached contacts stamped seenCount 100).
     func recipients(of query: NotmuchQuery,
                     lane: Lane = .interactive) async throws -> [EmailAddress] {
-        let q = query.string.isEmpty ? "*" : query.string
-        let data = try await run(["address", "--format=json", "--output=recipients", q],
+        guard !query.string.isEmpty else { return [] }
+        let data = try await run(["address", "--format=json", "--output=recipients", query.string],
                                  lane: lane)
         return try decodeAddresses(data)
     }
@@ -650,6 +657,7 @@ actor NotmuchClient {
             filenames: filenames(msg["filename"])
         )
         parsed.calendarPart = calendarPart(from: msg["body"] as? [Any] ?? [])
+        parsed.orphanImageParts = orphanImageParts(from: msg["body"] as? [Any] ?? [])
         return parsed
     }
 
@@ -687,7 +695,9 @@ actor NotmuchClient {
 
     /// Collect downloadable attachments: leaf parts that carry a `filename`.
     /// Inline parts (rendered in the body via `cid:`) are skipped.
-    private static func attachments(from parts: [Any]) -> [Attachment] {
+    /// Internal (not private) as a pure test pin — the 2026-08-03 field bug
+    /// lived in this filter.
+    static func attachments(from parts: [Any]) -> [Attachment] {
         var result: [Attachment] = []
         func walk(_ ps: [Any]) {
             for case let p as [String: Any] in ps {
@@ -695,12 +705,43 @@ actor NotmuchClient {
                     walk(sub)                                    // multipart container
                 } else if let filename = p["filename"] as? String, !filename.isEmpty,
                           let partID = p["id"] as? Int,
-                          (p["content-disposition"] as? String ?? "").lowercased() != "inline" {
+                          // Exclude only parts a body can actually render via
+                          // cid: — the ones with a Content-ID. Filtering on
+                          // `disposition != inline` instead dropped iPhone
+                          // photo attachments (inline disposition, NO cid)
+                          // from chips AND forwards while nothing rendered
+                          // them either (field find 2026-08-03).
+                          (p["content-disposition"] as? String ?? "").lowercased() != "inline"
+                            || (p["content-id"] as? String ?? "").isEmpty {
                     result.append(Attachment(
                         partID: partID,
                         filename: filename,
                         mimeType: (p["content-type"] as? String) ?? "application/octet-stream",
                         byteSize: p["content-length"] as? Int))
+                }
+            }
+        }
+        walk(parts)
+        return result
+    }
+
+    /// Image leaves with NO Content-ID — unreferencable by any body, invisible
+    /// before 0.0.57 (see ParsedMessage.orphanImageParts). Keyed under a
+    /// synthetic id the reader's cid: handler serves. Internal as a test pin.
+    static func orphanImageParts(from parts: [Any]) -> [ParsedMessage.InlinePart] {
+        var result: [ParsedMessage.InlinePart] = []
+        func walk(_ ps: [Any]) {
+            for case let p as [String: Any] in ps {
+                if let sub = p["content"] as? [Any] {
+                    walk(sub)                                    // multipart container
+                } else if let partID = p["id"] as? Int,
+                          (p["content-id"] as? String ?? "").isEmpty,
+                          let ct = p["content-type"] as? String,
+                          ct.lowercased().hasPrefix("image/") {
+                    result.append(ParsedMessage.InlinePart(
+                        partID: partID,
+                        contentID: "vireo-orphan-\(partID)",
+                        mimeType: ct))
                 }
             }
         }
@@ -719,7 +760,12 @@ actor NotmuchClient {
                     walk(sub)                                    // multipart container
                 } else if let rawCID = p["content-id"] as? String,
                           let partID = p["id"] as? Int {
+                    // Brackets AND whitespace: a folded Content-ID header
+                    // unfolds with interior spaces the old bracket-only trim
+                    // kept, so the stored key never matched any reference
+                    // (2026-08-03 image audit, case #3).
                     let cid = rawCID.trimmingCharacters(in: CharacterSet(charactersIn: "<>"))
+                        .filter { !$0.isWhitespace }
                     guard !cid.isEmpty else { continue }
                     result.append(ParsedMessage.InlinePart(
                         partID: partID,
@@ -754,12 +800,16 @@ actor NotmuchClient {
     }
 
     /// Choose the display body: prefer text/html, fall back to the first
-    /// text/plain. Walks nested multipart containers.
-    private static func bestBody(_ parts: [Any]) -> (String, Bool)? {
+    /// text/plain. Walks nested multipart containers — but never INTO a
+    /// `message/rfc822` attachment: an attached .eml is someone else's mail,
+    /// and descending made its HTML the displayed body of the CARRIER message
+    /// (2026-08-03 image audit, case #7). Internal as a pure test pin.
+    static func bestBody(_ parts: [Any]) -> (String, Bool)? {
         var plain: String?
         func walk(_ ps: [Any]) -> String? {
             for case let p as [String: Any] in ps {
                 let ct = (p["content-type"] as? String ?? "").lowercased()
+                if ct == "message/rfc822" { continue }
                 if let content = p["content"] as? String {
                     if ct == "text/html" { return content }
                     if ct == "text/plain", plain == nil { plain = content }

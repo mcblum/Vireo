@@ -27,6 +27,7 @@ struct MessageListView: View {
     @State private var deleteForeverTarget: FallenDeleteTarget?  // pending Delete Forever confirmation (Fallen)
     @State private var optimisticallyHidden: Set<String> = []      // trashed/archived/moved rows, dropped instantly; cleared on reload
     @State private var dirty: [ThreadSummary] = []                 // threads touched by triage → reconcile just these, not the whole mailbox
+    @State private var pops = PopLedger()                          // flag/remind gesture pops — rows consume on the reload (IconPop)
     @State private var lastMailArrived = 0                         // mirrors state.mailArrived to tell new mail from triage
     /// Narrow-column header mode (see ListColumnLayout): folds the search bar's
     /// auxiliary buttons into an overflow menu and the filter pills to icon-only.
@@ -223,6 +224,8 @@ struct MessageListView: View {
                     verdicts: assistantVerdicts,
                     read: state.optimisticallyRead,
                     reminders: reminderIDs,
+                    flags: state.optimisticFlagState,
+                    pops: pops,
                     version: listVersion,
                     badgeVersion: badgeVersion,
                     // Every state renders a preview line now (AI summary when
@@ -816,6 +819,12 @@ struct MessageListView: View {
         } else {
             let pruned = state.optimisticallyRead.intersection(Set(fresh.filter(\.isUnread).map(\.id)))
             if pruned != state.optimisticallyRead { state.optimisticallyRead = pruned }
+            // Flag overlay: drop entries the fresh truth now agrees with —
+            // keep only writes still in flight (same rule as the read dots).
+            let freshFlagged = Dictionary(fresh.map { ($0.topMessageID, $0.isFlagged) },
+                                          uniquingKeysWith: { a, _ in a })
+            let prunedFlags = state.optimisticFlagState.filter { id, on in freshFlagged[id] != on }
+            if prunedFlags != state.optimisticFlagState { state.optimisticFlagState = prunedFlags }
         }
         recompute()
         rebuildVerdicts()   // new thread set → refresh badges (separate from recompute)
@@ -1056,6 +1065,12 @@ struct MessageListView: View {
             if state.isSpamContext(state.sidebarSelection) { dismiss(targets) }
             state.markNotSpam(targets)
         case .toggleFlag:
+            // Stage the pop for rows being flagged ON — the star that appears
+            // on the reload consumes it (IconPop; never fires on a mere
+            // re-render or scroll-in) — and set the optimistic overlay so the
+            // star shows NOW, not when the tag write clears the queue.
+            pops.stageFlags(targets.filter { !$0.isFlagged }.map(\.id))
+            for t in targets { state.optimisticFlagState[t.topMessageID] = !t.isFlagged }
             targets.forEach { state.toggleFlag($0) }
         case .toggleUnread:
             // One batched write, not N concurrent ones (which collide on notmuch's
@@ -1074,6 +1089,7 @@ struct MessageListView: View {
             dismiss(targets)
             state.snooze(targets, until: date)
         case .remind(let date):
+            pops.stageReminders(targets.map(\.topMessageID))   // the bell appears — let it pop
             state.remind(targets, at: date)   // nothing moves; just the scheduled ping
         case .reply, .replyAll, .forward:
             if let t = targets.first { openReply(action, for: t) }   // only meaningful for one
@@ -1973,6 +1989,8 @@ private struct ThreadTableView: NSViewRepresentable {
     let verdicts: [String: AssistantBadge]
     let read: Set<String>                  // optimistically-read thread ids → dot cleared per-row, no full reload
     let reminders: Set<String>             // topMessageIDs with a pending reminder → bell per-row (read-set pattern)
+    let flags: [String: Bool]              // optimistic flag overlay (message-id keyed) → star per-row before the tag write lands
+    let pops: PopLedger                    // flag/remind gesture pops — the row's icon consumes exactly once
     let version: Int                       // rebuild the flat model only when this changes
     let badgeVersion: Int                  // verdict badges changed → reload visible rows only, no rebuild
     let rowHeight: CGFloat
@@ -2053,6 +2071,17 @@ private struct ThreadTableView: NSViewRepresentable {
         // Same single-row treatment for reminder bells (set/cancelled → one row).
         let flippedReminders = c.reminders == reminders ? [] : c.reminders.symmetricDifference(reminders)
         c.reminders = reminders
+        // Optimistic flag stars: overlay is message-id keyed; map flips to the
+        // thread rows whose star they drive. A tag write stuck behind heavy
+        // background churn (the v4 re-screen's 50s queue, field find
+        // 2026-08-04) no longer delays the star the user just clicked.
+        var flippedFlagThreads: Set<String> = []
+        if c.flags != flags {
+            let changed = Set(c.flags.keys).symmetricDifference(flags.keys)
+                .union(flags.keys.filter { c.flags[$0] != flags[$0] })
+            flippedFlagThreads = Set(threads.filter { changed.contains($0.topMessageID) }.map(\.id))
+            c.flags = flags
+        }
         let badgeChanged = c.badgeVersion != badgeVersion
         c.badgeVersion = badgeVersion
         // Sub-message focus: the focused child row draws its own accent fill, but
@@ -2072,10 +2101,12 @@ private struct ThreadTableView: NSViewRepresentable {
             c.rebuild()                               // full reload renders the new badges + read too
         } else if badgeChanged {
             c.reloadVisibleRows()                     // verdicts landed → refresh visible badges (and any visible read flip)
-        } else if !flippedRead.isEmpty || !focusFlipped.isEmpty || !flippedReminders.isEmpty {
+        } else if !flippedRead.isEmpty || !focusFlipped.isEmpty || !flippedReminders.isEmpty
+                    || !flippedFlagThreads.isEmpty {
             c.reloadRows(forThreadIDs: flippedRead)   // opened-message dot → one row, not the whole list
             c.reloadRows(forMessageIDs: focusFlipped) // child focus highlight on/off
             c.reloadRows(forThreadIDs: flippedReminders)   // bell appeared/disappeared
+            c.reloadRows(forThreadIDs: flippedFlagThreads) // star appeared/disappeared (optimistic)
         }
         c.applySelection(selection)
         if let target = scrollTargetID {
@@ -2097,6 +2128,7 @@ private struct ThreadTableView: NSViewRepresentable {
         var previews: [String: [ParsedMessage]] = [:]
         var read: Set<String> = []          // optimistic-read overlay; flips reload single rows
         var reminders: Set<String> = []     // pending-reminder overlay; flips reload single rows
+        var flags: [String: Bool] = [:]     // optimistic flag overlay; flips reload single rows
         var appliedRowHeight: CGFloat = -1  // last rowHeight we applied (compare vs this, NOT the
                                             // NSTableView getter, which can drift and re-fire reloadData every click)
         var lastScrollTarget: String?
@@ -2297,6 +2329,8 @@ private struct ThreadTableView: NSViewRepresentable {
                           isExpanded: parent.expanded.contains(t.threadID),
                           badge: parent.verdicts[t.id],
                           hasReminder: reminders.contains(t.topMessageID),
+                          flagOverride: flags[t.topMessageID],
+                          pops: parent.pops,
                           emphasis: emphasis,
                           onToggleExpand: { self.parent.onToggleExpand(t) })
                     .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
@@ -2668,6 +2702,15 @@ struct ThreadRow: View, Equatable {
     var isExpanded: Bool = false
     var badge: AssistantBadge? = nil       // assistant verdict, when enabled
     var hasReminder: Bool = false          // pending "Remind Me" → bell in the row
+    /// Optimistic flag overlay for the row's star (message-id keyed upstream,
+    /// resolved to this row's topMessageID): the star shows the instant the
+    /// user acts, before the tag write commits — a write queued behind heavy
+    /// background churn delayed the star ~50s (field find 2026-08-04).
+    var flagOverride: Bool? = nil
+    /// Gesture-pop ledger (flag micro-bounce): the star/bell consume their id
+    /// when INSERTED by the gesture's reload. Reference type, deliberately
+    /// outside the Equatable gate — it never drives a rebuild on its own.
+    var pops: PopLedger? = nil
     // Selection emphasis is OBSERVED (not a stored bool) so selecting a row re-tints just
     // the text in place — the cell never rebuilds its SwiftUI tree or context menu, which
     // is what made selecting/arrowing through the list feel laggy.
@@ -2689,7 +2732,7 @@ struct ThreadRow: View, Equatable {
     // so it never participates in identity here.
     static func == (a: ThreadRow, b: ThreadRow) -> Bool {
         a.thread == b.thread && a.isExpanded == b.isExpanded && a.badge == b.badge
-            && a.hasReminder == b.hasReminder
+            && a.hasReminder == b.hasReminder && a.flagOverride == b.flagOverride
     }
 
     // White on an emphasized selection; normal otherwise. Unselected secondary is a
@@ -2731,13 +2774,15 @@ struct ThreadRow: View, Equatable {
                         .font(Theme.listCaption(textSize)).foregroundStyle(secondary)
                 }
                 HStack(spacing: 6) {
-                    if thread.isFlagged {
+                    if flagOverride ?? thread.isFlagged {
                         Image(systemName: "star.fill").font(.caption2).foregroundStyle(selected ? Color.white : Theme.flag)
+                            .iconPop(consume: { [id = thread.id, pops] in pops?.consumeFlag(id) ?? false })
                     }
                     if hasReminder {
                         Image(systemName: "bell.fill").font(.caption2)
                             .foregroundStyle(selected ? Color.white : Theme.accent)
                             .help("Reminder set")
+                            .iconPop(consume: { [id = thread.topMessageID, pops] in pops?.consumeReminder(id) ?? false })
                     }
                     Text(thread.subject.isEmpty ? "(no subject)" : thread.subject)
                         .font(Theme.listBody(textSize)).foregroundStyle(selected ? primary : .primary).lineLimit(1)

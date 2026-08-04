@@ -243,6 +243,21 @@ final class SpamPipeline {
     /// Two reset triggers: a rules-version bump re-screens EVERYTHING; a change
     /// in the correspondent set re-screens only the strangers (new correspondents
     /// get promoted to `known`; automated verdicts can't change with the set).
+    /// The screener's candidate selector (pure pin): unscreened mail,
+    /// excluding anything LOCATED in a trash/junk folder. Externally-trashed
+    /// mail (another client's delete) carries no `deleted`/`spam` tags, so
+    /// notmuch's tag-based exclusions can't hide it — screening it anyway
+    /// handed it `screened`/`known` and floated dead spam into the Human nest
+    /// (field find 2026-08-03). Excluded here, such mail simply never gains
+    /// the watermark; the loop converges because the query can't see it.
+    nonisolated static func screenCandidateSelector(trashPaths: [String],
+                                                    junkPaths: [String]) -> String {
+        let paths = trashPaths + junkPaths
+        guard !paths.isEmpty else { return "not tag:screened" }
+        let clause = paths.map { "folder:\"\($0)\"" }.joined(separator: " or ")
+        return "not tag:screened and not (\(clause))"
+    }
+
     func screenSenders() async {
         guard !isScreening else { return }
         // The known-check needs the correspondent set; against an unprimed store
@@ -299,7 +314,9 @@ final class SpamPipeline {
             // message re-screens forever (~420 msgs on Matt's index did exactly
             // that). Canonical ids always round-trip through `tag`, so every
             // message screened here gains the watermark and the loop converges.
-            let ids = (try? await notmuch.messageIDs(matching: "not tag:screened", limit: chunk, lane: .background)) ?? []
+            let candidates = Self.screenCandidateSelector(trashPaths: folders.trashFolderPaths(),
+                                                          junkPaths: folders.junkFolderPaths())
+            let ids = (try? await notmuch.messageIDs(matching: candidates, limit: chunk, lane: .background)) ?? []
             guard !ids.isEmpty else { break }
             let pairs = (try? await notmuch.firstFiles(forMessageIDs: ids, lane: .background)) ?? []
             // A full chunk yielding no (id, file) pairs (show failure) would loop

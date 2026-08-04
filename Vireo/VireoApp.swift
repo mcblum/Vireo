@@ -1054,16 +1054,26 @@ struct RootView: View {
         }
     }
 
-    /// One "Sending — Undo" toast per held send, stacked oldest-on-top.
+    /// One "Sending — Undo" toast per held send, stacked oldest-on-top —
+    /// plus the Send Later booking ceremony, which shares the slot (both are
+    /// "your send is handled" capsules).
     @ViewBuilder private var sendToasts: some View {
-        if !state.pendingSends.isEmpty {
+        if !state.pendingSends.isEmpty || state.scheduledToast != nil {
             VStack(spacing: 8) {
                 ForEach(state.pendingSends) { pending in
                     SendToast(pending: pending, onUndo: { state.undoSend(pending) })
                 }
+                if let booked = state.scheduledToast {
+                    ScheduledSendToast(info: booked)
+                        .transition(.move(edge: .bottom).combined(with: .opacity))
+                }
             }
             .padding(.bottom, 24)
             .transition(.move(edge: .bottom).combined(with: .opacity))
+            // Animated HERE, not on the root chain — that chain is at the
+            // type-checker's limit (one more link failed to type-check).
+            .animation(.spring(response: 0.32, dampingFraction: 0.86),
+                       value: state.scheduledToast?.id)
         }
     }
 

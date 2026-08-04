@@ -222,13 +222,9 @@ private struct SenderRulesSection: View {
                 TextField("Add an email address", text: $newAddress, prompt: Text("name@example.com"))
                     .textFieldStyle(.roundedBorder)
                     .onSubmit(add)
-                Picker("", selection: $newIsSpam) {
-                    Text("Trusted").tag(false)
-                    Text("Spam").tag(true)
+                CapsulePicker(selection: $newIsSpam, options: [false, true]) {
+                    Text($0 ? "Spam" : "Trusted")
                 }
-                .pickerStyle(.segmented)
-                .labelsHidden()
-                .fixedSize()
                 Button("Add", action: add)
                     .disabled(!newAddress.contains("@"))
             }

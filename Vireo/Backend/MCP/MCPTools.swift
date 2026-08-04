@@ -678,10 +678,10 @@ enum MCPTools {
 
         for id in ids {
             switch action {
-            case "archive":     wholeThread ? state.archiveThread(messageID: id) : state.archive(messageID: id)
-            case "trash":       wholeThread ? state.trashThread(messageID: id) : state.trash(messageID: id)
-            case "move":        wholeThread ? state.moveThread(messageID: id, to: folder!)
-                                            : state.move(messageID: id, to: folder!)
+            case "archive":     if wholeThread { state.archiveThread(messageID: id) } else { state.archive(messageID: id) }
+            case "trash":       if wholeThread { state.trashThread(messageID: id) } else { state.trash(messageID: id) }
+            case "move":        if wholeThread { state.moveThread(messageID: id, to: folder!) }
+                                else { state.move(messageID: id, to: folder!) }
             case "flag":        state.setFlag(true, messageID: id)
             case "unflag":      state.setFlag(false, messageID: id)
             case "mark_read":   state.setUnread(false, messageID: id)

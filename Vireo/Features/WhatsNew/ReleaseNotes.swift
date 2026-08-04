@@ -20,6 +20,19 @@ struct ReleaseNote: Identifiable {
 enum ReleaseNotes {
     static let all: [ReleaseNote] = [
         ReleaseNote(
+            version: "0.0.57",
+            date: "August 2026",
+            headline: "Mail files itself before you see it \u{2014} and pictures just work",
+            changes: [
+                "Workflow-filed mail no longer flashes through your inbox. When a message arrives and one of your workflows moves, archives, or deletes it, that happens BEFORE the inbox draws \u{2014} the way Apple Mail files rules. You never see mail you asked not to see. (Workflows that ask the assistant to decide still run right after the message appears \u{2014} a model can\u{2019}t answer before the paint.)",
+                "Pictures, actually properly this time. A photo attached from a phone \u{2014} the most common image email there is \u{2014} used to render nowhere in Vireo: not in the message, not as an attachment, and a forward quietly dropped it. Every image in a message now shows: attached photos render inline below the text (iPhone HEIC included), forwards carry them, blocked remote images show a visible \u{201C}Image blocked\u{201D} placeholder instead of nothing, and Load Images only appears when a message actually has remote images to load. A message that went blank after your Mac slept now restores itself, too.",
+                "Some mail won\u{2019}t let you leave. When a sender\u{2019}s unsubscribe link is broken \u{2014} or was never real \u{2014} Report Spam\u{2026} on the message works out who actually put it on the wire from the message\u{2019}s own headers, and sends them a standard abuse report. That\u{2019}s usually the sending platform (SendGrid, Mailchimp, Klaviyo\u{2026}), and they do terminate customers over it. Vireo shows you exactly who it\u{2019}s going to, why it picked them, and the full report, before anything is sent \u{2014} and anything resting on a claim the sender could have forged starts switched off. If you have a SpamCop account, add your submit address in Settings \u{25B8} Subscriptions and the sheet will offer to copy them too.",
+                "Marking spam now also tells your mail server it was spam (the $Junk flag), not just which folder to put it in \u{2014} Fastmail, Proton, and Dovecot servers learn from it.",
+                "A round of interface sweetness: the flag star gives a tiny pop when you flag something (and shows in the list instantly, even mid-sync); mode switches and filters are capsule controls now; copying your MCP snippet draws a small check; and scheduling a Send Later finally confirms itself \u{2014} a quiet \u{201C}Sending later \u{2014} 5:00 PM\u{201D} toast with the check drawing on.",
+                "A one-time cleanup pass runs quietly after this update: a launch-timing bug could mark thousands of strangers as people you\u{2019}ve emailed, which quietly skewed spam filtering and the Human nest. This release fixes the cause and re-screens your mail against the corrected list \u{2014} you may notice a few busy minutes on first launch while it works.",
+                "Small honesty fixes: the multi-select menu\u{2019}s read/unread verbs now say exactly what they\u{2019}ll do to the whole selection, and deleting unread mail properly records its \u{2318}Z undo (it silently didn\u{2019}t).",
+            ]),
+        ReleaseNote(
             version: "0.0.56",
             date: "August 2026",
             headline: "Group your nests \u{2014} and your agent can set up everything",

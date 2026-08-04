@@ -146,6 +146,7 @@ pill row stays ONE row at any column width.
 |-----------|------|-----------|
 | **`UndoToast`** | `UI/UndoToast.swift` | The "· Undo" capsule after a reversible triage action (driven by `UndoModel.toast`). Auto-dismisses ~6s. |
 | **`NoticeToast`** | `UI/UndoToast.swift` | A failure notice — an op that could NOT be applied (driven by `UndoModel.notice` via `showNotice`). Ops must never end in silence. Orange warning glyph, no action button, auto-dismisses ~9s. |
+| **`ScheduledSendToast`** | `UI/SendToast.swift` | The **Send Later booking ceremony** ("Sending later — 5:00 PM"): same capsule chrome as `SendToast`, but its check is a `CheckmarkDraw` that strokes on as the toast lands (the composer closes with no other confirmation). Driven by `AppState.scheduledToast`; auto-dismisses ~2.5s; no action button. |
 
 Both share the capsule treatment: `.regularMaterial` fill, hairline
 `separatorColor` stroke, soft shadow, dismiss `HoverIconButton` (Rule #0). They
@@ -176,6 +177,20 @@ column).
 | **`LabeledPicker`** | `UI/LabeledField.swift` | The dropdown row, matching `LabeledField`'s layout (optional `help:` ⓘ, like `LabeledField`). |
 | **`DateTimeForm`** | `UI/DateTimeForm.swift` | The app's ONE pick-a-date-and-time form (Snooze/Remind Me custom, Send Later custom): `CalendarMonthView` day + stepper time field + past-time validation + Cancel/verb footer, 340pt wide, optional footnote. Never build a per-surface date picker. |
 | `RecipientTokenField` | `Features/Compose/RecipientTokenField.swift` | Compose To/Cc recipient pills + entry. Compose-local. |
+| **`CapsulePicker`** | `UI/CapsulePicker.swift` | **Every few-options mode switch** (Reader/Original, drawer tabs, filter scopes, Trusted/Spam, account type) — the app's replacement for `.pickerStyle(.segmented)`. Never add a new segmented `Picker`. |
+| **`CapsuleActionButton`** | `UI/CapsulePicker.swift` | The `CapsulePicker` silhouette as a single ACTION: accent-filled capsule, white label, hover deepen + hand cursor. For the one primary action sitting flush beside a picker in a control cluster (the reader's Load Images). `title: nil` = icon-only. |
+
+**`CapsulePicker`** — a capsule track (`secondary` 0.10) holding one text or icon
+segment per option; ONE raised capsule thumb (`controlColor` fill, hairline
+`separatorColor` stroke, soft shadow) sits behind the labels and **slides** to
+the selected segment on `Theme.spring` (instant under reduced motion). The
+slide is measured-frames + animated `.offset` — NOT `matchedGeometryEffect`,
+which rendered as an instant swap on AppKit-backed SwiftUI in two different
+arrangements (2026-08-03); plain layout properties always interpolate. Selected label = `.primary` semibold;
+others `.secondary`, hover = `secondary` 0.12 capsule + pointer cursor
+(Rule #0 per segment). Sizes from `@Environment(\.controlSize)` (`.small` =
+caption font, tighter padding). `.fixedSize()` by nature — never wraps; fold
+the surrounding cluster instead (the reader header contract).
 
 **`LabeledField`** — left label (no bg); input inside `RoundedRectangle` `Theme.controlRadius`
 fill `secondary` 0.10 → 0.20 focused, accent border when focused; whole box focuses
@@ -198,6 +213,7 @@ doubles as the label.
 | **`BirdOnWireEmptyState`** | `UI/BirdOnWire.swift` | **The reader pane's empty state** (nothing selected / multi-select). One per window — the list uses `NestEmptyState` so two panes never show the same art side by side. The perchless brand bird (`VireoBirdMark(perch: false)`, `.secondary`, 42pt) on a 1px wire (`secondary.opacity(0.35)`) that sits in the **bottom fifth** of the pane and runs in from the pane's **right border** — the bird perches near the free end, a **third of the pane** out, with a stroked `Theme.radius` speech bubble (tail over the beak) carrying a short factual `message`; optional `detail` line centered below the wire. Easter egg: hover tints the bird `Theme.accent` + a two-bounce hop (skipped under reduced motion). Decorative, non-interactive (Rule #0 n/a — no pointer cursor). NOT for setup prompts with buttons ("No mail accounts", "AI assistant is off") — those stay `ContentUnavailableView` with actions. Keep bubble copy short and plain; the cuteness is the bird, not the writing. |
 | **`NestEmptyState`** | `UI/EmptyNest.swift` | **The message list's empty state** ("No messages", "No matching messages"). A small line-art empty nest (96×60, `NestArt` on a 448×280 grid, 2.4pt round-cap `.secondary` strokes — same vocabulary as the bird), centered in the pane, `message` below it (`Theme.body`, `.secondary`), optional `detail` under that (`.callout`, `.tertiary`). Decorative, non-interactive (Rule #0 n/a). Same carve-out as the bird: setup prompts with buttons stay `ContentUnavailableView` with actions. |
 | `LaunchOverlay` | `Features/Launch/LaunchOverlay.swift` | Full-window branded loading screen: the icon gradient (`Theme.iconGradientTop/Bottom`) + white animated `VireoBirdMark` + wordmark. Shown from launch until the first list load commits (`AppState.showLaunchOverlay` / `dismissLaunchOverlayWhenReady()`); reusable over any full surface that needs a branded wait. |
+| **`CheckmarkDraw`** | `UI/CheckmarkDraw.swift` | The **stroke-drawn check** for small ceremonies — a moment the user just caused coming back as done ("Copied" in the MCP snippet, a Send Later booking). SwiftUI `Shape` + `.trim` animating 0→1 over `Theme.draw` (instant under reduced motion); round caps, 2pt-class line, tint from the caller. Decorative, non-interactive (Rule #0 n/a). NOT a status indicator — never mount it on state the user didn't just change. |
 | `OnboardingView` | `Features/Onboarding/OnboardingView.swift` | Full-window **setup overlay**: the launch splash's icon gradient (`Theme.iconGradientTop/Bottom`) as backdrop — so the splash fades into it on an unchanging canvas — + one centered `Theme.radius` card (max 560pt, inner `ScrollView`) + footer nav (Back `.link` · step dots · Skip/Continue). Navigation lives in the footer; a step's real action (verify account, enable assistant) is a `.borderedProminent` in the pane body. Steps slide trailing→leading with the compose spring; show/hide is an `.opacity` fade like `LaunchOverlay`. Gate: `AppState.showOnboarding`. |
 | Step dots | `Features/Onboarding/OnboardingView.swift` | Wizard progress: 6pt circles, 8pt spacing, `Theme.accent` current / `secondary.opacity(0.25)` rest. Decorative, non-interactive (Rule #0 n/a, same category as `VireoBirdMark`). |
 | `ShortcutsView` | `Features/Shortcuts/ShortcutsView.swift` | The **Keyboard Shortcuts reference** (Edit ▸ Keyboard Shortcuts…, ⌘/): a fixed-size window rendering `ShortcutCatalog` as quiet-headed sections of two-column rows — action label left (`Theme.body`), key combo right as **plain styled text** (`Theme.body` medium, `.secondary`; no keycap chrome, DESIGN.md sparse rule). Static reference content, so a sectioned VStack in a ScrollView — NOT a data table (the NSTableView rule is for scrollable data lists). Non-interactive rows (Rule #0 n/a). The catalog cites, per entry, the code that implements the binding — keep both in step. |
@@ -266,6 +282,16 @@ don't wrap them in hover components. The hover-chip components are only for
   Settings/utility rows = `HoverRow`'s grey 0.30. One selection highlight per
   list.
 - **Hover background:** subtle `secondary` fill, fading in ~0.12s.
+- **Motion (the sweetness-pass doctrine, 0.0.57):** motion is only ever a
+  **response to the user's own action** — never ambient, no shimmer/skeletons,
+  no morphing transitions (ROADMAP's aesthetic north star). Tokens:
+  `Theme.spring` (0.28/0.85 — capsule slide, star pop, toast entry; the
+  sidebar chevron's curve promoted app-wide) and `Theme.draw` (0.35s easeOut —
+  one-shot stroke draws). Every animation checks
+  `accessibilityDisplayShouldReduceMotion` and degrades to the instant state
+  (the `BirdOnWire` precedent). Interaction-gating is load-bearing: a re-render
+  (selection change, list reload) must never replay a gesture's animation —
+  key the trigger to the gesture, not to the state it produced.
 - **Narrow list column (compact header):** below `ListColumnLayout.compactWidth`
   (440pt of *column* width, measured on the column — never the window) the list
   header folds: the search bar's auxiliary buttons collapse into one

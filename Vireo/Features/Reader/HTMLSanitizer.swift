@@ -24,27 +24,57 @@ enum HTMLSanitizer {
         #if canImport(SwiftSoup)
         do {
             return try HTMLGate.locked {
-                // Count remote images for a potential "load images" affordance.
                 let parsed = try SwiftSoup.parse(rawHTML)
-                let remoteImages = try parsed.select("img[src]").array().filter {
+                // Protocol-relative sources (`//cdn…`) are legal HTML the old
+                // clean() pass silently STRIPPED (no base URI to resolve
+                // against) — the img survived with no src, rendering nothing.
+                // Normalize to https before anything else looks at them.
+                for img in try parsed.select("img[src], source[srcset]").array() {
+                    for attr in ["src", "srcset"] {
+                        let v = (try? img.attr(attr)) ?? ""
+                        if v.hasPrefix("//") { try img.attr(attr, "https:" + v) }
+                    }
+                }
+                let remote = try parsed.select("img[src]").array().filter {
                     (try? $0.attr("src").hasPrefix("http")) ?? false
-                }.count
+                }
+                if !allowRemoteImages {
+                    // The network layer hard-blocks these anyway — but a
+                    // blocked img renders as a ZERO-SIZE box, so the user saw
+                    // nothing and had no idea anything was missing. Substitute
+                    // a visible placeholder (styled by reader.css); Load
+                    // Images re-sanitizes with allowRemoteImages true.
+                    for img in remote {
+                        let ph = try parsed.createElement("div")
+                        try ph.addClass("vireo-blocked-img")
+                        try ph.text("Image blocked — use Load Images to show it")
+                        try img.replaceWith(ph)
+                    }
+                }
 
                 if stripQuotes { try removeQuotes(from: parsed) }
-                let source = stripQuotes ? ((try? parsed.body()?.html()) ?? rawHTML) : rawHTML
+                let source = (try? parsed.body()?.html()) ?? rawHTML
 
                 // Allowlist: relaxed semantic tags + a few we want to keep.
                 let allow = try Whitelist.relaxed()
-                    .addTags("hr", "u", "s", "strike", "del", "span", "div", "br")
+                    .addTags("hr", "u", "s", "strike", "del", "span", "div", "br",
+                             "picture", "source")
                     .addAttributes("a", "href")
-                    .addAttributes("img", "src", "alt")
+                    .addAttributes("img", "src", "alt", "srcset", "sizes")
+                    .addAttributes("source", "srcset", "sizes", "type", "media")
+                    .addAttributes("div", "class")
                     // relaxed() limits img src to http/https: data: carries the
                     // resolved inline (cid:) images ReaderHTML embeds, and bare
                     // cid: survives so an unresolvable part shows a broken
                     // image rather than silently vanishing.
                     .addProtocols("img", "src", "data", "cid")
-                let cleaned = try SwiftSoup.clean(source, allow) ?? ""
-                return Result(html: cleaned, blockedRemoteImageCount: remoteImages)
+                // The base URI matters: without one, SwiftSoup's protocol check
+                // removes any src it can't resolve to an absolute URL. The
+                // host is deliberately unresolvable — it exists only so the
+                // attribute SURVIVES (srcset isn't protocol-checked; the
+                // network rule list is the real enforcement layer).
+                let cleaned = try SwiftSoup.clean(source, "https://invalid.invalid/", allow) ?? ""
+                return Result(html: cleaned, blockedRemoteImageCount: remote.count)
             }
         } catch {
             return Result(html: rawHTML, blockedRemoteImageCount: 0)
@@ -161,7 +191,11 @@ enum HTMLSanitizer {
     private static let signaturePatterns: [NSRegularExpression] = compileCruft([
         #"sent from my\s.+"#,          // "Sent from my iPhone"
         #"get outlook for\s.+"#,       // "Get Outlook for iOS"
-        #"sent via\s.+"#,
+        // Capped at three words ("Sent via Superhuman", "Sent via mobile
+        // device") — the old `.+` matched any sentence starting "Sent via"
+        // and, with the missing media guard below, once deleted an image
+        // living in the same div.
+        #"sent via\s\S+(\s\S+){0,2}"#,
     ])
 
     private static func matchesAny(_ line: String, _ patterns: [NSRegularExpression]) -> Bool {
@@ -194,11 +228,15 @@ enum HTMLSanitizer {
         }
         // Some clients (Postbox, Apple Mail) put the "On … wrote:" attribution — or
         // a mobile signature — in a sibling element, NOT inside the blockquote.
-        // Remove any element that is JUST one of those cruft lines.
+        // Remove any element that is JUST one of those cruft lines. The media
+        // guard mirrors removeTrailingBlanks: `el.text()` can't see an <img>,
+        // so a "Sent from my iPhone" div CARRYING the photo used to take the
+        // photo with it (2026-08-03 image audit).
         for el in try doc.select("div, p, span").array() {
             let text = ((try? el.text()) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
             guard !text.isEmpty, text.count < 160 else { continue }
-            if isCruftLine(text) { try? el.remove() }
+            let noMedia = ((try? el.select("img, hr, table").array().isEmpty) ?? true)
+            if isCruftLine(text), noMedia { try? el.remove() }
         }
         try removeTrailingBlanks(from: doc)
     }
@@ -220,9 +258,32 @@ enum HTMLSanitizer {
             if el.parents().contains(where: { (try? $0.iS(containers)) == true }) { return }
             guard let next = nextContent(after: el) else { return }
             if let nextEl = next as? Element, (try? nextEl.iS(containers)) == true { return }
+            // Refuse to truncate ACROSS an image: this pass is a heuristic for
+            // unmarked bare-div quotes, and a misfire that eats a photo is far
+            // worse than a visible quote (2026-08-03 image audit). Marked
+            // containers still strip normally via the selector pass.
+            if followingContainsImage(el) { return }
             try removeSelfAndFollowing(el)
             return
         }
+    }
+
+    /// Does anything AFTER `el` in document order contain an <img>? Walks the
+    /// same region `removeSelfAndFollowing` would delete.
+    private static func followingContainsImage(_ el: Element) -> Bool {
+        var node: Node? = el
+        while let n = node, n.nodeName() != "body", n.nodeName() != "#root" {
+            var sib = n.nextSibling()
+            while let s = sib {
+                if let e = s as? Element,
+                   e.tagName() == "img" || ((try? e.select("img").array().isEmpty) == false) {
+                    return true
+                }
+                sib = s.nextSibling()
+            }
+            node = n.parent()
+        }
+        return false
     }
 
     /// The next node with visible content after `el` in document order (following

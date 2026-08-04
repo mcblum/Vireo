@@ -18,6 +18,10 @@ struct TriageButton: View {
     /// On an accent-filled (selected) row: plain white icons, no faint chip — a
     /// subtle translucent-white highlight on hover instead.
     var onAccent: Bool = false
+    /// Gesture-incremented pop trigger (the flag micro-bounce): the ICON pops,
+    /// not the chip. 0 = never; the caller bumps it in its own action closure
+    /// so a re-render can't replay it (STYLEGUIDE ▸ Motion).
+    var pop: Int = 0
     let action: () -> Void
 
     @State private var hovering = false
@@ -27,6 +31,7 @@ struct TriageButton: View {
         Button(action: action) {
             Image(systemName: systemName)
                 .font(.system(size: 12, weight: .medium))
+                .iconPop(trigger: pop)
                 .frame(width: 24, height: 24)
                 .foregroundStyle(foreground)
                 .background(RoundedRectangle(cornerRadius: Theme.controlRadius).fill(chipFill))

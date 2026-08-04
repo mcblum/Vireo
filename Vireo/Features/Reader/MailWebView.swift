@@ -33,7 +33,9 @@ extension ParsedMessage {
     var inlineImageResources: [String: CIDSchemeHandler.Resource] {
         var out: [String: CIDSchemeHandler.Resource] = [:]
         for (cid, data) in inlineData {
-            let mime = inlineParts.first { $0.contentID == cid }?.mimeType ?? "image/png"
+            let mime = inlineParts.first { $0.contentID == cid }?.mimeType
+                ?? orphanImageParts.first { $0.contentID == cid }?.mimeType
+                ?? "image/png"
             out[cid] = CIDSchemeHandler.Resource(mimeType: mime, data: data)
         }
         return out
@@ -154,11 +156,18 @@ struct MailWebView: NSViewRepresentable {
         // SwiftUI calls updateNSView on EVERY re-render (selection change, hover,
         // any observed state). Reloading the web view each time is a heavy,
         // main-thread reflow for nothing — only reload when what we'd render
-        // actually changed.
+        // actually changed. The image fingerprint matters: cid: references
+        // leave the DOCUMENT byte-identical before and after inlineData
+        // resolves, so bytes arriving late never triggered the reload that
+        // would re-request them (2026-08-03 image audit, case #9).
+        let imageFingerprint = inlineImages.count &* 1_000_003
+            &+ inlineImages.values.reduce(0) { $0 &+ $1.data.count }
         guard document != context.coordinator.lastDocument
-                || allowRemote != context.coordinator.lastAllowRemote else { return }
+                || allowRemote != context.coordinator.lastAllowRemote
+                || imageFingerprint != context.coordinator.lastImageFingerprint else { return }
         context.coordinator.lastDocument = document
         context.coordinator.lastAllowRemote = allowRemote
+        context.coordinator.lastImageFingerprint = imageFingerprint
         applyRemotePolicy(to: view) {
             // baseURL nil → relative refs don't resolve; remote refs are governed
             // by the content rule list applied above.
@@ -285,6 +294,7 @@ struct MailWebView: NSViewRepresentable {
     final class Coordinator: NSObject, WKNavigationDelegate {
         var lastDocument: String?
         var lastAllowRemote: Bool?
+        var lastImageFingerprint = 0
         var onPick: ((String) -> Void)?
         var onExternalLink: ((URL) -> Bool)?
         var onHeight: ((CGFloat) -> Void)?
@@ -302,11 +312,34 @@ struct MailWebView: NSViewRepresentable {
             // even with content JS disabled (same channel as `measure`).
             webView.evaluateJavaScript("window.scrollTo(0,0)", completionHandler: nil)
             measure(webView)
+            // Images (cid subresources, late layout) can grow the document
+            // AFTER the load event — a single measurement then clipped the
+            // trailing image off the block with no way to scroll to it
+            // (2026-08-03 image audit, case #8). Two delayed re-measures
+            // catch the late layout; `measure` no-ops when nothing changed.
+            for delay in [0.3, 1.0] {
+                DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self, weak webView] in
+                    if let webView { self?.measure(webView) }
+                }
+            }
             // Reveal now that the content has painted (see makeNSView) — a quick fade so
             // the first message doesn't pop in.
             if webView.alphaValue < 1 {
                 NSAnimationContext.runAnimationGroup { $0.duration = 0.1; webView.animator().alphaValue = 1 }
             }
+        }
+
+        /// macOS kills the web-content process on sleep/memory pressure; the
+        /// view then renders BLANK and WebKit waits for someone to reload.
+        /// The document didn't change, so the updateNSView guard never fired —
+        /// a slept Mac woke to an empty email until the user clicked away and
+        /// back (field find 2026-08-03, the cat picture). Reload the last
+        /// document directly: the cid handler's image map and the content
+        /// rule list live on the configuration and survive the new process.
+        func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
+            DebugLog.log("reader: web content process terminated — reloading last document")
+            guard let doc = lastDocument else { return }
+            webView.loadHTMLString(doc, baseURL: nil)
         }
 
         func scheduleMeasure(_ webView: WKWebView) {

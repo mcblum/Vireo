@@ -81,7 +81,8 @@ struct MCPSettings: View {
                     VStack(alignment: .leading, spacing: 6) {
                         HStack {
                             Spacer()
-                            TextPillButton(title: copied ? "Copied" : "Copy", tint: Theme.accent) {
+                            TextPillButton(title: copied ? "Copied" : "Copy", tint: Theme.accent,
+                                           check: copied) {
                                 NSPasteboard.general.clearContents()
                                 NSPasteboard.general.setString(connectSnippet, forType: .string)
                                 copied = true

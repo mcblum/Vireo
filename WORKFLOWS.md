@@ -127,6 +127,27 @@ v1 shipped ONE trigger; the enum exists so more slot in without migration.
 `messageReceived` semantics (the NestNotifier/pipeline machinery, generalized):
 - Evaluated once per index tick over the lastmod window (the splice pipeline
   already computes changed threads — reuse it; no whole-store rescans).
+- **Two-phase since 0.0.57 (no-flash filing; whole-firing shape owner-ruled
+  2026-08-03).** Phase one is the *visibility sweep*: the same arrival pass
+  run inline inside the index tick BEFORE the `inboxVersion` bump, so a
+  workflow-filed arrival never appears in the inbox (Apple Mail files rules
+  before the inbox shows the message; so do we). The sweep runs WHOLE
+  firings — not split halves — for workflows without `llm` actions: verb tag
+  writes are awaited, webhook transport detaches (guards/budget/receipt
+  still spend inline), notify banners keep their deferred `{{summary}}`
+  transport, and captures never retry via the sync chain (the sweep runs
+  inside it). Phase two is the detached pass, unchanged: it completes
+  everything the sweep deferred — llm workflows (a model gate deciding
+  visibility can't be pre-render, so those still flash), backfill-sized
+  ticks (≥ `workflowArrivalCap` fresh ids abort the sweep wholesale, before
+  any markSeen — render latency outranks the polish), overlapped passes
+  (the sweep skips rather than waits), and an unstopped llm workflow's
+  later-in-array successors on a message (its gate may stop them; the pass
+  re-walks that message in array order). The sweep never primes and never
+  advances watermarks — the pass stays the sole watermark owner, so an
+  interrupted sweep loses nothing; the seen-ring (marked by whichever phase
+  executes) keeps at-most-once, receipts stay one per firing stamped
+  `arrival`, and undo stays one ⌘Z group per firing.
 - **Once per message per workflow.** A persisted seen-watermark
   (`workflow-state.json`: per-workflow lastmod + recent message-id ring)
   guarantees at-most-once even across relaunches. First pass after enabling
@@ -326,6 +347,16 @@ model, and the preview pane never simulates one.
   action logs and CONTINUES to the next (a dead Slack hook must not strand
   the move). Exception: if `move` fails, dependent later actions still run —
   they're message-scoped, not folder-scoped.
+- **Sweep vs pass (0.0.57):** an arrival firing executes in whichever phase
+  reaches it first (§3's two-phase `messageReceived`), and exactly one of
+  them — the sweep marks the seen-ring before executing, so the pass's
+  `hasSeen` filter skips swept messages; a swept firing is never split, so
+  nothing here changes: one receipt (origin `arrival`), one runID / ⌘Z
+  group, same verb path. The only observable differences in a swept firing:
+  it completed before the message could render, and a `webhook` receipt
+  reads "(sending)" — transport detached so the render edge never sits
+  behind a 10s attempt; late failures still land via the retry chain's
+  failure receipts.
 - **Loop safety:** actions do not re-trigger workflows. The seen-set is
   checked before evaluation, and workflow-initiated tag/move changes are
   attributed (`source: workflow`) on the mail-events bus so the engine skips

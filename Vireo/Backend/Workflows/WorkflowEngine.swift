@@ -205,14 +205,48 @@ extension AppState {
         defer { workflowRunInFlight = false }
         repeat {
             workflowRerunRequested = false
-            await runWorkflowsPass()
+            await runWorkflowsPass(mode: .full)
         } while workflowRerunRequested
     }
 
-    private func runWorkflowsPass() async {
+    /// The pre-render visibility sweep (ROADMAP §0.0.57 "no-flash workflow
+    /// filing"): the SAME arrival pass, run inline from `indexNewMail` BEFORE
+    /// the `inboxVersion` bump so a workflow-filed arrival never appears in
+    /// the inbox. Whole firings, not split halves (owner-ruled 2026-08-03):
+    /// inside a firing the only non-detached work is tag writes and an
+    /// op-queue append — notify posting, webhook transport, and `{{summary}}`
+    /// waits are already deferred. Workflows with llm actions never sweep (a
+    /// model gate deciding visibility can't be pre-render); the detached pass
+    /// picks them up unchanged. Never waits on a running pass — a skipped
+    /// sweep means that one tick flashes, which the burst cap deems
+    /// acceptable and a stall never is.
+    func sweepWorkflows() async {
+        guard !workflowRunInFlight else {
+            DebugLog.log("workflow sweep: skipped — a pass is in flight (this tick may flash)")
+            return
+        }
+        workflowRunInFlight = true
+        defer { workflowRunInFlight = false }
+        await runWorkflowsPass(mode: .sweep)
+    }
+
+    /// `.full` is the detached arrival pass, byte-for-byte the pre-sweep
+    /// behavior. `.sweep` is the pre-render subset: no priming, no watermark
+    /// advance (the pass stays the sole watermark owner — everything the
+    /// sweep skips or breaks on is rediscovered there, and the seen-ring
+    /// dedupes what already ran), llm workflows deferred, verbs awaited,
+    /// webhook transport detached, and a backfill-sized tick aborts wholesale.
+    enum WorkflowPassMode { case full, sweep }
+
+    private func runWorkflowsPass(mode: WorkflowPassMode) async {
         workflowState.retain(ids: workflows.map(\.id))
         let active = workflows.filter { $0.enabled && !$0.needsNewerVireo && $0.trigger.isIndexDriven }
         guard !active.isEmpty else { return }
+        // Sweep: workflows that ask the model are never executed pre-render —
+        // discovered only so stopProcessing bookkeeping stays in array order.
+        let deferredIDs: Set<UUID> = mode == .sweep
+            ? Set(active.filter(\.hasLLMActions).map(\.id)) : []
+        if mode == .sweep, deferredIDs.count == active.count { return }   // nothing sweepable
         guard let rev = (try? await notmuch.databaseRevision()) ?? nil else { return }
 
         // Which messages are NEW to each workflow since its watermark.
@@ -221,8 +255,12 @@ extension AppState {
             guard let mark = workflowState.watermark(for: wf.id), mark.dbUUID == rev.uuid else {
                 // First pass after enabling (or a rebuilt index) primes silently —
                 // no retroactive storm; that path is explicit and user-confirmed.
-                workflowState.prime(wf.id, revision: rev.revision, dbUUID: rev.uuid)
-                DebugLog.log("workflow: primed “\(wf.name)” at lastmod \(rev.revision)")
+                // The sweep never primes: a primed workflow fires on nothing in
+                // this window anyway, and priming is the pass's job.
+                if mode == .full {
+                    workflowState.prime(wf.id, revision: rev.revision, dbUUID: rev.uuid)
+                    DebugLog.log("workflow: primed “\(wf.name)” at lastmod \(rev.revision)")
+                }
                 continue
             }
             guard rev.revision > mark.lastmod else { continue }
@@ -238,8 +276,16 @@ extension AppState {
         // short-circuiting (Mail.app rules semantics). A message skipped by a
         // stop is still marked seen — it was considered; it must not fire late.
         let matched = orderedUnion(active.compactMap { freshByWorkflow[$0.id] })
+        // Burst cap: a backfill-sized window means a rebuilt index or mass
+        // retag — the sweep aborts BEFORE any markSeen (a pure no-op; the
+        // detached pass re-derives the identical window and fires normally).
+        // A flash on a backfill is acceptable; delaying the render is not.
+        if mode == .sweep, matched.count >= Self.workflowArrivalCap {
+            DebugLog.log("workflow sweep: \(matched.count) fresh ids — backfill-sized, deferring whole tick to the async pass")
+            return
+        }
         if !matched.isEmpty {
-            DebugLog.log("workflow: \(matched.count) fresh message(s) to process")
+            DebugLog.log("workflow\(mode == .sweep ? " sweep" : ""): \(matched.count) fresh message(s) to process")
             let budget = WorkflowRunBudget(webhooks: Self.workflowTickWebhookCap,
                                            llm: Self.workflowTickLLMCap)
             // Run-level template overlay per workflow ({{count}}/{{matches}}
@@ -247,6 +293,7 @@ extension AppState {
             // workflows whose templates ask pay for it.
             for wf in active {
                 guard let fresh = freshByWorkflow[wf.id] else { continue }
+                if deferredIDs.contains(wf.id) { continue }   // sweep never runs these
                 var matches = ""
                 if WorkflowTemplate.uses(wf, anyOf: ["matches"]) {
                     let selector = "(" + fresh.map { NotmuchClient.idTerm($0) }.joined(separator: " or ") + ")"
@@ -259,11 +306,18 @@ extension AppState {
             for wf in active { runIDs[wf.id] = UUID() }
             for mid in matched {
                 var stopped = false
-                for wf in active where freshByWorkflow[wf.id]?.contains(mid) == true {
+                messageWalk: for wf in active where freshByWorkflow[wf.id]?.contains(mid) == true {
+                    // Sweep boundary: an unstopped deferred (llm) workflow gets
+                    // the message NEXT — its gate may stop everything after it,
+                    // so nothing from here on runs or marks seen pre-render.
+                    // The pass re-walks this message from the same point in
+                    // array order (watermarks untouched, these ids unseen).
+                    if mode == .sweep, !stopped, deferredIDs.contains(wf.id) { break messageWalk }
                     workflowState.markSeen([mid], workflow: wf.id)
                     if stopped { continue }
                     await executeWorkflow(wf, on: mid, runID: runIDs[wf.id] ?? UUID(),
-                                          origin: .arrival, budget: budget, notify: notify)
+                                          origin: .arrival, budget: budget, notify: notify,
+                                          preRender: mode == .sweep)
                     if wf.stopProcessing { stopped = true }
                 }
             }
@@ -271,6 +325,9 @@ extension AppState {
             await flushNotifyBatch(notify, runOutputs: runOutputs)
         }
 
+        // The sweep never advances: the pass re-derives the same window and
+        // owns the watermark, so a sweep interrupted anywhere loses nothing.
+        guard mode == .full else { return }
         for wf in active where workflowState.watermark(for: wf.id)?.dbUUID == rev.uuid {
             workflowState.advance(wf.id, to: rev.revision)
         }
@@ -414,10 +471,17 @@ extension AppState {
     /// closed llm gate, where remaining actions skip (fail closed). Publishes
     /// with `source: .workflow` so the undo log groups the batch and
     /// classifiers still train, and appends the activity receipt.
+    ///
+    /// `preRender` = the visibility sweep's mode, running inside `indexNewMail`
+    /// before the `inboxVersion` bump: verb tag writes are AWAITED (they must
+    /// commit before the render edge), captures never retry via the sync chain
+    /// (we're inside it — awaiting it would deadlock), and webhook transport
+    /// detaches (the 10s first attempt is the one slow non-llm thing here).
     @discardableResult
     func executeWorkflow(_ workflow: Workflow, on messageID: String, runID: UUID,
                          origin: WorkflowRunOrigin, budget: WorkflowRunBudget,
-                         notify: WorkflowNotifyBatch) async -> (taken: [String], failures: [String]) {
+                         notify: WorkflowNotifyBatch,
+                         preRender: Bool = false) async -> (taken: [String], failures: [String]) {
         let meta = await workflowMessageMeta(messageID: messageID,
                                              wantSnippet: WorkflowTemplate.usesSnippet(workflow),
                                              wantRecipient: WorkflowTemplate.usesRecipient(workflow),
@@ -475,7 +539,8 @@ extension AppState {
                     }
                 }
                 if let folder {
-                    move(messageID: messageID, to: folder, source: source)
+                    let verb = move(messageID: messageID, to: folder, source: source)
+                    if preRender { await verb.value }
                     taken.append("move to \(folderName)")   // the RENDERED target, receipts tell the truth
                 } else {
                     failures.append(folderName.contains("/")
@@ -483,10 +548,12 @@ extension AppState {
                         : "move: couldn't find or create folder “\(folderName)” for this account")
                 }
             case .archive:
-                archive(messageID: messageID, source: source)
+                let verb = archive(messageID: messageID, source: source, captureRetry: !preRender)
+                if preRender { await verb.value }
                 taken.append(action.summary)
             case .trash:
-                trash(messageID: messageID, source: source)
+                let verb = trash(messageID: messageID, source: source, captureRetry: !preRender)
+                if preRender { await verb.value }
                 taken.append(action.summary)
             case .markSpam:
                 // RULED 2026-07-12: the user's explicit not-spam decision
@@ -498,14 +565,18 @@ extension AppState {
                 if await workflowMarkSpamBlocked(messageID: messageID) {
                     taken.append(Self.workflowMarkSpamSkippedReceipt)
                 } else {
-                    markSpam(messageID: messageID, reason: "workflow “\(workflow.name)”", source: source)
+                    let verb = markSpam(messageID: messageID, reason: "workflow “\(workflow.name)”",
+                                        source: source, captureRetry: !preRender)
+                    if preRender { await verb.value }
                     taken.append(action.summary)
                 }
             case .markRead:
-                setUnread(false, messageID: messageID)
+                let verb = setUnread(false, messageID: messageID)
+                if preRender { await verb.value }
                 taken.append(action.summary)
             case .flag:
-                setFlag(true, messageID: messageID)
+                let verb = setFlag(true, messageID: messageID)
+                if preRender { await verb.value }
                 taken.append(action.summary)
             case .tag(let addTemplates, let removeTemplates, _):
                 // Tag names render through the context (model-directed
@@ -530,7 +601,8 @@ extension AppState {
                 let remove = renderTags(removeTemplates)
                 if renderedEmpty { failures.append("tag: name rendered empty") }
                 if !add.isEmpty || !remove.isEmpty {
-                    setWorkflowTags(add: add, remove: remove, messageID: messageID)
+                    let verb = setWorkflowTags(add: add, remove: remove, messageID: messageID)
+                    if preRender { await verb.value }
                     let parts = add.map { "+\($0)" } + remove.map { "-\($0)" }
                     taken.append("tag \(parts.joined(separator: " "))")
                 }
@@ -570,11 +642,12 @@ extension AppState {
                                                 headers: headers, context: context, budget: budget,
                                                 awaitSummary: workflowSummaryPending(templates: templated,
                                                                                      meta: meta,
-                                                                                     origin: origin))
+                                                                                     origin: origin),
+                                                deferTransport: preRender)
                 switch outcome {
-                case .sent:                taken.append(action.summary)
-                case .deferred:            taken.append(action.summary + " (awaiting summary)")
-                case .failed(let why):     failures.append("\(action.summary): \(why)")
+                case .sent:                    taken.append(action.summary)
+                case .deferred(let note):      taken.append(action.summary + note)
+                case .failed(let why):         failures.append("\(action.summary): \(why)")
                 }
             case .llm(let prompt, let fields, let output, let gate, let model, let scope):
                 let result = await executeLLMAction(prompt: prompt, fields: fields, output: output,
@@ -689,7 +762,7 @@ extension AppState {
         }
     }
 
-    private enum WebhookOutcome { case sent, deferred, failed(String) }
+    private enum WebhookOutcome { case sent, deferred(note: String), failed(String) }
 
     /// The one egress. Consent is per-host, granted at enable time and stored
     /// in config (`authorizedWebhookHosts`) — an unauthorized host fails CLOSED
@@ -697,11 +770,15 @@ extension AppState {
     /// timeout); retries ride a detached task so a dead hook can't stall the
     /// engine. With `awaitSummary`, the guards and budget still run NOW (this
     /// receipt owns them) but transport defers until the assistant's summary
-    /// lands or times out. Every firing is logged (activity + DebugLog).
+    /// lands or times out. `deferTransport` (the pre-render sweep) detaches the
+    /// transport the same way WITHOUT the summary wait — the render edge must
+    /// never sit behind a 10s webhook attempt; late failures still reach the
+    /// activity log via the detached retry chain. Every firing is logged.
     private func fireWebhook(workflow: Workflow, messageID: String,
                              urlString: String, method: String, body: String?,
                              headers: [String: String]?, context: WorkflowTemplate.Context,
-                             budget: WorkflowRunBudget, awaitSummary: Bool = false) async -> WebhookOutcome {
+                             budget: WorkflowRunBudget, awaitSummary: Bool = false,
+                             deferTransport: Bool = false) async -> WebhookOutcome {
         guard let url = URL(string: urlString), let host = url.host,
               url.scheme?.lowercased() == "https" else {
             return .failed("invalid or non-HTTPS URL")
@@ -753,7 +830,7 @@ extension AppState {
             }
         }
 
-        DebugLog.log("workflow: webhook → \(host) (“\(workflowName)”)\(awaitSummary ? " — deferred for summary" : "")")
+        DebugLog.log("workflow: webhook → \(host) (“\(workflowName)”)\(awaitSummary ? " — deferred for summary" : deferTransport ? " — transport detached (pre-render)" : "")")
         if awaitSummary {
             Task { @MainActor [weak self] in
                 guard let self else { return }
@@ -761,7 +838,13 @@ extension AppState {
                 deferred.summary = await self.awaitWorkflowSummary(messageID: messageID)
                 _ = await send(deferred)   // late failures reach the log via retryDetached
             }
-            return .deferred
+            return .deferred(note: " (awaiting summary)")
+        }
+        if deferTransport {
+            Task { @MainActor in
+                _ = await send(context)   // late failures reach the log via retryDetached
+            }
+            return .deferred(note: " (sending)")
         }
         if let why = await send(context) { return .failed(why) }
         return .sent

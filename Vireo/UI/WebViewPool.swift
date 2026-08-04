@@ -1,5 +1,6 @@
 import WebKit
 import AppKit
+import ImageIO
 
 /// Reply/triage actions for the message a `MailWebView` is showing. Injected into the
 /// web view's right-click menu so the reader pane offers the same actions as a list row.
@@ -70,23 +71,100 @@ final class CIDSchemeHandler: NSObject, WKURLSchemeHandler {
     /// Bare Content-ID → bytes for the document currently rendered.
     var images: [String: Resource] = [:]
 
+    /// The comparison key: brackets and whitespace stripped, case-folded —
+    /// senders reference with `<>`s, uppercase CID:, or folded headers.
+    static func normalized(_ cid: String) -> String {
+        // Whitespace FIRST: " <id> " must not shield the brackets from the trim.
+        cid.filter { !$0.isWhitespace }
+            .trimmingCharacters(in: CharacterSet(charactersIn: "<>"))
+            .lowercased()
+    }
+
     func webView(_ webView: WKWebView, start task: WKURLSchemeTask) {
         guard let url = task.request.url else { return }
         // A cid URL is opaque: everything after the scheme, percent-decoded.
         let raw = String(url.absoluteString.dropFirst("cid:".count))
-        let cid = raw.removingPercentEncoding ?? raw
-        guard let resource = images[cid] else {
+        let decoded = raw.removingPercentEncoding ?? raw
+        // Exact hit first; then the normalized scan (case/bracket-tolerant).
+        let cid = decoded
+        let resource = images[cid]
+            ?? images.first { Self.normalized($0.key) == Self.normalized(cid) }?.value
+        guard let resource else {
+            // A miss was silent for two years — this line is what turns "the
+            // image doesn't render" into a five-minute diagnosis.
+            DebugLog.log("reader: cid miss \(cid) — have [\(images.keys.sorted().joined(separator: ", "))]")
             task.didFailWithError(URLError(.fileDoesNotExist))
             return
         }
-        task.didReceive(URLResponse(url: url, mimeType: resource.mimeType,
-                                    expectedContentLength: resource.data.count,
+        // Trust the bytes over the declared type (senders lie; parts default
+        // to octet-stream), and hand WebKit only what it can decode: HEIC —
+        // every iPhone photo — is transcoded via ImageIO.
+        let served = ImageBytes.servable(resource)
+        task.didReceive(URLResponse(url: url, mimeType: served.mimeType,
+                                    expectedContentLength: served.data.count,
                                     textEncodingName: nil))
-        task.didReceive(resource.data)
+        task.didReceive(served.data)
         task.didFinish()
     }
 
     func webView(_ webView: WKWebView, stop task: WKURLSchemeTask) {}
+}
+
+/// Byte-level image identification + WebKit compatibility (pure; pinned by
+/// tests). The declared MIME is a claim; the magic bytes are the truth.
+enum ImageBytes {
+    /// Sniff the container from magic bytes. nil = not a recognizable image.
+    static func sniffedMIME(_ data: Data) -> String? {
+        guard data.count >= 12 else { return nil }
+        let b = [UInt8](data.prefix(12))
+        if b[0] == 0xFF, b[1] == 0xD8, b[2] == 0xFF { return "image/jpeg" }
+        if b[0] == 0x89, b[1] == 0x50, b[2] == 0x4E, b[3] == 0x47 { return "image/png" }
+        if b[0] == 0x47, b[1] == 0x49, b[2] == 0x46, b[3] == 0x38 { return "image/gif" }
+        if b[0] == 0x52, b[1] == 0x49, b[2] == 0x46, b[3] == 0x46,
+           b[8] == 0x57, b[9] == 0x45, b[10] == 0x42, b[11] == 0x50 { return "image/webp" }
+        if (b[0] == 0x49 && b[1] == 0x49 && b[2] == 0x2A) ||
+           (b[0] == 0x4D && b[1] == 0x4D && b[2] == 0x00) { return "image/tiff" }
+        // ISO-BMFF: "ftyp" at offset 4; heic/heix/hevc/mif1 brands = HEIF family.
+        if b[4] == 0x66, b[5] == 0x74, b[6] == 0x79, b[7] == 0x70 {
+            let brand = String(decoding: data.subdata(in: 8..<12), as: UTF8.self)
+            if ["heic", "heix", "hevc", "hevx", "mif1", "msf1"].contains(brand) { return "image/heic" }
+            if brand == "avif" || brand == "avis" { return "image/avif" }
+        }
+        return nil
+    }
+
+    /// What WebKit's <img> reliably decodes across the supported macOS range.
+    static func webKitRenderable(_ mime: String) -> Bool {
+        !["image/heic", "image/heif", "image/tiff"].contains(mime.lowercased())
+    }
+
+    /// The resource as WebKit should receive it: sniffed MIME when the bytes
+    /// disagree with the claim, and a JPEG transcode (ImageIO) for formats
+    /// <img> can't decode — a HEIC iPhone photo renders instead of vanishing.
+    /// Transcode failure falls back to the original bytes: a maybe-render
+    /// beats a guaranteed blank.
+    static func servable(_ resource: CIDSchemeHandler.Resource) -> CIDSchemeHandler.Resource {
+        let mime = sniffedMIME(resource.data) ?? resource.mimeType
+        guard !webKitRenderable(mime) else {
+            return CIDSchemeHandler.Resource(mimeType: mime, data: resource.data)
+        }
+        guard let jpeg = transcodedToJPEG(resource.data) else {
+            DebugLog.log("reader: \(mime) transcode FAILED (\(resource.data.count) bytes) — serving original")
+            return CIDSchemeHandler.Resource(mimeType: mime, data: resource.data)
+        }
+        DebugLog.log("reader: transcoded \(mime) → jpeg (\(resource.data.count) → \(jpeg.count) bytes)")
+        return CIDSchemeHandler.Resource(mimeType: "image/jpeg", data: jpeg)
+    }
+
+    static func transcodedToJPEG(_ data: Data) -> Data? {
+        guard let source = CGImageSourceCreateWithData(data as CFData, nil),
+              let image = CGImageSourceCreateImageAtIndex(source, 0, nil) else { return nil }
+        let out = NSMutableData()
+        guard let dest = CGImageDestinationCreateWithData(out, "public.jpeg" as CFString, 1, nil) else { return nil }
+        CGImageDestinationAddImage(dest, image, [kCGImageDestinationLossyCompressionQuality: 0.9] as CFDictionary)
+        guard CGImageDestinationFinalize(dest) else { return nil }
+        return out as Data
+    }
 }
 
 final class PMWebView: WKWebView {
