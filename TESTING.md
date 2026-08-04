@@ -70,23 +70,26 @@ scripts/integration-test.sh --server
   app). isync ≥ 1.5 (`TLSType` config syntax).
 - **Full Xcode + xcodegen** — same as building the app.
 
-## CI (GitHub Actions)
+## CI (self-hosted GitLab runner)
 
-`.github/workflows/ci.yml` runs two jobs on `macos-15` for every branch push
-to the `github` remote (and any pull request): **unit-tests** (the full
-`VireoTests` suite via `test -only-testing:VireoTests`, ad-hoc signed) and
-**self-smoke** (`scripts/self-smoke.sh`). Deliberately absent: the Docker
-integration suite (no Docker on hosted runners — those tests self-skip), the
-XCUITest ui-smoke suite (no interactive desktop), and release signing
-(secrets never go to hosted runners).
+`.gitlab-ci.yml` runs two jobs on starfish's **self-hosted macOS runner** for
+every branch push (and merge request): **unit-tests** (the full `VireoTests`
+suite, ad-hoc signed) and **clean-install-smoke** (build Release, stage the
+bundled helpers, assert the app is self-contained in a Homebrew-free env).
+Deliberately absent: the Docker integration suite (no Docker on the runner —
+those tests self-skip), the XCUITest ui-smoke suite (steals the desktop; run it
+by hand), and release signing (signing secrets aren't on the runner).
 
-**Where things live (ruled 2026-07-31):** starfish (`origin`) is the source
-of truth — `main` is protected there, and every change lands via a **starfish
-merge request**. GitHub is the **CI mirror**: starfish has no macOS runner
-(`.gitlab-ci.yml` has never run), so pushing your feature branch to BOTH
-remotes is what produces CI evidence — Actions runs on the `github` branch
-push; link that run in your MR. After a merge, sync the mirror
-(`git push github main`); the resulting `main` run is the release gate.
+**The runner** is a Tart VM (cirruslabs `macos-sequoia-xcode`, tag `macos`,
+registered to starfish as a shared instance runner) on a Mac. It stays on
+**macOS 15 (Sequoia) with Xcode 26** on purpose: the older OS matches what real
+users run, while the newer SDK still builds everything.
+
+**Where things live:** starfish (`origin`) is the source of truth — `main` is
+protected there, and every change lands via a **starfish merge request** whose
+pipeline is the CI evidence. No GitHub push is in the loop anymore; GitHub
+Actions was the stopgap while starfish had no macOS runner, and returns when
+Vireo open-sources.
 
 **Merge mechanics (ruled 2026-08-01): squash by default, fast-forward only.**
 MRs squash to one commit on a linear `main` (the squash checkbox is pre-ticked;
@@ -96,22 +99,30 @@ the MR **description** and curate the squash message at merge time — this repo
 commit bodies are load-bearing; and a branch behind `main` must be rebased
 before it can merge (GitLab's Rebase button does it in-place).
 
-**CI is the merge gate and the release gate.** An MR merges only after
-Actions is green on its branch. Releases are cut only AFTER the release
-commit is merged to starfish `main` and the synced mirror's Actions run is
-green: merge → sync → CI green → then `Packaging/make-release.sh`. Never cut
-from an unmerged or red tree.
+**CI is the merge gate and the release gate.** An MR merges only after its
+pipeline is green. Releases are cut only AFTER the release commit is merged to
+starfish `main` with the pipeline green: merge → CI green → then
+`Packaging/make-release.sh`. Never cut from an unmerged or red tree.
 
 **Runner traps — local-green is NOT CI-green:**
 
-- **Type-check budget:** the hosted `macos-15` runner has a smaller Swift
-  type-check budget than local Xcode — a big SwiftUI modifier chain that
-  builds locally can fail CI type-checking. Split it into
-  sub-expressions/properties; break the expression up rather than bumping
+- **Runtime availability (the big one):** the runner has Xcode 26's SDK but
+  runs on **macOS 15**, so a macOS-26-only API *compiles* yet crashes at runtime
+  on the runner. `@available`/`#if canImport` aren't enough — XCTest invokes
+  `@available` methods regardless of OS. Gate the *runtime* too: an early
+  `guard #available(macOS 26, *) else { throw XCTSkip(...) }` (see
+  `AppleIntelligenceTests`) skips on the Sequoia runner and still runs on
+  macOS 26.
+- **Type-check budget:** the runner's Swift type-check budget can be tighter
+  than local Xcode — a big SwiftUI modifier chain that builds locally can fail
+  CI type-checking. Split it into sub-expressions/properties rather than bumping
   timeouts.
-- **SDK gap:** macOS-26-SDK-only symbols need compile-time guards
-  (`#if compiler(>=6.2)` or `#if canImport(...)`) — `#available` only gates
-  runtime, not compilation on the runner's older SDK.
+- **Ad-hoc signing:** the Manual `"Vireo Dev"` identity (project.yml) only
+  exists on dev Macs, so CI passes `CODE_SIGN_IDENTITY=-`; ad-hoc sign any build
+  step you add.
+- **Bundled helpers:** `clean-install-smoke` stages the from-source helper
+  prefix at `~/Code/Vireo/.tools/prefix` (provisioned on the runner), never
+  Homebrew — see `Packaging/build-helpers.sh`.
 
 ## What the fixture is
 
@@ -194,11 +205,10 @@ Conventions and traps (each one cost a debugging round):
 
 > **⚠️ EXPLICIT-RUN-ONLY. Runs synthesized UI on the CURRENT desktop — steals
 > focus, moves windows, quits any running Vireo. Run only when you are not
-> using the machine, or on a CI runner.** It never rides the default suite,
-> and it is deliberately absent from GitHub Actions CI
-> (`.github/workflows/ci.yml`) — hosted runners have no interactive desktop.
-> The legacy GitLab config's manual-trigger ui-smoke job goes away with the
-> migration; run `scripts/ui-smoke.sh` on a spare Mac/VM instead.
+> using the machine.** It never rides the default suite, and it never runs
+> automatically in CI — the self-hosted runner's VM is shared/unattended.
+> `.gitlab-ci.yml` keeps a **manual-trigger** `ui-smoke` job for running it
+> on-demand; otherwise run `scripts/ui-smoke.sh` on a spare Mac/VM yourself.
 
 **Isolation (the whole point):** every test launches the app with
 `VIREO_DATA_DIR` pointing at a fresh per-test path under `/tmp` — zero

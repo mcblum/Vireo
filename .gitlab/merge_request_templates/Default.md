@@ -16,8 +16,9 @@
 - [ ] New behavior ships with tests (isolated via the seams in TESTING.md)
 - [ ] UI changes follow DESIGN.md / STYLEGUIDE.md (cite the rule if it speeds review)
 - [ ] Anything touching notmuch/sync/queue follows ARCHITECTURE.md's lane rules
-- [ ] Branch pushed to the `github` CI mirror — link the green Actions run here:
+- [ ] CI green on this branch — link the green starfish pipeline here:
 
-<!-- Remember: local-green ≠ CI-green (TESTING.md ▸ CI) — the macos-15 runner has a
-     smaller type-check budget, and macOS-26-only SDK symbols need #if compiler guards.
-     Merge only after the mirror's Actions run is green. -->
+<!-- Remember: local-green ≠ CI-green (TESTING.md ▸ CI). CI runs on the self-hosted
+     macOS runner — Xcode 26 SDK on macOS 15 — so macOS-26 APIs COMPILE but can crash
+     at runtime on the runner; guard them with a runtime `#available` skip, not just a
+     compile guard. Merge only after the branch pipeline is green. -->

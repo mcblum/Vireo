@@ -65,14 +65,15 @@ because a dev build beside the release corrupted state once).
    against real config/mail. Run the unit suite before declaring done.
 10. **Never commit to `main` — it is protected on starfish, the source of
     truth.** Every change, including the maintainers', lands via a feature
-    branch + a **starfish merge request**, merged only after GitHub Actions
-    is green on the branch (`github` is the CI mirror — no runner on
-    starfish). Branch (`git switch -c <type>/<slug>`), commit, push the
-    branch to BOTH remotes (`origin` = starfish, `github`), open the MR on
-    starfish. MRs **squash to one commit** onto a **fast-forward-only** linear
+    branch + a **starfish merge request**, merged only after CI is green on
+    the branch. CI runs on starfish's own **self-hosted macOS runner** (a Tart
+    VM, tag `macos`); `.gitlab-ci.yml` is the pipeline. Branch
+    (`git switch -c <type>/<slug>`), commit, push to `origin` (starfish), open
+    the MR. MRs **squash to one commit** onto a **fast-forward-only** linear
     `main` — put the full rationale in the MR description (the squash message
-    defaults to the MR title), and rebase if the branch falls behind. After a
-    merge, sync the mirror: `git push github main`.
+    defaults to the MR title), and rebase if the branch falls behind. (GitHub
+    Actions was the stopgap CI while starfish had no runner — it returns when
+    Vireo open-sources.)
 
 ## Conventions
 
