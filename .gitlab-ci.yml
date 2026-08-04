@@ -1,23 +1,16 @@
 # Vireo CI — unit tests + the clean-install smoke test (Packaging/smoke-test.sh).
 #
-# REQUIRES A macOS RUNNER. Building a SwiftUI/Xcode app and bundling the mbsync/notmuch
-# helpers needs macOS + Xcode + XcodeGen; the smoke/release jobs also need Homebrew
-# (isync, notmuch, dylibbundler). Register a runner on a Mac and tag it `macos`:
-#
+# Runs on a self-hosted macOS runner: a Tart VM (cirruslabs macos-sequoia-xcode)
+# registered to starfish as a shared INSTANCE runner tagged `macos` (2026-08-04).
+# Rebuild it by provisioning the VM —
 #   brew install gitlab-runner xcodegen dylibbundler isync notmuch
+# — then registering an instance runner (Admin ▸ CI/CD ▸ Runners, tag `macos`):
 #   gitlab-runner register --url https://starfish.nationalmachine.io \
-#       --token <project runner token> --executor shell --tag-list macos
-#
-# Until a `macos` runner exists these jobs stay pending — so pipeline creation is
-# DISABLED below (the `workflow:` gate): every push was minting a forever-pending
-# pipeline that made each MR wear a stuck "pipeline pending" badge (Matt, 2026-08-01).
-# CI runs on the GitHub Actions mirror instead (.github/workflows/ci.yml) — link the
-# branch's green run in the MR. When a `macos` runner is registered, delete the
-# `workflow:` block and these jobs come back exactly as they are.
-
-workflow:
-  rules:
-    - when: never
+#       --token <glrt-…> --executor shell \
+#       --env PATH=/opt/homebrew/bin:/opt/homebrew/sbin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin
+# The --env PATH is load-bearing: job shells are non-login and won't find the
+# Homebrew tools otherwise. (GitHub Actions — .github/workflows/ci.yml — was the
+# stopgap CI while starfish had no macOS runner; it returns when Vireo open-sources.)
 
 stages: [test, verify, release]
 
@@ -34,20 +27,31 @@ unit-tests:
   stage: test
   script:
     - xcodegen generate
+    # ad-hoc sign: the Manual "Vireo Dev" identity (project.yml) only exists on
+    # dev Macs, not on the CI runner — mirrors self-smoke.sh's VIREO_ADHOC_SIGN.
     - xcodebuild -project Vireo.xcodeproj -scheme Vireo -configuration Debug
-      -destination 'platform=macOS' -derivedDataPath build/dd-ci test
+      -destination 'platform=macOS' -derivedDataPath build/dd-ci
+      CODE_SIGN_IDENTITY=- test
 
 # ── Clean-install smoke test ─────────────────────────────────────────────────
 # Build Release, stage the bundled helpers, then assert the app is self-contained and
 # indexes mail in a Homebrew-free environment. Catches the whole "works only on the
 # dev's Mac" bug class (mbsync not found, unbundled dylibs, no notmuch config, …).
+#
+# TODO(ci): temporarily `when: manual`. build-helpers.sh needs the FROM-SOURCE
+# helper prefix (mbsync/notmuch/bogofilter built by Packaging/build-tools-src.sh)
+# at ~/Code/Vireo/.tools/prefix — the runner VM doesn't have it yet. Provision it
+# on the runner (or point VIREO_TOOLS_PREFIX at it), then drop `when: manual` so
+# this runs on every verify again.
 clean-install-smoke:
   stage: verify
   needs: [unit-tests]
+  when: manual
   script:
     - xcodegen generate
     - xcodebuild -project Vireo.xcodeproj -scheme Vireo -configuration Release
-      -derivedDataPath build/dd-release -clonedSourcePackagesDirPath build/spm build
+      -derivedDataPath build/dd-release -clonedSourcePackagesDirPath build/spm
+      CODE_SIGN_IDENTITY=- build
     - bash Packaging/build-helpers.sh build/dd-release/Build/Products/Release/Vireo.app
     - bash Packaging/smoke-test.sh build/dd-release/Build/Products/Release/Vireo.app
 

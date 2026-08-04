@@ -41,10 +41,21 @@ final class AppleIntelligenceTests: XCTestCase {
     // MARK: - Schema mapping
 
     #if canImport(FoundationModels)
+    /// FoundationModels is macOS 26+. XCTest invokes `@available` methods
+    /// regardless of the running OS, so without an explicit skip these crash the
+    /// test host on older macOS (e.g. the Sequoia CI runner). Skip there; they run
+    /// for real on macOS 26 (local dev, or a Tahoe runner).
+    private func skipUnlessMacOS26() throws {
+        guard #available(macOS 26.0, *) else {
+            throw XCTSkip("FoundationModels requires macOS 26")
+        }
+    }
+
     /// The classifier's verdict schema — objects, booleans, numbers, strings,
     /// required lists — must map and validate.
     @available(macOS 26.0, *)
     func test_schemaMapping_verdictShape() throws {
+        try skipUnlessMacOS26()
         let schema: [String: Any] = [
             "type": "object",
             "properties": [
@@ -63,6 +74,7 @@ final class AppleIntelligenceTests: XCTestCase {
     /// guard's oneOf) and integers.
     @available(macOS 26.0, *)
     func test_schemaMapping_enumAndArray() throws {
+        try skipUnlessMacOS26()
         let schema: [String: Any] = [
             "type": "object",
             "properties": [
@@ -78,7 +90,8 @@ final class AppleIntelligenceTests: XCTestCase {
 
     /// Unsupported shapes fail loudly, never silently degrade.
     @available(macOS 26.0, *)
-    func test_schemaMapping_rejectsUnknownType() {
+    func test_schemaMapping_rejectsUnknownType() throws {
+        try skipUnlessMacOS26()
         XCTAssertThrowsError(try AppleIntelligenceClient.dynamicSchema(
             name: "bad", json: ["type": "object", "properties": ["x": ["type": "widget"]]]))
     }
@@ -91,6 +104,7 @@ final class AppleIntelligenceTests: XCTestCase {
     /// instead of logging a bogus verdict or a forever-retrying error.
     @available(macOS 26.0, *)
     func test_normalize_contentDeclinesBecomeAbstains() throws {
+        try skipUnlessMacOS26()
         let ctx = LanguageModelSession.GenerationError.Context(debugDescription: "test")
         let language = AppleIntelligenceClient.normalize(.unsupportedLanguageOrLocale(ctx))
         XCTAssertEqual((language as? LLMAbstainError)?.why, "unsupported language")
@@ -113,7 +127,8 @@ final class AppleIntelligenceTests: XCTestCase {
     /// machinery (llm-error + Retry + the once-per-launch requeue) handles them,
     /// and an abstain here would silently rob the message of a verdict forever.
     @available(macOS 26.0, *)
-    func test_normalize_environmentalFailuresStayErrors() {
+    func test_normalize_environmentalFailuresStayErrors() throws {
+        try skipUnlessMacOS26()
         let ctx = LanguageModelSession.GenerationError.Context(debugDescription: "test")
         for error: LanguageModelSession.GenerationError in
             [.rateLimited(ctx), .concurrentRequests(ctx), .assetsUnavailable(ctx), .decodingFailure(ctx)] {
