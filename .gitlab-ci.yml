@@ -38,15 +38,12 @@ unit-tests:
 # indexes mail in a Homebrew-free environment. Catches the whole "works only on the
 # dev's Mac" bug class (mbsync not found, unbundled dylibs, no notmuch config, …).
 #
-# TODO(ci): temporarily `when: manual`. build-helpers.sh needs the FROM-SOURCE
-# helper prefix (mbsync/notmuch/bogofilter built by Packaging/build-tools-src.sh)
-# at ~/Code/Vireo/.tools/prefix — the runner VM doesn't have it yet. Provision it
-# on the runner (or point VIREO_TOOLS_PREFIX at it), then drop `when: manual` so
-# this runs on every verify again.
+# Stages from the FROM-SOURCE helper prefix at ~/Code/Vireo/.tools/prefix
+# (Packaging/build-tools-src.sh output, provisioned once on the runner VM) — NOT
+# Homebrew, whose binaries target the build machine's OS (see build-helpers.sh).
 clean-install-smoke:
   stage: verify
   needs: [unit-tests]
-  when: manual
   script:
     - xcodegen generate
     - xcodebuild -project Vireo.xcodeproj -scheme Vireo -configuration Release
