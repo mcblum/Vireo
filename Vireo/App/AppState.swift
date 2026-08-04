@@ -1464,20 +1464,25 @@ final class AppState: ObservableObject {
         // covers). Best-effort ordering, not a guarantee: the filing
         // GUARANTEE for visibility verbs is the sweep above.
         //
-        // Workflows (incl. §8 notification pipelines): evaluate the lastmod
-        // window, at-most-once per message per workflow (durable seen-watermark),
-        // notify banners batched per workflow per tick. Detached; overlapped
-        // ticks coalesce into a follow-up pass. Runs on QUIET passes too
-        // (near-free: one revision read when nothing moved) so an arrival
-        // missed under an overlap is caught within one sync interval, not at
-        // the whim of the next changed pass. Also the completion pass for
-        // everything the sweep deferred (llm workflows, backfills, overlaps).
-        Task { await runWorkflows() }
-        // Nest notifications: announce new unread matches. Detached; the first
-        // pass after launch primes silently. After workflows so a swept-away
-        // arrival is less likely to banner for a nest it just left.
-        if changed {
-            Task { await nestNotifier.check(nests: savedSearches, notmuch: notmuch) }
+        // Workflows (incl. §8 notification pipelines): evaluate the fresh-
+        // marked lastmod window, at-most-once per message per workflow
+        // (durable seen-watermark), notify banners batched per workflow per
+        // tick. Overlapped ticks coalesce into a follow-up pass. Runs on
+        // QUIET passes too (near-free: one revision read when nothing moved)
+        // so an arrival missed under an overlap is caught within one sync
+        // interval. Also the completion pass for everything the sweep
+        // deferred (llm workflows, backfills, overlaps).
+        //
+        // ONE chained task, order load-bearing: nest notifications consume
+        // the same `vireo::fresh` markers the workflow windows do (they run
+        // unconditionally, not just on changed passes, so a late-caught
+        // overlap arrival still banners), and the STRIP must run only after
+        // both consumers have — mid-tick arrivals keep their marker for the
+        // next window (bounded by workflowLastArrivalRev).
+        Task {
+            await runWorkflows()
+            await nestNotifier.check(nests: savedSearches, notmuch: notmuch)
+            await clearFreshArrivalMarkers()
         }
         // The assistant's LLM review is the slow part (model calls), so run it DETACHED:
         // the list already shows the mail; verdict badges fill in when it finishes.
@@ -2977,6 +2982,10 @@ final class AppState: ObservableObject {
     let workflowActivity = WorkflowActivityLog()
     /// Engine overlap guard — one evaluation pass at a time.
     var workflowRunInFlight = false
+    /// Highest revision the FULL arrival pass has processed — the fresh-marker
+    /// strip (clearFreshArrivalMarkers) clears `vireo::fresh` only up to here,
+    /// so an arrival landing mid-tick keeps its marker for the next window.
+    var workflowLastArrivalRev: Int?
     /// A workflow tick arrived while a pass was running — re-run when it ends.
     var workflowRerunRequested = false
     /// Test seam for the workflow `llm` action: substitute a fake model

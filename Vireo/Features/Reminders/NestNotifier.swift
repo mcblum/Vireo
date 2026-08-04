@@ -30,7 +30,15 @@ final class NestNotifier {
             let prior = seen[nest.name]
             seen[nest.name, default: []].formUnion(threads.map(\.topMessageID))
             guard let prior else { continue }   // first pass primes silently
-            let fresh = threads.filter { !prior.contains($0.topMessageID) }
+            // Announce only threads carrying the fresh-arrival marker: the
+            // seen-set alone couldn't tell a new message from OLD mail newly
+            // MATCHING the query — the v4 re-screen heal re-tagged weeks-old
+            // unread mail into notify nests and every one announced as if
+            // just sent (field find 2026-08-04). Old mail drifting into a
+            // nest is silently adopted (the formUnion above), never bannered.
+            let fresh = threads.filter {
+                !prior.contains($0.topMessageID) && $0.tags.contains(NotmuchClient.freshTag)
+            }
             guard !fresh.isEmpty else { continue }
             await Self.post(nest: nest, fresh: fresh)
         }

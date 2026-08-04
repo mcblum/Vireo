@@ -241,13 +241,17 @@ extension AppState {
     private func runWorkflowsPass(mode: WorkflowPassMode) async {
         workflowState.retain(ids: workflows.map(\.id))
         let active = workflows.filter { $0.enabled && !$0.needsNewerVireo && $0.trigger.isIndexDriven }
-        guard !active.isEmpty else { return }
         // Sweep: workflows that ask the model are never executed pre-render —
         // discovered only so stopProcessing bookkeeping stays in array order.
         let deferredIDs: Set<UUID> = mode == .sweep
             ? Set(active.filter(\.hasLLMActions).map(\.id)) : []
-        if mode == .sweep, deferredIDs.count == active.count { return }   // nothing sweepable
+        if mode == .sweep, deferredIDs.isEmpty == false, deferredIDs.count == active.count { return }
         guard let rev = (try? await notmuch.databaseRevision()) ?? nil else { return }
+        // Recorded even when no workflow is active: the fresh-marker strip is
+        // gated on this, and markers must never accumulate store-wide just
+        // because the user has no workflows (the nest notifier reads them too).
+        if mode == .full { workflowLastArrivalRev = rev.revision }
+        guard !active.isEmpty else { return }
 
         // Which messages are NEW to each workflow since its watermark.
         var freshByWorkflow: [UUID: [String]] = [:]
@@ -264,7 +268,14 @@ extension AppState {
                 continue
             }
             guard rev.revision > mark.lastmod else { continue }
-            let selector = "(\(workflowMatchSelector(wf))) and lastmod:\(mark.lastmod + 1)..\(rev.revision)"
+            // `tag:vireo::fresh` is load-bearing: the lastmod window alone
+            // fires on RETAGS (the v4 re-screen heal bumped 90k old messages
+            // into every workflow's window — notify pipelines announced
+            // weeks-old mail, 2026-08-04). Fresh = genuinely new to the
+            // store, stamped by new.tags, stripped after the tick's
+            // consumers run (see clearFreshArrivalMarkers).
+            let selector = "(\(workflowMatchSelector(wf))) and tag:\(NotmuchClient.freshTag)"
+                + " and lastmod:\(mark.lastmod + 1)..\(rev.revision)"
             let ids = (try? await notmuch.messageIDs(matching: selector,
                                                      limit: Self.workflowArrivalCap,
                                                      lane: .background)) ?? []
@@ -331,6 +342,19 @@ extension AppState {
         for wf in active where workflowState.watermark(for: wf.id)?.dbUUID == rev.uuid {
             workflowState.advance(wf.id, to: rev.revision)
         }
+    }
+
+    /// Strip `vireo::fresh` from everything the arrival tick's consumers have
+    /// now seen (the workflow pass and the nest notifier — the caller
+    /// sequences this AFTER both). Bounded by the pass's processed revision:
+    /// a message arriving mid-tick keeps its marker for the next window.
+    /// Without the strip the marker would eventually cover the whole store
+    /// and mean nothing.
+    func clearFreshArrivalMarkers() async {
+        guard let rev = workflowLastArrivalRev else { return }
+        try? await notmuch.tag(remove: [NotmuchClient.freshTag],
+                               matching: "tag:\(NotmuchClient.freshTag) and lastmod:..\(rev)",
+                               lane: .background)
     }
 
     /// The workflow's condition compiled to notmuch with the SEARCH BAR's

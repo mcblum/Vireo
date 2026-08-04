@@ -46,6 +46,14 @@ actor NotmuchClient {
     /// the Gmail model: snoozed mail is out of sight while BROWSING (inbox,
     /// folders, nests, badges), but a DELIBERATE search finds it. The caller is
     /// the one who knows the user's intent, so it's a flag, not query sniffing.
+    /// Stamped by `notmuch new` (new.tags) on messages genuinely NEW to the
+    /// store, consumed by the arrival tick (workflow windows + nest banners),
+    /// stripped once the tick's consumers have run. Exists because "message
+    /// received" was implemented as "lastmod moved" — and any mass retag
+    /// (the v4 re-screen heal: 90k messages) then impersonated a mass
+    /// arrival, firing notify pipelines over weeks-old mail (2026-08-04).
+    nonisolated static let freshTag = "vireo::fresh"
+
     nonisolated static func excluding(_ query: NotmuchQuery, includeSnoozed: Bool = false) -> String {
         let base = query.string
         // Naming a tag EXACTLY opts the view into it (same contract as notmuch's

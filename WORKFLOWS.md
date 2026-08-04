@@ -126,7 +126,16 @@ v1 shipped ONE trigger; the enum exists so more slot in without migration.
 
 `messageReceived` semantics (the NestNotifier/pipeline machinery, generalized):
 - Evaluated once per index tick over the lastmod window (the splice pipeline
-  already computes changed threads — reuse it; no whole-store rescans).
+  already computes changed threads — reuse it; no whole-store rescans) —
+  **ANDed with the `vireo::fresh` arrival marker since 0.0.58** (stamped by
+  `new.tags` on messages genuinely new to the store, stripped once the
+  tick's consumers run). The lastmod window alone fired on RETAGS: the v4
+  re-screen heal bumped 90k old messages into every workflow's window and
+  notify pipelines announced weeks-old mail (field find 2026-08-04).
+  Consequences: mass retags of any origin can never impersonate arrivals;
+  and an adoption re-inboxing a KNOWN message no longer fires
+  `messageReceived` (it isn't new to the store — the spec's own words).
+  Nest notifications consume the same marker (NestNotifier).
 - **Two-phase since 0.0.57 (no-flash filing; whole-firing shape owner-ruled
   2026-08-03).** Phase one is the *visibility sweep*: the same arrival pass
   run inline inside the index tick BEFORE the `inboxVersion` bump, so a
