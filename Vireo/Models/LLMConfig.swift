@@ -239,4 +239,11 @@ struct LLMActivity: Codable, Identifiable {
     /// One-line, notification-style summary of the message (Apple-style), when the
     /// summaries option is on. nil = not generated.
     var summary: String? = nil
+    /// The canonical MailKind slug (e.g. "receipt") for NON-spam mail — the durable
+    /// watermark behind the `kind/<slug>` notmuch tag (the Flocks). nil for spam and
+    /// for pre-taxonomy entries (the backlog migration fills those from `category`).
+    var kind: String? = nil
+    /// True when the USER explicitly chose this message's Flock (the `kind-user` tag) —
+    /// ground truth; no automatic pass may overwrite it. nil = automatic / back-compat.
+    var kindUserDecided: Bool? = nil
 }

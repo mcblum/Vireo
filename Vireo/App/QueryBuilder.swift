@@ -95,6 +95,13 @@ struct QueryBuilder {
             let base = NotmuchQuery.freeText(saved.query)
             return saved.inboxOnly ? base.and(.tag("inbox")) : base
         }
+        // A Flock: the built-in mail-kind nests. `kind:<slug>` → its `kind/<slug>`
+        // tag. Not a SavedSearch (undeletable, no chip/text definition), so — like
+        // Fallen/Snoozed — it gets its own arm instead of a stored entry.
+        if let sel = id, sel.hasPrefix("kind:"),
+           let kind = MailKind(rawValue: String(sel.dropFirst("kind:".count))) {
+            return .tag(kind.tag)
+        }
         // A Nest group: the members' stored compiled queries, unioned at
         // resolve time (each arm keeps its own Inbox Only narrowing, so the
         // union agrees with the members' badges and Mark All as Read). An
@@ -177,6 +184,12 @@ struct QueryBuilder {
         if let sel = sidebarSelection, sel.hasPrefix("saved:"),
            let saved = savedSearches.first(where: { $0.id == sel }),
            !saved.inboxOnly,
+           let exclusion = allMailFolderExclusion(unless: q.string) {
+            q = q.and(.freeText(exclusion))
+        }
+        // Flocks are all-mail nests too — exclude Trash/Spam/Sent so a kind never
+        // surfaces trashed/spam/sent mail (the same guard the saved-search nests use).
+        if let sel = sidebarSelection, sel.hasPrefix("kind:"),
            let exclusion = allMailFolderExclusion(unless: q.string) {
             q = q.and(.freeText(exclusion))
         }

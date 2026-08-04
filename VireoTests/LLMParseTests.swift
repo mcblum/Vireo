@@ -87,6 +87,18 @@ final class LLMParseTests: XCTestCase {
         XCTAssertNil(try XCTUnwrap(LLMClassifier.parse(#"{"spam": false, "confidence": 0.1}"#)).summary)
     }
 
+    // MARK: kind (the Flock label the enum-constrained schema now returns)
+
+    func test_parse_extractsKindWhenPresent() throws {
+        let p = try XCTUnwrap(LLMClassifier.parse(
+            #"{"spam": false, "confidence": 0.1, "reason": "order shipped", "kind": "receipt"}"#))
+        XCTAssertEqual(p.kind, "receipt")
+    }
+
+    func test_parse_kindIsNilWhenAbsent() throws {
+        XCTAssertNil(try XCTUnwrap(LLMClassifier.parse(#"{"spam": true, "confidence": 0.9}"#)).kind)
+    }
+
     func test_cleanSummary_treatsBlankAsNil() {
         XCTAssertNil(LLMClassifier.cleanSummary("   \n  "))
         XCTAssertNil(LLMClassifier.cleanSummary(nil))

@@ -1260,6 +1260,24 @@ struct MessageListView: View {
             } label: {
                 Label("Treat Sender", systemImage: "person.crop.circle.badge.questionmark")
             }
+            // Change Flock — correct the assistant's mail-kind. The row has only a
+            // display sender, so the "Always File …" rule resolves the address lazily.
+            if actions.showsChangeFlock {
+                Menu {
+                    ChangeFlockItems(current: actions.currentKind, senderLabel: "This Sender") { kind, remember in
+                        if remember {
+                            Task {
+                                let addr = await state.senderAddress(ofMessageID: thread.topMessageID)
+                                state.setMessageKind(messageID: thread.topMessageID, kind: kind, sender: addr, remember: true)
+                            }
+                        } else {
+                            state.setMessageKind(messageID: thread.topMessageID, kind: kind, sender: nil, remember: false)
+                        }
+                    }
+                } label: {
+                    Label("Change Flock", systemImage: "square.grid.2x2")
+                }
+            }
             Divider()
             if thread.hasDraft {
                 // The thread holds an unsent draft — offer the draft verbs

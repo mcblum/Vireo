@@ -19,8 +19,13 @@ struct SidebarView: View {
     @AppStorage("sidebarSectionOrder") private var sectionOrderCSV = ""
     /// Smart-mailbox row order (drag to rearrange), persisted.
     @AppStorage("smartMailboxOrder") private var smartOrderCSV = ""
+    /// Hidden Flock slugs (comma-joined), persisted. View-level UI state: hiding a
+    /// flock only hides its sidebar row — the `kind/*` tags and counts are untouched.
+    @AppStorage("hiddenFlocks") private var hiddenFlocksCSV = ""
+    /// Reveal the hidden flocks in place (the Folders "Show hidden" pattern).
+    @State private var showHiddenFlocks = false
 
-    private static let canonicalSections = ["accounts", "folders", "nests"]
+    private static let canonicalSections = ["accounts", "folders", "nests", "flocks"]
 
     /// Stored order, tolerant of junk: unknown ids drop, missing ones append
     /// in canonical order (so a future section slots in without migration).
@@ -122,6 +127,7 @@ struct SidebarView: View {
                     switch section {
                     case "accounts": accountsSection(index: si)
                     case "folders":  foldersSection(index: si)
+                    case "flocks":   flocksSection(index: si)
                     default:         searchesSection(index: si)
                     }
                 }
@@ -829,10 +835,76 @@ struct SidebarView: View {
         collapsedSectionsCSV = set.sorted().joined(separator: ",")
     }
 
+    private func isFlockHidden(_ kind: MailKind) -> Bool {
+        hiddenFlocksCSV.split(separator: ",").map(String.init).contains(kind.rawValue)
+    }
+    private func setFlockHidden(_ kind: MailKind, _ hidden: Bool) {
+        var set = Set(hiddenFlocksCSV.split(separator: ",").map(String.init))
+        if hidden { set.insert(kind.rawValue) } else { set.remove(kind.rawValue) }
+        hiddenFlocksCSV = set.sorted().joined(separator: ",")
+    }
+
     /// Header text + rotating chevron, one full-width hit target.
     private func collapsibleHeader(_ title: String, section id: String) -> some View {
         CollapsibleSectionHeader(title: title, collapsed: sectionCollapsed(id)) {
             toggleSection(id)
+        }
+    }
+
+    // MARK: - Flocks section (AI mail-kind nests)
+
+    /// The AI "Flocks": the built-in mail-kind nests (Personal, Receipt, …), present
+    /// only when the assistant is configured (no kinds exist otherwise). Each row is a
+    /// `kind:<slug>` selection backed by a `kind/<slug>` notmuch tag; individually
+    /// hideable, with a Folders-style "Show N hidden" reveal to bring them back.
+    @ViewBuilder private func flocksSection(index: Int) -> some View {
+        if state.llm.isConfigured {
+            collapsibleHeader("FLOCKS", section: "flocks")
+                .modifier(ReorderGapVisuals(id: "section:flocks", container: .sections,
+                                            index: index, drag: dragState))
+                .onDrop(of: [.text], delegate: SectionHeaderDropDelegate(
+                    index: index, drag: dragState, accountDropContainer: nil,
+                    containerActive: $dropContainerActive,
+                    onMoveAccountIn: handleMoveInto,
+                    onMoveSection: { id, _, idx in
+                        moveSection(id: String(id.dropFirst("section:".count)), toIndex: idx)
+                    }))
+            if !sectionCollapsed("flocks") {
+                Group {
+                    ForEach(MailKind.flocks, id: \.self) { kind in
+                        if showHiddenFlocks || !isFlockHidden(kind)
+                            || state.sidebarSelection == "kind:\(kind.rawValue)" {
+                            flockRow(kind)
+                        }
+                    }
+                    // Reveal / re-hide the hidden flocks in place (the Folders pattern).
+                    let hiddenCount = MailKind.flocks.filter(isFlockHidden).count
+                    if hiddenCount > 0 {
+                        SidebarRow(title: showHiddenFlocks ? "Hide hidden flocks" : "Show \(hiddenCount) hidden",
+                                   icon: showHiddenFlocks ? "eye.slash" : "eye", selected: false) {
+                            showHiddenFlocks.toggle()
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// One Flock row: the kind's neutral glyph, its unread badge, and a Mark-all /
+    /// Hide context menu. A hidden flock reads dimmed while the reveal is on.
+    private func flockRow(_ kind: MailKind) -> some View {
+        let id = "kind:\(kind.rawValue)"
+        let hidden = isFlockHidden(kind)
+        return SidebarRow(title: kind.title, icon: kind.icon,
+                          selected: state.sidebarSelection == id,
+                          badge: unreadCounter.kindUnread[kind.rawValue]) {
+            state.sidebarSelection = id
+        }
+        .opacity(hidden ? 0.45 : 1)
+        .contextMenu {
+            Button("Mark All as Read") { state.markAllRead(sidebarID: id) }
+            Divider()
+            Button(hidden ? "Show Flock" : "Hide Flock") { setFlockHidden(kind, !hidden) }
         }
     }
 

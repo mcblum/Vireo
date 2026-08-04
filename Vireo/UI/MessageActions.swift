@@ -70,6 +70,12 @@ struct MessageActions {
     /// in browser"). Consumed ONLY by `headerUnsubscribe`: menus keep the
     /// live verb so retry is never blocked.
     var pendingHandOffNote: String? = nil
+    /// The assistant is configured, so Flocks (and thus the Change-Flock correction)
+    /// exist. Resolved from `llm.isConfigured` at menu-open time.
+    var flocksEnabled: Bool = false
+    /// The message's current Flock (its `kind/*` tag), or nil — so the submenu can
+    /// disable the one it is already in.
+    var currentKind: MailKind? = nil
 
     // MARK: - Collapses
 
@@ -89,6 +95,9 @@ struct MessageActions {
     /// copy and would no-op or corrupt state on vault-only mail. Reading is
     /// unaffected — this governs the ACTION surfaces only.
     var showsTriage: Bool { !isDraft && !isFallen }
+    /// The "Change Flock" correction — offered on a single, live, triageable message
+    /// when the assistant is on. Multi-select, drafts, and fallen mail don't get it.
+    var showsChangeFlock: Bool { flocksEnabled && showsTriage && count == 1 }
 
     // MARK: - State-toggling verbs
 

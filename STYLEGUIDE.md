@@ -168,6 +168,31 @@ starts at the same left edge; group members sit one `indent` deeper
 (`Theme.sidebarMemberIndent`, 10 — a subtle Notion-style step, not a full
 column).
 
+**Sidebar sections & Flocks** — the strip is an ordered, individually-collapsible
+set: `accounts`, `folders`, `nests`, `flocks` (`SidebarView.canonicalSections`;
+order + collapse persist via `@AppStorage`, tolerant-merged so a new section slots
+in without migration). **Flocks** are the AI mail-kind nests — `MailKind.flocks`
+rendered as `kind:<slug>` selections over `kind/<slug>` notmuch tags — shown only
+when `state.llm.isConfigured`. Each is a plain `SidebarRow` (neutral glyph from
+`MailKind.icon`, unread pill from `UnreadCounter.kindUnread`); **no new component**.
+Individually hideable from the row's context menu (persisted in
+`@AppStorage("hiddenFlocks")`), with a "Show N hidden" reveal row reusing the
+Folders `eye`/`eye.slash` pattern. `.other` is never a Flock. Naming: "Flocks" is
+a feature-noun (like Nests/Fallen), the product's taxonomy — not the decorative
+bird wordplay DESIGN rule 4 bars from everyday copy.
+
+**Correcting a Flock** — `ChangeFlockItems` (`UI/ChangeFlockItems.swift`, embed in a
+`Menu`; cloned from `MoveToFolderItems`, so it takes `state`/inputs explicitly, never
+`@EnvironmentObject`) is the "Change Flock" submenu in the reader overflow (`…`) and the
+list context menu, gated on `MessageActions.showsChangeFlock`. Picking a Flock re-files
+THIS message via `AppState.setMessageKind` — an interactive-lane `kind/<slug>` write
+stamped `kind-user`, the ground-truth marker that mirrors `llm-user` (no automatic pass
+overwrites it; heal/reset/backfill all respect it). The nested "Always File … Here" writes
+a `SenderKindStore` rule that deterministically overrides the model's kind for that sender
+on future mail (the kind analog of the spam `SenderRuleStore`). Action icon is
+`square.grid.2x2` — never a bird (DESIGN rule 4). Prompt rule: a message is `receipt` only
+when it states a specific money amount; an amount-less order/shipping update is `notification`.
+
 ### Inputs (forms)
 
 | Component | File | Use it for |

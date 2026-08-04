@@ -552,6 +552,9 @@ final class AppState: ObservableObject {
             refreshMail: { [weak self] in self?.refreshMail() }))
     var spamFilter: SpamFilter { spamPipeline.spamFilter }
     let senderOverrides = SenderOverrideStore()
+    /// Per-sender FLOCK rulings — "mail from this address is always kind X" (the kind
+    /// analog of senderRules). Set by the "Change Flock ▸ … · Always file here" correction.
+    let senderKinds = SenderKindStore()
     /// Reader view-state memory: per-thread within the session, per-sender as
     /// an explicit standing rule (see ReaderViewMemoryStore).
     let readerViewMemory = ReaderViewMemoryStore()
@@ -783,7 +786,7 @@ final class AppState: ObservableObject {
     /// engine. Views observe it directly (`.environmentObject(state.assistant)`).
     private(set) lazy var assistant = AssistantEngine(
         notmuch: notmuch, llmActivity: llmActivity, senderRules: senderRules,
-        folders: folderStore,
+        senderKinds: senderKinds, folders: folderStore,
         hooks: .init(
             llm: { [weak self] in self?.llm ?? .default },
             setLLM: { [weak self] in self?.llm = $0 },   // didSet persists + rebuilds the pipeline
@@ -1622,7 +1625,8 @@ final class AppState: ObservableObject {
             scope: { [weak self] in
                 guard let self else { return .init(groups: [], accounts: [], nests: []) }
                 return .init(groups: self.groups + [self.allAccountsGroup],
-                             accounts: self.accounts, nests: self.savedSearches)
+                             accounts: self.accounts, nests: self.savedSearches,
+                             countKinds: self.llm.isConfigured)
             },
             allMailExclusion: { [weak self] in self?.allMailFolderExclusion(unless: $0) }))
     func refreshUnreadCounts() { unreadCounter.refresh() }
@@ -3398,7 +3402,9 @@ final class AppState: ObservableObject {
                        // Grey Report Spam… when the forensics already know there is
                        // nowhere real to send one (nil = unknown → stays enabled).
                        reportAbuseEnabled: abuseReportEngine.reportability(for: m) ?? true,
-                       pendingHandOffNote: sub.flatMap { unsubscribeEngine.acknowledgedHandOffs[$0.id]?.label })
+                       pendingHandOffNote: sub.flatMap { unsubscribeEngine.acknowledgedHandOffs[$0.id]?.label },
+                       flocksEnabled: llm.isConfigured,
+                       currentKind: MailKind.allCases.first { m.tags.contains($0.tag) })
     }
 
     /// Thread-row variant (list surfaces). The row's `ThreadSummary` already
@@ -3429,7 +3435,9 @@ final class AppState: ObservableObject {
                        reportAbuseEnabled: count == 1 && t.total == 1
                            ? (abuseReportEngine.reportability(messageID: t.topMessageID) ?? true)
                            : true,
-                       pendingHandOffNote: sub.flatMap { unsubscribeEngine.acknowledgedHandOffs[$0.id]?.label })
+                       pendingHandOffNote: sub.flatMap { unsubscribeEngine.acknowledgedHandOffs[$0.id]?.label },
+                       flocksEnabled: llm.isConfigured,
+                       currentKind: MailKind.allCases.first { t.tags.contains($0.tag) })
     }
 
     /// The recorded subscription behind a message's sender (exact address
@@ -3437,6 +3445,19 @@ final class AppState: ObservableObject {
     /// surfaces' action payload.
     func knownSubscription(for m: ParsedMessage) -> Subscription? {
         subscriptions.items[m.from.address.lowercased()]
+    }
+
+    /// Correct a message's Flock: re-file it (user = ground truth) and, when `remember`,
+    /// pin the sender to this kind so future mail files here without a model guess. A
+    /// local metadata edit — an interactive-lane tag write, then a list re-query so the
+    /// message leaves its old Flock and the sidebar badges follow.
+    func setMessageKind(messageID mid: String, kind: MailKind, sender: String?, remember: Bool) {
+        if remember, let sender, !sender.isEmpty { senderKinds.set(sender, kind) }
+        Task {
+            await assistant.userSetKind(messageID: mid, kind: kind)
+            inboxVersion += 1
+            refreshUnreadCounts()
+        }
     }
 
     /// Thread-row variant: summaries carry display AUTHORS, not addresses, so

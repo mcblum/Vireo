@@ -43,6 +43,19 @@ rule, not a preference).
 Never launch a second Vireo against the real maildir (SingleInstanceLock exists
 because a dev build beside the release corrupted state once).
 
+## Release branches
+
+Version work lands on a **release branch**, never directly on `main`. For version
+`X.Y.Z`, cut `release/X.Y.Z` off `main` and push *that* branch; open its MR to
+`main` only when the version is ready to ship (merge → CI green → cut). When a
+version's changes want scoping into independent, separately-reviewable pieces,
+branch `feat/X.Y.Z-<slug>` off the release branch and merge each back into
+`release/X.Y.Z` — still nothing straight to `main`. `main` stays protected +
+FF-only; `release/X.Y.Z` is the integration point. Dotted versions match the
+tags/appcast/ReleaseNotes; sub-features live under `feat/` so they never collide
+with the `release/X.Y.Z` ref (a `release/X.Y.Z/...` child ref can't exist while
+`release/X.Y.Z` does).
+
 ## The ten rules agents break most often
 
 1. Code that runs without a user gesture passes `lane: .background` on every

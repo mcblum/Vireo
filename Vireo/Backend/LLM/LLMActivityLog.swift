@@ -188,8 +188,54 @@ final class LLMActivityLog: ObservableObject {
         filled.outcome = entry.outcome
         filled.raw = entry.raw
         filled.summary = entry.summary
+        filled.kind = entry.kind
+        filled.kindUserDecided = entry.kindUserDecided
         byMessage[mid] = filled
         for i in recent.indices where recent[i].messageID == mid { recent[i] = filled }
+        revision += 1
+        persist()
+    }
+
+    /// Stamp canonical kind slugs onto existing entries — the one-time Flock backfill
+    /// upgrading pre-taxonomy verdicts. Only fills entries whose `kind` is still empty
+    /// (never overwrites a fresh classification); persists once.
+    func stampKinds(_ slugByMessage: [String: String]) {
+        guard !slugByMessage.isEmpty else { return }
+        var changed = false
+        for (mid, slug) in slugByMessage {
+            if var entry = byMessage[mid], entry.kind == nil {
+                entry.kind = slug
+                byMessage[mid] = entry
+                changed = true
+            }
+        }
+        for i in recent.indices {
+            guard let mid = recent[i].messageID, recent[i].kind == nil, let slug = slugByMessage[mid] else { continue }
+            recent[i].kind = slug
+        }
+        if changed { persist() }
+    }
+
+    /// Record the user's explicit Flock choice — ground truth (the kind analog of
+    /// `setUserDecision`). Upserts: a Flock can be corrected even on mail the assistant
+    /// never reviewed. Marks `kindUserDecided` so no automatic pass overwrites it.
+    func setUserKind(messageID mid: String, slug: String) {
+        if var entry = byMessage[mid] {
+            entry.kind = slug
+            entry.kindUserDecided = true
+            byMessage[mid] = entry
+        } else {
+            var e = LLMActivity(date: Date(), from: "", subject: "", messageID: mid,
+                                model: "user", verdict: "summary", confidence: nil,
+                                category: nil, reason: nil, latencyMs: nil)
+            e.kind = slug
+            e.kindUserDecided = true
+            byMessage[mid] = e
+        }
+        for i in recent.indices where recent[i].messageID == mid {
+            recent[i].kind = slug
+            recent[i].kindUserDecided = true
+        }
         revision += 1
         persist()
     }

@@ -20,6 +20,15 @@ struct ReleaseNote: Identifiable {
 enum ReleaseNotes {
     static let all: [ReleaseNote] = [
         ReleaseNote(
+            version: "0.0.58",
+            date: "August 2026",
+            headline: "Your inbox sorts itself into flocks \u{2014} and you get the last word",
+            changes: [
+                "Flocks. When the assistant is on, it sorts your mail by KIND \u{2014} Personal, Calendar, Security, Receipt, Travel, Newsletter, Promotion, Notification \u{2014} into a new FLOCKS section in the sidebar. Click a flock to see just that kind of mail, each with its own unread count. Hide the ones you don\u{2019}t care about (right-click \u{25B8} Hide) and bring them back from \u{201C}Show hidden.\u{201D} The moment you turn it on, your already-reviewed mail files into flocks too \u{2014} no waiting.",
+                "Wrong flock? You decide. Right-click any message \u{2014} or use the reader\u{2019}s \u{2026} menu \u{2014} and Change Flock re-files it on the spot. Choose \u{201C}Always File This Sender Here\u{201D} and every future message from that sender lands in the right flock automatically, with no model guesswork. What you set by hand is the last word \u{2014} the assistant never overrides it.",
+                "Receipts mean money. A message files as a Receipt only when it actually names an amount \u{2014} an order confirmation or shipping update with no dollar figure is a Notification now, not a receipt.",
+            ]),
+        ReleaseNote(
             version: "0.0.57",
             date: "August 2026",
             headline: "Mail files itself before you see it \u{2014} and pictures just work",

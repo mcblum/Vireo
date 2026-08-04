@@ -1003,6 +1003,17 @@ struct ReaderView: View {
                     advancePastCurrent()
                 }
             }
+            // Change Flock — correct the assistant's mail-kind for this message; the
+            // nested "Always File … Here" pins the sender. Assistant-only.
+            let flockActions = state.messageActions(for: m)
+            if flockActions.showsChangeFlock {
+                Menu("Change Flock") {
+                    ChangeFlockItems(current: flockActions.currentKind, senderLabel: m.from.address) { kind, remember in
+                        state.setMessageKind(messageID: m.id, kind: kind,
+                                             sender: remember ? m.from.address : nil, remember: remember)
+                    }
+                }
+            }
             Divider()
             Button(focused ? "Archive Message" : "Archive Thread") {
                 if focused { state.archive(messageID: m.id) } else { state.archiveThread(messageID: m.id) }

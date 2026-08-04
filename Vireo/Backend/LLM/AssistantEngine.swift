@@ -55,6 +55,7 @@ final class AssistantEngine: ObservableObject {
     private let notmuch: NotmuchClient
     private let llmActivity: LLMActivityLog
     private let senderRules: SenderRuleStore
+    private let senderKinds: SenderKindStore
     private let folders: FolderStore
     private let hooks: Hooks
     /// See catchUpAssistant: errored mail re-queues once per launch.
@@ -68,10 +69,12 @@ final class AssistantEngine: ObservableObject {
     private var llm: LLMConfig { hooks.llm() }
 
     init(notmuch: NotmuchClient, llmActivity: LLMActivityLog,
-         senderRules: SenderRuleStore, folders: FolderStore, hooks: Hooks) {
+         senderRules: SenderRuleStore, senderKinds: SenderKindStore,
+         folders: FolderStore, hooks: Hooks) {
         self.notmuch = notmuch
         self.llmActivity = llmActivity
         self.senderRules = senderRules
+        self.senderKinds = senderKinds
         self.folders = folders
         self.hooks = hooks
     }
@@ -144,7 +147,11 @@ final class AssistantEngine: ObservableObject {
                       },
                       onAbstain: { [weak self] mid in
                           await self?.markReviewedWithoutVerdict(messageID: mid)
-                      })
+                      },
+                      onKind: { [weak self] mid, slug in
+                          await self?.applyKindTag(messageID: mid, slug: slug)
+                      },
+                      senderKinds: senderKinds.snapshot())
     }
 
     // MARK: - The sender-rule gate
@@ -204,6 +211,28 @@ final class AssistantEngine: ObservableObject {
                                lane: .background)
     }
 
+    /// Persist a message's mail-KIND as its `kind/<slug>` notmuch tag — the durable,
+    /// queryable signal behind the Flocks. Mutually exclusive: a message has at most
+    /// one kind, so every other `kind/*` tag is cleared in the same write. `slug` is
+    /// already a validated MailKind raw value (the classifier never reports `.other`).
+    func applyKindTag(messageID mid: String, slug: String) async {
+        let others = MailKind.allCases.map(\.tag).filter { $0 != "kind/\(slug)" }
+        // Automatic path: never clobber a Flock the user chose by hand (`kind-user`).
+        try? await notmuch.tag(add: ["kind/\(slug)"], remove: others,
+                               matching: NotmuchClient.idTerm(mid) + " and not tag:kind-user",
+                               lane: .background)
+    }
+
+    /// The user's explicit Flock choice — ground truth. Interactive lane (a gesture),
+    /// mutually exclusive, and stamped `kind-user` so no automatic pass overwrites it.
+    /// Also records the choice in the durable store (so it survives a maildir re-download).
+    func userSetKind(messageID mid: String, kind: MailKind) async {
+        let others = MailKind.allCases.map(\.tag).filter { $0 != kind.tag }
+        try? await notmuch.tag(add: [kind.tag, "kind-user"], remove: others,
+                               matching: NotmuchClient.idTerm(mid))   // interactive lane (default)
+        llmActivity.setUserKind(messageID: mid, slug: kind.rawValue)
+    }
+
     /// Watermark an ABSTAINED message (the model declined its content — a
     /// guardrail trip, an unsupported language) as seen WITHOUT a verdict:
     /// `llm-reviewed` only. No `llm-spam`/`llm-ham` — an abstention is not a
@@ -248,7 +277,69 @@ final class AssistantEngine: ObservableObject {
         if healed > 0 {
             DebugLog.log("assistant: healed \(healed) already-reviewed message(s) from the verdict store — no model calls")
         }
+        // Re-apply Flock tags too: a maildir re-download erases `kind/*` like it does
+        // `llm-*`. Bucket by kind and batch — no model calls. Legacy entries (pre-kind
+        // field) fold their old free-text category through the normalizer.
+        await reapplyKindTags(ids)
         return virgin
+    }
+
+    /// Batch-apply the `kind/<slug>` tag for each id whose stored verdict implies a
+    /// nestable kind — shared by heal (after a tag wipe) and the one-time backlog
+    /// backfill. No model calls; mutually exclusive per message.
+    func reapplyKindTags(_ ids: [String]) async {
+        var auto: [String: [String]] = [:]     // model / legacy kinds
+        var user: [String: [String]] = [:]     // user-chosen (re-stamped kind-user)
+        for mid in ids {
+            guard let entry = llmActivity.byMessage[mid],
+                  let slug = Self.persistedKindSlug(entry) else { continue }
+            if entry.kindUserDecided == true { user[slug, default: []].append(mid) }
+            else { auto[slug, default: []].append(mid) }
+        }
+        for (slug, mids) in user { await applyKindBucket(slug, mids, userDecided: true) }
+        for (slug, mids) in auto { await applyKindBucket(slug, mids, userDecided: false) }
+    }
+
+    /// Batch-tag one kind slug over `mids` (200/write). Automatic writes never clobber a
+    /// `kind-user` message; user-decided writes re-stamp `kind-user` unconditionally.
+    private func applyKindBucket(_ slug: String, _ mids: [String], userDecided: Bool) async {
+        let others = MailKind.allCases.map(\.tag).filter { $0 != "kind/\(slug)" }
+        let add = userDecided ? ["kind/\(slug)", "kind-user"] : ["kind/\(slug)"]
+        for start in stride(from: 0, to: mids.count, by: 200) {
+            var sel = AppState.idSelector(Array(mids[start..<min(start + 200, mids.count)]))
+            if !userDecided { sel += " and not tag:kind-user" }
+            try? await notmuch.tag(add: add, remove: others, matching: sel, lane: .background)
+        }
+    }
+
+    /// The nestable kind slug an activity entry should carry, or nil — from the
+    /// stored `kind`, else folded from the legacy free-text `category` (non-spam only).
+    static func persistedKindSlug(_ entry: LLMActivity?) -> String? {
+        guard let entry, entry.verdict != "spam" else { return nil }
+        if let k = entry.kind, let kind = MailKind(rawValue: k), kind.nestable { return kind.rawValue }
+        if let cat = entry.category, let kind = MailKind.normalize(cat), kind.nestable { return kind.rawValue }
+        return nil
+    }
+
+    /// One-time backlog migration (runs once per install): the pre-taxonomy verdict
+    /// store holds a mail-kind only as legacy free-text `category`. Fold each non-spam
+    /// entry into a canonical MailKind, write its `kind/<slug>` tag, and stamp the slug
+    /// back onto the store — lighting up the Flocks for existing mail with zero model
+    /// calls. Idempotent; guarded by a UserDefaults flag.
+    func backfillKindTagsIfNeeded() async {
+        let key = "flocksKindBackfillV1"
+        guard !UserDefaults.standard.bool(forKey: key) else { return }
+        let ids = Array(llmActivity.byMessage.keys)
+        if !ids.isEmpty {
+            await reapplyKindTags(ids)
+            let slugByMessage = ids.reduce(into: [String: String]()) { map, mid in
+                if let slug = Self.persistedKindSlug(llmActivity.byMessage[mid]) { map[mid] = slug }
+            }
+            llmActivity.stampKinds(slugByMessage)
+            hooks.bumpInboxVersion()
+            DebugLog.log("assistant: backfilled Flock (kind/*) tags for \(slugByMessage.count) of \(ids.count) stored verdict(s) — no model calls")
+        }
+        UserDefaults.standard.set(true, forKey: key)
     }
 
     /// Explicit, deliberate reset: forget every assistant decision — remove the
@@ -257,6 +348,10 @@ final class AssistantEngine: ObservableObject {
         Task {
             try? await notmuch.tag(remove: ["llm-reviewed", "llm-spam", "llm-ham", "llm-user"], matching: "tag:llm-reviewed")
             try? await notmuch.tag(remove: ["llm-error"], matching: "tag:llm-error")   // let errored mail re-process
+            // Strip every Flock tag (incl. the user-choice marker) — the reset forgets
+            // all assistant decisions. Sender→kind RULES persist (like sender spam rules).
+            let kindTags = MailKind.allCases.map(\.tag) + ["kind-user"]
+            try? await notmuch.tag(remove: kindTags, matching: kindTags.map { "tag:\($0)" }.joined(separator: " or "))
             llmActivity.reset()
             hooks.bumpInboxVersion()
         }
@@ -433,6 +528,10 @@ final class AssistantEngine: ObservableObject {
     /// on a huge backlog — successive syncs work through it. (Older history is left
     /// for the on-demand "Scan" button.) Called after each sync's classification pass.
     func catchUpAssistant() async {
+        // One-time: fold pre-taxonomy verdicts into Flock (kind/*) tags before the
+        // config guard, so the backlog migrates even on a sync where nothing new
+        // needs classifying. Idempotent and self-guarding.
+        await backfillKindTagsIfNeeded()
         // Every skip states its reason: "new mail never gets a badge" is
         // undiagnosable when the pass declines silently (field find 2026-07-15 —
         // summaries kept working via summarize-on-view, so the assistant LOOKED
