@@ -20,6 +20,13 @@ struct ReleaseNote: Identifiable {
 enum ReleaseNotes {
     static let all: [ReleaseNote] = [
         ReleaseNote(
+            version: "0.0.60",
+            date: "August 2026",
+            headline: "Flock colors, from Vireo\u{2019}s own palette",
+            changes: [
+                "Flock colors now come from Vireo\u{2019}s own palette \u{2014} the same seven light-and-dark-tuned colors you pick when styling a nest \u{2014} instead of stock system tints. Personal is blue, Calendar amber, Security raspberry, Receipt green, Travel violet, Newsletter teal, Promotion orange; Notification stays quietly neutral, like an unstyled nest.",
+            ]),
+        ReleaseNote(
             version: "0.0.59",
             date: "August 2026",
             headline: "Flocks find their colors \u{2014} and setup never floods you",

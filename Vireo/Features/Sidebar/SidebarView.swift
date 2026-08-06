@@ -1477,21 +1477,28 @@ private struct SectionHeaderToggle: View {
 
 extension MailKind {
     /// The per-kind sidebar tint for a Flock nest row (owner ruling 2026-08-06:
-    /// color the Flocks in the sidebar as identity anchors — like Finder tags or
-    /// Mail's smart mailboxes — while the message-list summary glyph stays neutral
-    /// to keep the list calm). A restrained one-hue-per-kind palette, system
-    /// colors so it adapts to light/dark, used nowhere else in the chrome.
-    var nestColor: Color {
+    /// color the Flocks in the sidebar as identity anchors while the
+    /// message-list summary glyph stays neutral). Keys into `NestStyle.palette`
+    /// — the SAME curated, light/dark-aware vocabulary users pick for their own
+    /// nests, so flocks and hand-styled nests can never disagree on what
+    /// "blue" is (0.0.59 shipped raw system tints that matched nothing in the
+    /// app; owner correction 2026-08-06). Notification stays neutral on
+    /// purpose: automated noise shouldn't carry a badge of identity — and it
+    /// keeps the eight kinds inside the seven-color palette.
+    var nestColorKey: String? {
         switch self {
-        case .personal:     return .blue     // a human writing to you
-        case .calendar:     return .orange   // time & events
-        case .security:     return .red      // auth / account safety — the one alarm hue
-        case .receipt:      return .green     // money & orders
-        case .travel:       return .purple    // trips & reservations
-        case .newsletter:   return .teal      // things you read
-        case .promotion:    return .pink      // sales & offers
-        case .notification: return .gray      // automated noise — deliberately muted
-        case .other:        return .gray      // not a Flock; never rendered as a row
+        case .personal:     return "blue"        // a human writing to you
+        case .calendar:     return "amber"       // time & events
+        case .security:     return "raspberry"   // the alarm-adjacent hue
+        case .receipt:      return "green"       // money & orders
+        case .travel:       return "violet"      // trips & reservations
+        case .newsletter:   return "teal"        // things you read
+        case .promotion:    return "orange"      // sales & offers
+        case .notification: return nil           // automated noise — neutral, like an unstyled nest
+        case .other:        return nil           // not a Flock; never rendered as a row
         }
     }
+
+    /// Resolved palette color; nil renders SidebarRow's default grey.
+    var nestColor: Color? { NestStyle.color(forKey: nestColorKey) }
 }

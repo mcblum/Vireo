@@ -159,4 +159,26 @@ final class MailKindTests: XCTestCase {
                          "expected nil (not security) for: \(subj)")
         }
     }
+
+    /// Flock sidebar tints come from the app's own NestStyle palette (owner
+    /// correction 2026-08-06 — 0.0.59 shipped raw system colors that matched
+    /// nothing users could pick). Every key must resolve, or a typo silently
+    /// renders the default grey; and Notification/other stay deliberately
+    /// neutral (nil).
+    func test_nestColorKeys_resolveInNestStylePalette() {
+        let valid = Set(NestStyle.palette.map(\.key))
+        for kind in MailKind.allCases {
+            guard let key = kind.nestColorKey else {
+                XCTAssertTrue([.notification, .other].contains(kind),
+                              "\(kind) is uncolored — only Notification/other may be neutral")
+                continue
+            }
+            XCTAssertTrue(valid.contains(key),
+                          "\(kind)'s color key “\(key)” is not in NestStyle.palette")
+            XCTAssertNotNil(kind.nestColor, "\(kind)'s key must resolve to a Color")
+        }
+        XCTAssertEqual(Set(MailKind.flocks.compactMap(\.nestColorKey)).count,
+                       MailKind.flocks.compactMap(\.nestColorKey).count,
+                       "no two flocks share a tint — each color stays an identity anchor")
+    }
 }

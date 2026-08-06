@@ -2850,7 +2850,7 @@ struct ThreadRow: View, Equatable {
                     (badge?.flockKind.map {
                         // Primary-tinted so the glyph reads against the secondary
                         // summary text (neutral, no per-kind color — DESIGN).
-                        Text(Image(systemName: $0.icon)).foregroundColor(.primary) + Text("  ")
+                        Text(Image(systemName: $0.icon)).foregroundStyle(.primary) + Text("  ")
                     } ?? Text(""))
                     + Text(badge?.summary ?? "")
                 )
