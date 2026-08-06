@@ -131,6 +131,21 @@ final class LLMActivityLog: ObservableObject {
         }
     }
 
+    /// Message-ids of user-rescued (Not Spam) mail whose trusted re-review never
+    /// completed: verdict is the user's ham, but no kind was ever recorded. A
+    /// COMPLETED re-review always records a kind (`.other` included), so
+    /// `kind == nil` here reliably means the re-review was dropped — the
+    /// 0.0.59/0.0.60 rescue races left exactly this state in the field. Newest
+    /// first, capped: the launch heal (AssistantEngine.healDroppedRescues)
+    /// re-runs them; anything beyond the cap heals on a later launch.
+    func rescuedWithoutKind(limit: Int = 25) -> [String] {
+        byMessage.values
+            .filter { $0.userDecided == true && $0.verdict == "ham" && $0.kind == nil }
+            .sorted { $0.date > $1.date }
+            .prefix(limit)
+            .compactMap(\.messageID)
+    }
+
     /// Mark a flagged message as handled, so it drops out of the "awaiting review"
     /// list. `applied` records whether it ended up moved to Spam (false when
     /// dismissed or un-spammed).

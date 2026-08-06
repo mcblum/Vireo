@@ -307,6 +307,36 @@ final class WorkflowSweepTests: XCTestCase {
         XCTAssertEqual(viaNoHint, inboxPath)
     }
 
+    /// The 0.0.60 field race, exactly: the rescue's LOCAL move lands before the
+    /// reindex, so notmuch serves the dead pre-move path. Resolution must never
+    /// return a path that isn't on disk, and must wait out the reindex.
+    func test_reviewFile_retriesUntilReindexRevealsTheMovedFile() async throws {
+        try await notmuchNew()
+        let state = AppState()
+        let mid = "rescue-race-1@x.example"
+        let spamPath = try writeMessage(folder: "Spam", subject: "race me", messageID: mid)
+        try await notmuchNew()
+
+        // The rescue moves the file; the reindex hasn't run yet.
+        let inboxDir = tempMail.appendingPathComponent("acct/INBOX/cur", isDirectory: true)
+        try FileManager.default.createDirectory(at: inboxDir, withIntermediateDirectories: true)
+        let inboxPath = inboxDir.appendingPathComponent(
+            URL(fileURLWithPath: spamPath).lastPathComponent).path
+        try FileManager.default.moveItem(atPath: spamPath, toPath: inboxPath)
+
+        // Single attempt: hint dead + notmuch path dead → honest nil, never a
+        // dead path (0.0.60 returned one and extract failed silently).
+        let immediate = await state.assistant.reviewFile(id: mid, hint: spamPath, attempts: 1)
+        XCTAssertNil(immediate, "a path that isn't on disk must never be returned")
+
+        // With retries, the reindex lands mid-wait and resolution succeeds.
+        let reindex = Task { try? await Task.sleep(for: .milliseconds(600)); try? await self.notmuchNew() }
+        let resolved = await state.assistant.reviewFile(id: mid, hint: spamPath,
+                                                        attempts: 8, retryDelay: .milliseconds(300))
+        _ = await reindex.value
+        XCTAssertEqual(resolved, inboxPath, "retry must pick up the post-reindex live path")
+    }
+
     // MARK: - llm routing
 
     func test_sweep_neverRunsLLMWorkflows() async throws {

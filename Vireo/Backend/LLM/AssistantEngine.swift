@@ -60,6 +60,8 @@ final class AssistantEngine: ObservableObject {
     private let hooks: Hooks
     /// See catchUpAssistant: errored mail re-queues once per launch.
     private var requeuedErrorsThisLaunch = false
+    /// See healDroppedRescues: dropped Not-Spam re-reviews heal once per launch.
+    private var healedRescuesThisLaunch = false
     /// See catchUpAssistant: the spam-detection-off skip logs once per launch.
     private var loggedSpamDetectionOff = false
     /// See catchUpAssistant: the empty-window state logs once per launch.
@@ -444,8 +446,13 @@ final class AssistantEngine: ObservableObject {
             uniquingKeysWith: { first, _ in first })
         var seen = Set<String>()
         for mid in ids where seen.insert(mid).inserted {   // one review per message
-            guard let file = await reviewFile(id: mid, hint: hintByID[mid]),
-                  !excludedFiles([file]) else { continue }
+            guard let file = await reviewFile(id: mid, hint: hintByID[mid]) else {
+                // Never silent (the 0.0.59/0.0.60 drops were): the launch heal
+                // (healDroppedRescues) re-runs anything that ends here.
+                DebugLog.warn("not-spam re-review: no readable file for \(mid) after retries — flock/summary skipped; will heal next launch")
+                continue
+            }
+            guard !excludedFiles([file]) else { continue }
             llmActivity.beginProcessing(mid)
             await classifier.reviewTrusted(file: file)
             llmActivity.endProcessing(mid)
@@ -453,14 +460,43 @@ final class AssistantEngine: ObservableObject {
         hooks.bumpInboxVersion()
     }
 
-    /// The current maildir file for a message being re-reviewed: the captured
-    /// `hint` path if it's still on disk (fast, pre-move), else resolved by id
-    /// (the rescue relocated it — notmuch knows where it landed, mbsync +
-    /// `notmuch new` being paired). nil when neither resolves.
-    func reviewFile(id: String, hint: String?) async -> String? {
-        if let hint, FileManager.default.fileExists(atPath: hint) { return hint }
-        return (try? await notmuch.files(matching: NotmuchClient.idTerm(id),
-                                         limit: 1, lane: .background))?.first
+    /// Once per launch: re-run the trusted re-review for user-rescued (Not Spam)
+    /// mail that never earned a Flock. A COMPLETED re-review always records a
+    /// kind on the activity entry (`.other` included), so `kind == nil` on a
+    /// user-ham entry reliably means the re-review was dropped — the
+    /// 0.0.59/0.0.60 rescue races left exactly this state in the field (Breck,
+    /// Airbnb, …): stale spam-scan summary showing, no flock glyph. Bounded by
+    /// `rescuedWithoutKind`'s cap; files resolve at rest, so no race here.
+    func healDroppedRescues() {
+        guard llm.isConfigured, !healedRescuesThisLaunch else { return }
+        healedRescuesThisLaunch = true
+        let dropped = llmActivity.rescuedWithoutKind()
+        guard !dropped.isEmpty else { return }
+        DebugLog.log("assistant: healing \(dropped.count) rescued message(s) that never earned a Flock")
+        Task { await reviewMessages(ids: dropped, files: []) }
+    }
+
+    /// The current maildir file for a message being re-reviewed. The rescue's
+    /// LOCAL move can outrun both the captured `hint` AND notmuch's index —
+    /// notmuch serves the stale pre-move path until the post-rescue reindex
+    /// lands, about a dozen seconds later (0.0.60 field find: Breck's re-review
+    /// resolved a dead path, extract failed, and the flock/summary silently
+    /// never arrived — the third face of the same race). So resolution trusts
+    /// nothing but the disk: use the hint only while it exists, accept a
+    /// notmuch path only if it EXISTS, and otherwise wait out the reindex with
+    /// a bounded retry. nil only when the message is truly gone.
+    func reviewFile(id: String, hint: String?, attempts: Int = 12,
+                    retryDelay: Duration = .seconds(2.5)) async -> String? {
+        for attempt in 0..<max(1, attempts) {
+            if attempt > 0 { try? await Task.sleep(for: retryDelay) }
+            if let hint, FileManager.default.fileExists(atPath: hint) { return hint }
+            let paths = (try? await notmuch.files(matching: NotmuchClient.idTerm(id),
+                                                  lane: .background)) ?? []
+            if let live = paths.first(where: { FileManager.default.fileExists(atPath: $0) }) {
+                return live
+            }
+        }
+        return nil
     }
 
     /// Fill an activity entry's empty from/subject from the message file (the
@@ -588,6 +624,9 @@ final class AssistantEngine: ObservableObject {
         // alive while classification never ran). Config-state skips log once per
         // launch (they'd repeat every sync); transient ones log each time.
         guard llm.isConfigured else { return }
+        // Heal dropped rescues before the spam-detection gate: the rescue
+        // re-review is the TRUSTED path, wanted even when spam scanning is off.
+        healDroppedRescues()
         guard llm.spamDetection else {
             if !loggedSpamDetectionOff {
                 loggedSpamDetectionOff = true

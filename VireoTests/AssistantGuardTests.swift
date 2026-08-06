@@ -242,6 +242,22 @@ final class AssistantGuardTests: XCTestCase {
         XCTAssertEqual(e?.reason, "trusted sender", "the stale spam reason is gone")
     }
 
+    func test_rescuedWithoutKind_selectsOnlyDroppedRescues() {
+        // The launch heal's roster: user-ham entries with no kind = rescues whose
+        // trusted re-review was dropped by the 0.0.59/0.0.60 races. Everything
+        // else — completed re-reviews, user-spam calls, automatic hams — stays out.
+        let log = LLMActivityLog()
+        log.record(verdict("spam", mid: "drop@x"))
+        log.setUserDecision(messageID: "drop@x", spam: false)      // rescue, review dropped
+        log.record(verdict("spam", mid: "done@x"))
+        log.setUserDecision(messageID: "done@x", spam: false)
+        log.record(trusted(mid: "done@x", summary: "s", kind: "newsletter"))  // completed
+        log.record(verdict("ham", mid: "spam@x"))
+        log.setUserDecision(messageID: "spam@x", spam: true)       // user said SPAM
+        log.record(verdict("ham", mid: "auto@x"))                  // automatic, not a rescue
+        XCTAssertEqual(log.rescuedWithoutKind(), ["drop@x"])
+    }
+
     func test_trustedReReviewNeverFollowsUserSpam_orOverridesUserFlock() {
         let log = LLMActivityLog()
         // User said SPAM: a trusted entry contradicts — discarded wholesale.

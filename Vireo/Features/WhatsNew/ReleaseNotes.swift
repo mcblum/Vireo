@@ -20,6 +20,14 @@ struct ReleaseNote: Identifiable {
 enum ReleaseNotes {
     static let all: [ReleaseNote] = [
         ReleaseNote(
+            version: "0.0.61",
+            date: "August 2026",
+            headline: "Not Spam sticks the landing",
+            changes: [
+                "Rescuing a message with Not Spam now reliably earns it a fresh summary and its Flock. The re-check used to race the rescue itself \u{2014} the message\u{2019}s file moves out of Spam the instant you click \u{2014} and when the race went badly, the row kept the old \u{201C}why this was flagged\u{201D} text where the summary belongs, with no Flock icon. The re-check now waits for the move to settle instead of giving up.",
+                "And it heals the past: on launch, Vireo finds messages you\u{2019}d already rescued that never got their Flock \u{2014} today\u{2019}s casualties included \u{2014} and quietly finishes the job.",
+            ]),
+        ReleaseNote(
             version: "0.0.60",
             date: "August 2026",
             headline: "Flock colors, from Vireo\u{2019}s own palette",
