@@ -69,16 +69,48 @@ final class LLMActivityLog: ObservableObject {
     }
 
     private static let recentCap = 1000
-    private var storeURL: URL { BundledTools.supportDirectory.appendingPathComponent("llm-verdicts.json") }
+    private let storeURL: URL
 
-    init() { load() }
+    /// `url` is injectable so tests (and the model eval) use a throwaway store instead
+    /// of the maintainer's real `llm-verdicts.json`.
+    init(url: URL = BundledTools.supportDirectory.appendingPathComponent("llm-verdicts.json")) {
+        storeURL = url
+        load()
+    }
 
     func record(_ entry: LLMActivity) {
         // A USER decision is inviolable: once the user has said spam/not-spam, a
         // later automatic verdict must never replace it (a re-review after a tag
         // wipe, a duplicate-file pass, a retry — none of them outrank the user).
-        // Only a fresh summary is adopted, additively.
         if let mid = entry.messageID, let existing = byMessage[mid], existing.userDecided == true {
+            // …but a TRUSTED re-review AGREES with a user's not-spam call — it's
+            // the Not-Spam rescue earning its Flock. Discarding it wholesale left
+            // the row wearing the STALE SPAM REASON with no summary and no flock
+            // glyph forever (field find 2026-08-06: a rescued Airbnb mail kept
+            // "why it was flagged" while its kind/summary vanished into this
+            // guard). Merge instead: adopt the fresh summary, kind, and "trusted
+            // sender" reason; the verdict (and userDecided) stay the user's, and
+            // a user-chosen Flock is never overwritten. Anything that would flip
+            // the decision — or follow a user-SPAM call — is still discarded.
+            if entry.verdict == "trusted", existing.verdict != "spam" {
+                var merged = entry
+                merged.verdict = existing.verdict
+                merged.userDecided = true
+                merged.resolved = existing.resolved
+                merged.applied = existing.applied
+                merged.outcome = existing.outcome
+                merged.kindUserDecided = existing.kindUserDecided
+                if existing.kindUserDecided == true { merged.kind = existing.kind }
+                if merged.summary == nil { merged.summary = existing.summary }
+                recent.removeAll { $0.messageID == mid }
+                recent.insert(merged, at: 0)
+                if recent.count > Self.recentCap { recent.removeLast(recent.count - Self.recentCap) }
+                revision += 1
+                byMessage[mid] = merged
+                persist()
+                return
+            }
+            // Only a fresh summary is adopted, additively.
             if existing.summary == nil, let summary = entry.summary {
                 setSummary(messageID: mid, summary: summary)
             }

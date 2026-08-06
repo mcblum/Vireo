@@ -1,39 +1,37 @@
 import Foundation
 
-/// The "silent by default" fix: a fresh Vireo install never posted a banner —
-/// notifications only existed once the user discovered pipelines, so new-mail
-/// silence read as a broken app. A TRUE first run now seeds the New Mail
-/// pipeline (`NotificationPipeline.newMail`), and the onboarding Notifications
-/// step is where the user gets to say no.
+/// New-mail notifications are OFF until the user asks — the seed is inert.
 ///
-/// The gate is `configExisted` — whether config.json was on disk before this
-/// load. That's the one-time flag with no extra bookkeeping: the very first
-/// load writes config.json, so every later launch is an "existing install" and
-/// never re-seeds. Two properties fall out for free:
+/// This once seeded an ENABLED "New Mail" pipeline on a true first run, so a
+/// fresh install notified like a stock mail client. That default is withdrawn:
+/// a field report (2026-08-06) had a first-time account add fire **thousands**
+/// of "new message" banners for the whole backfilled history (mail back to
+/// 2021), because a new account's years of mail stream in as "arrivals" over
+/// many sync ticks. The ruling is unambiguous — *never* enable new-message
+/// notifications by default, even when the user has granted notification
+/// permission. The user opts in explicitly: the onboarding Notifications step
+/// (toggle now defaults OFF) and the Settings ▸ Notifications "Any New Mail"
+/// starter are the two opt-in surfaces.
 ///
-/// - **Deleting the seeded rule is permanent.** The config file survives the
-///   deletion, so no later launch can resurrect it.
-/// - **Existing installs never get a surprise workflow.** Anyone with
-///   accounts/workflows has a config.json by definition.
+/// The type and its call site are kept as a deliberate, documented no-op rather
+/// than deleted: `loadConfig` still uses config.json's prior existence as its
+/// once-ever first-run gate (materializing the file, permanence of deletions),
+/// and keeping the seam means re-introducing a *safe* seed later — should one
+/// ever be wanted — is a one-line change with its tests already in place.
 ///
-/// Pure (nonisolated static with test pins) — `AppState.loadConfig` applies
-/// the result and its existing `!existed` save materializes it.
+/// The backfill itself is now structurally prevented from ever bannering,
+/// independent of this default: `runWorkflowsPass` adopts a backfill-sized
+/// arrival window silently (WorkflowEngine, the `workflowArrivalCap` intent),
+/// so even a user who deliberately enables New Mail is never stormed by an
+/// account's initial download.
 enum FirstRunSeed {
 
-    /// The workflows with the New Mail pipeline appended — or unchanged when
-    /// this isn't a true first run, or something already covers the preset's
-    /// query (belt and suspenders for a double call in one session).
+    /// Intentionally seeds nothing: returns the workflows unchanged. `changed`
+    /// is always false, so `loadConfig` appends no rule — new-mail
+    /// notifications begin OFF and stay off until the user turns them on.
+    /// (Parameters retained for call-site/test stability; both are ignored.)
     static func seed(workflows: [Workflow],
                      configExisted: Bool) -> (workflows: [Workflow], changed: Bool) {
-        guard !configExisted,
-              !workflows.contains(where: {
-                  NotificationPipeline(workflow: $0)?.query == NotificationPipeline.newMail.query
-              })
-        else { return (workflows, false) }
-        // Appended like any user-created pipeline: enabled, `.pipeline`-marked
-        // (so it renders in the Settings ▸ Notifications lens), and it primes
-        // its watermark silently on the first engine pass — the initial
-        // mailbox download never banner-storms.
-        return (workflows + [Workflow(pipeline: .newMail)], true)
+        (workflows, false)
     }
 }

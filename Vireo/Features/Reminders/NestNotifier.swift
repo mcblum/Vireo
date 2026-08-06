@@ -14,7 +14,7 @@ import UserNotifications
 final class NestNotifier {
     private var seen: [String: Set<String>] = [:]   // nest name → announced/primed ids
 
-    func check(nests: [SavedSearch], notmuch: NotmuchClient) async {
+    func check(nests: [SavedSearch], notmuch: NotmuchClient, suppressBanners: Bool = false) async {
         let watching = nests.filter(\.notify)
         // Dropping the toggle also drops its memory — re-enabling re-primes.
         for name in seen.keys where !watching.contains(where: { $0.name == name }) {
@@ -24,12 +24,20 @@ final class NestNotifier {
             let scope = nest.inboxOnly ? " and tag:inbox" : ""
             let query = "(\(nest.query))\(scope) and tag:unread"
             // Background per ARCHITECTURE.md rule 2 — no user gesture: this runs
-            // per notify-enabled nest on every changed sync tick.
-            guard let threads = try? await notmuch.search(.freeText(query), limit: 50,
+            // per notify-enabled nest on every changed sync tick. Limit matches
+            // the workflow arrival cap so priming adopts a wide-enough set and a
+            // backfill-sized window is observable (a 50-cap hid both).
+            guard let threads = try? await notmuch.search(.freeText(query),
+                                                          limit: AppState.workflowArrivalCap,
                                                           lane: .background) else { continue }
             let prior = seen[nest.name]
             seen[nest.name, default: []].formUnion(threads.map(\.topMessageID))
             guard let prior else { continue }   // first pass primes silently
+            // Initial sync still settling (arrival fire-floor unset): the
+            // formUnion above already adopted this window into `seen`, so post
+            // nothing — a new account's backfill must never banner a nest either
+            // (Matt's ruling 2026-08-06). Steady state passes `false`.
+            guard !suppressBanners else { continue }
             // Announce only threads carrying the fresh-arrival marker: the
             // seen-set alone couldn't tell a new message from OLD mail newly
             // MATCHING the query — the v4 re-screen heal re-tagged weeks-old
@@ -40,6 +48,17 @@ final class NestNotifier {
                 !prior.contains($0.topMessageID) && $0.tags.contains(NotmuchClient.freshTag)
             }
             guard !fresh.isEmpty else { continue }
+            // Backfill guard, mirroring the workflow arrival pass: a new
+            // account's history streaming in (or a mass re-tag) can dump a
+            // cap-sized batch of fresh-marked matches into a notify nest —
+            // priming silences only the first tick. A window this large is
+            // never organic arrival; it's already adopted into `seen` above, so
+            // just don't banner it ("thousands of banners for old mail", field
+            // report 2026-08-06).
+            guard fresh.count < AppState.workflowArrivalCap else {
+                DebugLog.log("nest notify: “\(nest.name)” \(fresh.count) fresh (backfill-sized) — adopting silently")
+                continue
+            }
             await Self.post(nest: nest, fresh: fresh)
         }
     }

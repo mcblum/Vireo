@@ -23,6 +23,11 @@ struct AppearanceSettings: View {
     @AppStorage("pmListPreviewChars") private var listPreviewChars = 120
     @AppStorage("pmShowAssistantBadges") private var showAssistantBadges = true
     @AppStorage("pmShowGroupedAccountIcons") private var showGroupedAccountIcons = true
+    // Flocks visibility (assistant-only). `showFlocks` is the master — off hides
+    // the sidebar FLOCKS section AND the summary glyph; `showFlockInSummary` is
+    // the finer control for just the glyph. Both default on.
+    @AppStorage(MailKind.showFlocksKey) private var showFlocks = true
+    @AppStorage(MailKind.showFlockInSummaryKey) private var showFlockInSummary = true
     @AppStorage(ReaderView.showSummaryInReaderKey) private var showSummaryInReader = true
     @AppStorage(ReaderView.defaultModeKey) private var readerDefaultMode = ReaderView.Mode.reader.rawValue
     @AppStorage(ReaderView.keepModeAcrossMessagesKey) private var readerKeepMode = false
@@ -54,23 +59,30 @@ struct AppearanceSettings: View {
     var body: some View {
         Form {
             Section("Appearance") {
-                Picker("Theme", selection: $appearanceRaw) {
-                    ForEach(AppearanceMode.allCases) { mode in
-                        Text(mode.label).tag(mode.rawValue)
+                HStack {
+                    Text("Theme")
+                    Spacer()
+                    CapsulePicker(selection: $appearanceRaw, options: AppearanceMode.allCases.map(\.rawValue)) { raw in
+                        Text(AppearanceMode(rawValue: raw)?.label ?? raw)
                     }
+                    .onChange(of: appearanceRaw) { AppearanceMode.applyCurrent() }
                 }
-                .onChange(of: appearanceRaw) { AppearanceMode.applyCurrent() }
-                Picker("Text size", selection: $textSizeRaw) {
-                    ForEach(TextSize.allCases) { size in
-                        Text(size.label).tag(size.rawValue)
+                HStack {
+                    Text("Text size")
+                    Spacer()
+                    CapsulePicker(selection: $textSizeRaw, options: TextSize.allCases.map(\.rawValue)) { raw in
+                        Text(TextSize(rawValue: raw)?.label ?? raw)
                     }
                 }
             }
 
             Section("Messaging") {
-                Picker("New messages open in", selection: $composeNewInWindow) {
-                    Text("Inline").tag(false)
-                    Text("New window").tag(true)
+                HStack {
+                    Text("New messages open in")
+                    Spacer()
+                    CapsulePicker(selection: $composeNewInWindow, options: [false, true]) { inWindow in
+                        Text(inWindow ? "New window" : "Inline")
+                    }
                 }
                 // The picker shows the EFFECTIVE mode: without assistant summaries
                 // the list falls back to body snippets (see MessageListView.
@@ -113,9 +125,11 @@ struct AppearanceSettings: View {
                 }
                 // Which mode a message opens in, and whether flipping the reader's
                 // Reader/Original toggle carries to the next message you select.
-                Picker("Messages open in", selection: $readerDefaultMode) {
-                    ForEach(ReaderView.Mode.allCases, id: \.self) { mode in
-                        Text(mode.rawValue).tag(mode.rawValue)
+                HStack {
+                    Text("Messages open in")
+                    Spacer()
+                    CapsulePicker(selection: $readerDefaultMode, options: ReaderView.Mode.allCases.map(\.rawValue)) { raw in
+                        Text(raw)
                     }
                 }
                 Toggle("Keep that choice when switching messages", isOn: $readerKeepMode)
@@ -127,6 +141,14 @@ struct AppearanceSettings: View {
                 // preview stays governed by "Preview line" above.
                 Toggle("Summary in message view", isOn: $showSummaryInReader)
                 Toggle("Assistant badges", isOn: $showAssistantBadges)
+                // Flocks are assistant-only, so these appear only when it's on.
+                // Master + sub: the summary-glyph toggle is inert (and disabled)
+                // when Flocks are hidden entirely.
+                if state.llm.isConfigured {
+                    Toggle("Show Flocks", isOn: $showFlocks)
+                    Toggle("Show Flock category in message summary", isOn: $showFlockInSummary)
+                        .disabled(!showFlocks)
+                }
                 // Grouped sidebar rows can drop their icons for a tighter
                 // list — the group header carries the identity. Loose
                 // top-level accounts always keep theirs.

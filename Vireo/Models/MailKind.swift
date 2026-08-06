@@ -69,11 +69,11 @@ enum MailKind: String, CaseIterable, Codable, Hashable {
         case .personal:     return "a real person writing to you directly (including one-to-one business)"
         case .calendar:     return "meeting invites, scheduling proposals, event RSVPs"
         case .security:     return "login codes, password resets, account-security alerts"
-        case .receipt:      return "a purchase or payment record that states a specific money amount — an order total, invoice, charge, or payment confirmation with the amount shown"
-        case .travel:       return "itineraries, boarding passes, reservations, check-in"
+        case .receipt:      return "a record of a purchase, order, or payment you made — an order confirmation, receipt, invoice, payment or renewal notice (an amount is common but not required); NOT a mere status update about an existing order"
+        case .travel:       return "flights, hotels, car rentals, trip bookings and reservations, itineraries, boarding passes, check-in — even when phrased as \"confirmed\" or \"booked\""
         case .newsletter:   return "editorial content the reader subscribed to read"
         case .promotion:    return "marketing, sales, discounts, offers"
-        case .notification: return "automated app or service updates and alerts that fit none of the above"
+        case .notification: return "an automated status update or alert with no purchase record — including shipping and delivery status (shipped, out for delivery, delivered, tracking), plus app, service, and account notices"
         case .other:        return "none of the above, or unclear"
         }
     }
@@ -87,6 +87,13 @@ enum MailKind: String, CaseIterable, Codable, Hashable {
     static let flocks: [MailKind] = [
         .personal, .calendar, .security, .receipt, .travel, .newsletter, .promotion, .notification,
     ]
+
+    /// Appearance prefs (Settings ▸ Appearance), both default ON. `showFlocksKey`
+    /// is the master — hides the sidebar Flocks section entirely and is a
+    /// prerequisite for the glyph; `showFlockInSummaryKey` is the sub-toggle for the
+    /// glyph that leads a message's summary line. Keyed for @AppStorage across views.
+    static let showFlocksKey = "pmShowFlocks"
+    static let showFlockInSummaryKey = "pmShowFlockInSummary"
 
     /// The values the model may return — the JSON-schema `enum` for the `kind` field.
     static var schemaValues: [String] { allCases.map(\.rawValue) }
@@ -102,6 +109,31 @@ enum MailKind: String, CaseIterable, Codable, Hashable {
         else { return .other }
         if let exact = MailKind(rawValue: s) { return exact }
         return normalize(s) ?? .other
+    }
+
+    /// Deterministic, guardrail-proof detection of auth / account-security mail —
+    /// verification codes, sign-in alerts, password resets. Returns `.security` on a
+    /// confident phrase match, else nil (defer to the model). This exists because Apple
+    /// Intelligence's safety guardrail REFUSES to classify credential-shaped content, so
+    /// the model alone leaves the Security flock empty (measured 0/5 in the eval). Kept to
+    /// high-precision phrases — "confirmation code" (travel PNRs) and bare promo codes are
+    /// deliberately excluded so a booking or a sale doesn't false-positive as security.
+    static func securityKind(subject: String, body: String) -> MailKind? {
+        let text = (subject + " \n " + body).lowercased()
+        let signals = [
+            // one-time codes
+            "verification code", "one-time passcode", "one-time password", "one time passcode",
+            "security code", "passcode is", "your otp", "otp is", "2fa", "two-factor", "two factor",
+            // password
+            "reset your password", "password reset", "reset password", "change your password",
+            "your password was changed", "password has been changed",
+            // sign-in / account security
+            "new sign-in", "new sign in", "sign-in attempt", "sign in attempt", "new login",
+            "log-in attempt", "sign-in from", "was this you", "verify it was you",
+            "verify your identity", "verify your device", "security alert", "suspicious activity",
+            "unusual activity", "unusual sign-in", "unrecognized device", "we noticed a sign-in",
+        ]
+        return signals.contains(where: text.contains) ? .security : nil
     }
 
     /// Fold a LEGACY free-text category (the pre-taxonomy vocabulary — ~259 distinct

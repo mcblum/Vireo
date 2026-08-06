@@ -122,7 +122,9 @@ struct AccountForm: View {
                     set: { draft.fromName = $0.isEmpty ? nil : $0 }
                 ), placeholder: "optional",
                    help: "The name on mail you send \u{2014} e.g. \u{201C}Matt Blum\u{201D}.")
-                Tip("\u{201C}Account name\u{201D} labels this account inside Vireo; \u{201C}Sender name\u{201D} is what recipients see on mail you send. They can differ — and if Sender name is left empty, Vireo sends as the account name.", icon: "person.text.rectangle")
+                Text("\u{201C}Account name\u{201D} labels this account inside Vireo; \u{201C}Sender name\u{201D} is what recipients see on mail you send. They can differ — and if Sender name is left empty, Vireo sends as the account name.")
+                    .font(.caption).foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
                     .frame(maxWidth: .infinity, alignment: .leading)
                 LabeledPicker(label: "Signature", selection: Binding(
                     // Normalize a dangling id (signature deleted out from under
@@ -173,8 +175,6 @@ struct AccountForm: View {
     /// ride the form's `draft` and commit on Save like the name fields.
     @ViewBuilder private var identitiesSection: some View {
         VStack(alignment: .leading, spacing: 12) {
-            Tip("Send as — extra addresses this account can use in the composer's From picker (aliases, plus-addresses, your own domain). Replies to mail addressed to one come from it automatically. Gmail rewrites the From header unless the alias is also registered under Gmail's own \u{201C}Send mail as\u{201D} settings.", icon: "person.crop.rectangle.stack")
-                .frame(maxWidth: .infinity, alignment: .leading)
             ForEach(draft.identities) { identity in
                 HoverRow {
                     VStack(alignment: .leading, spacing: 2) {
@@ -190,7 +190,8 @@ struct AccountForm: View {
                 }
             }
             LabeledField(label: "Address", text: $newIdentityAddress,
-                         placeholder: "you+alias@example.com")
+                         placeholder: "you+alias@example.com",
+                         help: "Send as — extra addresses this account can use in the composer's From picker (aliases, plus-addresses, your own domain). Replies to mail addressed to one come from it automatically. Gmail rewrites the From header unless the alias is also registered under Gmail's own \u{201C}Send mail as\u{201D} settings.")
             LabeledField(label: "Name", text: $newIdentityName, placeholder: "optional",
                          help: "The name recipients see on mail sent as this address. Empty falls back to the account's sender name. The account's signature applies either way.")
             HStack {
@@ -264,7 +265,9 @@ struct AccountForm: View {
     /// isn't in the sheet's environment, so observe it directly.
     @State private var folderScanTick = 0
     @ViewBuilder private var folderRolesSection: some View {
-        Tip("Which folder Vireo uses for each role. Automatic chooses a sensible default (e.g. a folder named \u{201C}Sent\u{201D}). Changes apply immediately.", icon: "folder")
+        Text("Which folder Vireo uses for each role. Automatic chooses a sensible default (e.g. a folder named \u{201C}Sent\u{201D}). Changes apply immediately.")
+            .font(.caption).foregroundStyle(.secondary)
+            .fixedSize(horizontal: false, vertical: true)
             .frame(maxWidth: .infinity, alignment: .leading)
         let folders = state.folderStore.accountFolders[original.id] ?? []
         ForEach(Self.folderRoles, id: \.self) { role in
@@ -373,12 +376,11 @@ struct AccountForm: View {
                     .font(.caption2).foregroundStyle(.secondary)
             }
         } else {
-            LabeledField(label: "IMAP host", text: $protonServer.imapHost)
+            LabeledField(label: "IMAP host", text: $protonServer.imapHost,
+                         help: "Bridge's factory ports are prefilled — if you changed them in Bridge's settings, match them here. Both connections use STARTTLS, which Bridge requires.")
             LabeledField(label: "IMAP port", text: $protonServer.imapPort.asText)
             LabeledField(label: "SMTP host", text: $protonServer.smtpHost)
             LabeledField(label: "SMTP port", text: $protonServer.smtpPort.asText)
-            Tip("Bridge's factory ports are prefilled — if you changed them in Bridge's settings, match them here. Both connections use STARTTLS, which Bridge requires.", icon: "network")
-                .frame(maxWidth: .infinity, alignment: .leading)
         }
     }
 

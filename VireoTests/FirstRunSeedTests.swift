@@ -1,18 +1,20 @@
 import XCTest
 @testable import Vireo
 
-/// The "silent by default" fix: a TRUE first run (no config.json yet) seeds
-/// the New Mail notification pipeline; everything else — relaunches, users who
-/// deleted the rule, existing installs — is left strictly alone. The gate is
-/// the config file's existence, so "once, ever" needs no extra bookkeeping.
+/// New-mail notifications are OFF by default: `FirstRunSeed` is a deliberate
+/// no-op (see its doc — a first-time account add otherwise bannered years of
+/// backfilled mail, field report 2026-08-06). A true first run creates NO
+/// notification rule; the user opts in through onboarding or the Settings ▸
+/// Notifications starter. config.json is still materialized on the first run as
+/// the once-ever gate, so these tests also confirm the seam stays wired.
 ///
 /// Isolation (TESTING.md): every AppState here runs against a temp
-/// `supportDirectoryOverride` — a bare AppState would read (and the seed save
-/// would WRITE) the maintainer's real config. No banner can fire from these
-/// tests: `ReminderStore.ensureAuthorized` answers false under XCTest before
-/// ever touching UNUserNotificationCenter, and `workflowRunInFlight` is
-/// pre-set so an addWorkflow-triggered engine pass hits the in-flight guard
-/// instead of exec-ing notmuch.
+/// `supportDirectoryOverride` — a bare AppState would read (and a save would
+/// WRITE) the maintainer's real config. No banner can fire from these tests:
+/// `ReminderStore.ensureAuthorized` answers false under XCTest before ever
+/// touching UNUserNotificationCenter, and `workflowRunInFlight` is pre-set so an
+/// addWorkflow-triggered engine pass hits the in-flight guard instead of
+/// exec-ing notmuch.
 @MainActor
 final class FirstRunSeedTests: XCTestCase {
     private var tempRoot: URL!
@@ -33,76 +35,55 @@ final class FirstRunSeedTests: XCTestCase {
         state.pipelines.filter { $0.query == NotificationPipeline.newMail.query }
     }
 
-    // MARK: - The pure seed rule
+    // MARK: - The pure seed rule (now inert)
 
-    func test_trueFirstRun_seedsExactlyOneNewMailPipeline() {
+    func test_trueFirstRun_seedsNothing() {
+        // The regression guard for the field report: a fresh install must NOT
+        // create a new-mail notification rule, so no first sync can storm.
         let out = FirstRunSeed.seed(workflows: [], configExisted: false)
-        XCTAssertTrue(out.changed)
-        XCTAssertEqual(out.workflows.count, 1)
-        let seeded = out.workflows[0]
-        XCTAssertTrue(seeded.isPipelineShaped,
-                      "the seed is a pipeline — Settings ▸ Notifications is its home")
-        XCTAssertTrue(seeded.enabled)
-        XCTAssertEqual(NotificationPipeline(workflow: seeded)?.query,
-                       NotificationPipeline.newMail.query)
+        XCTAssertFalse(out.changed)
+        XCTAssertTrue(out.workflows.isEmpty)
+    }
+
+    func test_seed_isANoOp_regardlessOfInputs() {
+        // Inert for every combination — a true first run, an existing install,
+        // and one that already had the rule are all returned untouched.
+        let theirs = Workflow(name: "Mine", condition: "from:a@b.c",
+                              actions: [.notify(priority: .standard, body: nil, sound: true)])
+        for existed in [true, false] {
+            let out = FirstRunSeed.seed(workflows: [theirs], configExisted: existed)
+            XCTAssertFalse(out.changed)
+            XCTAssertEqual(out.workflows, [theirs])
+        }
     }
 
     func test_existingConfig_neverSeeds() {
-        // The deletion case IS this case: once config.json exists, a user who
-        // deleted the rule must never see it come back.
         let out = FirstRunSeed.seed(workflows: [], configExisted: true)
         XCTAssertFalse(out.changed)
         XCTAssertTrue(out.workflows.isEmpty)
     }
 
-    func test_existingInstallWithWorkflows_isUntouched() {
-        let theirs = Workflow(name: "Mine", condition: "from:a@b.c",
-                              actions: [.notify(priority: .standard, body: nil, sound: true)])
-        let out = FirstRunSeed.seed(workflows: [theirs], configExisted: true)
-        XCTAssertFalse(out.changed)
-        XCTAssertEqual(out.workflows, [theirs])
-    }
-
-    func test_alreadyCovered_doesNotDuplicate() {
-        // Belt and suspenders for a double call in one session.
-        let existing = Workflow(pipeline: .newMail)
-        let out = FirstRunSeed.seed(workflows: [existing], configExisted: false)
-        XCTAssertFalse(out.changed)
-        XCTAssertEqual(out.workflows, [existing])
-    }
-
     // MARK: - Through AppState (loadConfig wiring)
 
-    func test_freshInstall_endsUpSeeded_andConfigMaterialized() {
+    func test_freshInstall_hasNoNewMailRule_butConfigIsMaterialized() {
         let state = AppState()
-        XCTAssertEqual(newMailRules(in: state).count, 1,
-                       "a fresh install must notify on new mail out of the box")
-        // The seed is persisted in the materialized config.json — the same
-        // file whose existence blocks every future seed.
+        XCTAssertTrue(newMailRules(in: state).isEmpty,
+                      "a fresh install must NOT notify on new mail — the user opts in")
+        // The once-ever first-run gate still fires: config.json is written so a
+        // later launch is an "existing install".
         XCTAssertTrue(FileManager.default.fileExists(atPath: ConfigFile.url.path))
-        XCTAssertEqual(ConfigFile.load().workflows.filter(\.isPipelineShaped).count, 1)
+        XCTAssertEqual(ConfigFile.load().workflows.filter(\.isPipelineShaped).count, 0)
     }
 
-    func test_relaunch_neverDuplicates() {
-        _ = AppState()          // first run seeds + writes config.json
+    func test_relaunch_staysEmpty() {
+        _ = AppState()          // first run writes config.json, seeds nothing
         let second = AppState() // "relaunch" against the same support dir
-        XCTAssertEqual(newMailRules(in: second).count, 1)
-    }
-
-    func test_deletion_isPermanentAcrossRelaunches() {
-        let state = AppState()
-        state.workflowRunInFlight = true   // keep engine passes at the guard
-        state.removePipeline(newMailRules(in: state)[0].id)
-        XCTAssertTrue(newMailRules(in: state).isEmpty)
-
-        let relaunched = AppState()
-        XCTAssertTrue(newMailRules(in: relaunched).isEmpty,
-                      "config.json survived the deletion, so the seed must never return")
+        XCTAssertTrue(newMailRules(in: second).isEmpty)
     }
 
     func test_existingInstall_getsNoSurpriseWorkflow() {
         // An existing install = config.json already on disk (here the minimal
-        // shape; real ones carry accounts). The seed must not fire.
+        // shape; real ones carry accounts). Nothing is ever seeded.
         try? Data(#"{"servers": [], "accounts": []}"#.utf8)
             .write(to: tempRoot.appendingPathComponent("config.json"))
         let state = AppState()
@@ -111,43 +92,43 @@ final class FirstRunSeedTests: XCTestCase {
 
     // MARK: - The onboarding toggle (live-apply) + Continue
 
-    func test_onboardingToggle_offRemoves_onRestores_bothIdempotent() {
-        let state = AppState()                  // fresh → seeded, toggle reads ON
+    func test_onboardingToggle_defaultsOff_onAdds_offRemoves_bothIdempotent() {
+        let state = AppState()                  // fresh → NOT seeded, toggle reads OFF
         state.workflowRunInFlight = true        // engine passes stop at the guard
-        XCTAssertTrue(state.pipelineCovers(.newMail))
+        XCTAssertFalse(state.pipelineCovers(.newMail),
+                       "new-mail notifications are off until the user opts in")
 
-        state.setNewMailNotifications(false)    // the user says no
-        XCTAssertTrue(newMailRules(in: state).isEmpty)
-        state.setNewMailNotifications(false)    // idempotent off
-        XCTAssertTrue(newMailRules(in: state).isEmpty)
-
-        state.setNewMailNotifications(true)     // changed their mind
+        state.setNewMailNotifications(true)     // the user opts in
         XCTAssertEqual(newMailRules(in: state).count, 1)
         state.setNewMailNotifications(true)     // idempotent on — never a duplicate
         XCTAssertEqual(newMailRules(in: state).count, 1)
+
+        state.setNewMailNotifications(false)    // and back off
+        XCTAssertTrue(newMailRules(in: state).isEmpty)
+        state.setNewMailNotifications(false)    // idempotent off
+        XCTAssertTrue(newMailRules(in: state).isEmpty)
     }
 
     func test_presetAdd_isSharedAndIdempotent() {
-        // The Settings starters and onboarding go through the same pair:
-        // covered ⇒ the starter hides / the add no-ops.
+        // The Settings starters and onboarding go through the same pair: not
+        // covered ⇒ the starter shows / the add creates exactly one.
         let state = AppState()
         state.workflowRunInFlight = true
-        XCTAssertTrue(state.pipelineCovers(.newMail))
+        XCTAssertFalse(state.pipelineCovers(.newMail))
         state.addPipelinePreset(.newMail)
         XCTAssertEqual(newMailRules(in: state).count, 1)
-        XCTAssertFalse(state.pipelineCovers(.humansOnly))
-        state.addPipelinePreset(.humansOnly)
-        XCTAssertTrue(state.pipelineCovers(.humansOnly))
+        state.addPipelinePreset(.newMail)       // idempotent — no duplicate
+        XCTAssertEqual(newMailRules(in: state).count, 1)
     }
 
-    func test_toggleOffThenContinue_requestsNothing_andStaysOff() {
-        // Continue with the toggle off must be a strict no-op — no rule, and
-        // confirmNewMailNotificationChoice's permission ask is gated on the
-        // rule existing (under XCTest ensureAuthorized is inert regardless,
-        // so no real banner permission dialog can ever fire from here).
+    func test_toggleLeftOffThenContinue_requestsNothing_andStaysOff() {
+        // The default path: reach the Notifications step, leave it off, Continue.
+        // A strict no-op — no rule, and confirmNewMailNotificationChoice's
+        // permission ask is gated on the rule existing (under XCTest
+        // ensureAuthorized is inert regardless).
         let state = AppState()
         state.workflowRunInFlight = true
-        state.setNewMailNotifications(false)
+        XCTAssertTrue(newMailRules(in: state).isEmpty)
         state.confirmNewMailNotificationChoice()
         XCTAssertTrue(newMailRules(in: state).isEmpty)
     }

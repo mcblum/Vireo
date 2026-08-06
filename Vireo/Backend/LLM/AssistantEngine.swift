@@ -217,9 +217,12 @@ final class AssistantEngine: ObservableObject {
     /// already a validated MailKind raw value (the classifier never reports `.other`).
     func applyKindTag(messageID mid: String, slug: String) async {
         let others = MailKind.allCases.map(\.tag).filter { $0 != "kind/\(slug)" }
-        // Automatic path: never clobber a Flock the user chose by hand (`kind-user`).
+        // Automatic path: never clobber a hand-chosen Flock (`kind-user`), and never
+        // write a kind onto spam/trashed mail — a ham→spam re-review would otherwise
+        // leave a stale `kind/*` behind (invisible in flocks, but wrong).
         try? await notmuch.tag(add: ["kind/\(slug)"], remove: others,
-                               matching: NotmuchClient.idTerm(mid) + " and not tag:kind-user",
+                               matching: NotmuchClient.idTerm(mid)
+                                   + " and not tag:kind-user and not tag:spam and not tag:deleted",
                                lane: .background)
     }
 
@@ -307,6 +310,7 @@ final class AssistantEngine: ObservableObject {
         let add = userDecided ? ["kind/\(slug)", "kind-user"] : ["kind/\(slug)"]
         for start in stride(from: 0, to: mids.count, by: 200) {
             var sel = AppState.idSelector(Array(mids[start..<min(start + 200, mids.count)]))
+                + " and not tag:spam and not tag:deleted"   // a kind never belongs on spam/trashed mail
             if !userDecided { sel += " and not tag:kind-user" }
             try? await notmuch.tag(add: add, remove: others, matching: sel, lane: .background)
         }
@@ -411,6 +415,52 @@ final class AssistantEngine: ObservableObject {
             }
             Task { await applyLLMTags(messageID: mid, spam: spam, userDecided: true) }
         }
+    }
+
+    /// Force a fresh review of specific messages on the TRUSTED path — the "Not Spam"
+    /// rescue path. Mail already reviewed (as spam) is skipped by the auto-pass, so it
+    /// never earns a Flock; `reviewTrusted` assigns a kind + a trusted verdict and
+    /// NEVER spam-scans or auto-files, so a just-rescued message can't bounce back.
+    /// Bounded to `ids`; the kind write's own guard skips anything still tagged
+    /// spam/deleted, and a hand-chosen Flock (`kind-user`) is never clobbered.
+    /// Re-review rescued (Not Spam) mail on the trusted path so it earns a Flock.
+    /// Runs async after the rescue publishes — by which point the rescue MOVE may
+    /// already have relocated the maildir file out of Spam. The message-id is the
+    /// durable handle: use the event's captured pre-move path only while it's still
+    /// on disk, and otherwise resolve where the file landed by id. Trusting the
+    /// captured path alone silently no-oped every time the move won the race —
+    /// `reviewTrusted`'s `extract` returned nil, so no model call, no Flock, no
+    /// summary, nothing logged (field find 2026-08-06: a "Clear Health" rescue was
+    /// never re-reviewed — its file had already moved to INBOX). An earlier fix
+    /// (9675a0a) swapped id→file for the OPPOSITE race; the real answer is to try
+    /// both, because mbsync and `notmuch new` run paired — once the file has
+    /// physically moved, notmuch already knows its new path.
+    func reviewMessages(ids: [String], files: [String]) async {
+        guard llm.isConfigured, !ids.isEmpty else { return }
+        let classifier = classifier(mode: .previewOnly, summaries: llm.summaries)
+        // Captured paths keyed by id — a fast hint, trusted only while on disk.
+        let hintByID = Dictionary(
+            files.compactMap { f in MaildirMessage.messageID(fromFile: f).map { ($0, f) } },
+            uniquingKeysWith: { first, _ in first })
+        var seen = Set<String>()
+        for mid in ids where seen.insert(mid).inserted {   // one review per message
+            guard let file = await reviewFile(id: mid, hint: hintByID[mid]),
+                  !excludedFiles([file]) else { continue }
+            llmActivity.beginProcessing(mid)
+            await classifier.reviewTrusted(file: file)
+            llmActivity.endProcessing(mid)
+        }
+        hooks.bumpInboxVersion()
+    }
+
+    /// The current maildir file for a message being re-reviewed: the captured
+    /// `hint` path if it's still on disk (fast, pre-move), else resolved by id
+    /// (the rescue relocated it — notmuch knows where it landed, mbsync +
+    /// `notmuch new` being paired). nil when neither resolves.
+    func reviewFile(id: String, hint: String?) async -> String? {
+        if let hint, FileManager.default.fileExists(atPath: hint) { return hint }
+        return (try? await notmuch.files(matching: NotmuchClient.idTerm(id),
+                                         limit: 1, lane: .background))?.first
     }
 
     /// Fill an activity entry's empty from/subject from the message file (the

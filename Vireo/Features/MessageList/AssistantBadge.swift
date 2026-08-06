@@ -20,6 +20,10 @@ struct AssistantBadge: Equatable {
     /// One-line preview under the subject: the AI summary when there is one, else
     /// the first characters of the message text (see `ListPreviewResolver`).
     var summary: String
+    /// The message's Flock, when Flocks are on and it's a real (nestable) kind —
+    /// its icon leads the summary line as a small glyph (the iOS type-icon idiom
+    /// the whole feature grew from). nil = no glyph.
+    var flockKind: MailKind? = nil
 
     /// `isTrusted`: the sender is on the live allowlist — it supersedes any stale
     /// logged verdict, mirroring the activity pane's `effectivelyTrusted` (a sender
@@ -97,13 +101,19 @@ struct AssistantBadge: Equatable {
     /// backlog cap is skipped forever — a permanent grey dot on most of a large
     /// mailbox would be noise the user cannot act on.
     static func forRow(entry: LLMActivity?, isTrusted: Bool, line: String,
-                       isQueued: Bool, isWorking: Bool, badgesHidden: Bool) -> AssistantBadge? {
+                       isQueued: Bool, isWorking: Bool, badgesHidden: Bool,
+                       flocksEnabled: Bool = false) -> AssistantBadge? {
         func lineOnly() -> AssistantBadge? { line.isEmpty ? nil : AssistantBadge(snippet: line) }
         guard !badgesHidden else { return lineOnly() }
         if isWorking { return AssistantBadge(working: true, summary: line) }
         if isQueued  { return AssistantBadge(working: false, summary: line) }
         guard let entry, var badge = AssistantBadge(entry, isTrusted: isTrusted) else { return lineOnly() }
         badge.summary = line
+        // The Flock glyph leads the summary line (Settings ▸ Appearance type-icon
+        // idiom) — only when Flocks are on and it's a real, nestable kind.
+        if flocksEnabled, let slug = entry.kind, let k = MailKind(rawValue: slug), k.nestable {
+            badge.flockKind = k
+        }
         return badge
     }
 }

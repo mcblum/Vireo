@@ -20,6 +20,19 @@ struct ReleaseNote: Identifiable {
 enum ReleaseNotes {
     static let all: [ReleaseNote] = [
         ReleaseNote(
+            version: "0.0.59",
+            date: "August 2026",
+            headline: "Flocks find their colors \u{2014} and setup never floods you",
+            changes: [
+                "Adding an account never storms you. A new account\u{2019}s whole history \u{2014} years of it \u{2014} syncs in quietly now: no wall of \u{201C}new message\u{201D} notifications for mail from 2021, and nothing crazy happens behind the scenes (the assistant classifies only your recent inbox, a little at a time, never your whole archive). And new-mail notifications start OFF \u{2014} you turn them on when you want them, in the setup wizard or Settings \u{25B8} Notifications.",
+                "Flocks have color. The sidebar Flocks now each carry their own tint \u{2014} Personal blue, Security red, Receipt green, and so on \u{2014} so you find the one you want at a glance. The message list stays calm and neutral, as it should. Two new switches in Settings \u{25B8} Appearance: hide Flocks entirely, or keep them but drop the little category icon from the message summary line.",
+                "The assistant sorts more accurately. A deterministic security check plus sharper prompts lifted Flock accuracy to 86% on our eval \u{2014} and you can see it for yourself: Settings \u{25B8} Assistant \u{25B8} Test my model runs your own model against a labeled set and shows exactly what it got right.",
+                "Wrong Flock, made right \u{2014} everywhere. Change Flock now lives in the shared message menu (list and reader), \u{201C}Always file this sender here\u{201D} makes it a standing rule, and Settings \u{25B8} Assistant lists every sender rule so you can see and prune them. Rescue a message from Spam with Not Spam and it earns the right Flock on the way back.",
+                "A calmer Settings. Every panel now uses the same tidy pill selectors that slide between choices, and the long explanations tuck behind a small \u{24D8} you tap only when you want them \u{2014} the screens read at a glance again.",
+                "The reader got quicker and smoother. Switching a message between Reader and Original now slides instead of snapping, and the reader itself is noticeably more responsive.",
+                "Sharper spam sense. Vireo now catches \u{201C}snowshoe\u{201D} spam \u{2014} a sender whose name claims to be postal, delivery, tracking, or billing while its address is a string of random letters \u{2014} even when the domain isn\u{2019}t a look-alike.",
+            ]),
+        ReleaseNote(
             version: "0.0.58",
             date: "August 2026",
             headline: "Your inbox sorts itself into flocks \u{2014} and you get the last word",

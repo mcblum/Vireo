@@ -24,6 +24,9 @@ struct SidebarView: View {
     @AppStorage("hiddenFlocks") private var hiddenFlocksCSV = ""
     /// Reveal the hidden flocks in place (the Folders "Show hidden" pattern).
     @State private var showHiddenFlocks = false
+    /// Settings ▸ Appearance master toggle: off hides the whole FLOCKS section
+    /// (and, with it, the summary-line glyph). Default on.
+    @AppStorage(MailKind.showFlocksKey) private var showFlocks = true
 
     private static let canonicalSections = ["accounts", "folders", "nests", "flocks"]
 
@@ -141,10 +144,12 @@ struct SidebarView: View {
             .frame(maxWidth: .infinity, minHeight: max(400, viewport.size.height), alignment: .top)
             .contentShape(Rectangle())
             .contextMenu {
-                // Two group kinds exist now — the labels must say which.
-                Button("New Account Group") { newGroupName = ""; showNewGroupPrompt = true }
+                // Nest things, then account things (labels say which "group" kind).
+                Button("New Nest") { state.newNest() }
                 Button("New Nest Group") { newNestGroupName = ""; showNewNestGroupPrompt = true }
+                Divider()
                 Button("New Account") { state.presentAddAccount = true }
+                Button("New Account Group") { newGroupName = ""; showNewGroupPrompt = true }
                 Divider()
                 Button("Settings…") { openWindow(id: "settings") }
             }
@@ -858,7 +863,7 @@ struct SidebarView: View {
     /// `kind:<slug>` selection backed by a `kind/<slug>` notmuch tag; individually
     /// hideable, with a Folders-style "Show N hidden" reveal to bring them back.
     @ViewBuilder private func flocksSection(index: Int) -> some View {
-        if state.llm.isConfigured {
+        if state.llm.isConfigured && showFlocks {
             collapsibleHeader("FLOCKS", section: "flocks")
                 .modifier(ReorderGapVisuals(id: "section:flocks", container: .sections,
                                             index: index, drag: dragState))
@@ -890,12 +895,15 @@ struct SidebarView: View {
         }
     }
 
-    /// One Flock row: the kind's neutral glyph, its unread badge, and a Mark-all /
-    /// Hide context menu. A hidden flock reads dimmed while the reveal is on.
+    /// One Flock row: the kind's colored glyph (its per-kind sidebar tint — the
+    /// nests are identity anchors, so they carry color here even though the
+    /// message-list summary glyph stays neutral), its unread badge, and a
+    /// Mark-all / Hide context menu. A hidden flock reads dimmed while revealed.
     private func flockRow(_ kind: MailKind) -> some View {
         let id = "kind:\(kind.rawValue)"
         let hidden = isFlockHidden(kind)
         return SidebarRow(title: kind.title, icon: kind.icon,
+                          iconColor: kind.nestColor,
                           selected: state.sidebarSelection == id,
                           badge: unreadCounter.kindUnread[kind.rawValue]) {
             state.sidebarSelection = id
@@ -1464,5 +1472,26 @@ private struct SectionHeaderToggle: View {
             else if pushedCursor { NSCursor.pop(); pushedCursor = false }
         }
         .onDisappear { if pushedCursor { NSCursor.pop(); pushedCursor = false } }
+    }
+}
+
+extension MailKind {
+    /// The per-kind sidebar tint for a Flock nest row (owner ruling 2026-08-06:
+    /// color the Flocks in the sidebar as identity anchors — like Finder tags or
+    /// Mail's smart mailboxes — while the message-list summary glyph stays neutral
+    /// to keep the list calm). A restrained one-hue-per-kind palette, system
+    /// colors so it adapts to light/dark, used nowhere else in the chrome.
+    var nestColor: Color {
+        switch self {
+        case .personal:     return .blue     // a human writing to you
+        case .calendar:     return .orange   // time & events
+        case .security:     return .red      // auth / account safety — the one alarm hue
+        case .receipt:      return .green     // money & orders
+        case .travel:       return .purple    // trips & reservations
+        case .newsletter:   return .teal      // things you read
+        case .promotion:    return .pink      // sales & offers
+        case .notification: return .gray      // automated noise — deliberately muted
+        case .other:        return .gray      // not a Flock; never rendered as a row
+        }
     }
 }

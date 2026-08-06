@@ -128,4 +128,35 @@ final class MailKindTests: XCTestCase {
                             "\(k).icon = \(k.icon) is not a valid SF Symbol")
         }
     }
+
+    // MARK: securityKind — deterministic, guardrail-proof auth detection
+
+    func test_securityKind_detectsAuthMail() {
+        let cases = [
+            ("Security alert", "A new sign-in to your Google Account on a Windows device."),
+            ("Your verification code is 481920", "Enter this code to continue."),
+            ("Please verify your device", "We noticed a sign-in from a new device. Verify it was you."),
+            ("Reset your password", "We received a request to reset your password."),
+            ("Your one-time passcode", "Your OTP is 772041. Valid for 5 minutes."),
+        ]
+        for (subj, body) in cases {
+            XCTAssertEqual(MailKind.securityKind(subject: subj, body: body), .security,
+                           "expected .security for: \(subj)")
+        }
+    }
+
+    /// Precision guard: promo codes, order/receipt confirmations, and travel PNRs
+    /// ("confirmation code"/"reservation confirmed") must NOT read as security.
+    func test_securityKind_ignoresNonAuthMail() {
+        let cases = [
+            ("Your exclusive 20% off code inside", "Use code GLOW20 at checkout."),
+            ("Order #BB-5521 confirmed", "Thanks for your order! Order total: $42.00."),
+            ("Your reservation is confirmed", "Confirmation #M8841. Check-in Aug 12."),
+            ("This week in startups", "A roundup of the biggest moves in tech."),
+        ]
+        for (subj, body) in cases {
+            XCTAssertNil(MailKind.securityKind(subject: subj, body: body),
+                         "expected nil (not security) for: \(subj)")
+        }
+    }
 }

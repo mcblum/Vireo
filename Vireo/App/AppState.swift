@@ -225,6 +225,15 @@ final class AppState: ObservableObject {
             if !scopedPass {
                 self.refreshContactsAfterSync()   // date-scoped top-up (full rescan at most daily)
                 self.reconcileSubscriptions()     // sidebar auto-matches server subscriptions (LSUB)
+                // Arm arrival notifications at the first full sync's settle point
+                // (see arrivalFireFloorRevision): captured HERE, after this pass's
+                // final indexNewMail, so every backfilled message is at or below
+                // the floor and can never banner — only mail arriving after it does.
+                if self.arrivalFireFloorRevision == nil,
+                   let rev = (try? await self.notmuch.databaseRevision()) ?? nil {
+                    self.arrivalFireFloorRevision = rev.revision
+                    DebugLog.log("arrival notifications armed at revision \(rev.revision)")
+                }
             }
             await self.reconcileSpamRouting()    // retry spam moves that never reached the server
             await self.reconcileNotSpamRouting() // …and stranded not-spam rescues, the other direction
@@ -892,8 +901,14 @@ final class AppState: ObservableObject {
         mailEvents.sink { [weak self] event in
             guard let self else { return }
             switch event {
-            case let .spamDecision(ids, _, isSpam, reason, source):
-                if source == .user { self.assistant.reconcileAssistant(messageIDs: ids, spam: isSpam, reason: reason) }
+            case let .spamDecision(ids, files, isSpam, reason, source):
+                if source == .user {
+                    self.assistant.reconcileAssistant(messageIDs: ids, spam: isSpam, reason: reason)
+                    // Not Spam: re-review the rescued mail on the trusted path so it earns
+                    // a Flock (kind). Uses the event's captured (pre-move) files — the id
+                    // lookup raced the rescue move and came back empty.
+                    if !isSpam { Task { await self.assistant.reviewMessages(ids: ids, files: files) } }
+                }
             case let .outcome(o):
                 self.llmActivity.note(messageIDs: Set(o.messageIDs), outcome: o.label)
             case .undone:
@@ -1020,12 +1035,12 @@ final class AppState: ObservableObject {
         // first engine tick (no retroactive storm).
         let pipelineMigration = PipelineWorkflowMigration.migrate(pipelines: cfg.pipelines,
                                                                   into: cfg.workflows)
-        // A TRUE first run (no config.json yet) seeds the New Mail notification
-        // pipeline — a fresh install must notify like a mail client unless the
-        // user says otherwise (the onboarding Notifications step asks, toggle
-        // pre-on). Config existence is the once-ever gate: the `!existed` save
-        // below writes config.json, so deletions are permanent and existing
-        // installs never get a surprise workflow. See FirstRunSeed.
+        // New-mail notifications are OFF by default: FirstRunSeed is now a
+        // deliberate no-op (a first-time account add otherwise bannered years
+        // of backfilled mail — field report 2026-08-06). The user opts in via
+        // onboarding (toggle defaults off) or the Settings starter. The `!existed`
+        // save below still writes config.json as the once-ever first-run gate.
+        // See FirstRunSeed.
         workflows = FirstRunSeed.seed(workflows: pipelineMigration.workflows,
                                       configExisted: existed).workflows
         authorizedWebhookHosts = cfg.authorizedWebhookHosts
@@ -1239,7 +1254,13 @@ final class AppState: ObservableObject {
             outbox.clearPasswordCache()   // a credential changed → re-read on next use
         }
         upsertAccount(account, replacingID: replacingID)
-        if replacingID == nil { refreshMail() }   // pull mail right after adding an account
+        if replacingID == nil {
+            // A newly-added account backfills its whole history: re-arm the
+            // arrival floor so that download can never banner (it re-settles when
+            // this sync completes — see arrivalFireFloorRevision).
+            arrivalFireFloorRevision = nil
+            refreshMail()                          // pull mail right after adding an account
+        }
         return .saved
     }
 
@@ -1482,9 +1503,22 @@ final class AppState: ObservableObject {
         // overlap arrival still banners), and the STRIP must run only after
         // both consumers have — mid-tick arrivals keep their marker for the
         // next window (bounded by workflowLastArrivalRev).
+        // Settle gate for nest banners, captured at SPAWN — this tick belongs to
+        // the sync pass that spawned it. Evaluating inside the task raced
+        // afterSync's arming: on the FINAL tick of an account download the arm
+        // could land while runWorkflows() was still running, flipping the flag
+        // false before check() read it — and that tick's backfill tail bannered
+        // into notify-enabled nests (the second-account onboarding case; audit
+        // find 2026-08-06). The workflow pass has no such race: it reads the
+        // floor once at pass start, and the floor value itself out-ranks any
+        // arm that lands mid-pass.
+        let suppressNestBanners = arrivalFireFloorRevision == nil
         Task {
             await runWorkflows()
-            await nestNotifier.check(nests: savedSearches, notmuch: notmuch)
+            // Same settle gate as the workflow pass: until the first full sync
+            // arms the arrival floor, nests adopt new matches silently (no banner).
+            await nestNotifier.check(nests: savedSearches, notmuch: notmuch,
+                                     suppressBanners: suppressNestBanners)
             await clearFreshArrivalMarkers()
         }
         // The assistant's LLM review is the slow part (model calls), so run it DETACHED:
@@ -2639,6 +2673,15 @@ final class AppState: ObservableObject {
         queryWorkbenchActive = false
     }
 
+    /// Start a brand-new Nest: a blank query in the workbench, ready to build and
+    /// "Save as Nest". The from-scratch counterpart to "Save as Nest…" (which pins
+    /// the search you're already looking at) — so a Nest can be made without running
+    /// a search first (the sidebar's New Nest).
+    func newNest() {
+        clearSearch()                 // blank slate (drops chips + any melt snapshot)
+        queryWorkbenchActive = true   // open the builder on the empty query
+    }
+
     /// The sender address of one message — for the include/exclude-sender search
     /// affordances, where the list row only has a display string. Reads the From
     /// header straight from the maildir file; no notmuch show round-trip.
@@ -2992,6 +3035,25 @@ final class AppState: ObservableObject {
     var workflowLastArrivalRev: Int?
     /// A workflow tick arrived while a pass was running — re-run when it ends.
     var workflowRerunRequested = false
+    /// The revision where "new mail" begins for arrival notifications. `nil`
+    /// until the FIRST full sync after launch (or after an account is added)
+    /// settles — while nil the arrival pass fires NOTHING and adopts every
+    /// window silently, so a new account's years of backfilled history can never
+    /// banner, however it's batched across sync ticks (the connection-
+    /// independent guarantee the size cap alone can't give). `afterSync` arms it
+    /// AFTER that sync's final index, so every backfilled message sits at or
+    /// below it and can never fire; genuinely new mail arrives above it. Adding
+    /// an account resets it to nil. It is a REVISION, not a flag: clamping each
+    /// window's floor to it means a backfill a pass is mid-adopting when the arm
+    /// lands still can't fire — arming can never race a running pass. Matt's
+    /// ruling 2026-08-06 (a first account add bannered mail back to 2021).
+    ///
+    /// Failure direction is always SILENT, never a storm: if arming's revision
+    /// read fails the floor stays nil (no banners until the next full sync
+    /// settles), and after a mid-session index REBUILD a stale floor from the
+    /// old uuid can suppress banners until revisions catch up or next launch —
+    /// a rebuilt index is a backfill-shaped event, so quiet is correct there too.
+    var arrivalFireFloorRevision: Int?
     /// Test seam for the workflow `llm` action: substitute a fake model
     /// client (WorkflowEngineLLM.swift builds the real `LLMClient` otherwise).
     var workflowLLMChatOverride: ((_ model: String) -> LLMChatting)?

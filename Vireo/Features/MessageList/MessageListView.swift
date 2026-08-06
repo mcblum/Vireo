@@ -112,6 +112,10 @@ struct MessageListView: View {
     /// Appearance ▸ show the assistant's verdict pills on list rows. Hiding
     /// keeps the summary/preview line — only the colored pill goes.
     @AppStorage("pmShowAssistantBadges") private var showAssistantBadges = true
+    // Flocks in the summary line: gated by the master (`showFlocks`) AND the
+    // per-glyph toggle. Both Settings ▸ Appearance, default on.
+    @AppStorage(MailKind.showFlocksKey) private var showFlocks = true
+    @AppStorage(MailKind.showFlockInSummaryKey) private var showFlockInSummary = true
 
     /// Body-preview mode: rows show the message's opening text INSTEAD of the AI
     /// summary (Settings ▸ Appearance), even where a summary exists. Distinct from
@@ -165,7 +169,8 @@ struct MessageListView: View {
                 // A summary call in flight counts as working too — same state to the
                 // user, and it's what the reader's own spinner already keys off.
                 isWorking: activity.processing.contains(mid) || activity.summarizing.contains(mid),
-                badgesHidden: !showAssistantBadges)
+                badgesHidden: !showAssistantBadges,
+                flocksEnabled: state.llm.isConfigured && showFlocks && showFlockInSummary)
         }
         var out: [String: AssistantBadge] = [:]
         for thread in displayedCache {
@@ -2838,7 +2843,17 @@ struct ThreadRow: View, Equatable {
                 // one-line preview otherwise left a ragged gap under it that made
                 // adjacent rows' spacing look uneven. Reserving the space pins
                 // every row to the same shape (empty string still reserves it).
-                Text(badge?.summary ?? "")
+                // The Flock glyph leads the line when present — inlined into the text
+                // run (one `Text`) so wrapping + `reservesSpace` pin the row height
+                // exactly as before.
+                (
+                    (badge?.flockKind.map {
+                        // Primary-tinted so the glyph reads against the secondary
+                        // summary text (neutral, no per-kind color — DESIGN).
+                        Text(Image(systemName: $0.icon)).foregroundColor(.primary) + Text("  ")
+                    } ?? Text(""))
+                    + Text(badge?.summary ?? "")
+                )
                     .font(Theme.listSummary(textSize))
                     .foregroundStyle(secondary)
                     .lineLimit(2, reservesSpace: true)

@@ -23,14 +23,13 @@ struct MCPSettings: View {
     var body: some View {
         Form {
             Section("MCP server") {
-                // Toggle + tip share ONE form row (grouped forms ignore
-                // .listRowSeparator, so a sibling-row tip draws a hairline).
-                VStack(alignment: .leading, spacing: 6) {
-                    Toggle("Let agents connect to Vireo", isOn: Binding(
+                HStack {
+                    TipLabel("Let agents connect to Vireo", "Runs a local MCP (Model Context Protocol) server so AI agents — Claude Code, Claude Desktop, and friends — can search your mail, read threads, triage, and open drafts for you to review. Local-only: it listens on 127.0.0.1 and is never reachable from the network. Agents can never send mail; compose always opens a draft for you.", icon: "puzzlepiece.extension")
+                    Spacer()
+                    Toggle("", isOn: Binding(
                         get: { state.mcpConfig.enabled },
                         set: { state.mcpConfig.enabled = $0 }
-                    ))
-                    Tip("Runs a local MCP (Model Context Protocol) server so AI agents — Claude Code, Claude Desktop, and friends — can search your mail, read threads, triage, and open drafts for you to review. Local-only: it listens on 127.0.0.1 and is never reachable from the network. Agents can never send mail; compose always opens a draft for you.", icon: "puzzlepiece.extension")
+                    )).labelsHidden()
                 }
 
                 LabeledField(label: "Port", text: $portText, placeholder: "8765")
@@ -48,12 +47,13 @@ struct MCPSettings: View {
             }
 
             Section("Authentication") {
-                VStack(alignment: .leading, spacing: 6) {
-                    Toggle("Require authentication", isOn: Binding(
+                HStack {
+                    TipLabel("Require authentication", "Off: any process on this Mac can talk to the server (it is still never reachable from the network). On: Vireo generates a token — kept in your Keychain — and refuses connections without it. The connect snippet below includes the token automatically.", icon: "lock")
+                    Spacer()
+                    Toggle("", isOn: Binding(
                         get: { state.mcpConfig.isAuthRequired },
                         set: { state.mcpConfig.requireAuth = $0 }
-                    ))
-                    Tip("Off: any process on this Mac can talk to the server (it is still never reachable from the network). On: Vireo generates a token — kept in your Keychain — and refuses connections without it. The connect snippet below includes the token automatically.", icon: "lock")
+                    )).labelsHidden()
                 }
                 if state.mcpConfig.isAuthRequired {
                     HStack(spacing: 8) {
@@ -71,7 +71,7 @@ struct MCPSettings: View {
             }
 
             if state.mcpConfig.enabled {
-                Section("Connect an agent") {
+                Section {
                     LabeledPicker(label: "Harness", selection: $harnessRaw) {
                         ForEach(MCPHarness.allCases) { harness in
                             Text(harness.label).tag(harness.rawValue)
@@ -105,8 +105,11 @@ struct MCPSettings: View {
                             .font(.caption2).foregroundStyle(.tertiary)
                             .fixedSize(horizontal: false, vertical: true)
                     }
-
-                    Tip("Tools: search_mail (Vireo's search syntax, including is:human), read_thread, triage (archive/trash/flag/spam/move — all undoable), sync_now (check for new mail now and wait for the pass to finish), list_mailboxes, save_nest (create or update)/delete_nest, compose_draft (optionally inserting one of your templates), templates (list/upsert/delete — an agent can stock the library, but fill-in blanks are always yours in the composer), plus workflows (list/upsert/delete/test/apply/enable/disable — a workflow an agent creates stays OFF until you approve it: in Settings ▸ Workflows, or by telling your agent to enable it. Webhook and model consent stays in Settings).", icon: "wrench.and.screwdriver")
+                } header: {
+                    HStack(spacing: 5) {
+                        Text("Connect an agent")
+                        Tip("Tools: search_mail (Vireo's search syntax, including is:human), read_thread, triage (archive/trash/flag/spam/move — all undoable), sync_now (check for new mail now and wait for the pass to finish), list_mailboxes, save_nest (create or update)/delete_nest, compose_draft (optionally inserting one of your templates), templates (list/upsert/delete — an agent can stock the library, but fill-in blanks are always yours in the composer), plus workflows (list/upsert/delete/test/apply/enable/disable — a workflow an agent creates stays OFF until you approve it: in Settings ▸ Workflows, or by telling your agent to enable it. Webhook and model consent stays in Settings).", icon: "wrench.and.screwdriver")
+                    }
                 }
             }
         }

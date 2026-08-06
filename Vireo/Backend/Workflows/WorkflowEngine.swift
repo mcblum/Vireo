@@ -253,7 +253,12 @@ extension AppState {
         if mode == .full { workflowLastArrivalRev = rev.revision }
         guard !active.isEmpty else { return }
 
-        // Which messages are NEW to each workflow since its watermark.
+        // Which messages are NEW to each workflow since its watermark. The
+        // arrival fire-floor (AppState.arrivalFireFloorRevision) gates ALL of
+        // it: nil until the first full sync settles, so during an initial /
+        // new-account download every window is adopted silently and nothing
+        // fires; once armed it clamps each window's floor to the settle revision.
+        let fireFloor = arrivalFireFloorRevision
         var freshByWorkflow: [UUID: [String]] = [:]
         for wf in active {
             guard let mark = workflowState.watermark(for: wf.id), mark.dbUUID == rev.uuid else {
@@ -267,7 +272,18 @@ extension AppState {
                 }
                 continue
             }
-            guard rev.revision > mark.lastmod else { continue }
+            // Initial sync still settling (no full sync has completed since
+            // launch or an account add) → adopt this window silently. Priming
+            // above set the watermark; the end-of-pass advance carries it past
+            // everything indexed, so once the floor arms nothing re-fires.
+            guard let fireFloor else { continue }
+            // "New" starts at the later of this workflow's watermark and the
+            // settle revision. Clamping to the floor is what makes arming
+            // race-free: a backfill a pass is mid-adopting when the floor lands
+            // sits at or below it, so it can never fire — the floor is a value,
+            // not a flip the running pass can lose to.
+            let windowFloor = max(mark.lastmod, fireFloor)
+            guard rev.revision > windowFloor else { continue }
             // `tag:vireo::fresh` is load-bearing: the lastmod window alone
             // fires on RETAGS (the v4 re-screen heal bumped 90k old messages
             // into every workflow's window — notify pipelines announced
@@ -275,10 +291,29 @@ extension AppState {
             // store, stamped by new.tags, stripped after the tick's
             // consumers run (see clearFreshArrivalMarkers).
             let selector = "(\(workflowMatchSelector(wf))) and tag:\(NotmuchClient.freshTag)"
-                + " and lastmod:\(mark.lastmod + 1)..\(rev.revision)"
+                + " and lastmod:\(windowFloor + 1)..\(rev.revision)"
             let ids = (try? await notmuch.messageIDs(matching: selector,
                                                      limit: Self.workflowArrivalCap,
                                                      lane: .background)) ?? []
+            // Backfill / mass-retag window — the intent `workflowArrivalCap`
+            // was named for ("anything bigger means a rebuilt index or a mass
+            // retag, where firing thousands of actions is never what anyone
+            // meant"), now actually enforced on the arrival pass and not just as
+            // a query ceiling. A window this size is a new account's years of
+            // history streaming in over many sync ticks, a rebuilt index, or a
+            // mass re-tag — never organic arrival. Priming silences only the
+            // FIRST tick, so every later batch of the same initial download
+            // would otherwise fire: the "thousands of 'new message' banners for
+            // 2021 mail" field report (2026-08-06). Adopt the whole window
+            // silently — the end-of-pass watermark advance carries the mark past
+            // it (so it never re-fires) and NOTHING runs for backfilled mail
+            // (no banner, tag, move, or webhook). Organic arrivals (< cap) are
+            // unaffected; this is the same threshold the sweep already treats as
+            // backfill.
+            if ids.count >= Self.workflowArrivalCap {
+                DebugLog.log("workflow: “\(wf.name)” arrival window hit the \(Self.workflowArrivalCap) cap (backfill) — adopting silently, no actions fire")
+                continue
+            }
             let fresh = ids.filter { !workflowState.hasSeen($0, workflow: wf.id) }
             if !fresh.isEmpty { freshByWorkflow[wf.id] = fresh }
         }

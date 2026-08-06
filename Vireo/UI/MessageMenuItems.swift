@@ -157,6 +157,21 @@ struct MessageMenuItems: View {
                 Label("Trash", systemImage: "trash")
             }
         }
+        // Change Flock — correct the assistant's mail-kind for this message; the
+        // nested "Always File … Here" pins the sender. Assistant-only. Adding it
+        // here gives the conversation blocks + expanded thread sub-rows parity with
+        // the reader overflow and the collapsed list-row menu.
+        if actions.showsChangeFlock {
+            Divider()
+            Menu {
+                ChangeFlockItems(current: actions.currentKind, senderLabel: message.from.address) { kind, remember in
+                    state.setMessageKind(messageID: message.id, kind: kind,
+                                         sender: remember ? message.from.address : nil, remember: remember)
+                }
+            } label: {
+                Label("Change Flock", systemImage: "square.grid.2x2")
+            }
+        }
         // Unsubscribe — the oracle decides (known list sender, not a spam
         // context), same item as the thread-row menu and the reader surfaces.
         if actions.showsUnsubscribe, let sub = state.knownSubscription(for: message) {

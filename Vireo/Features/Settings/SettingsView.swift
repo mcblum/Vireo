@@ -124,15 +124,13 @@ private struct SpamSettings: View {
     var body: some View {
         Form {
             Section("Spam filter") {
-                // Control + its tip share ONE form row: grouped forms ignore
-                // .listRowSeparator, so a sibling-row tip always draws a
-                // hairline above itself. (Same pattern for every tip below.)
-                VStack(alignment: .leading, spacing: 6) {
-                    Toggle("Filter spam", isOn: Binding(
+                HStack {
+                    TipLabel("Filter spam", "Learns from your own mail with a local Bayesian filter (bogofilter) — nothing leaves your Mac. New mail your server already filed as spam is honored automatically; marking messages Spam / Not Spam trains both Vireo and your mail server.", icon: "graduationcap")
+                    Spacer()
+                    Toggle("", isOn: Binding(
                         get: { state.spamFilteringEnabled },
                         set: { on in state.spamFilteringEnabled = on; if on { state.refreshMail() } }
-                    ))
-                    Tip("Learns from your own mail with a local Bayesian filter (bogofilter) — nothing leaves your Mac. New mail your server already filed as spam is honored automatically; marking messages Spam / Not Spam trains both Vireo and your mail server.", icon: "graduationcap")
+                    )).labelsHidden()
                 }
                 Button("Retrain from my mail") { state.retrainSpamFilter() }
             }
@@ -142,14 +140,16 @@ private struct SpamSettings: View {
             ScreeningOverridesSection(store: state.senderOverrides)
 
             // Cross-link to the Assistant: an optional LLM layer on top of the filter.
-            Section("AI-backed detection") {
-                VStack(alignment: .leading, spacing: 6) {
-                    HStack(spacing: 6) {
-                        Image(systemName: "sparkles").foregroundStyle(assistantStatus.color)
-                        Text(assistantStatus.text)
-                        Spacer(minLength: 8)
-                        Button(state.llm.enabled ? "Configure…" : "Set Up…") { openAssistant() }
-                    }
+            Section {
+                HStack(spacing: 6) {
+                    Image(systemName: "sparkles").foregroundStyle(assistantStatus.color)
+                    Text(assistantStatus.text)
+                    Spacer(minLength: 8)
+                    Button(state.llm.enabled ? "Configure…" : "Set Up…") { openAssistant() }
+                }
+            } header: {
+                HStack(spacing: 5) {
+                    Text("AI-backed detection")
                     Tip("A local AI assistant can catch phishing and scams the Bayesian filter misses, on top of the filter above.", icon: "sparkles")
                 }
             }
@@ -215,9 +215,7 @@ private struct SenderRulesSection: View {
     }
 
     var body: some View {
-        Section("Sender rules") {
-            Tip("Your per-sender decisions. Mail from a **trusted** sender is never marked spam and never sent to the AI assistant; mail from a **spam** sender files straight to Spam. Everyone in your Contacts and everyone you've emailed is trusted automatically; marking a message **Spam** / **Not Spam** adds its sender here permanently.", icon: "person.crop.circle.badge.checkmark")
-
+        Section {
             HStack {
                 TextField("Add an email address", text: $newAddress, prompt: Text("name@example.com"))
                     .textFieldStyle(.roundedBorder)
@@ -265,6 +263,11 @@ private struct SenderRulesSection: View {
                 .frame(height: 160)
                 .background(RoundedRectangle(cornerRadius: Theme.controlRadius).fill(Color.secondary.opacity(0.06)))
                 .overlay(RoundedRectangle(cornerRadius: Theme.controlRadius).strokeBorder(Color.secondary.opacity(0.20)))
+            }
+        } header: {
+            HStack(spacing: 5) {
+                Text("Sender rules")
+                Tip("Your per-sender decisions. Mail from a **trusted** sender is never marked spam and never sent to the AI assistant; mail from a **spam** sender files straight to Spam. Everyone in your Contacts and everyone you've emailed is trusted automatically; marking a message **Spam** / **Not Spam** adds its sender here permanently.", icon: "person.crop.circle.badge.checkmark")
             }
         }
     }
@@ -327,18 +330,14 @@ private struct ScreeningOverridesSection: View {
     }
 
     var body: some View {
-        Section("Screening overrides") {
-            Tip("Screening sorts mail into people and machinery from its headers (the tags behind **is:human**). When it gets a sender wrong, right-click a message → **Treat Sender as Automated / as a Person** — or add the address here. Your verdict always wins.", icon: "person.2")
-
+        Section {
             HStack {
                 TextField("Add an email address", text: $newAddress, prompt: Text("name@example.com"))
                     .textFieldStyle(.roundedBorder)
                     .onSubmit(add)
-                Picker("", selection: $newVerdict) {
-                    Text("Automated").tag(SenderOverrideStore.Verdict.automated)
-                    Text("A Person").tag(SenderOverrideStore.Verdict.person)
+                CapsulePicker(selection: $newVerdict, options: [.automated, .person]) { verdict in
+                    Text(verdict == .automated ? "Automated" : "A Person")
                 }
-                .labelsHidden().fixedSize()
                 Button("Add", action: add)
                     .disabled(!newAddress.contains("@"))
             }
@@ -351,13 +350,12 @@ private struct ScreeningOverridesSection: View {
                         HStack {
                             Text(entry.address).lineLimit(1).truncationMode(.middle)
                             Spacer(minLength: 8)
-                            Picker("", selection: Binding(
+                            CapsulePicker(selection: Binding(
                                 get: { entry.verdict },
-                                set: { state.setSenderOverride($0, for: entry.address) })) {
-                                Text("Automated").tag(SenderOverrideStore.Verdict.automated)
-                                Text("A Person").tag(SenderOverrideStore.Verdict.person)
+                                set: { state.setSenderOverride($0, for: entry.address) }),
+                                options: [.automated, .person]) { verdict in
+                                Text(verdict == .automated ? "Automated" : "A Person")
                             }
-                            .labelsHidden().fixedSize()
                             Button {
                                 state.setSenderOverride(nil, for: entry.address)
                             } label: {
@@ -373,6 +371,11 @@ private struct ScreeningOverridesSection: View {
                 .background(RoundedRectangle(cornerRadius: Theme.controlRadius).fill(Color.secondary.opacity(0.06)))
                 .overlay(RoundedRectangle(cornerRadius: Theme.controlRadius).strokeBorder(Color.secondary.opacity(0.20)))
             }
+        } header: {
+            HStack(spacing: 5) {
+                Text("Screening overrides")
+                Tip("Screening sorts mail into people and machinery from its headers (the tags behind **is:human**). When it gets a sender wrong, right-click a message → **Treat Sender as Automated / as a Person** — or add the address here. Your verdict always wins.", icon: "person.2")
+            }
         }
     }
 
@@ -381,6 +384,83 @@ private struct ScreeningOverridesSection: View {
         guard a.contains("@") else { return }
         state.setSenderOverride(newVerdict, for: a)
         newAddress = ""
+    }
+}
+
+// MARK: - Flock rules (the per-sender kind pins from "Always File … Here")
+
+/// The per-sender Flock rules written by **Change Flock ▸ Always File … Here**.
+/// This is the ONLY place they're visible or removable — a mis-pinned sender would
+/// otherwise auto-file forever with no way back. Same search + fixed-height scroll
+/// box as Sender rules / Saved sender views; hidden when empty (an empty management
+/// list is noise). Rows are multiline so a long address never truncates.
+private struct FlockRulesSection: View {
+    @ObservedObject var store: SenderKindStore
+    @State private var search = ""
+    @FocusState private var searchFocused: Bool
+
+    private var filtered: [(address: String, kind: MailKind)] {
+        let all = store.explicit.sorted { $0.address < $1.address }
+        let q = search.trimmingCharacters(in: .whitespaces).lowercased()
+        return q.isEmpty ? all : all.filter { $0.address.contains(q) }
+    }
+
+    var body: some View {
+        if !store.explicit.isEmpty {
+            Section {
+                HStack(spacing: 6) {
+                    Image(systemName: "magnifyingglass").font(.caption).foregroundStyle(.secondary)
+                    TextField("", text: $search, prompt: Text("Search Flock rules"))
+                        .textFieldStyle(.plain)
+                        .focused($searchFocused)
+                    if !search.isEmpty {
+                        Button { search = "" } label: {
+                            Image(systemName: "xmark.circle.fill").foregroundStyle(.secondary)
+                        }
+                        .buttonStyle(.plain)
+                    }
+                    Spacer(minLength: 8)
+                    Text("\(store.explicit.count)").font(.caption).foregroundStyle(.tertiary).monospacedDigit()
+                }
+                .padding(.horizontal, 8).padding(.vertical, 5)
+                .background(RoundedRectangle(cornerRadius: Theme.controlRadius).fill(Color.secondary.opacity(0.08)))
+                .contentShape(Rectangle())
+                .onTapGesture { searchFocused = true }
+
+                ScrollView {
+                    LazyVStack(alignment: .leading, spacing: 0) {
+                        ForEach(filtered, id: \.address) { address, kind in
+                            HStack(spacing: 12) {
+                                // Multiline: a long address wraps instead of truncating.
+                                Text(address).fixedSize(horizontal: false, vertical: true)
+                                Spacer(minLength: 12)
+                                Label(kind.title, systemImage: kind.icon)
+                                    .font(.caption).foregroundStyle(.secondary).fixedSize()
+                                HoverIconButton(size: CGSize(width: 26, height: 24),
+                                                action: { store.remove(address) }) {
+                                    Image(systemName: "trash").font(.system(size: 12))
+                                }
+                                .help("Remove this rule — \(address) goes back to the assistant")
+                            }
+                            .padding(.vertical, 4).padding(.horizontal, 8)
+                            Divider()
+                        }
+                        if filtered.isEmpty {
+                            Text("No matches").font(.caption).foregroundStyle(.tertiary)
+                                .padding(.vertical, 6).padding(.horizontal, 8)
+                        }
+                    }
+                }
+                .frame(height: 160)
+                .background(RoundedRectangle(cornerRadius: Theme.controlRadius).fill(Color.secondary.opacity(0.06)))
+                .overlay(RoundedRectangle(cornerRadius: Theme.controlRadius).strokeBorder(Color.secondary.opacity(0.20)))
+            } header: {
+                HStack(spacing: 5) {
+                    Text("Flock rules")
+                    Tip("Senders you pinned with “Always File … Here” from **Change Flock** — their mail always files into the chosen Flock, skipping the assistant. Remove one to hand that sender back to automatic classification.", icon: "square.grid.2x2")
+                }
+            }
+        }
     }
 }
 
@@ -397,17 +477,23 @@ private struct AssistantSettings: View {
     /// Probed once per pane appearance — availability can change (the user
     /// flips Apple Intelligence on in System Settings and comes back).
     @State private var aiAvailability = AppleIntelligenceAvailability.probe()
+    // "Test my model": score the configured backend on the labeled Flock corpus.
+    @State private var flockTesting = false
+    @State private var flockProgress = 0
+    @State private var flockTotal = 0
+    @State private var flockRecord: FlockSelfTestRecord?
+    /// Persisted last result (JSON) so reopening Settings shows it, not a blank slate.
+    @AppStorage("flockSelfTestResultJSON") private var flockSelfTestJSON = ""
+    private let flockBar = 0.80
 
     var body: some View {
         Form {
             Section {
-                // Control + its tip share ONE form row: grouped forms ignore
-                // .listRowSeparator, so a sibling-row tip always draws a
-                // hairline above itself. (Same pattern for every tip below.)
-                VStack(alignment: .leading, spacing: 6) {
-                    Toggle("Enable local AI assistant", isOn: $draft.enabled)
+                HStack {
+                    TipLabel("Enable local AI assistant", "Optional. Reads message intent with a local model — on-device via Apple Intelligence, or a server you run (Ollama). Off by default; mail content never goes to any third party. Every decision is recorded in the Assistant view.", icon: "sparkles")
+                    Spacer()
+                    Toggle("", isOn: $draft.enabled).labelsHidden()
                         .onChange(of: draft.enabled) { commit() }
-                    Tip("Optional. Reads message intent with a local model — on-device via Apple Intelligence, or a server you run (Ollama). Off by default; mail content never goes to any third party. Every decision is recorded in the Assistant view.", icon: "sparkles")
                 }
                 if draft.enabled, draft.backend == .api,
                    draft.baseURL.trimmingCharacters(in: .whitespaces).isEmpty {
@@ -415,20 +501,13 @@ private struct AssistantSettings: View {
                         .font(.caption).foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true)
                 }
             }
-            Section("Engine") {
-                // The picker, its availability caveats, and the per-engine
-                // privacy tip are one logical cluster — one form row.
+            Section {
                 VStack(alignment: .leading, spacing: 6) {
-                    Picker("Engine", selection: $draft.backend) {
-                        Text("Apple Intelligence (on-device)").tag(AssistantBackend.appleIntelligence)
-                            // Ineligible hardware can never use it — the option is off the table.
-                            .selectionDisabled(aiAvailability == .deviceNotEligible
-                                               || aiAvailability == .osTooOld)
-                        Text("API endpoint (Ollama-compatible)").tag(AssistantBackend.api)
+                    CapsulePicker(selection: $draft.backend, options: engineOptions) { backend in
+                        Text(backend == .appleIntelligence ? "Apple Intelligence" : "API endpoint")
                     }
-                    .pickerStyle(.radioGroup)
                     .onChange(of: draft.backend) { commit(); status = nil }
-                    // Availability problems only — the happy path speaks through the tip below.
+                    // Availability problems only — the happy path speaks through the ⓘ on the header.
                     if aiAvailability != .available {
                         Text(aiAvailability.explanation)
                             .font(.caption)
@@ -442,31 +521,27 @@ private struct AssistantSettings: View {
                             NSWorkspace.shared.open(pane)
                         }
                     }
-                    // What actually gets shared, per engine — the privacy fact users
-                    // deserve to see exactly where they make the choice.
-                    if draft.backend == .appleIntelligence {
-                        Tip("To judge and summarize mail, the assistant reads each message's sender, subject, and an excerpt of its text — all processed on this Mac by Apple Intelligence. Mail content never leaves your machine.",
-                            icon: "lock.shield",
-                            link: ("Privacy policy", URL(string: "https://dearvireo.com/privacy.html")!))
-                    } else {
-                        Tip("To judge and summarize mail, the assistant sends each message's sender, subject, and an excerpt of its text (plus snippets of earlier messages in a thread) to the server you configure below — and nowhere else. Use a server you trust.",
-                            icon: "network",
-                            link: ("Privacy policy", URL(string: "https://dearvireo.com/privacy.html")!))
-                    }
                 }
-                VStack(alignment: .leading, spacing: 6) {
-                    HStack {
-                        Text("Message text per scan")
-                        Spacer()
-                        TextField("", value: $draft.scanCharLimit, format: .number)
-                            .frame(width: 80)
-                            .multilineTextAlignment(.trailing)
-                            .onSubmit { commitScanLimit() }
-                        Text("characters").foregroundStyle(.secondary)
-                    }
-                    Tip("How much of each message's text one scan may include. The default (\(LLMConfig.defaultScanCharLimit.formatted())) is sized for Apple Intelligence's on-device window; a server model with a larger context can go higher. Longer messages keep their beginning and ending (the middle is trimmed) — and if the model still reports its window overflowed, Vireo automatically retries with less.", icon: "scissors")
+                HStack {
+                    TipLabel("Message text per scan", "How much of each message's text one scan may include. The default (\(LLMConfig.defaultScanCharLimit.formatted())) is sized for Apple Intelligence's on-device window; a server model with a larger context can go higher. Longer messages keep their beginning and ending (the middle is trimmed) — and if the model still reports its window overflowed, Vireo automatically retries with less.", icon: "scissors")
+                    Spacer()
+                    TextField("", value: $draft.scanCharLimit, format: .number)
+                        .frame(width: 80)
+                        .multilineTextAlignment(.trailing)
+                        .onSubmit { commitScanLimit() }
+                    Text("characters").foregroundStyle(.secondary)
                 }
                 .disabled(!draft.enabled)
+            } header: {
+                HStack(spacing: 5) {
+                    Text("Engine")
+                    // Per-engine privacy fact lives on the section header's ⓘ.
+                    Tip(draft.backend == .appleIntelligence
+                        ? "To judge and summarize mail, the assistant reads each message's sender, subject, and an excerpt of its text — all processed on this Mac by Apple Intelligence. Mail content never leaves your machine."
+                        : "To judge and summarize mail, the assistant sends each message's sender, subject, and an excerpt of its text (plus snippets of earlier messages in a thread) to the server you configure below — and nowhere else. Use a server you trust.",
+                        icon: draft.backend == .appleIntelligence ? "lock.shield" : "network",
+                        link: ("Privacy policy", URL(string: "https://dearvireo.com/privacy.html")!))
+                }
             }
             if draft.backend == .api {
                 Section("Server") {
@@ -505,63 +580,91 @@ private struct AssistantSettings: View {
                         .fixedSize(horizontal: false, vertical: true)
                 }
             }
+
+            // Score the configured model on the labeled Flock corpus, live —
+            // the same ground truth the FlockClassificationEval test uses, so a
+            // user can see whether their backend is up to the 9-way sort.
+            Section {
+                HStack(spacing: 10) {
+                    Button("Test my model") { commit(); Task { await runFlockTest() } }
+                        .disabled(!canRunFlockTest)
+                    if flockTesting {
+                        ProgressView().controlSize(.small)
+                        Text("Testing \(flockProgress)/\(flockTotal)…")
+                            .font(.caption).foregroundStyle(.secondary).monospacedDigit()
+                    }
+                }
+                if let flockRecord {
+                    FlockScorecard(record: flockRecord, threshold: flockBar)
+                }
+            } header: {
+                HStack(spacing: 5) {
+                    Text("Flock classification")
+                    Tip("Runs a set of hand-labeled sample emails through the engine above and scores how well it sorts them into Flocks — so you can see whether your model is up to the task. Nothing is saved or sent anywhere new; takes a couple of minutes. The last result is kept here for reference.", icon: "checkmark.seal")
+                }
+            }
+
+            // The per-sender Flock pins from "Always File … Here" (hidden when none).
+            FlockRulesSection(store: state.senderKinds)
+
             // Cross-link to spam: the assistant's job today is backing spam
             // detection, which only runs when spam filtering is on.
             Section("Spam & phishing detection") {
                 Toggle("Use the assistant to detect spam & phishing", isOn: $draft.spamDetection)
                     .onChange(of: draft.spamDetection) { commit() }
                     .disabled(!draft.enabled)
-                VStack(alignment: .leading, spacing: 6) {
-                    Toggle("Spam filtering", isOn: Binding(
+                HStack {
+                    TipLabel("Spam filtering", "The assistant reviews new inbox mail the Bayesian filter didn't flag and can promote it to Spam. It only runs while **Spam filtering** is on (also on the Spam tab). Reversible — correct it with “Not Spam”.", icon: "shield")
+                    Spacer()
+                    Toggle("", isOn: Binding(
                         get: { state.spamFilteringEnabled },
                         set: { on in state.spamFilteringEnabled = on; if on { state.refreshMail() } }
-                    ))
-                    Tip("The assistant reviews new inbox mail the Bayesian filter didn't flag and can promote it to Spam. It only runs while **Spam filtering** is on (also on the Spam tab). Reversible — correct it with “Not Spam”.", icon: "shield")
+                    )).labelsHidden()
                 }
                 VStack(alignment: .leading, spacing: 6) {
-                    Text("Judging guidance")
+                    TipLabel("Judging guidance", "Added verbatim to the assistant\u{2019}s prompt on every spam judgment, alongside what it learns from your Spam / Not Spam corrections. It can steer decisions, never the app\u{2019}s output format.", icon: "text.badge.checkmark")
                     GuidanceEditor(text: $draft.spamGuidance,
                                    placeholder: "e.g. mail from *.birdsaregreat.com is my own infrastructure \u{2014} never spam",
                                    disabled: !draft.enabled || !draft.spamDetection)
                         .onChange(of: draft.spamGuidance) { commit() }
-                    Tip("Added verbatim to the assistant\u{2019}s prompt on every spam judgment, alongside what it learns from your Spam / Not Spam corrections. It can steer decisions, never the app\u{2019}s output format.", icon: "text.badge.checkmark")
                 }
                 Button("Open Spam settings") { openSpam() }
             }
 
             Section("Summaries") {
-                VStack(alignment: .leading, spacing: 6) {
-                    Toggle("Generate one-line message summaries", isOn: $draft.summaries)
+                HStack {
+                    TipLabel("Generate one-line message summaries", "Adds an Apple-style one-line summary to each message, shown in the list and at the top of the reader. For scanned mail it rides along in the spam check (no extra cost); for trusted senders it's a separate quick call.", icon: "text.quote")
+                    Spacer()
+                    Toggle("", isOn: $draft.summaries).labelsHidden()
                         .onChange(of: draft.summaries) { commit() }
-                        .disabled(!draft.enabled)
-                    Tip("Adds an Apple-style one-line summary to each message, shown in the list and at the top of the reader. For scanned mail it rides along in the spam check (no extra cost); for trusted senders it's a separate quick call.", icon: "text.quote")
                 }
+                .disabled(!draft.enabled)
                 if draft.summaries {
                     VStack(alignment: .leading, spacing: 6) {
-                        Text("Summary style")
+                        TipLabel("Summary style", "Added verbatim to the prompt behind every summary \u{2014} use it for phrasing, length, what to always include. Vireo\u{2019}s core rules (one line, no spam-analysis language, facts only) still apply on top. Takes effect on newly generated summaries; use Re-summarize in the reader to refresh an old one.", icon: "paintbrush.pointed")
                         GuidanceEditor(text: $draft.summaryStyle,
                                        placeholder: "e.g. max 10 words; always include dollar amounts and due dates",
                                        disabled: !draft.enabled)
                             .onChange(of: draft.summaryStyle) { commit() }
-                        Tip("Added verbatim to the prompt behind every summary \u{2014} use it for phrasing, length, what to always include. Vireo\u{2019}s core rules (one line, no spam-analysis language, facts only) still apply on top. Takes effect on newly generated summaries; use Re-summarize in the reader to refresh an old one.", icon: "paintbrush.pointed")
                     }
                 }
                 if draft.summaries, draft.backend == .api {
                     VStack(alignment: .leading, spacing: 6) {
+                        TipLabel("Summary model", "Optional — summarize with a cheaper/faster model while spam detection keeps using the model above. “Same as detection model” keeps summaries free (one combined call); a different model adds a second call per scanned message.", icon: "cpu")
                         if assistant.availableModels.isEmpty {
-                            TextField("Summary model", text: $draft.summaryModel,
+                            TextField("", text: $draft.summaryModel,
                                       prompt: Text("(same as detection model)"))
                                 .onSubmit { commit() }
                                 .disabled(!draft.enabled)
                         } else {
-                            Picker("Summary model", selection: $draft.summaryModel) {
+                            Picker("", selection: $draft.summaryModel) {
                                 Text("Same as detection model").tag("")
                                 ForEach(summaryModelOptions, id: \.self) { Text($0).tag($0) }
                             }
+                            .labelsHidden()
                             .onChange(of: draft.summaryModel) { commit() }
                             .disabled(!draft.enabled)
                         }
-                        Tip("Optional — summarize with a cheaper/faster model while spam detection keeps using the model above. “Same as detection model” keeps summaries free (one combined call); a different model adds a second call per scanned message.", icon: "cpu")
                     }
 
                     VStack(alignment: .leading, spacing: 6) {
@@ -575,17 +678,22 @@ private struct AssistantSettings: View {
                                 Text("Summarizing…").font(.caption).foregroundStyle(.secondary)
                             }
                         }
-                        Tip("New mail is summarized automatically; this fills summaries onto your most recent existing mail too (the automatic pass skips already-reviewed messages).", icon: "clock.arrow.circlepath")
+                        Text("New mail is summarized automatically; this fills summaries onto your most recent existing mail too (the automatic pass skips already-reviewed messages).")
+                            .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                     }
                 }
             }
 
             // How the assistant acts on its verdicts.
             Section("Mode") {
-                Picker("When it flags mail", selection: $draft.mode) {
-                    ForEach(AssistantMode.allCases) { Text($0.title).tag($0) }
+                HStack {
+                    Text("When it flags mail")
+                    Spacer()
+                    CapsulePicker(selection: $draft.mode, options: AssistantMode.allCases) { mode in
+                        Text(mode.title)
+                    }
+                    .onChange(of: draft.mode) { commit() }
                 }
-                .onChange(of: draft.mode) { commit() }
                 .disabled(!draft.enabled)
                 Text(draft.mode.caption)
                     .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
@@ -605,7 +713,8 @@ private struct AssistantSettings: View {
                             Text("Reviewing…").font(.caption).foregroundStyle(.secondary)
                         }
                     }
-                    Tip("Preview runs the model over your 20 most recent inbox messages and records what it would do in the Assistant panel (open it from the sidebar) — without changing anything, whatever the mode.", icon: "eye")
+                    Text("Preview runs the model over your 20 most recent inbox messages and records what it would do in the Assistant panel (open it from the sidebar) — without changing anything, whatever the mode.")
+                        .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                 }
                 if !state.llm.corrections.isEmpty {
                     HStack {
@@ -620,7 +729,12 @@ private struct AssistantSettings: View {
         }
         .formStyle(.grouped)
         .padding()
-        .onAppear { if !loaded { draft = state.llm; loaded = true }; aiAvailability = .probe() }
+        .onAppear {
+            if !loaded { draft = state.llm; loaded = true }
+            aiAvailability = .probe()
+            coerceEngineIfIneligible()
+            loadFlockRecord()
+        }
         // Live availability: the user is typically flipping Apple Intelligence
         // on in System Settings RIGHT NOW (or waiting out its model download) —
         // reflect the change without making them leave and re-enter the pane.
@@ -628,7 +742,7 @@ private struct AssistantSettings: View {
             while !Task.isCancelled {
                 try? await Task.sleep(for: .seconds(2))
                 let now = AppleIntelligenceAvailability.probe()
-                if now != aiAvailability { aiAvailability = now }
+                if now != aiAvailability { aiAvailability = now; coerceEngineIfIneligible() }
             }
         }
         .onDisappear { commit() }
@@ -644,6 +758,75 @@ private struct AssistantSettings: View {
         commit()
     }
 
+    /// Apple Intelligence is a real option only on capable hardware + OS; otherwise
+    /// the engine pill offers just the API backend.
+    private var aiEligible: Bool {
+        aiAvailability != .deviceNotEligible && aiAvailability != .osTooOld
+    }
+    private var engineOptions: [AssistantBackend] {
+        aiEligible ? [.appleIntelligence, .api] : [.api]
+    }
+    /// On hardware that can't run AI, never leave the backend pointed at it (the pill
+    /// wouldn't even offer it) — coerce to the API backend.
+    private func coerceEngineIfIneligible() {
+        if !aiEligible, draft.backend == .appleIntelligence { draft.backend = .api; commit() }
+    }
+
+    /// Whether "Test my model" can run: assistant configured and idle, and — for
+    /// Apple Intelligence — actually available on this Mac (otherwise makeClient()
+    /// silently falls back to an unconfigured API client and every case fails).
+    private var canRunFlockTest: Bool {
+        guard draft.isConfigured, !flockTesting else { return false }
+        if draft.backend == .appleIntelligence { return aiAvailability == .available }
+        return !draft.baseURL.trimmingCharacters(in: .whitespaces).isEmpty
+    }
+
+    /// Human label for the backend a scorecard was produced by.
+    private var testedBackendLabel: String {
+        switch draft.backend {
+        case .appleIntelligence: return "Apple Intelligence · on-device"
+        case .api:               return draft.model.isEmpty ? "API endpoint" : draft.model
+        }
+    }
+
+    /// Score the bundled Flock corpus against the configured model, live. Reads no
+    /// real mail (the corpus is synthetic) and writes to a throwaway activity log so
+    /// the self-test never touches the real verdict store — just ~50 sequential
+    /// classify calls against whatever engine is selected above.
+    @MainActor
+    private func runFlockTest() async {
+        let cases = FlockEvalCorpus.bundled()
+        guard !cases.isEmpty else { return }
+        // Keep the previous scorecard on screen while the re-run counts up.
+        flockTotal = cases.count
+        flockProgress = 0
+        flockTesting = true
+        defer { flockTesting = false }
+        let tmp = FileManager.default.temporaryDirectory
+            .appendingPathComponent("flock-selftest-\(UUID().uuidString).json")
+        let classifier = LLMClassifier(client: draft.makeClient(), log: LLMActivityLog(url: tmp))
+        let result = await FlockEvalRunner.run(cases, using: classifier) { done, _ in
+            flockProgress = done
+        }
+        try? FileManager.default.removeItem(at: tmp)
+        saveFlockRecord(FlockSelfTestRecord(result: result, backend: testedBackendLabel, date: Date()))
+    }
+
+    /// Load the persisted last self-test (if any) into view state on pane appear.
+    private func loadFlockRecord() {
+        guard let data = flockSelfTestJSON.data(using: .utf8), !data.isEmpty,
+              let rec = try? JSONDecoder().decode(FlockSelfTestRecord.self, from: data) else { return }
+        flockRecord = rec
+    }
+
+    /// Show a new result and persist it (survives reopening Settings / relaunch).
+    private func saveFlockRecord(_ rec: FlockSelfTestRecord) {
+        flockRecord = rec
+        if let data = try? JSONEncoder().encode(rec), let json = String(data: data, encoding: .utf8) {
+            flockSelfTestJSON = json
+        }
+    }
+
     /// Synced models, always including the current selection so the picker can
     /// display a model that isn't in the fetched list (e.g. before a sync).
     private var modelOptions: [String] {
@@ -656,6 +839,46 @@ private struct AssistantSettings: View {
     private var summaryModelOptions: [String] {
         guard !draft.summaryModel.isEmpty, !assistant.availableModels.contains(draft.summaryModel) else { return assistant.availableModels }
         return [draft.summaryModel] + assistant.availableModels
+    }
+}
+
+/// The "Test my model" result — the same shape as the CLI eval report: a headline
+/// total + verdict, then recall per Flock with weak kinds (< 60%) flagged. Answers
+/// "is my model up to the task?" at a glance.
+private struct FlockScorecard: View {
+    let record: FlockSelfTestRecord
+    let threshold: Double
+
+    var body: some View {
+        let pass = record.meetsBar(threshold)
+        let pct = Int((record.accuracy * 100).rounded())
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 8) {
+                Image(systemName: pass ? "checkmark.seal.fill" : "exclamationmark.triangle.fill")
+                    .foregroundStyle(pass ? Color.green : Color.orange)
+                Text("\(record.correct)/\(record.total)").font(.headline).monospacedDigit()
+                Text("· \(pct)%").font(.headline).monospacedDigit().foregroundStyle(.secondary)
+                Text(pass ? "up to the task" : "below the \(Int(threshold * 100))% bar")
+                    .font(.subheadline).foregroundStyle(pass ? Color.green : Color.orange)
+            }
+            Text("\(record.backend) · tested \(record.date.formatted(date: .abbreviated, time: .shortened))")
+                .font(.caption).foregroundStyle(.secondary)
+            Divider().padding(.vertical, 2)
+            ForEach(MailKind.flocks, id: \.self) { kind in
+                if let s = record.score(for: kind), s.total > 0 {
+                    let weak = Double(s.correct) / Double(s.total) < 0.6
+                    HStack(spacing: 8) {
+                        Image(systemName: kind.icon).frame(width: 18).foregroundStyle(.secondary)
+                        Text(kind.title)
+                        Spacer()
+                        Text("\(s.correct)/\(s.total)").monospacedDigit()
+                            .foregroundStyle(weak ? Color.orange : Color.primary)
+                    }
+                    .font(.callout)
+                }
+            }
+        }
+        .padding(.vertical, 4)
     }
 }
 
@@ -820,8 +1043,8 @@ private struct ServersSettings: View {
                                                 .foregroundStyle(.orange)
                                         }
                                     }
-                                    Tip("IMAP \(server.imapHost):\(server.imapPort)  ·  SMTP \(server.smtpHost):\(server.smtpPort)",
-                                        icon: "server.rack")
+                                    Text("IMAP \(server.imapHost):\(server.imapPort)  ·  SMTP \(server.smtpHost):\(server.smtpPort)")
+                                        .font(.caption).foregroundStyle(.secondary)
                                 }
                                 .frame(maxWidth: .infinity, alignment: .leading)
                             } trailing: {
@@ -956,45 +1179,51 @@ private struct SubscriptionsSettings: View {
 
     var body: some View {
         Form {
-            Section("Unsubscribe requests") {
-                VStack(alignment: .leading, spacing: 6) {
-                    Picker("DNS for unsubscribe requests", selection: $unsubscribeDNSRaw) {
-                        ForEach(UnsubscribeDNS.allCases) { Text($0.label).tag($0.rawValue) }
-                    }
+            Section {
+                Picker("DNS for unsubscribe requests", selection: $unsubscribeDNSRaw) {
+                    ForEach(UnsubscribeDNS.allCases) { Text($0.label).tag($0.rawValue) }
+                }
+            } header: {
+                HStack(spacing: 5) {
+                    Text("Unsubscribe requests")
                     Tip("Unsubscribe links usually point at marketing domains, which network-wide ad blockers (Pi-hole, AdGuard Home) often block — the unsubscribe then fails with “could not connect”. If you'd like unsubscribe requests to bypass your network's ad blocking, choose a different DNS server here. Only unsubscribe requests use it; everything else keeps using your normal DNS.", icon: "network.badge.shield.half.filled")
                 }
             }
-            Section("When a page is blocked") {
-                VStack(alignment: .leading, spacing: 6) {
-                    TextField("Blocked-page webhook", text: $blockedWebhookRaw, prompt: Text("https://…"))
-                        .autocorrectionDisabled()
-                    if !blockedWebhookRaw.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
-                       UnsubscribeWebhook.url == nil {
-                        Text("Enter a full http(s) URL.").font(.caption).foregroundStyle(.orange)
-                    }
+            Section {
+                TextField("Blocked-page webhook", text: $blockedWebhookRaw, prompt: Text("https://…"))
+                    .autocorrectionDisabled()
+                if !blockedWebhookRaw.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+                   UnsubscribeWebhook.url == nil {
+                    Text("Enter a full http(s) URL.").font(.caption).foregroundStyle(.orange)
+                }
+                // The exact request the webhook receives, so an endpoint can be
+                // built against it without reading Vireo's source. Keys mirror
+                // UnsubscribeEngine.blockedWebhookPayload (JSON keys are sorted).
+                Text(UnsubscribeWebhook.payloadExample)
+                    .font(.system(.caption, design: .monospaced))
+                    .textSelection(.enabled)
+                    .padding(8)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(RoundedRectangle(cornerRadius: Theme.controlRadius).fill(Color.secondary.opacity(0.06)))
+                    .overlay(RoundedRectangle(cornerRadius: Theme.controlRadius).stroke(.quaternary))
+            } header: {
+                HStack(spacing: 5) {
+                    Text("When a page is blocked")
                     Tip("When your DNS filter blocks an unsubscribe page, Vireo can call this webhook with the blocked domain — point it at n8n, Home Assistant, or a Pi-hole script that whitelists the domain. Vireo then waits for the page to become reachable and opens it in your browser. Only called when you click “Unblock via Webhook” on the blocked-page dialog, never automatically.", icon: "bolt.horizontal")
-                    // The exact request the webhook receives, so an endpoint can be
-                    // built against it without reading Vireo's source. Keys mirror
-                    // UnsubscribeEngine.blockedWebhookPayload (JSON keys are sorted).
-                    Text(UnsubscribeWebhook.payloadExample)
-                        .font(.system(.caption, design: .monospaced))
-                        .textSelection(.enabled)
-                        .padding(8)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .background(RoundedRectangle(cornerRadius: Theme.controlRadius).fill(Color.secondary.opacity(0.06)))
-                        .overlay(RoundedRectangle(cornerRadius: Theme.controlRadius).stroke(.quaternary))
                 }
             }
-            Section("Reporting spam") {
-                VStack(alignment: .leading, spacing: 6) {
-                    TextField("SpamCop submit address", text: $spamCopRaw,
-                              prompt: Text("submit.xxxxx@spam.spamcop.net"))
-                        .autocorrectionDisabled()
-                    if !spamCopRaw.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
-                       !SpamCopSubmission.looksLikeSubmitAddress(spamCopRaw) {
-                        Text("That doesn't look like a SpamCop submit address.")
-                            .font(.caption).foregroundStyle(.orange)
-                    }
+            Section {
+                TextField("SpamCop submit address", text: $spamCopRaw,
+                          prompt: Text("submit.xxxxx@spam.spamcop.net"))
+                    .autocorrectionDisabled()
+                if !spamCopRaw.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+                   !SpamCopSubmission.looksLikeSubmitAddress(spamCopRaw) {
+                    Text("That doesn't look like a SpamCop submit address.")
+                        .font(.caption).foregroundStyle(.orange)
+                }
+            } header: {
+                HStack(spacing: 5) {
+                    Text("Reporting spam")
                     Tip("When a sender's unsubscribe doesn't work, Report Spam… on a message sends an abuse report to the mail host that actually sent it — Vireo works out who that is from the message's own headers, and shows you the report before anything is sent. If you have a SpamCop account, put your personal submit address here and the report sheet will offer to copy them too. Leave it empty and the option never appears.",
                         icon: "exclamationmark.shield")
                 }
@@ -1025,11 +1254,14 @@ private struct AdvancedSettings: View {
         // space and scrolls its content internally.
         GeometryReader { proxy in
             VStack(alignment: .leading, spacing: 8) {
-                Toggle("Instant new mail (IMAP IDLE)", isOn: $idleEnabled)
-                    .onChange(of: idleEnabled) { state.idleSettingChanged() }
-                Tip("With IDLE on, servers that support it push new INBOX mail the moment it arrives — the scheduled check keeps running either way.", icon: "bolt")
+                HStack {
+                    TipLabel("Instant new mail (IMAP IDLE)", "With IDLE on, servers that support it push new INBOX mail the moment it arrives — the scheduled check keeps running either way.", icon: "bolt")
+                    Spacer()
+                    Toggle("", isOn: $idleEnabled).labelsHidden()
+                        .onChange(of: idleEnabled) { state.idleSettingChanged() }
+                }
                 Divider()
-                Tip("Edit the configuration directly. Define a server once, then reuse it across accounts by name. Passwords live in Keychain, not here.", icon: "curlybraces")
+                TipLabel("Configuration", "Edit the configuration directly. Define a server once, then reuse it across accounts by name. Passwords live in Keychain, not here.", icon: "curlybraces")
                 TextEditor(text: $text)
                     .font(.system(.body, design: .monospaced))
                     .frame(maxWidth: .infinity, maxHeight: .infinity)

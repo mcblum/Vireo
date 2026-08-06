@@ -18,26 +18,24 @@ struct DiagnosticsSettings: View {
         Form {
             tagBackupSection
             Section("Crash & error reporting") {
-                // Each toggle + its tip is ONE form row (grouped forms ignore
-                // .listRowSeparator, so a sibling-row tip draws a hairline).
-                VStack(alignment: .leading, spacing: 6) {
-                    Toggle("Send crash reports to help fix Vireo", isOn: Binding(
+                HStack {
+                    TipLabel("Send crash reports to help fix Vireo", "Off by default. When on, a crash or serious error sends a technical report — the stack trace, Vireo's version, and macOS version — to Vireo's own self-hosted server. No third party is involved.\n\n**Never included:** your email, addresses, subjects, message bodies, account names, or passwords. Reports carry no personal information and can't identify you.\n\nTurning it off closes the reporter immediately — nothing further is sent. You can change your mind anytime.")
+                    Spacer()
+                    Toggle("", isOn: Binding(
                         get: { state.diagnostics.enabled },
                         set: { state.diagnostics.enabled = $0 }
-                    ))
-                    Tip("Off by default. When on, a crash or serious error sends a technical report — the stack trace, Vireo's version, and macOS version — to Vireo's own self-hosted server. No third party is involved.",
-                        "**Never included:** your email, addresses, subjects, message bodies, account names, or passwords. Reports carry no personal information and can't identify you.",
-                        "Turning it off closes the reporter immediately — nothing further is sent. You can change your mind anytime.")
+                    )).labelsHidden()
                 }
 
-                VStack(alignment: .leading, spacing: 6) {
-                    Toggle("Invasive diagnostics", isOn: Binding(
+                HStack {
+                    TipLabel("Invasive diagnostics", "For debugging volunteers. Only applies while crash reporting is on: stall and error reports then also carry the last moments of Vireo's activity log and the open view — which can reveal **subject lines and sender names** to Vireo's report server. Never message bodies or passwords. Leave this off unless you're actively helping chase a problem.", icon: "stethoscope")
+                    Spacer()
+                    Toggle("", isOn: Binding(
                         get: { state.diagnostics.invasive ?? false },
                         set: { state.diagnostics.invasive = $0 }
-                    ))
-                    .disabled(!state.diagnostics.enabled)
-                    Tip("For debugging volunteers. Only applies while crash reporting is on: stall and error reports then also carry the last moments of Vireo's activity log and the open view — which can reveal **subject lines and sender names** to Vireo's report server. Never message bodies or passwords. Leave this off unless you're actively helping chase a problem.", icon: "stethoscope")
+                    )).labelsHidden()
                 }
+                .disabled(!state.diagnostics.enabled)
             }
 
             troubleshootingSection
@@ -113,7 +111,7 @@ struct DiagnosticsSettings: View {
     /// old, so replaying it also reverts legitimate changes made since (which
     /// is exactly why it never runs automatically).
     @ViewBuilder private var tagBackupSection: some View {
-        Section("Mail tag backups") {
+        Section {
             if let suspected = syncEngine.tagWipeSuspectedAt {
                 Label {
                     Text("A sync at \(suspected.formatted(date: .abbreviated, time: .shortened)) rewrote a folder's sync state — read/flag state may have been wiped. If your mail looks wrong, restore below.")
@@ -123,24 +121,25 @@ struct DiagnosticsSettings: View {
                 }
                 .fixedSize(horizontal: false, vertical: true)
             }
-            // Title + action share the top line; the tip runs full width below
-            // (a side-by-side tip gets squeezed against the button).
-            VStack(alignment: .leading, spacing: 6) {
-                HStack {
-                    if let newest = SyncForensics.newestBackupDate {
-                        Text("Newest backup: \(newest.formatted(date: .abbreviated, time: .shortened))")
-                    } else {
-                        Text("No backup yet — one is written before syncs (at most every 30 minutes).")
-                            .foregroundStyle(.secondary)
-                    }
-                    Spacer(minLength: 8)
-                    Button("Restore Tags…") { confirmRestore = true }
-                        .disabled(SyncForensics.newestBackupDate == nil)
+            // Backup status and the Restore action share one line.
+            HStack {
+                if let newest = SyncForensics.newestBackupDate {
+                    Text("Newest backup: \(newest.formatted(date: .abbreviated, time: .shortened))")
+                } else {
+                    Text("No backup yet — one is written before syncs (at most every 30 minutes).")
+                        .foregroundStyle(.secondary)
                 }
-                Tip("Backups snapshot every message's tags (read, flags, folders' inbox state, assistant verdicts). Restoring replays the newest snapshot — changes made after it revert too.", icon: "archivebox")
+                Spacer(minLength: 8)
+                Button("Restore Tags…") { confirmRestore = true }
+                    .disabled(SyncForensics.newestBackupDate == nil)
             }
             if let restoreResult {
                 Text(restoreResult).font(.caption).foregroundStyle(.secondary)
+            }
+        } header: {
+            HStack(spacing: 5) {
+                Text("Mail tag backups")
+                Tip("Backups snapshot every message's tags (read, flags, folders' inbox state, assistant verdicts). Restoring replays the newest snapshot — changes made after it revert too.", icon: "archivebox")
             }
         }
         .alert("Restore tags from backup?", isPresented: $confirmRestore) {

@@ -77,13 +77,14 @@ struct FieldHelpDot: View {
 
     var body: some View {
         HoverIconButton(size: CGSize(width: 18, height: 18), action: { showing.toggle() }) {
-            Image(systemName: "questionmark.circle")
+            Image(systemName: "info.circle")
                 .font(.system(size: 11))
                 .foregroundStyle(.secondary)
         }
         .help(text)
         .popover(isPresented: $showing, arrowEdge: .bottom) {
-            Text(text)
+            // LocalizedStringKey so **bold** and inline markdown render.
+            Text(.init(text))
                 .font(.callout)
                 .fixedSize(horizontal: false, vertical: true)
                 .frame(width: 260, alignment: .leading)

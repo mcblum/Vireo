@@ -116,6 +116,13 @@ final class WorkflowSweepTests: XCTestCase {
             XCTAssertNotNil(state.workflowState.watermark(for: wf.id),
                             "priming pass must set “\(wf.name)”'s watermark")
         }
+        // Arm the arrival fire-floor at the primed revision — production does
+        // this when the first full sync settles (afterSync). Without it the pass
+        // treats the store as still mid initial-sync and adopts every arrival
+        // silently; these tests exercise the settled, live-arrival path.
+        state.arrivalFireFloorRevision = workflows.compactMap {
+            state.workflowState.watermark(for: $0.id)?.lastmod
+        }.max()
         return state
     }
 
@@ -170,6 +177,134 @@ final class WorkflowSweepTests: XCTestCase {
         XCTAssertEqual(outcomes, 1, "no second outcome event from the pass")
         XCTAssertGreaterThan(state.workflowState.watermark(for: wf.id)!.lastmod, markBefore,
                              "the pass advances past the swept window")
+    }
+
+    // MARK: - Backfill guard (the "thousands of banners" field report)
+
+    /// A new account's history streams in as a cap-sized window of fresh inbox
+    /// mail matching an enabled workflow. Priming silences only the first tick,
+    /// so without this guard every later batch fires — the field report
+    /// (2026-08-06): a first account add bannered years of old mail. The
+    /// arrival pass must adopt a window ≥ `workflowArrivalCap` SILENTLY: no
+    /// action fires (no banner, no tag, no move), yet the watermark advances
+    /// past it so it never re-fires. Organic (< cap) arrivals still fire — the
+    /// headline test above proves that path.
+    func test_backfillSizedArrivalWindow_adoptedSilently_noActionsFire() async throws {
+        let wf = trashWorkflow()                    // condition: subject:sweepme
+        let state = try await primedState([wf])     // empty store, watermark primed
+        let markBefore = state.workflowState.watermark(for: wf.id)!.lastmod
+
+        var outcomes = 0
+        var cancellables: Set<AnyCancellable> = []
+        state.mailEvents.sink { if case .outcome = $0 { outcomes += 1 } }
+            .store(in: &cancellables)
+
+        // One cap-sized (+slack) batch of matching fresh mail — a backfill.
+        let count = AppState.workflowArrivalCap + 5
+        for i in 0..<count {
+            try writeMessage(subject: "sweepme \(i)", messageID: "backfill-\(i)@x.example")
+        }
+        try await notmuchNew()
+
+        await state.runWorkflows()
+
+        XCTAssertTrue(state.workflowActivity.entries.isEmpty,
+                      "a backfill-sized window must fire NO actions")
+        XCTAssertEqual(outcomes, 0, "no outcome events from an adopted backfill")
+        // Adopted, not deferred: the watermark moved past the window (so it
+        // never re-fires) and not one message was filed.
+        XCTAssertGreaterThan(state.workflowState.watermark(for: wf.id)!.lastmod, markBefore,
+                             "the pass advances past the adopted backfill window")
+        let firstStillInInbox = try await hasTag(state, id: "backfill-0@x.example", "inbox")
+        XCTAssertTrue(firstStillInInbox, "no message in the backfill window was filed")
+    }
+
+    /// The complement: an ordinary below-cap arrival tick fires normally — the
+    /// guard must not swallow real arrivals.
+    func test_belowCapArrivalWindow_firesNormally() async throws {
+        let wf = trashWorkflow()
+        let state = try await primedState([wf])
+
+        let count = 5   // a normal arrival tick, comfortably under the cap
+        for i in 0..<count {
+            try writeMessage(subject: "sweepme \(i)", messageID: "arrival-\(i)@x.example")
+        }
+        try await notmuchNew()
+
+        await state.runWorkflows()
+
+        XCTAssertEqual(state.workflowActivity.entries.count, count,
+                       "a below-cap window must fire on every matching message")
+        let firstFiled = try await hasTag(state, id: "arrival-0@x.example", "deleted")
+        XCTAssertTrue(firstFiled, "below-cap arrivals are filed normally")
+    }
+
+    /// The bulletproof gate: before the first full sync settles (fire-floor
+    /// still nil), the arrival pass fires NOTHING even for a tiny window — a new
+    /// account's backfill can't banner no matter how few messages a tick carries
+    /// (the connection-independent guarantee the size cap alone can't give).
+    /// Watermarks still advance, so nothing re-fires once the floor arms.
+    func test_beforeInitialSyncSettles_adoptsEverySilently() async throws {
+        let wf = trashWorkflow()
+        let state = try await primedState([wf])
+        state.arrivalFireFloorRevision = nil    // undo the settle: initial sync still running
+        let markBefore = state.workflowState.watermark(for: wf.id)!.lastmod
+
+        var outcomes = 0
+        var cancellables: Set<AnyCancellable> = []
+        state.mailEvents.sink { if case .outcome = $0 { outcomes += 1 } }
+            .store(in: &cancellables)
+
+        for i in 0..<3 {   // a trickle — far below the size cap
+            try writeMessage(subject: "sweepme \(i)", messageID: "pre-\(i)@x.example")
+        }
+        try await notmuchNew()
+
+        await state.runWorkflows()
+
+        XCTAssertTrue(state.workflowActivity.entries.isEmpty,
+                      "no actions fire before the arrival floor is armed")
+        XCTAssertEqual(outcomes, 0, "no outcome events during the initial sync")
+        XCTAssertGreaterThan(state.workflowState.watermark(for: wf.id)!.lastmod, markBefore,
+                             "watermark advances (adopted), so nothing re-fires once armed")
+        let stillInInbox = try await hasTag(state, id: "pre-0@x.example", "inbox")
+        XCTAssertTrue(stillInInbox, "nothing was filed during the initial sync")
+    }
+
+    // MARK: - Not-Spam re-review resolves a moved (rescued) message
+
+    /// The Not-Spam re-review resolves a rescued message by id, because the
+    /// rescue MOVES its maildir file out of Spam and the path captured when you
+    /// clicked goes stale. Field find 2026-08-06: trusting only the captured
+    /// path silently skipped the re-review whenever the move landed first — no
+    /// model call, no Flock, no summary, nothing logged.
+    func test_reviewFile_resolvesMovedRescuedMessage_byID() async throws {
+        try await notmuchNew()                      // initialize the store
+        let state = AppState()
+        let mid = "rescue-move-1@x.example"
+        let spamPath = try writeMessage(folder: "Spam", subject: "rescue me \(mid)", messageID: mid)
+        try await notmuchNew()
+
+        // Captured path still on disk → used verbatim (fast path, no lookup).
+        let viaHint = await state.assistant.reviewFile(id: mid, hint: spamPath)
+        XCTAssertEqual(viaHint, spamPath)
+
+        // Simulate the rescue move (Spam → INBOX) + the paired reindex.
+        let inboxDir = tempMail.appendingPathComponent("acct/INBOX/cur", isDirectory: true)
+        try FileManager.default.createDirectory(at: inboxDir, withIntermediateDirectories: true)
+        let inboxPath = inboxDir.appendingPathComponent(
+            URL(fileURLWithPath: spamPath).lastPathComponent).path
+        try FileManager.default.moveItem(atPath: spamPath, toPath: inboxPath)
+        try await notmuchNew()
+        XCTAssertFalse(FileManager.default.fileExists(atPath: spamPath),
+                       "the captured path is now stale")
+
+        // Stale hint → resolve the CURRENT path by id (the fix). No hint → same.
+        let viaStaleHint = await state.assistant.reviewFile(id: mid, hint: spamPath)
+        XCTAssertEqual(viaStaleHint, inboxPath,
+                       "a moved rescued message resolves to its new path by id")
+        let viaNoHint = await state.assistant.reviewFile(id: mid, hint: nil)
+        XCTAssertEqual(viaNoHint, inboxPath)
     }
 
     // MARK: - llm routing
@@ -365,6 +500,10 @@ final class FreshArrivalMarkerTests: XCTestCase {
                          actions: [.tag(add: ["handled"], remove: [], freeform: false)])
         state.workflows = [a]
         await state.runWorkflows()   // primes
+        // Arm the arrival fire-floor at the primed revision (production does this
+        // when the first full sync settles): without it the pass treats the store
+        // as still mid initial-sync and adopts every arrival silently.
+        state.arrivalFireFloorRevision = state.workflowState.watermark(for: a.id)?.lastmod
 
         let mid = "fresh-1@x.example"
         try writeMessage(subject: "freshme now", messageID: mid)

@@ -92,7 +92,15 @@ struct LLMClassifier: SpamClassifier {
     advance-fee and crypto scams, credential-harvesting, unsolicited bulk/marketing, \
     pressure to call a phone number or pay by gift card/crypto/wire, obfuscated \
     words (e.g. "in_voice", "inv0ice", "pay ment"), or a display name impersonating \
-    the recipient or a brand the address doesn't match.
+    the recipient or a brand the address doesn't match. Also SPAM: a message whose \
+    local-part or display name claims a known service or role (postal, mail, delivery, \
+    shipping, tracking, package, invoice, billing, refund, support, security, account, \
+    bank) while its sender DOMAIN is random, meaningless, or unrelated to that service \
+    — a string of unrelated letters (e.g. ismna.com, brnko.com, mfzoh.com) or any \
+    throwaway domain with no plausible tie to the claimed sender. The domain need NOT \
+    be a look-alike; an unrelated or random domain claiming a real service is enough. \
+    (This is the snowshoe pattern: the same local-part, e.g. "postal@", from a new \
+    throwaway domain each time.)
 
     NOT spam: newsletters the user clearly subscribed to, and transactional mail \
     that passes STEP 2. For money/invoice/purchase messages: domain MISMATCH or \
@@ -274,6 +282,13 @@ struct LLMClassifier: SpamClassifier {
             DebugLog.info("llm: \(client.model) \(latency)ms → \(verdict) · \(msg.from) · \(msg.subject)")
             return latency
         }
+        // Deterministic KIND that stands regardless of the model: a per-sender ruling, or a
+        // security-pattern match (verification codes, sign-in alerts, password resets).
+        // Computed up front so it survives a model ABSTAIN — Apple Intelligence's guardrail
+        // refuses auth/credential content, so the model alone leaves the Security flock
+        // empty; this fills it with no model call.
+        let deterministicKind = ruledKind(for: MailSender.extractAddress(msg.from))
+            ?? MailKind.securityKind(subject: msg.subject, body: msg.snippet)
         do {
             let content = try attempt.result.get()
             guard let parsed = Self.parse(content) else {
@@ -299,7 +314,7 @@ struct LLMClassifier: SpamClassifier {
             // wins; else the model's pick from the closed set (validated at the boundary —
             // off-list output degrades to `.other`, never a junk tag). Spam mail has none.
             let kind: MailKind? = parsed.spam ? nil
-                : (ruledKind(for: MailSender.extractAddress(msg.from)) ?? MailKind.fromModel(parsed.kind))
+                : (deterministicKind ?? MailKind.fromModel(parsed.kind))
             await log.record(.init(date: Date(), from: msg.from, subject: msg.subject,
                                    messageID: mid, model: client.model,
                                    verdict: parsed.spam ? "spam" : "ham", confidence: parsed.confidence,
@@ -329,7 +344,10 @@ struct LLMClassifier: SpamClassifier {
                                    reason: "\(client.service) couldn't process this message (\(abstain.why)) — other filters applied",
                                    latencyMs: latency, applied: false, raw: abstain.detail))
             if let mid { await onAbstain?(mid) }
-            return nil   // no vote — the other classifiers decide
+            // A deterministic kind (sender rule or security pattern) stands even when the
+            // model refuses the content — the guardrail can't veto our own read.
+            if let mid, let deterministicKind, deterministicKind.nestable { await onKind?(mid, deterministicKind.rawValue) }
+            return nil   // no spam vote — the other classifiers decide
         } catch {
             let latency = audit("error", error.localizedDescription)
             await log.record(.init(date: Date(), from: msg.from, subject: msg.subject,
@@ -407,9 +425,17 @@ struct LLMClassifier: SpamClassifier {
     /// over-trigger: an order / shipping status update with no amount is a notification,
     /// not a receipt. Shared by both kind prompts (spam-path + trusted metadata path).
     private static let kindDisambiguation =
-        "A message is \"receipt\" ONLY if it states a specific money amount (a total, "
-        + "charge, or invoice sum); an order, shipping, or delivery status update with no "
-        + "amount is \"notification\", not a receipt."
+        "Boundaries the model gets wrong — read carefully:\n"
+        + "1. RECEIPT vs NOTIFICATION: a \"receipt\" RECORDS a purchase/order/payment "
+        + "(\"Order confirmed\", \"Your receipt\", \"Invoice #123\") — an amount is common but "
+        + "NOT required. A message that only reports the STATUS of an existing order — shipped, "
+        + "out for delivery, delivered, a tracking update — is a \"notification\", NOT a "
+        + "receipt, even though it names your order.\n"
+        + "2. TRAVEL vs RECEIPT: a flight, hotel, rental car, or trip booking or reservation is "
+        + "\"travel\" — even when it says \"confirmed\" or \"booked\" — NOT a receipt.\n"
+        + "Examples: \"Order confirmed\" -> receipt; \"Your package shipped\" -> notification; "
+        + "\"Out for delivery\" -> notification; \"Your hotel reservation is confirmed\" -> "
+        + "travel; \"Your rental car is booked\" -> travel; \"Your flight itinerary\" -> travel."
 
     /// The summary rules, shared verbatim by every prompt that produces one.
     private static let summaryRules = """
@@ -459,8 +485,9 @@ struct LLMClassifier: SpamClassifier {
         guard let msg = Self.extract(file) else { return }
         let mid = MaildirMessage.messageID(fromFile: file)
         let started = Date()
-        let ruled = ruledKind(for: MailSender.extractAddress(msg.from))
-        var kind: MailKind? = ruled
+        let deterministic = ruledKind(for: MailSender.extractAddress(msg.from))
+            ?? MailKind.securityKind(subject: msg.subject, body: msg.snippet)
+        var kind: MailKind? = deterministic
         var summary: String?
         // Metadata on the summary model when one is set (it's the cheap one), else
         // the main model — one call either way. Audited to the raw call log like
@@ -481,7 +508,7 @@ struct LLMClassifier: SpamClassifier {
                 // Trusted mail skipped the spam scan, so it is non-spam by definition —
                 // assign a kind: a user's sender-Flock ruling wins; else the model,
                 // validated at the boundary (junk → `.other`).
-                if ruled == nil { kind = MailKind.fromModel(obj["kind"] as? String) }
+                if deterministic == nil { kind = MailKind.fromModel(obj["kind"] as? String) }
                 summary = summaries ? Self.cleanSummary(obj["summary"] as? String) : nil
             }
         } catch {
@@ -501,6 +528,21 @@ struct LLMClassifier: SpamClassifier {
                                latencyMs: latency, applied: false, summary: summary, kind: kind?.rawValue))
         // Persist the Flock tag for trusted mail too (nestable kinds only).
         if let mid, let kind, kind.nestable { await onKind?(mid, kind.rawValue) }
+    }
+
+    /// EVALUATION seam — classify a synthetic message's KIND with the real trusted-path
+    /// prompt + schema, with NO file, log, or side effects. Returns the model's Flock, or
+    /// nil if the reply couldn't be parsed. Behind `FlockEvalRunner` (the model-quality
+    /// eval) and a future in-app "is this model up to the task?" check.
+    func evaluateKind(from: String, subject: String, body: String) async -> MailKind? {
+        // Deterministic security detection wins (and dodges the AI guardrail refusal).
+        if let sec = MailKind.securityKind(subject: subject, body: body) { return sec }
+        let msg = Extracted(from: from, subject: subject, snippet: Self.cleanBody(body))
+        let attempt = await chatFittingWindow(system: Self.metadataSystem + summaryStyleSuffix,
+                                              msg: msg, threadContext: nil,
+                                              using: client, schema: metadataSchema)
+        guard let content = try? attempt.result.get(), let obj = Self.jsonObject(content) else { return nil }
+        return MailKind.fromModel(obj["kind"] as? String)
     }
 
     /// Summary-only call for a file (no spam scan, no logging) — the on-demand

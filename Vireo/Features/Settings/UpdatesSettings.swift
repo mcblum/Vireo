@@ -54,22 +54,22 @@ private struct UpdatesSettingsContent: View {
                 }
                 .disabled(!menu.canCheckForUpdates)
 
-                // Toggle + tip share ONE form row (grouped forms ignore
-                // .listRowSeparator, so a sibling-row tip draws a hairline).
-                VStack(alignment: .leading, spacing: 6) {
-                    Toggle("Check for updates automatically", isOn: $autoCheckUpdates)
+                HStack {
+                    TipLabel("Check for updates automatically", "On by default. Vireo asks its update server for the latest version shortly after launch and about every 30 minutes; the request reveals your IP address and Vireo's version — nothing else. Turn this off and Vireo only checks when you press Check for Updates.", icon: "arrow.down.circle")
+                    Spacer()
+                    Toggle("", isOn: $autoCheckUpdates).labelsHidden()
                         .onChange(of: autoCheckUpdates) {
                             updater.automaticallyChecksForUpdates = autoCheckUpdates
                         }
-                    Tip("On by default. Vireo asks its update server for the latest version shortly after launch and about every 30 minutes; the request reveals your IP address and Vireo's version — nothing else. Turn this off and Vireo only checks when you press Check for Updates.", icon: "arrow.down.circle")
                 }
-                VStack(alignment: .leading, spacing: 6) {
-                    Toggle("Download updates in the background", isOn: $autoDownloadUpdates)
+                HStack {
+                    TipLabel("Download updates in the background", "On by default. A new version downloads quietly, then the sidebar shows “Relaunch to update” — one click and it's running, no waiting. If you never click it, the update installs when you next quit Vireo, so you're on the new version the next time you open it. Turn this off to be asked first: the sidebar then offers **Install now** or **Install on quit**, and nothing downloads until you choose.", icon: "square.and.arrow.down")
+                    Spacer()
+                    Toggle("", isOn: $autoDownloadUpdates).labelsHidden()
                         .onChange(of: autoDownloadUpdates) {
                             updater.automaticallyDownloadsUpdates = autoDownloadUpdates
                         }
                         .disabled(!autoCheckUpdates)
-                    Tip("On by default. A new version downloads quietly, then the sidebar shows “Relaunch to update” — one click and it's running, no waiting. If you never click it, the update installs when you next quit Vireo, so you're on the new version the next time you open it. Turn this off to be asked first: the sidebar then offers **Install now** or **Install on quit**, and nothing downloads until you choose.", icon: "square.and.arrow.down")
                 }
             }
         }
