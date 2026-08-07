@@ -17,6 +17,7 @@ struct AppearanceSettings: View {
     }
     @AppStorage(AppearanceMode.storageKey) private var appearanceRaw = AppearanceMode.system.rawValue
     @AppStorage(TextSize.storageKey) private var textSizeRaw = TextSize.standard.rawValue
+    @AppStorage(ReadingPaneLayout.storageKey) private var readingPaneRaw = ReadingPaneLayout.right.rawValue
     @AppStorage(AppState.composeNewInWindowKey) private var composeNewInWindow = false
     @AppStorage("pmListLimit") private var listLimit = 2000
     @AppStorage("pmListPreview") private var listPreview = "summary"
@@ -72,6 +73,13 @@ struct AppearanceSettings: View {
                     Spacer()
                     CapsulePicker(selection: $textSizeRaw, options: TextSize.allCases.map(\.rawValue)) { raw in
                         Text(TextSize(rawValue: raw)?.label ?? raw)
+                    }
+                }
+                HStack {
+                    Text("Reading pane")
+                    Spacer()
+                    CapsulePicker(selection: $readingPaneRaw, options: ReadingPaneLayout.allCases.map(\.rawValue)) { raw in
+                        Text(ReadingPaneLayout(rawValue: raw)?.label ?? raw)
                     }
                 }
             }

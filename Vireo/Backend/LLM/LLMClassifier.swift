@@ -304,12 +304,24 @@ struct LLMClassifier: SpamClassifier {
             let applied = parsed.spam && mode == .fullAuto
             let latency = audit(parsed.spam ? "spam" : "ham", content)
             // Summary: inline from the spam call, or a separate call on the summary model.
-            var summary = parsed.summary
+            // NEVER stored for a spam verdict: the inline summary rides the judging
+            // prompt, and on a spam vote the model reliably writes its rationale into
+            // the summary field despite the prompt's firewall ("Payment due soon;
+            // transaction mismatch; sender domain does not match company domain" on a
+            // doctor's real bill — owner report 2026-08-07; same regression 0.0.43
+            // fixed by prompt alone, which didn't hold). The analysis already has its
+            // own surfaces (`reason`: the banner, the pill hover, the detail's "Why"),
+            // the row falls back to the honest body snippet, and a rescue re-summarizes
+            // on the clean path (reviewMessages) — so a false positive never wears its
+            // indictment as a preview line.
+            var summary = Self.storableSummary(parsed.summary, isSpam: parsed.spam)
             // Per-MESSAGE summary: no thread context. Even quote-stripped, context
             // bleeds attribution on a small model ("Margaret's cell" on Corey's
             // number, seen live) — a row summary describes ONE message; only the
             // reader's conversation-level summary passes the thread.
-            if let sc = summaryClient { summary = await generateSummary(msg, messageID: mid, using: sc, threadContext: nil) }
+            if let sc = summaryClient, !parsed.spam {
+                summary = await generateSummary(msg, messageID: mid, using: sc, threadContext: nil)
+            }
             // A non-spam message also carries a mail-KIND: the user's per-sender ruling
             // wins; else the model's pick from the closed set (validated at the boundary —
             // off-list output degrades to `.other`, never a junk tag). Spam mail has none.
@@ -863,6 +875,16 @@ struct LLMClassifier: SpamClassifier {
     /// summary arriving as `…due July 28}` or wrapped in stray ASCII quotes /
     /// fence backticks (field report: a rendered summary ending in `}`). No
     /// legitimate one-line preview starts or ends with these characters.
+    /// The summary that may be STORED for a verdict (pure pin — LLMParseTests):
+    /// nil on any spam vote. The inline summary is produced by the judging call,
+    /// and a spam-voting model writes its rationale into the field despite the
+    /// prompt's firewall — the analysis belongs only in `reason`, which has its
+    /// own surfaces. With no summary stored, the row shows the honest body
+    /// snippet, and a rescue re-summarizes on the clean path.
+    static func storableSummary(_ summary: String?, isSpam: Bool) -> String? {
+        isSpam ? nil : summary
+    }
+
     static func cleanSummary(_ s: String?) -> String? {
         let junk = CharacterSet(charactersIn: "{}\"`").union(.whitespacesAndNewlines)
         var t = Substring(s ?? "")

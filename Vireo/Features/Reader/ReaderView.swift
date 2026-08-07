@@ -277,6 +277,7 @@ struct ReaderView: View {
                 reminderStrip()
                 calendarInviteStrip()
                 assistantBanner(active)
+                suspectedSpamBanner(active)
                 if !displayedAttachments.isEmpty { attachmentBar }
                 Divider()
                 messageBody()
@@ -1332,6 +1333,46 @@ struct ReaderView: View {
         let top = messages.first { $0.id == id } ?? activeMessage
         assistant.resummarize(messageID: id, from: top?.from.display ?? "",
                           subject: top?.subject ?? "")
+    }
+
+    /// "Mark as Spam / Not Spam" answered on a suspected message this session —
+    /// hides its banner immediately (`m.tags` is a parse-time snapshot that
+    /// doesn't refresh in place, unlike the assistant banner's live activity log).
+    @State private var answeredSuspects: Set<String> = []
+
+    /// The deterministic twin of `assistantBanner`: a heuristic spam layer
+    /// (rules/bogofilter) suspects this message. Heuristics mark, never file
+    /// (the 0.0.63 posture — SpamPipeline.classificationTagPlan), so the mail
+    /// sits in the inbox with this banner asking the user to answer. Hidden
+    /// while the assistant's own spam banner is up — one question at a time.
+    @ViewBuilder private func suspectedSpamBanner(_ m: ParsedMessage) -> some View {
+        let assistantAsking = activity.byMessage[m.id].map {
+            $0.verdict == "spam" && $0.applied != true && $0.resolved != true
+        } ?? false
+        if m.tags.contains("suspected-spam"), !answeredSuspects.contains(m.id), !assistantAsking {
+            HStack(spacing: 10) {
+                Image(systemName: "questionmark.diamond").foregroundStyle(.orange)
+                VStack(alignment: .leading, spacing: 1) {
+                    Text("Vireo thinks this might be spam").font(.callout.weight(.medium))
+                    Text("It stays in your inbox until you decide \u{2014} your mail server hasn\u{2019}t flagged it.")
+                        .font(.caption).foregroundStyle(.secondary).lineLimit(2)
+                }
+                Spacer(minLength: 8)
+                TextPillButton(title: "Mark as Spam", tint: .orange, filled: true) {
+                    answeredSuspects.insert(m.id)
+                    state.markSpam(messageID: m.id)
+                    advancePastCurrent()   // filed to spam → flow to the next message
+                }
+                // "Not Spam" clears the flag and vouches for the sender — the
+                // message stays right here, so don't advance.
+                TextPillButton(title: "Not Spam", tint: .secondary) {
+                    answeredSuspects.insert(m.id)
+                    state.markNotSpam(messageID: m.id)
+                }
+            }
+            .padding(.horizontal, Theme.gutter).padding(.vertical, 8)
+            .background(Color.orange.opacity(0.10))
+        }
     }
 
     @ViewBuilder private func assistantBanner(_ m: ParsedMessage) -> some View {

@@ -125,7 +125,7 @@ private struct SpamSettings: View {
         Form {
             Section("Spam filter") {
                 HStack {
-                    TipLabel("Filter spam", "Learns from your own mail with a local Bayesian filter (bogofilter) — nothing leaves your Mac. New mail your server already filed as spam is honored automatically; marking messages Spam / Not Spam trains both Vireo and your mail server.", icon: "graduationcap")
+                    TipLabel("Filter spam", "Learns from your own mail with a local Bayesian filter (bogofilter) — nothing leaves your Mac. Mail it suspects stays in your inbox with a “Spam?” marker; nothing is hidden or moved unless your server filed it or you mark it yourself. Marking messages Spam / Not Spam trains both Vireo and your mail server.", icon: "graduationcap")
                     Spacer()
                     Toggle("", isOn: Binding(
                         get: { state.spamFilteringEnabled },

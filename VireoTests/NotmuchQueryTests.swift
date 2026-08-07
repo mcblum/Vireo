@@ -55,6 +55,14 @@ final class NotmuchQueryTests: XCTestCase {
         XCTAssertTrue(q.contains("not tag:spam"))
     }
 
+    func test_excluding_suspectedSpamTagDoesNotOptIntoSpam() {
+        // The 0.0.63 heuristic marker: querying it (search suggestions, a future
+        // filter) must NOT lift the spam exclusion — suspected mail is inbox
+        // mail, and real tag:spam messages stay out of its results.
+        let q = NotmuchClient.excluding(.freeText("tag:suspected-spam"))
+        XCTAssertTrue(q.contains("not tag:spam"))
+    }
+
     func test_excluding_namingDeletedLiftsTheTrashStrip() {
         // Same contract as spam: a view that names tag:deleted (the Trash
         // folder's contents) must not have its own mail stripped back out.

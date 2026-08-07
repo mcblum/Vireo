@@ -324,6 +324,18 @@ extension LLMParseTests {
         XCTAssertEqual(LLMClassifier.cleanSummary("`Order shipped`"), "Order shipped")
     }
 
+    func test_storableSummary_droppedForSpamVerdicts() {
+        // A spam vote's inline summary is the judging call's rationale in
+        // disguise ("Payment due soon; transaction mismatch; sender domain does
+        // not match company domain" on a doctor's real bill — owner report
+        // 2026-08-07). It must never reach the summary surfaces; the analysis
+        // lives in `reason`, and a rescue re-summarizes on the clean path.
+        XCTAssertNil(LLMClassifier.storableSummary("Mismatch; payment due soon", isSpam: true))
+        XCTAssertEqual(LLMClassifier.storableSummary("Energy bill $142.60 due July 28", isSpam: false),
+                       "Energy bill $142.60 due July 28")
+        XCTAssertNil(LLMClassifier.storableSummary(nil, isSpam: false))
+    }
+
     func test_cleanSummary_leavesNormalTextAlone() {
         XCTAssertEqual(LLMClassifier.cleanSummary("Class tonight 8:30; arrive early"),
                        "Class tonight 8:30; arrive early")

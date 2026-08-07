@@ -308,7 +308,10 @@ final class TriageEngine {
             // "Not spam" is indistinguishable from a failed move and gets re-filed
             // every sync forever.
             if spam {
-                try? await notmuch.tag(add: ["spam", "spam-checked", "spam-routing"], remove: ["inbox"], matching: selector)
+                // A user filing also resolves any heuristic suspicion — the marker's
+                // question ("is this spam?") was just answered.
+                try? await notmuch.tag(add: ["spam", "spam-checked", "spam-routing"],
+                                       remove: ["inbox", "suspected-spam"], matching: selector)
             } else {
                 // Not spam → clear the verdict; TRASHED mail stays trashed (field
                 // ruling 2026-07-17, extended 2026-07-22 to external deletes):
@@ -319,7 +322,8 @@ final class TriageEngine {
                 // untouched and `inbox` returns only to copies that are neither
                 // tag-deleted nor trash-located (a buried message with a stray
                 // `inbox` tag would fight the trash reconcile / hygiene pass).
-                try? await notmuch.tag(add: ["spam-checked"], remove: ["spam", "spam-routing"], matching: selector)
+                try? await notmuch.tag(add: ["spam-checked"],
+                                       remove: ["spam", "spam-routing", "suspected-spam"], matching: selector)
                 try? await notmuch.tag(add: ["inbox"], matching: notDeleted)
             }
             // A USER decision is ground truth — set the `llm-reviewed` watermark (+ verdict
@@ -677,9 +681,70 @@ final class TriageEngine {
         return "(\(clause)) and tag:restore-pending"
     }
 
+    /// One-shot 0.0.63 migration: the tag plan converting a stranded pre-0.63
+    /// HEURISTIC filing (tagged spam, move never landed, file still in an INBOX
+    /// folder) into the new suspected marker — back in the inbox, visibly
+    /// flagged, nothing owed to the server. Pure pin (SuspectedSpamTests).
+    nonisolated static let suspectedMigrationPlan =
+        (add: ["inbox", "suspected-spam", "spam-checked"], remove: ["spam", "spam-routing"])
+    private static let suspectedMigrationKey = "spamSuspectedMigrationV1"
+
+    /// Before 0.0.63 the deterministic pipeline filed spam itself, and a filing
+    /// whose IMAP move silently failed (the 3-attempt cap) sat in the local Spam
+    /// view forever while the server kept the message in the inbox — the twice-
+    /// reported "Vireo's Spam doesn't match Gmail's" class. Heuristics no longer
+    /// file, so whatever stranded filings an upgrade finds are converted ONCE to
+    /// `suspected-spam` instead of being re-routed. We can't tell a stuck
+    /// heuristic filing from a stuck USER filing (same tags), and converting
+    /// both is the honest choice: the mail resurfaces visibly marked instead of
+    /// silently pretending the server agreed — one click re-files it. Runs
+    /// BEFORE the re-route below so the two can't fight; a message whose junk
+    /// copy already landed (mid-move, Gmail expunge lag) is skipped, same check
+    /// as `honorExternalSpamRescues`.
+    private func migrateStrandedFilingsToSuspected(stranded: String) async {
+        guard !UserDefaults.standard.bool(forKey: Self.suspectedMigrationKey) else { return }
+        let candidates = (try? await notmuch.files(matching: stranded, lane: .background)) ?? []
+        guard !candidates.isEmpty else {
+            UserDefaults.standard.set(true, forKey: Self.suspectedMigrationKey)
+            return
+        }
+        var junkResident: Set<String> = []
+        let junk = folders.junkFolderPaths()
+        if !junk.isEmpty {
+            let jq = junk.map { "folder:\"\($0)\"" }.joined(separator: " or ")
+            junkResident = Set((try? await notmuch.messageIDs(
+                matching: "tag:spam and (\(jq))", lane: .background)) ?? [])
+        }
+        let ids = Array(Set(candidates.compactMap { MaildirMessage.messageID(fromFile: $0) })
+            .subtracting(junkResident))
+        var allWritesLanded = true
+        for start in stride(from: 0, to: ids.count, by: 200) {
+            let chunk = Array(ids[start..<min(start + 200, ids.count)])
+            do {
+                // Name tag:spam so notmuch's exclude_tags can't hide the very
+                // messages this exists to convert.
+                try await notmuch.tag(add: Self.suspectedMigrationPlan.add,
+                                      remove: Self.suspectedMigrationPlan.remove,
+                                      matching: "\(AppState.idSelector(chunk)) and tag:spam",
+                                      lane: .background)
+            } catch {
+                allWritesLanded = false
+                DebugLog.log("spam migrate: suspected conversion write FAILED: \(error)")
+            }
+        }
+        // Stamp only when every write landed — a crash/failure mid-pass retries
+        // next sync (the conversion is idempotent per message).
+        if allWritesLanded { UserDefaults.standard.set(true, forKey: Self.suspectedMigrationKey) }
+        if !ids.isEmpty {
+            DebugLog.log("spam migrate: \(ids.count) stranded filing(s) → suspected-spam (0.0.63)")
+            hooks.bumpInboxVersion()
+        }
+    }
+
     func reconcileSpamRouting() async {
         let inbox = folders.inboxFolderClause()
         guard let stranded = Self.strandedSpamSelector(inboxClause: inbox) else { return }
+        await migrateStrandedFilingsToSuspected(stranded: stranded)
         // Only filings VIREO owes the server (`spam-routing` — set by every local
         // filing, cleared once the junk mirror sees the move landed) may be
         // re-routed. Spam-tagged INBOX files WITHOUT the marker are the server

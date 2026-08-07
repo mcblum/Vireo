@@ -73,6 +73,17 @@ enum Theme {
         ts.scaled(withSummary ? 86 : 56)
     }
 
+    /// Single-line row height for the BOTTOM reading-pane layout. A full-width
+    /// horizontal list wants the classic columns-style density every
+    /// bottom-preview client (Apple Mail classic, Outlook, Thunderbird) switches
+    /// to — the two-line card row reads as bloat there. One line of list type
+    /// plus breathing room.
+    static func compactListRowHeight(textSize ts: TextSize) -> CGFloat { ts.scaled(30) }
+
+    /// The compact row's fixed sender column, so subjects align down the
+    /// full-width list like a real column view.
+    static func compactSenderWidth(_ ts: TextSize) -> CGFloat { ts.scaled(180) }
+
     // MARK: - Message-list row margins
     //
     // Top, bottom, and trailing sit at an even 12pt. The LEADING side is wider

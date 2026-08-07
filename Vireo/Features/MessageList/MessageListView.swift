@@ -56,6 +56,13 @@ struct MessageListView: View {
     // and scale with the user's Text Size setting; a change flows through
     // ThreadTableView's rowHeight compare → one reloadData.
     @AppStorage(TextSize.storageKey) private var textSizeRaw = TextSize.standard.rawValue
+    // Reading-pane layout: the trailing hairline is right-layout-only (in the
+    // bottom layout nothing sits to the list's right); bottom swaps rows to
+    // the single-line columns style with the From|Subject|Date header.
+    @AppStorage(ReadingPaneLayout.storageKey) private var readingPaneRaw = ReadingPaneLayout.right.rawValue
+    private var compact: Bool { ReadingPaneLayout.from(readingPaneRaw) == .bottom }
+    @AppStorage(CompactListColumns.senderKey) private var compactSenderStored = 0.0
+    @AppStorage(CompactListColumns.dateKey) private var compactDateStored = 0.0
     // The list is a WINDOW of the newest threads, not the whole mailbox. A no-limit
     // `notmuch search` on a large store returned 70k+ threads in ~7.6s — and re-ran on
     // every triage — which dominated the app's sluggishness. We cap the list and let
@@ -195,12 +202,19 @@ struct MessageListView: View {
         // hidden; each branch must draw its own right edge).
         if state.sidebarSelection == "scheduled" {
             ScheduledListView(engine: state.scheduledSends)
-                .overlay(alignment: .trailing) {
-                    Rectangle().fill(Color(nsColor: .separatorColor)).frame(width: 1).ignoresSafeArea()
-                }
+                .overlay(alignment: .trailing) { trailingHairline }
                 .frame(minWidth: WindowFloors.list)
         } else {
             standardBody
+        }
+    }
+
+    /// The list's hand-drawn right edge — RIGHT reading-pane layout only. In the
+    /// bottom layout the list spans the full detail width (nothing sits to its
+    /// right, and the pane divider below it is drawn by RootView.stackedDetail).
+    @ViewBuilder private var trailingHairline: some View {
+        if ReadingPaneLayout.from(readingPaneRaw) == .right {
+            Rectangle().fill(Color(nsColor: .separatorColor)).frame(width: 1).ignoresSafeArea()
         }
     }
 
@@ -215,6 +229,12 @@ struct MessageListView: View {
             Divider()        // meets the reader's toolbar divider (search bar = toolbarHeight)
             filterBar
             Divider()
+            // Bottom layout: the classic From | Subject | Date column header —
+            // the mount for the column drag handles (rows mirror the widths).
+            if compact {
+                compactColumnHeader
+                Divider()
+            }
             if isLoading {
                 skeletonList
             } else if displayedThreads.isEmpty {
@@ -238,8 +258,13 @@ struct MessageListView: View {
                     // bodyPreviewMode), so every row gets the tall layout. The
                     // old `llm.isConfigured && llm.summaries` condition left
                     // body-preview rows 56pt with no room for their snippet.
-                    rowHeight: Theme.listRowHeight(withSummary: true,
-                                                   textSize: TextSize.from(textSizeRaw)),
+                    // Bottom reading-pane layout swaps to the single-line
+                    // columns-style row (ThreadRow.compactLine) at compact
+                    // height — the two-line card reads as bloat at full width.
+                    rowHeight: ReadingPaneLayout.from(readingPaneRaw) == .bottom
+                        ? Theme.compactListRowHeight(textSize: TextSize.from(textSizeRaw))
+                        : Theme.listRowHeight(withSummary: true,
+                                              textSize: TextSize.from(textSizeRaw)),
                     expanded: expanded,
                     previews: previews,
                     focusedID: selection.focusedMessageID,
@@ -262,10 +287,20 @@ struct MessageListView: View {
                 )
             }
             // Footer: sync status (left) + message count (right). Top stays reserved
-            // for newest mail.
-            Divider()
-            footer
+            // for newest mail. Bottom layout relocates it to the WINDOW bottom
+            // (below the reader) — the status-bar position every bottom-preview
+            // client uses; the inputs travel up the ListFooterPreference and
+            // RootView.stackedDetail hosts the same SyncFooter there.
+            if !compact {
+                Divider()
+                footer
+            }
         }
+        .preference(key: ListFooterPreference.Key.self,
+                    value: compact ? ListFooterPreference(
+                        messageCount: messageCount, isCapped: isCapped,
+                        isLoadingAll: loadAll && listIsCapped,
+                        onLoadAll: { loadAll = true }) : nil)
         // The compose slab covers this column — no hover/clicks from under it.
         // INNERMOST in the chain on purpose: the `.toolbar` attached further down
         // must stay OUTSIDE the hit-test-dead region (see ComposeCoveredGate —
@@ -277,9 +312,7 @@ struct MessageListView: View {
         // The system split divider to the reader is hidden (its color was too dark);
         // draw our own trailing hairline in the standard separator color so it matches
         // every other divider in the app.
-        .overlay(alignment: .trailing) {
-            Rectangle().fill(Color(nsColor: .separatorColor)).frame(width: 1).ignoresSafeArea()
-        }
+        .overlay(alignment: .trailing) { trailingHairline }
         // Transient "· Undo" toast for the last reversible triage action. Undo also
         // clears the optimistic-hide set so a just-undone row reappears immediately,
         // even if its triage reload hadn't committed yet.
@@ -543,6 +576,58 @@ struct MessageListView: View {
     private var footer: some View {
         SyncFooter(messageCount: messageCount, isCapped: isCapped,
                    isLoadingAll: loadAll && listIsCapped, loadAll: $loadAll)
+    }
+
+    /// Column header for the compact (bottom-layout) list: From | Subject | Date,
+    /// with the column drag handles mounted HERE once — the rows just mirror the
+    /// resolved widths, so a drag realigns the whole list.
+    private var compactColumnHeader: some View {
+        let ts = TextSize.from(textSizeRaw)
+        let senderW = CompactListColumns.sender(compactSenderStored, textSize: ts)
+        let dateW = CompactListColumns.date(compactDateStored, textSize: ts)
+        return HStack(spacing: 6) {
+            Text("From")
+                .frame(width: senderW, alignment: .leading)
+                .overlay(alignment: .trailing) {
+                    PaneResizeHandle(.leadingWidth, value: senderWidthBinding,
+                                     bounds: CompactListColumns.senderBounds)
+                        .frame(width: 10)
+                        .frame(maxHeight: .infinity)
+                        .offset(x: 5)
+                }
+            Text("Subject")
+            Spacer(minLength: 6)
+            Text("Date")
+                .frame(width: dateW, alignment: .trailing)
+                .overlay(alignment: .leading) {
+                    PaneResizeHandle(.width, value: dateWidthBinding,
+                                     bounds: CompactListColumns.dateBounds)
+                        .frame(width: 10)
+                        .frame(maxHeight: .infinity)
+                        .offset(x: -5)
+                }
+        }
+        .font(Theme.listCaption(ts))
+        .foregroundStyle(.secondary)
+        // Match the row insets exactly (edge + unread-dot gutter) so the header
+        // labels sit flush over their columns.
+        .padding(.leading, Theme.listRowLeadingInset)
+        .padding(.trailing, Theme.listRowTrailingInset)
+        .frame(height: 20)
+    }
+
+    /// Handle bindings resolve the 0-sentinel to the live default, so a first
+    /// drag anchors on the width that's actually on screen, and write back
+    /// absolute widths.
+    private var senderWidthBinding: Binding<Double> {
+        Binding(get: { Double(CompactListColumns.sender(compactSenderStored,
+                                                        textSize: TextSize.from(textSizeRaw))) },
+                set: { compactSenderStored = $0 })
+    }
+    private var dateWidthBinding: Binding<Double> {
+        Binding(get: { Double(CompactListColumns.date(compactDateStored,
+                                                      textSize: TextSize.from(textSizeRaw))) },
+                set: { compactDateStored = $0 })
     }
 
     /// Placeholder rows while a folder/search query loads — interaction never
@@ -1370,9 +1455,10 @@ struct MessageListView: View {
             Button { perform(.markSpam, on: targets) } label: {
                 Label(spam.label, systemImage: spam.systemImage)
             }
-            // The assistant flagged one of these (Flag?) but it's still in the inbox —
-            // it's unsure, so also offer to dismiss the flag as not spam.
-            if targets.contains(where: { assistantVerdicts[$0.id]?.kind == .wouldFlag }) {
+            // The assistant flagged one of these (Flag?) or a heuristic layer
+            // suspects one (Spam?) but it's still in the inbox — it's unsure,
+            // so also offer to dismiss the suspicion as not spam.
+            if targets.contains(where: { assistantVerdicts[$0.id]?.kind == .wouldFlag || $0.isSuspectedSpam }) {
                 Button { perform(.notSpam, on: targets) } label: {
                     Label(n > 1 ? "Mark \(n) as not spam" : "Mark as not spam", systemImage: "checkmark.shield")
                 }
@@ -1675,9 +1761,52 @@ private struct FallenDestinationPicker: ViewModifier {
     }
 }
 
+/// The compact (bottom-layout) list's user-resizable column widths. Stored
+/// absolute in UserDefaults; 0 = unset → the text-size-scaled default, so an
+/// untouched layout still scales with Text Size. Dragging lives in the column
+/// header; rows resolve through the same functions so header and cells align.
+enum CompactListColumns {
+    static let senderKey = "pmCompactSenderWidth"
+    static let dateKey = "pmCompactDateWidth"
+    static let senderBounds: ClosedRange<CGFloat> = 110...420
+    static let dateBounds: ClosedRange<CGFloat> = 56...180
+    static func sender(_ stored: Double, textSize ts: TextSize) -> CGFloat {
+        let w = stored > 0 ? CGFloat(stored) : Theme.compactSenderWidth(ts)
+        return min(max(w, senderBounds.lowerBound), senderBounds.upperBound)
+    }
+    static func date(_ stored: Double, textSize ts: TextSize) -> CGFloat {
+        let w = stored > 0 ? CGFloat(stored) : ts.scaled(84)
+        return min(max(w, dateBounds.lowerBound), dateBounds.upperBound)
+    }
+}
+
+/// The bottom layout's footer relocation: the list publishes its footer inputs
+/// up this preference and RootView.stackedDetail hosts the SyncFooter at the
+/// WINDOW bottom (below the reader) — the status-bar position every
+/// bottom-preview client uses. The closure is excluded from equality so
+/// per-body closure identity never churns the ancestor.
+struct ListFooterPreference: Equatable {
+    var messageCount = 0
+    var isCapped = false
+    var isLoadingAll = false
+    var onLoadAll: () -> Void = {}
+    static func == (a: Self, b: Self) -> Bool {
+        a.messageCount == b.messageCount && a.isCapped == b.isCapped
+            && a.isLoadingAll == b.isLoadingAll
+    }
+    struct Key: PreferenceKey {
+        static let defaultValue: ListFooterPreference? = nil
+        static func reduce(value: inout ListFooterPreference?, nextValue: () -> ListFooterPreference?) {
+            value = value ?? nextValue()
+        }
+    }
+}
+
 /// MessageListView so the high-frequency SyncActivity progress ticks (~100 per
 /// big pull) re-render only this small view — the list body never reads them.
-private struct SyncFooter: View {
+/// Internal (not private): RootView.stackedDetail re-hosts it at the window
+/// bottom in the bottom reading-pane layout (see ListFooterPreference).
+struct SyncFooter: View {
     @EnvironmentObject var state: AppState
     @EnvironmentObject var syncEngine: SyncEngine
     @EnvironmentObject var syncActivity: SyncActivity
@@ -1918,6 +2047,11 @@ struct ThreadChildRow: View {
     /// Text Size setting — same scaling as the parent ThreadRow.
     @AppStorage(TextSize.storageKey) private var textSizeRaw = TextSize.standard.rawValue
     private var textSize: TextSize { TextSize.from(textSizeRaw) }
+    /// Bottom reading-pane layout — single-line child rows, mirroring ThreadRow.
+    @AppStorage(ReadingPaneLayout.storageKey) private var readingPaneRaw = ReadingPaneLayout.right.rawValue
+    private var compact: Bool { ReadingPaneLayout.from(readingPaneRaw) == .bottom }
+    @AppStorage(CompactListColumns.senderKey) private var compactSenderStored = 0.0
+    @AppStorage(CompactListColumns.dateKey) private var compactDateStored = 0.0
     /// Mirrors the parent row's sender emphasis in dark mode (see senderColor).
     @Environment(\.colorScheme) private var colorScheme
     private var senderColor: Color { colorScheme == .dark ? .white : .primary }
@@ -1936,40 +2070,80 @@ struct ThreadChildRow: View {
                     .fill(message.isUnread ? Theme.accent : .clear)
                     .frame(width: Theme.listRowDotWidth, height: Theme.listRowDotWidth)
 
-                VStack(alignment: .leading, spacing: 3) {
+                if compact {
+                    // Bottom layout: one columns-style line, mirroring the
+                    // parent row (the NSTableView height is uniform, so child
+                    // rows must fit the same 30pt).
                     HStack(spacing: 6) {
                         Text(message.from.display)
                             .font(Theme.listSender(textSize, unread: message.isUnread))
                             .foregroundStyle(senderColor)
                             .lineLimit(1)
-                        Spacer(minLength: 6)
-                        Text(message.date, format: .dateTime.month().day().hour().minute())
-                            .font(Theme.listCaption(textSize)).foregroundStyle(.secondary)
-                    }
-                    HStack(spacing: 6) {
+                            // −45: the arrow+dot indent, so child subjects align
+                            // under the parent column (floor keeps it usable at
+                            // the narrowest dragged width).
+                            .frame(width: max(60, CompactListColumns.sender(compactSenderStored,
+                                                                            textSize: textSize) - 45),
+                                   alignment: .leading)
                         if message.isFlagged {
                             Image(systemName: "star.fill").font(.caption2).foregroundStyle(Theme.flag)
                         }
-                        Text(message.subject.isEmpty ? "(no subject)" : message.subject)
-                            .font(Theme.listDetail(textSize)).foregroundStyle(.secondary).lineLimit(1)
+                        (
+                            Text(message.subject.isEmpty ? "(no subject)" : message.subject)
+                                .font(Theme.listDetail(textSize))
+                            + Text((badge?.summary ?? "").isEmpty ? "" : "  \u{2014}  \(badge?.summary ?? "")")
+                                .font(Theme.listSummary(textSize))
+                        )
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                        Spacer(minLength: 6)
                         if !message.attachments.isEmpty {
                             Image(systemName: "paperclip").font(.caption2).foregroundStyle(.secondary)
                         }
+                        Text(message.date, format: .dateTime.month().day().hour().minute())
+                            .font(Theme.listCaption(textSize)).foregroundStyle(.secondary)
+                            .lineLimit(1)
+                            .frame(width: CompactListColumns.date(compactDateStored, textSize: textSize),
+                                   alignment: .trailing)
                     }
-                    // The sub-message's own preview line — reserves two lines
-                    // like the parent row so expanded threads keep the same even
-                    // rhythm regardless of how long each message's summary is.
-                    Text(badge?.summary ?? "")
-                        .font(Theme.listSummary(textSize))
-                        .foregroundStyle(.secondary)
-                        .lineLimit(2, reservesSpace: true)
-                        .fixedSize(horizontal: false, vertical: true)
+                } else {
+                    VStack(alignment: .leading, spacing: 3) {
+                        HStack(spacing: 6) {
+                            Text(message.from.display)
+                                .font(Theme.listSender(textSize, unread: message.isUnread))
+                                .foregroundStyle(senderColor)
+                                .lineLimit(1)
+                            Spacer(minLength: 6)
+                            Text(message.date, format: .dateTime.month().day().hour().minute())
+                                .font(Theme.listCaption(textSize)).foregroundStyle(.secondary)
+                        }
+                        HStack(spacing: 6) {
+                            if message.isFlagged {
+                                Image(systemName: "star.fill").font(.caption2).foregroundStyle(Theme.flag)
+                            }
+                            Text(message.subject.isEmpty ? "(no subject)" : message.subject)
+                                .font(Theme.listDetail(textSize)).foregroundStyle(.secondary).lineLimit(1)
+                            if !message.attachments.isEmpty {
+                                Image(systemName: "paperclip").font(.caption2).foregroundStyle(.secondary)
+                            }
+                        }
+                        // The sub-message's own preview line — reserves two lines
+                        // like the parent row so expanded threads keep the same even
+                        // rhythm regardless of how long each message's summary is.
+                        Text(badge?.summary ?? "")
+                            .font(Theme.listSummary(textSize))
+                            .foregroundStyle(.secondary)
+                            .lineLimit(2, reservesSpace: true)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
                 }
             }
             // Trailing inset MATCHES the parent row's, so an expanded thread's
             // dates and summaries line up on the right edge instead of the child
-            // rows running further out. Vertical matches too.
-            .padding(.vertical, Theme.listRowVerticalPadding)
+            // rows running further out. Vertical matches too (compact: same 2pt
+            // token as the parent — the 30pt row can't afford card padding).
+            .padding(.vertical, compact ? 2 : Theme.listRowVerticalPadding)
             .padding(.trailing, Theme.listRowTrailingInset)
             // Fill the CELL height (rows are taller when summaries are on) so the
             // hover background and hit target span the full row, per the list-row
@@ -2186,6 +2360,11 @@ private struct ThreadTableView: NSViewRepresentable {
             }
         }
         private func persistColumnWidth() {
+            // Right layout only: in the bottom layout the list fills the detail
+            // column, and the enclosing split this observer found is the
+            // sidebar's — persisting THAT pane's width would pin the stored
+            // list width at its 560 clamp for the next side-by-side session.
+            guard ReadingPaneLayout.current == .right else { return }
             // Same gate as SplitColumnWidthPersister: the sidebar auto-collapse
             // animation hands the list transient widths that must not persist.
             guard !SplitWidthPersistenceGate.isSuppressed else { return }
@@ -2747,6 +2926,18 @@ struct ThreadRow: View, Equatable {
     /// gate below, which only filters parent-pushed updates.
     @AppStorage(TextSize.storageKey) private var textSizeRaw = TextSize.standard.rawValue
     private var textSize: TextSize { TextSize.from(textSizeRaw) }
+    /// Bottom reading-pane layout renders the row as ONE columns-style line
+    /// (sender column | subject — snippet | marks | date) at compact height —
+    /// the two-line card row reads as bloat at full window width. Same
+    /// @AppStorage bypass of the Equatable gate as Text Size; the row HEIGHT
+    /// switches in step via ThreadTableView's rowHeight input.
+    @AppStorage(ReadingPaneLayout.storageKey) private var readingPaneRaw = ReadingPaneLayout.right.rawValue
+    private var compact: Bool { ReadingPaneLayout.from(readingPaneRaw) == .bottom }
+    /// Compact column widths (dragged in the list's column header) — rows
+    /// resolve through the same CompactListColumns functions so cells align
+    /// under the header labels.
+    @AppStorage(CompactListColumns.senderKey) private var compactSenderStored = 0.0
+    @AppStorage(CompactListColumns.dateKey) private var compactDateStored = 0.0
     /// Dark mode gives the sender a brighter-than-label white for row separation
     /// (see `senderColor`); light mode leaves it at the standard label color.
     @Environment(\.colorScheme) private var colorScheme
@@ -2783,94 +2974,21 @@ struct ThreadRow: View, Equatable {
                 .fill(thread.isUnread ? (selected ? Color.white : Theme.accent) : .clear)
                 .frame(width: Theme.listRowDotWidth, height: Theme.listRowDotWidth)
 
-            // spacing 3 (not 4): the sender is a point larger now, so tightening
-            // the intra-row lines keeps the two-line summary inside the row while
-            // the vertical padding stays compact.
-            VStack(alignment: .leading, spacing: 3) {
-                HStack(spacing: 6) {
-                    Text(thread.authors)
-                        .font(Theme.listSender(textSize, unread: thread.isUnread))
-                        .foregroundStyle(senderColor)
-                        .lineLimit(1)
-                    Spacer(minLength: 6)
-                    Text(thread.dateRelativeDisplay)
-                        .font(Theme.listCaption(textSize)).foregroundStyle(secondary)
-                }
-                HStack(spacing: 6) {
-                    if flagOverride ?? thread.isFlagged {
-                        Image(systemName: "star.fill").font(.caption2).foregroundStyle(selected ? Color.white : Theme.flag)
-                            .iconPop(consume: { [id = thread.id, pops] in pops?.consumeFlag(id) ?? false })
-                    }
-                    if hasReminder {
-                        Image(systemName: "bell.fill").font(.caption2)
-                            .foregroundStyle(selected ? Color.white : Theme.accent)
-                            .help("Reminder set")
-                            .iconPop(consume: { [id = thread.topMessageID, pops] in pops?.consumeReminder(id) ?? false })
-                    }
-                    Text(thread.subject.isEmpty ? "(no subject)" : thread.subject)
-                        .font(Theme.listBody(textSize)).foregroundStyle(selected ? primary : .primary).lineLimit(1)
-                    if thread.hasEvent {
-                        // Calendar-part indicator (the `event` tag, written by the
-                        // post-index retag pass) — same treatment as the paperclip.
-                        Image(systemName: "calendar").font(.caption2).foregroundStyle(secondary)
-                            .help("Calendar event")
-                    }
-                    if thread.hasAttachment {
-                        Image(systemName: "paperclip").font(.caption2).foregroundStyle(secondary)
-                    }
-                    if thread.total > 1 {
-                        // Tappable count: expands the thread to preview its messages.
-                        Button(action: onToggleExpand) {
-                            HStack(spacing: 2) {
-                                Image(systemName: isExpanded ? "chevron.down" : "chevron.right")
-                                    .font(.system(size: 7, weight: .bold))
-                                Text("\(thread.total)").font(.caption2).monospacedDigit()
-                            }
-                            .padding(.horizontal, 5).padding(.vertical, 1)
-                            .background(isExpanded ? AnyShapeStyle(Theme.accent.opacity(0.25)) : AnyShapeStyle(.quaternary), in: Capsule())
-                        }
-                        .buttonStyle(.plain)
-                        .help(isExpanded ? "Collapse thread" : "Show \(thread.total) messages")
-                    }
-                    if let badge, badge.hasMark {
-                        Spacer(minLength: 6)
-                        AssistantPill(badge: badge)
-                    }
-                }
-                // The preview line (AI summary or body snippet). ALWAYS rendered
-                // and ALWAYS reserving two lines, even when it's one line or
-                // empty: the row height is fixed for the two-line case, so a
-                // one-line preview otherwise left a ragged gap under it that made
-                // adjacent rows' spacing look uneven. Reserving the space pins
-                // every row to the same shape (empty string still reserves it).
-                // The Flock glyph leads the line when present — inlined into the text
-                // run (one `Text`) so wrapping + `reservesSpace` pin the row height
-                // exactly as before.
-                (
-                    (badge?.flockKind.map {
-                        // Primary-tinted so the glyph reads against the secondary
-                        // summary text (neutral, no per-kind color — DESIGN).
-                        Text(Image(systemName: $0.icon)).foregroundStyle(.primary) + Text("  ")
-                    } ?? Text(""))
-                    + Text(badge?.summary ?? "")
-                )
-                    .font(Theme.listSummary(textSize))
-                    .foregroundStyle(secondary)
-                    .lineLimit(2, reservesSpace: true)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
+            if compact { compactLine } else { cardLines }
         }
-        // Fill the FIXED row height, content pinned to the top. The preview line
-        // now reserves two lines (above), so every row's content is the same
-        // height and the top-pin lands them all identically — the fill still
-        // matters so the hover/selection box spans the whole cell rather than
-        // hugging the content (field report).
-        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+        // Fill the FIXED row height. Card mode pins content to the top (the
+        // preview line reserves two lines, so every row lands identically);
+        // the compact single line centers instead. The fill still matters so
+        // the hover/selection box spans the whole cell rather than hugging
+        // the content (field report).
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: compact ? .leading : .top)
         // Even 12pt top/bottom/trailing; the leading side is wider to give the
         // unread dot a real gutter (edge padding here + the dot + the HStack
         // gap = listRowLeadingInset). The hover/selection fill is applied
-        // outside this padding, so it still spans the whole cell.
-        .padding(.vertical, Theme.listRowVerticalPadding)
+        // outside this padding, so it still spans the whole cell. Compact rows
+        // are 30pt tall — the card padding would crush the line, so they keep
+        // a token 2pt and let the centered frame do the spacing.
+        .padding(.vertical, compact ? 2 : Theme.listRowVerticalPadding)
         .padding(.leading, Theme.listRowEdgePadding)
         .padding(.trailing, Theme.listRowTrailingInset)
         .contentShape(Rectangle())
@@ -2881,6 +2999,159 @@ struct ThreadRow: View, Equatable {
                 .fill(!selected && hovering ? Color.secondary.opacity(0.10) : .clear)
         )
         .onHover { hovering = $0 }
+    }
+
+    /// The classic two-line card (RIGHT reading-pane layout): sender/date line,
+    /// subject + marks line, and the always-reserved two-line preview.
+    @ViewBuilder private var cardLines: some View {
+        // spacing 3 (not 4): the sender is a point larger now, so tightening
+        // the intra-row lines keeps the two-line summary inside the row while
+        // the vertical padding stays compact.
+        VStack(alignment: .leading, spacing: 3) {
+            HStack(spacing: 6) {
+                Text(thread.authors)
+                    .font(Theme.listSender(textSize, unread: thread.isUnread))
+                    .foregroundStyle(senderColor)
+                    .lineLimit(1)
+                Spacer(minLength: 6)
+                Text(thread.dateRelativeDisplay)
+                    .font(Theme.listCaption(textSize)).foregroundStyle(secondary)
+            }
+            HStack(spacing: 6) {
+                flagBellGlyphs
+                Text(thread.subject.isEmpty ? "(no subject)" : thread.subject)
+                    .font(Theme.listBody(textSize)).foregroundStyle(selected ? primary : .primary).lineLimit(1)
+                statusGlyphs
+                threadCountCapsule
+                if badge?.hasMark == true || thread.isSuspectedSpam {
+                    Spacer(minLength: 6)
+                }
+                verdictMarks
+            }
+            // The preview line (AI summary or body snippet). ALWAYS rendered
+            // and ALWAYS reserving two lines, even when it's one line or
+            // empty: the row height is fixed for the two-line case, so a
+            // one-line preview otherwise left a ragged gap under it that made
+            // adjacent rows' spacing look uneven. Reserving the space pins
+            // every row to the same shape (empty string still reserves it).
+            // The Flock glyph leads the line when present — inlined into the text
+            // run (one `Text`) so wrapping + `reservesSpace` pin the row height
+            // exactly as before.
+            (flockGlyphText + Text(badge?.summary ?? ""))
+                .font(Theme.listSummary(textSize))
+                .foregroundStyle(secondary)
+                .lineLimit(2, reservesSpace: true)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+    }
+
+    /// The single columns-style line (BOTTOM reading-pane layout): a fixed
+    /// sender column so subjects align down the full-width list, then
+    /// subject — snippet in one truncating run, marks, and the date.
+    @ViewBuilder private var compactLine: some View {
+        HStack(spacing: 6) {
+            Text(thread.authors)
+                .font(Theme.listSender(textSize, unread: thread.isUnread))
+                .foregroundStyle(senderColor)
+                .lineLimit(1)
+                .frame(width: CompactListColumns.sender(compactSenderStored, textSize: textSize),
+                       alignment: .leading)
+            flagBellGlyphs
+            (
+                Text(thread.subject.isEmpty ? "(no subject)" : thread.subject)
+                    .font(Theme.listBody(textSize))
+                + Text((badge?.summary ?? "").isEmpty ? "" : "  \u{2014}  ")
+                    .font(Theme.listSummary(textSize)).foregroundStyle(secondary)
+                + flockGlyphText
+                + Text(badge?.summary ?? "")
+                    .font(Theme.listSummary(textSize)).foregroundStyle(secondary)
+            )
+            .foregroundStyle(selected ? primary : .primary)
+            .lineLimit(1)
+            .truncationMode(.tail)
+            Spacer(minLength: 6)
+            statusGlyphs
+            threadCountCapsule
+            verdictMarks
+            Text(thread.dateRelativeDisplay)
+                .font(Theme.listCaption(textSize)).foregroundStyle(secondary)
+                .lineLimit(1)
+                .frame(width: CompactListColumns.date(compactDateStored, textSize: textSize),
+                       alignment: .trailing)
+        }
+    }
+
+    /// The flag star + reminder bell (lead the subject in both layouts).
+    @ViewBuilder private var flagBellGlyphs: some View {
+        if flagOverride ?? thread.isFlagged {
+            Image(systemName: "star.fill").font(.caption2).foregroundStyle(selected ? Color.white : Theme.flag)
+                .iconPop(consume: { [id = thread.id, pops] in pops?.consumeFlag(id) ?? false })
+        }
+        if hasReminder {
+            Image(systemName: "bell.fill").font(.caption2)
+                .foregroundStyle(selected ? Color.white : Theme.accent)
+                .help("Reminder set")
+                .iconPop(consume: { [id = thread.topMessageID, pops] in pops?.consumeReminder(id) ?? false })
+        }
+    }
+
+    /// Calendar-part + attachment indicators (tag-driven, trail the subject).
+    @ViewBuilder private var statusGlyphs: some View {
+        if thread.hasEvent {
+            // Calendar-part indicator (the `event` tag, written by the
+            // post-index retag pass) — same treatment as the paperclip.
+            Image(systemName: "calendar").font(.caption2).foregroundStyle(secondary)
+                .help("Calendar event")
+        }
+        if thread.hasAttachment {
+            Image(systemName: "paperclip").font(.caption2).foregroundStyle(secondary)
+        }
+    }
+
+    /// Tappable message count: expands the thread to preview its messages.
+    @ViewBuilder private var threadCountCapsule: some View {
+        if thread.total > 1 {
+            Button(action: onToggleExpand) {
+                HStack(spacing: 2) {
+                    Image(systemName: isExpanded ? "chevron.down" : "chevron.right")
+                        .font(.system(size: 7, weight: .bold))
+                    Text("\(thread.total)").font(.caption2).monospacedDigit()
+                }
+                .padding(.horizontal, 5).padding(.vertical, 1)
+                .background(isExpanded ? AnyShapeStyle(Theme.accent.opacity(0.25)) : AnyShapeStyle(.quaternary), in: Capsule())
+            }
+            .buttonStyle(.plain)
+            .help(isExpanded ? "Collapse thread" : "Show \(thread.total) messages")
+        }
+    }
+
+    /// The assistant's verdict pill + the heuristic "Spam?" chip. The chip is
+    /// tag-driven — it shows with the assistant OFF, which is exactly when the
+    /// deterministic layers are the only opinion. Same capsule language as
+    /// AssistantPill's verdict pill; decorative — the answer verbs live in the
+    /// context menu and the reader banner.
+    @ViewBuilder private var verdictMarks: some View {
+        if let badge, badge.hasMark {
+            AssistantPill(badge: badge)
+        }
+        if thread.isSuspectedSpam {
+            Text("Spam?")
+                .font(.system(size: 9, weight: .semibold))
+                .padding(.horizontal, 5).padding(.vertical, 1)
+                .background(Capsule().fill(Color.orange.opacity(0.18)))
+                .foregroundStyle(.orange)
+                .help("Vireo thinks this might be spam. It stays in your inbox until you decide — Mark as Spam files it, Not Spam clears the flag.")
+        }
+    }
+
+    /// The Flock glyph as a `Text` run, so both layouts can inline it into
+    /// their preview text (one run keeps truncation/wrapping correct).
+    /// Primary-tinted so the glyph reads against the secondary summary text
+    /// (neutral, no per-kind color — DESIGN).
+    private var flockGlyphText: Text {
+        badge?.flockKind.map {
+            Text(Image(systemName: $0.icon)).foregroundStyle(.primary) + Text("  ")
+        } ?? Text("")
     }
 }
 

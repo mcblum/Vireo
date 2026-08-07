@@ -20,6 +20,16 @@ struct ReleaseNote: Identifiable {
 enum ReleaseNotes {
     static let all: [ReleaseNote] = [
         ReleaseNote(
+            version: "0.0.63",
+            date: "August 2026",
+            headline: "The reading pane goes wide \u{2014} and spam waits for your word",
+            changes: [
+                "Put the reading pane where you like it. View \u{25B8} Reading Pane (or Settings \u{25B8} Appearance) moves the reader below the message list \u{2014} and the list switches to a classic single-line column view: a From | Subject | Date header with draggable column widths, one message per line, and the sync bar tucked at the very bottom of the window like a proper status bar. Drag the divider between the panes to share the space; every width and height you choose is remembered, separately for each layout.",
+                "Vireo\u{2019}s spam filter now asks instead of acting. When the built-in filter suspects a message, it stays right in your inbox wearing a small \u{201C}Spam?\u{201D} tag \u{2014} nothing is hidden or moved until you decide, or your mail server files it first. Open the message and answer in one click: Mark as Spam files it and teaches the filter; Not Spam clears the tag and vouches for the sender. And anything an earlier version filed away locally that your server never heard about comes back to your inbox with the tag \u{2014} from now on, Vireo\u{2019}s Spam folder always agrees with your server\u{2019}s.",
+                "Summaries describe the message, never the verdict. When the assistant judged something spam, its summary line could read like an accusation \u{2014} \u{201C}transaction mismatch; sender domain does not match\u{201D} \u{2014} even on mail that wasn\u{2019}t spam at all. The judging now stays with the verdict where it belongs, summaries only ever say what the message says, and any old accusatory lines quietly heal back to the message\u{2019}s real text.",
+                "The View menu grew up. Reading Pane, Text Size, Theme, how messages open, the list\u{2019}s preview line, and quick Show/Hide toggles for summaries, badges, and Flocks \u{2014} all in the View menu, always in perfect agreement with Settings \u{25B8} Appearance.",
+            ]),
+        ReleaseNote(
             version: "0.0.62",
             date: "August 2026",
             headline: "Read what you\u{2019}re answering \u{2014} and gone means gone",

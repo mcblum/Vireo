@@ -10,6 +10,17 @@ import Foundation
 ///   3. bogofilter (opt-in) — classify genuinely NEW inbox arrivals, after a
 ///      one-time cold-start bootstrap from the user's own mail.
 ///
+/// FILING POSTURE (owner ruling 2026-08-07, 0.0.63): a heuristic layer (rules,
+/// bogofilter) may only SUSPECT, never file — its verdict adds the
+/// `suspected-spam` marker and the message STAYS in the inbox, visibly
+/// flagged, until the user (or the server) decides. Only the server's own
+/// filing (the mirror above) and user-derived decisions — an explicit mark,
+/// a sender rule the user created (the definitive blocklist), the assistant's
+/// opt-in full-auto mode, a workflow — ever put mail in the Spam view. This
+/// is what keeps Vireo's Spam view a truthful reflection of the server's
+/// ("legit mail in Vireo's Spam that Gmail has never heard of" — twice-
+/// reported beta bug class, fixed by construction here).
+///
 /// Plus the `is:human` sender screen (header heuristics + the correspondent
 /// set) and the classifier pipeline itself (`SpamFilter`: allowlist →
 /// blocklist → rules → bogofilter). The LLM is deliberately NOT in the
@@ -192,7 +203,10 @@ final class SpamPipeline {
     /// so a too-early run (Spam folder not synced) retries next pass.
     private func bootstrap(inboxClause: String) async {
         let spamFiles = (try? await notmuch.files(matching: "tag:spam", lane: .background)) ?? []
-        let hamFiles = (try? await notmuch.files(matching: "(\(inboxClause)) and not tag:spam", lane: .background)) ?? []
+        // Ham excludes suspected mail: it's unvetted — training it as ham would
+        // teach bogofilter that its own (and the rules') suspects are clean.
+        let hamFiles = (try? await notmuch.files(
+            matching: "(\(inboxClause)) and not tag:spam and not tag:suspected-spam", lane: .background)) ?? []
         guard !hamFiles.isEmpty else { return }   // nothing indexed yet — wait
         await spamFilter.train(files: Array(spamFiles.prefix(5000)), asSpam: true)
         await spamFilter.train(files: Array(hamFiles.prefix(3000)), asSpam: false)
@@ -201,33 +215,48 @@ final class SpamPipeline {
         DebugLog.log("spam: bootstrapped (\(min(spamFiles.count, 5000)) spam, \(min(hamFiles.count, 3000)) ham)")
     }
 
-    /// Run bogofilter over inbox messages not yet checked; tag spam + drop inbox.
-    /// Bounded per pass — new arrivals are few once bootstrapped.
+    /// The tag plan for one spam verdict on new inbox mail (the 0.0.63 filing
+    /// posture, pure pin — SuspectedSpamTests): only a DEFINITIVE verdict (the
+    /// user's own sender rule replaying via the blocklist) may FILE — tag spam,
+    /// owe the server the move, leave the inbox. A heuristic guess (rules,
+    /// bogofilter) only MARKS: `suspected-spam` + the checked watermark, and
+    /// the message stays in the inbox until the user or the server decides.
+    nonisolated static func classificationTagPlan(definitive: Bool) -> (add: [String], remove: [String]) {
+        definitive ? (add: ["spam", "spam-checked", "spam-routing"], remove: ["inbox"])
+                   : (add: ["suspected-spam", "spam-checked"], remove: [])
+    }
+
+    /// Run the classifier stack over inbox messages not yet checked. A definitive
+    /// (user-ruled sender) verdict files; a heuristic verdict only marks the
+    /// message `suspected-spam` (see `classificationTagPlan`). Ham clears any
+    /// stale suspicion (a retrain re-check can exonerate). Bounded per pass —
+    /// new arrivals are few once bootstrapped.
     private func classifyNewInbox(inboxClause: String) async {
         let selector = "tag:inbox and not tag:spam-checked and (\(inboxClause))"
         let files = (try? await notmuch.files(matching: selector, lane: .background)) ?? []
-        var spamIDs: [String] = []
+        var filedIDs: [String] = []       // definitive: the user ruled this sender spam
+        var suspectedIDs: [String] = []   // heuristic guess: mark, never file
         var hamIDs: [String] = []
         for path in files.prefix(500) {
             guard let mid = MaildirMessage.messageID(fromFile: path) else { continue }
             if let verdict = await spamFilter.classify(file: path), verdict.isSpam {
-                spamIDs.append(mid)
-                DebugLog.log("spam: flagged \(mid) (\(verdict.source) \(verdict.score))")
+                if verdict.definitive { filedIDs.append(mid) } else { suspectedIDs.append(mid) }
+                DebugLog.log("spam: \(verdict.definitive ? "flagged" : "suspected") \(mid) (\(verdict.source) \(verdict.score))")
             } else {
                 hamIDs.append(mid)
             }
         }
         // Batched: one `notmuch tag` per ~200 ids instead of one per message (≈500
-        // subprocesses → ≤3). Chunked to stay under the command-line length limit.
-        for start in stride(from: 0, to: spamIDs.count, by: 200) {
-            let sel = AppState.idSelector(Array(spamIDs[start..<min(start + 200, spamIDs.count)]))
-            // `spam-routing`: the reconcile owes the server this move — the marker is
-            // what lets it tell a pending filing from an external "Not spam" rescue.
-            try? await notmuch.tag(add: ["spam", "spam-checked", "spam-routing"], remove: ["inbox"], matching: sel, lane: .background)
-        }
-        for start in stride(from: 0, to: hamIDs.count, by: 200) {
-            let sel = AppState.idSelector(Array(hamIDs[start..<min(start + 200, hamIDs.count)]))
-            try? await notmuch.tag(add: ["spam-checked"], matching: sel, lane: .background)
+        // subprocesses → a handful). Chunked to stay under the command-line length limit.
+        for (ids, plan) in [(filedIDs, Self.classificationTagPlan(definitive: true)),
+                            (suspectedIDs, Self.classificationTagPlan(definitive: false)),
+                            (hamIDs, (add: ["spam-checked"], remove: ["suspected-spam"]))] {
+            for start in stride(from: 0, to: ids.count, by: 200) {
+                let sel = AppState.idSelector(Array(ids[start..<min(start + 200, ids.count)]))
+                // Filed: `spam-routing` = the reconcile owes the server this move — the
+                // marker is what tells a pending filing from an external "Not spam" rescue.
+                try? await notmuch.tag(add: plan.add, remove: plan.remove, matching: sel, lane: .background)
+            }
         }
     }
 

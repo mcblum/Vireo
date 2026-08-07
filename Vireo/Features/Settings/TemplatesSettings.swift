@@ -502,8 +502,8 @@ private struct TemplateEditor: View {
                     // Drag-resizable like the assistant panel: the handle
                     // straddles the divider as a zero-layout-width overlay.
                     .overlay(alignment: .leading) {
-                        InspectorResizeHandle(width: $builderWidth,
-                                              bounds: Self.builderWidthBounds)
+                        PaneResizeHandle(.width, value: $builderWidth,
+                                         bounds: Self.builderWidthBounds)
                             .frame(width: 12)
                             .frame(maxHeight: .infinity)
                             .offset(x: -6.5)

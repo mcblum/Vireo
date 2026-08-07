@@ -353,6 +353,13 @@ final class LLMActivityLog: ObservableObject {
             if norm != key { didMigrate = true }
             var e = entry
             if let mid = e.messageID { e.messageID = mid.filter { !$0.isWhitespace } }
+            // Heal contaminated summaries (0.0.63, SnippetStore-heal pattern —
+            // idempotent, runs every load): a spam verdict's stored summary is
+            // the judging call's rationale in disguise (see
+            // LLMClassifier.storableSummary), written by pre-63 builds. Drop it
+            // so still-flagged mail shows the honest body snippet; a rescue
+            // records a fresh clean entry that stops matching this predicate.
+            if e.verdict == "spam", e.summary != nil { e.summary = nil; didMigrate = true }
             if let existing = migrated[norm], existing.date >= e.date { continue }
             migrated[norm] = e
         }
