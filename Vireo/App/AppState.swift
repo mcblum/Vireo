@@ -116,6 +116,10 @@ final class AppState: ObservableObject {
     // Backend services (off-the-shelf glue).
     let notmuch = NotmuchClient()
     let draftStore = DraftStore()
+    /// Discarded drafts whose server copy may still exist (see DraftTombstones).
+    /// Written here on discard; OutboxEngine guards saves against it and its
+    /// post-sync reconcile retires each entry once the server has heard the delete.
+    let draftTombstones = DraftTombstones()
     let signatureStore = SignatureStore()
     let templateStore = TemplateStore()
     let contactsStore = ContactsStore()
@@ -239,6 +243,7 @@ final class AppState: ObservableObject {
             await self.reconcileNotSpamRouting() // …and stranded not-spam rescues, the other direction
             await self.reconcileRestoreRouting() // …and undone deletes still stuck in Trash
             await self.reconcileTrashRouting()   // …and deletes the server never heard about
+            await self.outbox.reconcileDiscardedDrafts() // …and discarded drafts the server kept
             // Runs LAST (BACKUPS.md §2.2): a message mid-transit between
             // Trash/Spam/Inbox this same sync must resolve via the four
             // reconciles above FIRST, so it isn't falsely flagged vault-only.
@@ -1605,13 +1610,19 @@ final class AppState: ObservableObject {
     /// Outgoing-mail machinery (decomposition cut #6): auth/credential
     /// resolution, SMTP send + optimistic local Sent append, server drafts.
     private(set) lazy var outbox = OutboxEngine(
-        mailer: mailer, oauth: oauth,
+        mailer: mailer, oauth: oauth, tombstones: draftTombstones,
         hooks: .init(
             accounts: { [weak self] in self?.accounts ?? [] },
             sendingAccount: { [weak self] in self?.sendingAccount },
             mailServer: { [weak self] in self?.mailServer(for: $0) },
             indexNewMail: { [weak self] in await self?.indexNewMail() },
-            purgeLocalDraftFiles: { [weak self] in self?.purgeLocalDraftFiles(messageID: $0) }))
+            purgeLocalDraftFiles: { [weak self] in self?.purgeLocalDraftFiles(messageID: $0, lane: $1) },
+            localDraftFiles: { [weak self] mid in
+                guard let self else { return [] }
+                let paths = (try? await self.notmuch.files(matching: NotmuchClient.idTerm(mid),
+                                                           lane: .background)) ?? []
+                return paths.filter { $0.hasPrefix("\(MbsyncConfig.maildirRoot)/") }
+            }))
 
     func oauthClient(for server: MailServer) -> (id: String, secret: String)? {
         outbox.oauthClient(for: server)
@@ -4201,6 +4212,13 @@ final class AppState: ObservableObject {
         scheduledSends.forget(draft.id) // a scheduled entry dies with its draft
         stopDraftAutosave(draft.id)     // a late debounce tick must not resurrect it
         draftStore.delete(draft.id)     // sent or discarded → drop the saved copy (attachments sidecar too)
+        // Tombstone BEFORE the server delete: if the delete can't reach the
+        // server (or an in-flight save would land after it), the post-sync
+        // reconcile keeps killing every copy until the server has heard it —
+        // without this, a discard during an outage came back as a ghost
+        // thread item the reader could never get rid of (2026-08-07).
+        draftTombstones.add(messageID: Self.draftMessageID(for: draft),
+                            accountAddress: draft.fromAddress)
         serverDeleteDraft(draft)        // …and the server copy, if it was synced there
         purgeLocalDraftFiles(messageID: Self.draftMessageID(for: draft))   // …and any already-synced maildir copies, NOW
         outbox.supersedeOrigin(of: draft)      // …and the foreign original it was opened from
@@ -4211,15 +4229,21 @@ final class AppState: ObservableObject {
     /// send and the next mbsync the thread view would still show the draft — and
     /// notmuch dedup can serve a STALE earlier save of it, which reads as "my sent
     /// email is missing a paragraph".
-    private func purgeLocalDraftFiles(messageID mid: String) {
+    private func purgeLocalDraftFiles(messageID mid: String,
+                                      lane: NotmuchClient.Lane = .interactive) {
         Task {
-            guard let paths = try? await notmuch.files(matching: NotmuchClient.idTerm(mid)),
+            guard let paths = try? await notmuch.files(matching: NotmuchClient.idTerm(mid), lane: lane),
                   !paths.isEmpty else { return }
-            var removed = false
+            var maildirCopies = false
             for p in paths where p.hasPrefix("\(MbsyncConfig.maildirRoot)/") {
-                if (try? FileManager.default.removeItem(atPath: p)) != nil { removed = true }
+                maildirCopies = true
+                try? FileManager.default.removeItem(atPath: p)
             }
-            guard removed else { return }
+            // The index knew these files — whether we just removed them or a
+            // sync already renamed/moved them from under us, the index is
+            // stale either way: reindex unconditionally, or the ghost keeps
+            // rendering off dead paths.
+            guard maildirCopies else { return }
             try? await sync.reindex()            // drop them from the notmuch index too
             await notmuch.clearThreadCache()
             inboxVersion += 1                    // an open thread re-fetches without the ghost

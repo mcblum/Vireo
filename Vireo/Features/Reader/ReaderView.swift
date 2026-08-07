@@ -405,9 +405,24 @@ struct ReaderView: View {
     /// mail, so an in-progress conversation picks up replies live.
     private func refreshOpenThread() async {
         guard let id = sourceID, !messages.isEmpty else { return }
-        guard let thread = try? await state.notmuch.showThread(messageID: id),
-              !thread.isEmpty else { return }
-        messages = await resolveInlineImages(scopedToSolo(thread))
+        if let thread = try? await state.notmuch.showThread(messageID: id), !thread.isEmpty {
+            messages = await resolveInlineImages(scopedToSolo(thread))
+            return
+        }
+        // The anchor id itself vanished from the index — a discarded draft
+        // whose file was just purged anchors the thread when the list keyed
+        // the row on it. Bailing here froze the ghost on screen ("Discard
+        // Draft does nothing", 2026-08-07): re-resolve through any other
+        // member of the displayed thread, and only a fully-vanished thread
+        // flows to the next conversation (the triage convention).
+        for member in messages.reversed() where member.id != id {
+            if let thread = try? await state.notmuch.showThread(messageID: member.id),
+               !thread.isEmpty {
+                messages = await resolveInlineImages(scopedToSolo(thread))
+                return
+            }
+        }
+        advancePastCurrent()
     }
 
     /// Fetch the bytes of every image the reader will show: inline parts the
@@ -570,7 +585,12 @@ struct ReaderView: View {
     /// the thread without the draft (via inboxVersion → refreshOpenThread).
     private func discardDraft(_ m: ParsedMessage) {
         state.discardDraftMessage(m)
-        if messages.count == 1 { advancePastCurrent() }
+        if messages.count == 1 { advancePastCurrent(); return }
+        // Mixed thread: drop the draft block NOW rather than waiting on the
+        // async purge → reindex → refresh round-trip (refreshOpenThread
+        // confirms once the index catches up).
+        messages.removeAll { $0.id == m.id }
+        if selectedInThread == m.id { selectedInThread = nil }
     }
 
     /// After triaging the open message, advance to the next one (updates both the list

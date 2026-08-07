@@ -12,6 +12,18 @@ final class NotificationDelegate: NSObject, NSApplicationDelegate, UNUserNotific
     /// SwiftUI scene owns an AppState, so the reference arrives via onAppear.
     @MainActor static weak var state: AppState?
 
+    /// What a banner's hour-defer button means, decided by the banner's
+    /// ORIGIN (owner ruling 2026-08-07, the Breck reminder that left the
+    /// inbox): a REMINDER's ping defers the PING — the mail keeps its place,
+    /// only the clock resets. A SNOOZE wake re-snoozes the thread, and so
+    /// does a banner with no kind (delivered by an older Vireo). Keyed on
+    /// the banner's userInfo, not its category, so banners scheduled before
+    /// the category split still resolve correctly. Pure; tests pin it.
+    enum HourDefer: Equatable { case reRemind, reSnooze }
+    nonisolated static func hourDefer(forBannerKind kind: String?) -> HourDefer {
+        kind == MailReminder.Kind.reminder.rawValue ? .reRemind : .reSnooze
+    }
+
     /// `--smoke` armor: an abnormal exit history (smoke's own `exit()`, a test
     /// run's kill) makes the NEXT launch block on the "reopen windows?" modal
     /// BEFORE `applicationDidFinishLaunching` — no window, no smoke output, a
@@ -99,11 +111,18 @@ final class NotificationDelegate: NSObject, NSApplicationDelegate, UNUserNotific
             state.processDueReminders()
 
             switch action {
-            case NotificationCategory.snoozeHourAction:
+            case NotificationCategory.snoozeHourAction, NotificationCategory.remindHourAction:
                 if let id = userInfo["messageID"] as? String {
-                    state.snoozeThread(messageID: id, until: Date().addingTimeInterval(3600),
-                                       subject: userInfo["subject"] as? String ?? "",
-                                       sender: userInfo["sender"] as? String ?? "")
+                    let subject = userInfo["subject"] as? String ?? ""
+                    let sender = userInfo["sender"] as? String ?? ""
+                    switch Self.hourDefer(forBannerKind: userInfo["kind"] as? String) {
+                    case .reRemind:
+                        state.remindThread(messageID: id, at: Date().addingTimeInterval(3600),
+                                           subject: subject, sender: sender)
+                    case .reSnooze:
+                        state.snoozeThread(messageID: id, until: Date().addingTimeInterval(3600),
+                                           subject: subject, sender: sender)
+                    }
                 }
                 return
             case NotificationCategory.archiveAction:

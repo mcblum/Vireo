@@ -1034,12 +1034,11 @@ struct RootView: View {
                     .transition(.opacity)
 
                 GeometryReader { geo in
-                    ComposeView(draft: draft)
+                    ComposePanelFrame(draft: draft, size: geo.size)
                         .environmentObject(state)
-                        .frame(width: min(max(geo.size.width * 0.62, 560), 880),
-                               height: geo.size.height)
-                        .frame(maxWidth: .infinity, alignment: .trailing)
-                        .shadow(color: .black.opacity(0.28), radius: 20, x: -6, y: 0)
+                        // New draft = new session: the sticky grown-width state
+                        // (ComposePanelFrame.everWide) resets with the identity.
+                        .id(draft.id)
                 }
                 .transition(.move(edge: .trailing))
                 // The compose subtree can't receive drops inside an overlay (an

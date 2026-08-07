@@ -1014,7 +1014,7 @@ struct MessageListView: View {
     private func loadPreview(threadID: String, top: String) {
         Task {
             let msgs = (try? await state.notmuch.showThread(messageID: top)) ?? []
-            for m in msgs { state.snippetStore.note(messageID: m.id, body: m.body) }
+            for m in msgs { state.snippetStore.note(messageID: m.id, body: m.body, isHTML: m.isHTML) }
             previews[threadID] = msgs.sorted { $0.date > $1.date }   // newest first
             // Expanding is reading intent: backfill summaries for the newest
             // few sub-messages that have none (paced; see AppState).

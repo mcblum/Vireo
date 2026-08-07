@@ -20,6 +20,16 @@ struct ReleaseNote: Identifiable {
 enum ReleaseNotes {
     static let all: [ReleaseNote] = [
         ReleaseNote(
+            version: "0.0.62",
+            date: "August 2026",
+            headline: "Read what you\u{2019}re answering \u{2014} and gone means gone",
+            changes: [
+                "Reply with the original in view. When you reply or forward, the message you\u{2019}re answering now sits in its own pane right beside the composer \u{2014} scrollable, readable, images blocked until you ask (same as the reader). Slide it away with the sidebar button at the top of the composer and the drawer closes without your writing space moving an inch; the button brings it back whenever you want it.",
+                "Discarded drafts stay discarded. Discarding a draft while your mail server was unreachable used to bring it back from the dead \u{2014} the next sync resurrected it as a phantom in the thread that Discard couldn\u{2019}t kill. Vireo now remembers every discard and keeps finishing the job until the server has truly heard it, however flaky the network was in the moment.",
+                "Snoozing a reminder means \u{201C}remind me later.\u{201D} When a reminder\u{2019}s notification pops up, its button now says what it does \u{2014} Remind Me in 1 Hour \u{2014} and it only resets the reminder\u{2019}s clock. The message stays right where it was; nothing quietly leaves your inbox anymore. (Snoozed mail returning still offers Snooze 1 Hour, which re-snoozes it \u{2014} that one means it.)",
+                "Previews always read like mail. A brand-new draft\u{2019}s preview line could briefly show raw code instead of its words \u{2014} previews now always show the message\u{2019}s actual text, and any old garbled ones quietly fix themselves.",
+            ]),
+        ReleaseNote(
             version: "0.0.61",
             date: "August 2026",
             headline: "Not Spam sticks the landing",

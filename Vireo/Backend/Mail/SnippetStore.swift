@@ -33,7 +33,24 @@ final class SnippetStore: ObservableObject {
         self.notmuch = notmuch
         if let data = try? Data(contentsOf: storeURL),
            let stored = try? JSONDecoder().decode([String: String].self, from: data) {
-            cache = stored
+            // Self-heal: before 0.0.62 the note() backfill stored HTML bodies
+            // RAW, and write-once made the damage permanent ("<!DOCTYPE html>…"
+            // as a draft's preview line — owner screenshot 2026-08-07).
+            // Dropping the poisoned entries lets the fetch path rebuild them.
+            cache = Self.healed(stored)
+            if cache.count != stored.count { schedulePersist() }
+        }
+    }
+
+    /// Entries that are recognizably raw markup, removed. Deliberately
+    /// narrow — a plain-text snippet legitimately starting with "<3" must
+    /// survive; whole-document markers can only come from an unflattened
+    /// HTML body. Pure so tests pin it.
+    nonisolated static func healed(_ stored: [String: String]) -> [String: String] {
+        stored.filter {
+            !($0.value.localizedCaseInsensitiveContains("<!doctype")
+              || $0.value.localizedCaseInsensitiveContains("<html")
+              || $0.value.localizedCaseInsensitiveContains("<blockquote"))
         }
     }
 
@@ -41,10 +58,29 @@ final class SnippetStore: ObservableObject {
 
     /// Write-once backfill from a path that already has the body in hand (the
     /// reader, thread previews) — no fetch ever needed for mail you've opened.
-    func note(messageID mid: String, body: String) {
-        guard cache[mid] == nil else { return }
-        cache[mid] = Self.clean(body)
-        schedulePersist()
+    /// HTML bodies are flattened OFF-MAIN before storing: this path used to
+    /// trust its caller and stored raw markup verbatim, which put
+    /// "<!DOCTYPE html>…" in a fresh draft's preview line whenever the
+    /// expansion backfill won the race against the tag-stripping fetch path.
+    func note(messageID mid: String, body: String, isHTML: Bool) {
+        guard cache[mid] == nil, !inFlight.contains(mid) else { return }
+        guard isHTML else {
+            cache[mid] = Self.clean(body)
+            schedulePersist()
+            return
+        }
+        inFlight.insert(mid)
+        Task { [weak self] in
+            let flat = await Task.detached(priority: .utility) {
+                HTMLSanitizer.plainText(from: body)
+            }.value
+            guard let self else { return }
+            self.inFlight.remove(mid)
+            guard self.cache[mid] == nil else { return }
+            self.cache[mid] = Self.clean(flat)
+            self.revision += 1   // async land — rows re-render with the clean text
+            self.schedulePersist()
+        }
     }
 
     /// Ask for snippets the view is missing. Ids already stored or in flight

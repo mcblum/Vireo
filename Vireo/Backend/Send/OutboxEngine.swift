@@ -31,16 +31,25 @@ final class OutboxEngine {
         /// Index + refresh after the optimistic local Sent append.
         var indexNewMail: @MainActor () async -> Void
         /// Delete already-synced local maildir copies of a (superseded) draft.
-        var purgeLocalDraftFiles: @MainActor (_ messageID: String) -> Void
+        /// The lane names the caller: user-gesture paths ride interactive, the
+        /// post-sync reconcile rides background (ARCHITECTURE.md rule 1).
+        var purgeLocalDraftFiles: @MainActor (_ messageID: String, _ lane: NotmuchClient.Lane) -> Void
+        /// The local maildir files a message-id still resolves to — the
+        /// reconcile's "did the ghost sync back down?" probe (background lane).
+        var localDraftFiles: @MainActor (_ messageID: String) async -> [String]
     }
 
     private let mailer: Mailer
     private let oauth: OAuthService
     private let hooks: Hooks
+    /// Shared with AppState (which writes tombstones on discard); this engine
+    /// guards saves against them and runs the post-sync reconcile.
+    private let tombstones: DraftTombstones
 
-    init(mailer: Mailer, oauth: OAuthService, hooks: Hooks) {
+    init(mailer: Mailer, oauth: OAuthService, tombstones: DraftTombstones, hooks: Hooks) {
         self.mailer = mailer
         self.oauth = oauth
+        self.tombstones = tombstones
         self.hooks = hooks
     }
 
@@ -197,12 +206,34 @@ final class OutboxEngine {
         hooks.accounts().first { $0.id == draft.fromAddress } ?? hooks.sendingAccount()
     }
 
+    /// One serialized chain of server ops per draft id. Two unordered
+    /// fire-and-forget Tasks let a discard's DELETE overtake the minimize's
+    /// in-flight APPEND — the late APPEND then re-created the draft the user
+    /// had just discarded, and the next sync showed it as a ghost thread item
+    /// (field bug 2026-08-07). Save and delete for the SAME draft now run in
+    /// issue order; ops on different drafts stay concurrent.
+    private var draftOpChains: [UUID: Task<Void, Never>] = [:]
+
+    private func chainDraftOp(for id: UUID, _ op: @escaping @MainActor () async -> Void) {
+        let previous = draftOpChains[id]
+        let task = Task { @MainActor in
+            await previous?.value
+            await op()
+        }
+        draftOpChains[id] = task
+        Task { @MainActor [weak self] in
+            await task.value
+            if self?.draftOpChains[id] == task { self?.draftOpChains[id] = nil }
+        }
+    }
+
     /// Push (or replace) the draft on the account's server Drafts folder. Best-effort and
     /// off the send path — drafts already autosave locally; this adds cross-client sync.
     func serverSaveDraft(_ draft: ComposeDraft) {
         guard !draft.isEmpty, let account = draftAccount(for: draft),
               let server = hooks.mailServer(account) else { return }
         let mid = AppState.draftMessageID(for: draft)
+        guard !tombstones.contains(mid) else { return }   // discarded — never resurrect it
         let (html, plain, inline) = OutgoingContent.assemble(from: draft)
         let outgoing = Mailer.Outgoing(
             // The server copy carries the chosen send-as identity too, so a
@@ -214,16 +245,22 @@ final class OutboxEngine {
             attachments: draft.attachments.map { .init(filename: $0.filename, mimeType: $0.mimeType, data: $0.data) },
             inlineImages: inline,
             messageID: mid)
-        Task {
-            guard let auth = try? await smtpAuth(for: account, server: server) else { return }
-            let raw = await mailer.rfc822(outgoing)
+        chainDraftOp(for: draft.id) { [weak self] in
+            guard let self else { return }
+            // Re-check at execution: a discard may have queued behind this
+            // save's enqueue — the APPEND must lose to it.
+            guard !self.tombstones.contains(mid) else { return }
+            guard let auth = try? await self.smtpAuth(for: account, server: server) else { return }
+            let raw = await self.mailer.rfc822(outgoing)
             do {
                 try await IMAPClient(server: server)
                     .saveToDrafts(rfc822: raw, messageID: mid, folder: account.folder(for: .drafts),
                                   username: account.username, auth: auth)
                 // Our copy is on the server — retire the foreign original this
                 // session was opened from, or the Drafts folder shows both.
-                supersedeOrigin(of: draft)
+                // Background lane: this is the save's async completion, not a
+                // user gesture.
+                self.supersedeOrigin(of: draft, lane: .background)
             } catch { DebugLog.log("save-to-Drafts failed: \(error.localizedDescription)") }
         }
     }
@@ -233,31 +270,84 @@ final class OutboxEngine {
     /// files. Runs after the first successful re-save under our own id, and
     /// again from `discard` (send/discard) in case that save never happened
     /// (offline minimize, send straight from the composer). Clearing `origin`
-    /// first makes it idempotent.
-    func supersedeOrigin(of draft: ComposeDraft) {
+    /// first makes it idempotent. Tombstoned first: if the server delete
+    /// fails (unreachable server), the reconcile finishes the job.
+    func supersedeOrigin(of draft: ComposeDraft, lane: NotmuchClient.Lane = .interactive) {
         guard let origin = draft.origin else { return }
         draft.origin = nil
         let account = hooks.accounts().first { $0.id == origin.accountAddress } ?? draftAccount(for: draft)
+        tombstones.add(messageID: origin.messageID,
+                       accountAddress: origin.accountAddress ?? account?.id)
         if let account, let server = hooks.mailServer(account) {
             Task {
-                guard let auth = try? await smtpAuth(for: account, server: server) else { return }
-                try? await IMAPClient(server: server)
-                    .deleteDraft(messageID: origin.messageID, folder: account.folder(for: .drafts),
-                                 username: account.username, auth: auth)
+                do {
+                    let auth = try await smtpAuth(for: account, server: server)
+                    try await IMAPClient(server: server)
+                        .deleteDraft(messageID: origin.messageID, folder: account.folder(for: .drafts),
+                                     username: account.username, auth: auth)
+                } catch {
+                    DebugLog.log("drafts: origin delete failed (\(origin.messageID)) — reconcile will retry: \(error.localizedDescription)")
+                }
             }
         }
-        hooks.purgeLocalDraftFiles(origin.messageID)
+        hooks.purgeLocalDraftFiles(origin.messageID, lane)
     }
 
-    /// Remove the draft's server copy (it was sent or discarded). No-op if never synced.
+    /// Remove the draft's server copy (it was sent or discarded). No-op if never
+    /// synced. Chained behind any in-flight save of the same draft, and never
+    /// silent: the caller already tombstoned the id, so a failure here just
+    /// means the post-sync reconcile finishes the job.
     func serverDeleteDraft(_ draft: ComposeDraft) {
         guard let account = draftAccount(for: draft), let server = hooks.mailServer(account) else { return }
         let mid = AppState.draftMessageID(for: draft)
-        Task {
-            guard let auth = try? await smtpAuth(for: account, server: server) else { return }
-            try? await IMAPClient(server: server)
-                .deleteDraft(messageID: mid, folder: account.folder(for: .drafts),
-                             username: account.username, auth: auth)
+        chainDraftOp(for: draft.id) { [weak self] in
+            guard let self else { return }
+            do {
+                let auth = try await self.smtpAuth(for: account, server: server)
+                try await IMAPClient(server: server)
+                    .deleteDraft(messageID: mid, folder: account.folder(for: .drafts),
+                                 username: account.username, auth: auth)
+            } catch {
+                DebugLog.log("drafts: server delete failed (\(mid)) — reconcile will retry: \(error.localizedDescription)")
+            }
+        }
+    }
+
+    // MARK: - Discarded-draft reconcile (post-sync, the ghost killer)
+
+    /// Finish owed draft deletions the server never heard about — the drafts
+    /// peer of `reconcileSpamRouting` and friends. For every tombstone: if the
+    /// just-completed sync pulled the dead draft back down, purge it again
+    /// (background lane — no user gesture here), then retry the server
+    /// delete. The tombstone falls only after a CLEAN pass — the server heard
+    /// the delete AND no local copy existed when the pass began — so a ghost
+    /// can't slip through between a purge and the delete landing.
+    func reconcileDiscardedDrafts() async {
+        let entries = tombstones.all()
+        guard !entries.isEmpty else { return }
+        for entry in entries {
+            let files = await hooks.localDraftFiles(entry.messageID)
+            if !files.isEmpty {
+                DebugLog.log("drafts: tombstoned draft resurfaced locally (\(entry.messageID)) — purging \(files.count) file(s)")
+                hooks.purgeLocalDraftFiles(entry.messageID, .background)
+            }
+            guard let account = hooks.accounts().first(where: { $0.id == entry.accountAddress })
+                    ?? hooks.sendingAccount(),
+                  let server = hooks.mailServer(account) else {
+                // No account left to delete from (removed account) — the
+                // tombstone has nothing further to do.
+                tombstones.remove(messageID: entry.messageID)
+                continue
+            }
+            do {
+                let auth = try await smtpAuth(for: account, server: server)
+                try await IMAPClient(server: server)
+                    .deleteDraft(messageID: entry.messageID, folder: account.folder(for: .drafts),
+                                 username: account.username, auth: auth)
+                if files.isEmpty { tombstones.remove(messageID: entry.messageID) }
+            } catch {
+                DebugLog.log("drafts: tombstone delete retry failed (\(entry.messageID)): \(error.localizedDescription)")
+            }
         }
     }
 }
