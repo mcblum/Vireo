@@ -162,6 +162,27 @@ v1 shipped ONE trigger; the enum exists so more slot in without migration.
   guarantees at-most-once even across relaunches. First pass after enabling
   primes silently (no retroactive storm over 87k messages — the NestNotifier
   lesson).
+- **The offline gap fires; downloads don't (0.0.64, RULED 2026-08-08).**
+  Arrival windows come from each workflow's PERSISTED watermark alone —
+  across relaunches — so mail that arrived while Vireo was closed still gets
+  "Email is received" processing (and no-flash filing, via the sweep) on the
+  next launch's catch-up sync. The pre-0.0.64 session fire-floor
+  re-armed at every launch and silently swallowed exactly that gap (field
+  find 2026-08-08: the Medium digest filed at 8:10 every morning the app was
+  running, stranded in the inbox the one morning it wasn't). What suppresses
+  instead (`WorkflowStateStore` settle state, both persisted):
+  an UNSETTLED store — first-ever download, pre-0.0.64 upgrade (one last
+  gap adopts silently at update, then it settles), or a rebuilt index's new
+  dbUUID — and an open account-add **backfill window**
+  (`beginBackfillWindow`, survives quitting mid-download). Both adopt every
+  window silently while watermarks advance; the settle (`recordSettle`, at
+  afterSync's floor-arming moment) fast-forwards marks THEN stamps — the
+  order is the race-freedom. The storm guards are unchanged and carry the
+  load the floor used to: `vireo::fresh` keeps retag storms out of the
+  mark-to-now window, `workflowArrivalCap` keeps mass imports out, and the
+  dbUUID check re-primes rebuilt indexes. Visible consequence, intended: a
+  notify workflow now banners at launch for matching mail that arrived while
+  closed (batched per workflow per tick, capped).
 - A message can match several workflows: they run in array order;
   `stopProcessing` short-circuits (Mail.app rules semantics).
 - **Drafts never fire workflows** (RULED 2026-07-12): both index-driven
@@ -550,6 +571,13 @@ How it landed (`PipelineWorkflowMigration`):
    (§10). The newsletter-digest trigger is the most requested non-arrival shape;
    it drags in timer infra + dedupe-by-window, and reuses the batched-notify path
    shipped in 0.0.37 (§8). SHIPPED 0.0.38 — semantics in §3.
+5. **Mail that arrived while Vireo was closed fires arrival workflows.**
+   RULED (Matt, 2026-08-08): "once we have that timestamp set and the initial
+   sync is complete, use it — if messages arrived after it, they get the
+   workflows, even if Vireo was totally closed." The timestamp IS the
+   persisted per-workflow watermark; suppression became explicit persisted
+   state (unsettled store / account-add backfill window) instead of a
+   session floor. SHIPPED 0.0.64 — semantics in §3's offline-gap bullet.
 
 ## 10. Sequencing
 
