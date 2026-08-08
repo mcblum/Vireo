@@ -445,7 +445,22 @@ struct MessageListView: View {
         // restored message matches every fresh query, so the prune keeps the veil
         // and the row never comes back ("undo didn't work").
         .onReceive(state.mailEvents) { event in
-            if case let .undone(ids) = event { optimisticallyHidden.subtract(ids) }
+            if case let .undone(ids) = event { optimisticallyHidden.subtract(ids); return }
+            // Event-driven veil (0.0.64): every publisher of the canonical
+            // verbs — the workflow arrival pass, "Run Workflow ▸", MCP apply,
+            // reminder pipelines — hides its rows NOW instead of waiting for
+            // the next full re-query. Keypress paths already veiled at click
+            // time, so their echo finds no displayed rows (policy-pinned).
+            let hits = Set(ListEventVeil.rowIDs(for: event,
+                                                displayedRowIDs: displayedThreads.map(\.id)))
+            guard !hits.isEmpty else { return }
+            let rows = displayedThreads.filter { hits.contains($0.id) }
+            if rows.contains(where: { selection.selectedMessageIDs.contains($0.id) }) {
+                dismiss(rows)   // it took the selection with it → full triage flow (advance + veil)
+            } else {
+                optimisticallyHidden.formUnion(hits)
+                DebugLog.info("veil: hid \(hits.count) row(s) (event-driven)")
+            }
         }
         // optimistic-read dot now flows via ThreadTableView's `read` overlay (reloads the
         // single touched row), so no whole-list recompute here.
