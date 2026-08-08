@@ -192,10 +192,12 @@ final class AssistantGuardTests: XCTestCase {
         XCTAssertEqual(log.byMessage["fresh@x"]?.resolved, true)
     }
 
-    func test_userDecisionSurvivesReload() {
+    func test_userDecisionSurvivesReload() async {
         let first = LLMActivityLog()
         first.setUserDecision(messageID: "m@x", spam: false)
-        let reloaded = LLMActivityLog()   // re-reads llm-verdicts.json
+        await first.flushPendingWrites()             // row write commits (0.0.64 SQLite store)
+        let reloaded = LLMActivityLog()              // re-reads the row store
+        await reloaded.ready()                       // prewarm is async since 0.0.64
         XCTAssertEqual(reloaded.byMessage["m@x"]?.verdict, "ham")
         XCTAssertEqual(reloaded.byMessage["m@x"]?.userDecided, true)
     }

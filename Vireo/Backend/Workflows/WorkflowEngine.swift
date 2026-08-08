@@ -748,6 +748,11 @@ extension AppState {
     /// maildir tag wipe nor a lost verdict store reopens the hole. The store
     /// check is free; the tag probe only runs when the store didn't decide.
     func workflowMarkSpamBlocked(messageID mid: String) async -> Bool {
+        // The store prewarms async since 0.0.64 — an empty-because-loading
+        // answer here would let a workflow spam-file user-rescued mail, so
+        // this guard is one of the few readers that WAITS (sub-second, and
+        // only ever near launch).
+        await llmActivity.ready()
         let entry = llmActivity.byMessage[mid]
         if Self.userMarkedNotSpam(entry: entry, hasUserHamTag: false) { return true }
         let selector = Self.userNotSpamTagSelector(messageID: mid)

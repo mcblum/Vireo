@@ -470,10 +470,16 @@ final class AssistantEngine: ObservableObject {
     func healDroppedRescues() {
         guard llm.isConfigured, !healedRescuesThisLaunch else { return }
         healedRescuesThisLaunch = true
-        let dropped = llmActivity.rescuedWithoutKind()
-        guard !dropped.isEmpty else { return }
-        DebugLog.log("assistant: healing \(dropped.count) rescued message(s) that never earned a Flock")
-        Task { await reviewMessages(ids: dropped, files: []) }
+        Task {
+            // The launch heal reads the DURABLE store — wait for the 0.0.64
+            // async prewarm, or an empty-because-loading read would silently
+            // skip this launch's heal.
+            await llmActivity.ready()
+            let dropped = llmActivity.rescuedWithoutKind()
+            guard !dropped.isEmpty else { return }
+            DebugLog.log("assistant: healing \(dropped.count) rescued message(s) that never earned a Flock")
+            await reviewMessages(ids: dropped, files: [])
+        }
     }
 
     /// The current maildir file for a message being re-reviewed. The rescue's
@@ -614,6 +620,11 @@ final class AssistantEngine: ObservableObject {
     /// on a huge backlog — successive syncs work through it. (Older history is left
     /// for the on-demand "Scan" button.) Called after each sync's classification pass.
     func catchUpAssistant() async {
+        // The catch-up dedupes against the durable verdict store (already-
+        // reviewed mail is re-tagged, never re-classified) — wait for the
+        // 0.0.64 async prewarm so an empty-because-loading store can't send
+        // weeks of reviewed mail back to the model.
+        await llmActivity.ready()
         // One-time: fold pre-taxonomy verdicts into Flock (kind/*) tags before the
         // config guard, so the backlog migrates even on a sync where nothing new
         // needs classifying. Idempotent and self-guarding.
