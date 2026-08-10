@@ -20,6 +20,17 @@ struct ReleaseNote: Identifiable {
 enum ReleaseNotes {
     static let all: [ReleaseNote] = [
         ReleaseNote(
+            version: "0.0.64",
+            date: "August 2026",
+            headline: "Fast where you feel it \u{2014} and every link shows its hand",
+            changes: [
+                "Workflows now catch mail that arrived while Vireo was closed. A workflow that files your morning newsletter used to work only if Vireo was running when it landed \u{2014} mail from the hours in between quietly stayed put. Now the first sync after launch runs your workflows over exactly what you missed: nothing more, nothing twice, and never a storm \u{2014} a first-time setup or a newly added account still downloads its history untouched.",
+                "When a workflow files a message, it leaves the list instantly. \u{201C}Run Workflow\u{201D} on a message used to act immediately but linger in the list for a beat \u{2014} now anything a workflow moves, archives, or trashes vanishes the moment it acts, the same as pressing the button yourself.",
+                "Hover any link to see where it really goes. A small capsule at the bottom of the reader shows the true destination \u{2014} the site in bold \u{2014} before you click. And when a link\u{2019}s text says one domain but points at another (the oldest phishing trick there is), the capsule says so in orange: Text shows \u{201C}paypal.com\u{201D} \u{2014} goes to somewhere-else.example.",
+                "Vireo got noticeably faster. Launch no longer freezes on big mailboxes (a nine-second stall on a 145,000-message store is now under one), previews and assistant verdicts moved to a proper database that never rewrites itself wholesale, and the background housekeeping that used to make the app feel sluggish right after a relaunch now touches only what actually changed.",
+                "Small things, straightened: archiving or trashing a one-message conversation now says \u{201C}message,\u{201D} not \u{201C}thread\u{201D}; and the reader\u{2019}s view pin sits on a proper visible button beside the Reader / Original switch.",
+            ]),
+        ReleaseNote(
             version: "0.0.63",
             date: "August 2026",
             headline: "The reading pane goes wide \u{2014} and spam waits for your word",
