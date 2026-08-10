@@ -106,6 +106,7 @@ struct AIProvidersSection: View {
         var p = AIProvider()
         p.kind = kind
         p.model = kind.defaultModel
+        p.baseURL = kind.defaultBaseURL
         draft.providers.append(p)
         newlyAdded = true
         editing = p

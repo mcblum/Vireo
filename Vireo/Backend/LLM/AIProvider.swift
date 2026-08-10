@@ -43,6 +43,13 @@ enum AIProviderKind: String, Codable, CaseIterable, Identifiable {
         case .anthropic: return "claude-opus-5"
         }
     }
+
+    /// Pre-filled endpoint for kinds with a fixed public API (the field stays
+    /// editable for proxy setups); empty where the URL is genuinely the
+    /// user's to know.
+    var defaultBaseURL: String {
+        self == .anthropic ? AnthropicChatClient.defaultBaseURL : ""
+    }
 }
 
 struct AIProvider: Codable, Equatable, Identifiable {
