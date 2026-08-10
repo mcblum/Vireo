@@ -908,7 +908,8 @@ struct ReaderView: View {
                              + (drifted ? " — current view differs" : ""),
                        side: 28,                                  // flush with the cluster's
                        iconFont: .system(size: 13, weight: .medium),   // .regular controls
-                       activeTint: saved == nil ? nil : (drifted ? Theme.flag : Theme.accent)) {
+                       activeTint: saved == nil ? nil : (drifted ? Theme.flag : Theme.accent),
+                       capsuleTrack: true) {                      // visible hitbox beside the capsules
                 if let saved {
                     // State first, verbs after — the menu answers "what's
                     // saved?" before offering to change it.
@@ -1050,7 +1051,7 @@ struct ReaderView: View {
                 }
             }
             Divider()
-            Button(focused ? "Archive Message" : "Archive Thread") {
+            Button(focused || messages.count == 1 ? "Archive Message" : "Archive Thread") {
                 if focused { state.archive(messageID: m.id) } else { state.archiveThread(messageID: m.id) }
                 advancePastCurrent()
             }
@@ -1062,7 +1063,7 @@ struct ReaderView: View {
                     advancePastCurrent()
                 }
             } else {
-                Button(focused ? "Trash Message" : "Trash Thread") {
+                Button(focused || messages.count == 1 ? "Trash Message" : "Trash Thread") {
                     if focused { state.trash(messageID: m.id) } else { state.trashThread(messageID: m.id) }
                     advancePastCurrent()
                 }
@@ -1163,7 +1164,9 @@ struct ReaderView: View {
             }
             // Conversation view → act on the whole thread; a focused sub-message →
             // act on just that message.
-            TriageButton(systemName: "archivebox", help: focused ? "Archive message" : "Archive thread (e)") {
+            TriageButton(systemName: "archivebox",
+                         help: focused ? "Archive message"
+                             : (messages.count == 1 ? "Archive message (e)" : "Archive thread (e)")) {
                 if focused { state.archive(messageID: m.id) } else { state.archiveThread(messageID: m.id) }
                 advancePastCurrent()
             }
@@ -1178,7 +1181,9 @@ struct ReaderView: View {
                     advancePastCurrent()
                 }
             } else {
-                TriageButton(systemName: "trash", help: focused ? "Trash message" : "Trash thread (#)") {
+                TriageButton(systemName: "trash",
+                             help: focused ? "Trash message"
+                                 : (messages.count == 1 ? "Trash message (#)" : "Trash thread (#)")) {
                     if focused { state.trash(messageID: m.id) } else { state.trashThread(messageID: m.id) }
                     advancePastCurrent()
                 }

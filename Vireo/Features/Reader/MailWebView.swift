@@ -331,6 +331,10 @@ struct MailWebView: NSViewRepresentable {
             if webView.alphaValue < 1 {
                 NSAnimationContext.runAnimationGroup { $0.duration = 0.1; webView.animator().alphaValue = 1 }
             }
+            // A document rendered UNDER a stationary pointer gets no mouseMoved
+            // to ride — probe the resting position once so a link already
+            // under the cursor shows its destination without a wiggle.
+            (webView as? PMWebView)?.probeLinkAtCurrentMouseLocation()
         }
 
         /// macOS kills the web-content process on sleep/memory pressure; the

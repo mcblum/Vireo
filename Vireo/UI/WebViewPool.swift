@@ -274,10 +274,12 @@ final class PMWebView: WKWebView {
     override func mouseEntered(with event: NSEvent) {
         guard isPointerTarget(at: event.locationInWindow) else { return }
         super.mouseEntered(with: event)
+        probeLinkAtCurrentMouseLocation()   // entry is not throttled
     }
 
     override func mouseExited(with event: NSEvent) {
         super.mouseExited(with: event)
+        trailingProbe?.cancel()             // a parked probe must not fire on stale coords
         reportLinkHover(nil)
     }
 
@@ -292,6 +294,37 @@ final class PMWebView: WKWebView {
     var onLinkHover: ((LinkHoverInfo?) -> Void)?
     private var lastLinkProbe: TimeInterval = 0
     private var lastReportedHref: String?
+    private var linkHoverTracking: NSTrackingArea?
+
+    /// Our OWN tracking area, because nobody else delivers hover here: plain
+    /// responder `mouseMoved` only reaches the FIRST responder, and WebKit's
+    /// internal tracking rides `_NSTrackingAreaAKManager` on macOS 26 —
+    /// bypassing these overrides entirely (the compose-cover saga above
+    /// proved it: "the mouseMoved/mouseEntered oracle gates below never see
+    /// these"). With an owner-`self` area the overrides fire regardless of
+    /// responder state; WebKit tolerates the extra `super.mouseMoved` fine
+    /// (cursor updates are idempotent).
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let linkHoverTracking { removeTrackingArea(linkHoverTracking) }
+        let area = NSTrackingArea(rect: .zero,
+                                  options: [.mouseMoved, .mouseEnteredAndExited,
+                                            .activeInKeyWindow, .inVisibleRect],
+                                  owner: self, userInfo: nil)
+        addTrackingArea(area)
+        linkHoverTracking = area
+    }
+
+    /// Probe wherever the pointer is RIGHT NOW, bypassing the throttle —
+    /// entry events and a document loading under a stationary pointer get no
+    /// mouseMoved to ride.
+    func probeLinkAtCurrentMouseLocation() {
+        guard let window, onLinkHover != nil else { return }
+        let windowPoint = window.convertPoint(fromScreen: NSEvent.mouseLocation)
+        guard bounds.contains(convert(windowPoint, from: nil)) else { return }
+        lastLinkProbe = 0
+        probeLink(at: windowPoint)
+    }
 
     func reportLinkHover(_ info: LinkHoverInfo?) {
         guard info?.href != lastReportedHref else { return }
@@ -299,11 +332,34 @@ final class PMWebView: WKWebView {
         onLinkHover?(info)
     }
 
+    /// One-shot launch tripwires: "probing live" proves the tracking area +
+    /// sink wiring; a hit-test failure proves the JS channel. Neither line
+    /// appearing while hovering = the events aren't arriving at all.
+    private static var probeAnnounced = false
+    private static var probeErrorAnnounced = false
+
+    private var trailingProbe: DispatchWorkItem?
+
     private func probeLink(at locationInWindow: NSPoint) {
         guard onLinkHover != nil, !isCoveredByOverlay else { return }
         let now = ProcessInfo.processInfo.systemUptime
-        guard now - lastLinkProbe > 0.08 else { return }   // ~12 hit-tests/sec while moving
+        guard now - lastLinkProbe > 0.08 else {
+            // Trailing edge: gliding ONTO a link and stopping had its final
+            // position throttled away — the capsule only appeared after a
+            // wiggle (owner field find 2026-08-09). Re-probe the last seen
+            // point once the throttle window passes.
+            trailingProbe?.cancel()
+            let work = DispatchWorkItem { [weak self] in self?.probeLink(at: locationInWindow) }
+            trailingProbe = work
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.1, execute: work)
+            return
+        }
+        trailingProbe?.cancel()
         lastLinkProbe = now
+        if !Self.probeAnnounced {
+            Self.probeAnnounced = true
+            DebugLog.log("reader: link-hover probing live")
+        }
         let p = convert(locationInWindow, from: nil)
         let y = isFlipped ? p.y : bounds.height - p.y
         // `innerText` needs layout; `textContent` is the cheap fallback for
@@ -314,8 +370,12 @@ final class PMWebView: WKWebView {
                  const a = el && el.closest ? el.closest('a[href]') : null;
                  return a ? JSON.stringify({h: a.href, t: (a.innerText || a.textContent || '').slice(0, 200)}) : null; })()
         """
-        evaluateJavaScript(js) { [weak self] result, _ in
+        evaluateJavaScript(js) { [weak self] result, error in
             guard let self else { return }
+            if let error, !Self.probeErrorAnnounced {
+                Self.probeErrorAnnounced = true
+                DebugLog.log("reader: link-hover hit-test failed: \(error.localizedDescription)")
+            }
             if let json = result as? String,
                let obj = try? JSONSerialization.jsonObject(with: Data(json.utf8)) as? [String: String],
                let href = obj["h"] {
