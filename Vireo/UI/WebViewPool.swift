@@ -223,6 +223,7 @@ final class PMWebView: WKWebView {
         guard covered != isCoveredByOverlay else { return }
         isCoveredByOverlay = covered
         if covered {
+            reportLinkHover(nil)
             takeSnapshot(with: nil) { [weak self] image, _ in
                 guard let self, self.isCoveredByOverlay, self.coverSnapshotView == nil else { return }
                 // A nil image (snapshot raced the load) still hides the view —
@@ -246,7 +247,10 @@ final class PMWebView: WKWebView {
 
     override func scrollWheel(with event: NSEvent) {
         if passesScrollToParent { nextResponder?.scrollWheel(with: event) }
-        else { super.scrollWheel(with: event) }
+        else {
+            super.scrollWheel(with: event)
+            probeLink(at: event.locationInWindow)   // content moved under the pointer
+        }
     }
 
     /// When a page finishes loading WebKit makes this view first responder, and AppKit
@@ -264,11 +268,62 @@ final class PMWebView: WKWebView {
     override func mouseMoved(with event: NSEvent) {
         guard isPointerTarget(at: event.locationInWindow) else { return }
         super.mouseMoved(with: event)
+        probeLink(at: event.locationInWindow)
     }
 
     override func mouseEntered(with event: NSEvent) {
         guard isPointerTarget(at: event.locationInWindow) else { return }
         super.mouseEntered(with: event)
+    }
+
+    override func mouseExited(with event: NSEvent) {
+        super.mouseExited(with: event)
+        reportLinkHover(nil)
+    }
+
+    // MARK: - Link-hover destination (0.0.64, see LinkHover.swift)
+
+    /// Reports the link under the pointer (nil = none). Set per render by
+    /// `MailWebView` from the reader's environment; cleared on pool release.
+    /// Content JS is disabled, so detection is native: WebKit's own tracking
+    /// feeds `mouseMoved` above, and a throttled HOST-INITIATED
+    /// `elementFromPoint` hit-test (the measure channel's precedent) resolves
+    /// the anchor.
+    var onLinkHover: ((LinkHoverInfo?) -> Void)?
+    private var lastLinkProbe: TimeInterval = 0
+    private var lastReportedHref: String?
+
+    func reportLinkHover(_ info: LinkHoverInfo?) {
+        guard info?.href != lastReportedHref else { return }
+        lastReportedHref = info?.href
+        onLinkHover?(info)
+    }
+
+    private func probeLink(at locationInWindow: NSPoint) {
+        guard onLinkHover != nil, !isCoveredByOverlay else { return }
+        let now = ProcessInfo.processInfo.systemUptime
+        guard now - lastLinkProbe > 0.08 else { return }   // ~12 hit-tests/sec while moving
+        lastLinkProbe = now
+        let p = convert(locationInWindow, from: nil)
+        let y = isFlipped ? p.y : bounds.height - p.y
+        // `innerText` needs layout; `textContent` is the cheap fallback for
+        // display:none wrappers. Both sliced — mismatch detection only ever
+        // needs the first domain-looking token.
+        let js = """
+        (() => { const el = document.elementFromPoint(\(p.x), \(y));
+                 const a = el && el.closest ? el.closest('a[href]') : null;
+                 return a ? JSON.stringify({h: a.href, t: (a.innerText || a.textContent || '').slice(0, 200)}) : null; })()
+        """
+        evaluateJavaScript(js) { [weak self] result, _ in
+            guard let self else { return }
+            if let json = result as? String,
+               let obj = try? JSONSerialization.jsonObject(with: Data(json.utf8)) as? [String: String],
+               let href = obj["h"] {
+                self.reportLinkHover(LinkHoverInfo(href: href, text: obj["t"] ?? ""))
+            } else {
+                self.reportLinkHover(nil)
+            }
+        }
     }
 
     /// Prepend the message's reply/triage actions to WebKit's context menu, so a
@@ -352,6 +407,8 @@ final class WebViewPool {
         (view as? PMWebView)?.setCoveredByOverlay(false)            // never pool a hidden/snapshotted view
         (view as? PMWebView)?.findRegistrationIndex = nil           // a pooled view is never a ⌘F target
         (view as? PMWebView)?.cidHandler?.images = [:]              // drop the prior message's image bytes
+        (view as? PMWebView)?.reportLinkHover(nil)                  // the capsule must not outlive the render
+        (view as? PMWebView)?.onLinkHover = nil                     // drop the prior reader's hover sink
         if available.count < warmCount { available.append(view) }
     }
 

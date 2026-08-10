@@ -149,6 +149,10 @@ struct MailWebView: NSViewRepresentable {
         (view as? PMWebView)?.contextActions = contextActions  // right-click menu reflects the current message
         // Compose panel up → snapshot-swap (cursor-IPC off-switch); down → live again.
         (view as? PMWebView)?.setCoveredByOverlay(context.environment.readerCoveredByCompose)
+        // Link-hover destination capsule (LinkHover.swift) — the reader's sink
+        // rides the environment, the `readerCoveredByCompose` idiom, so every
+        // rendered block (and standalone windows) inherits it untouched.
+        (view as? PMWebView)?.onLinkHover = context.environment.onLinkHover
         // Embedded-image bytes for this document — must be in place BEFORE the
         // load below fires the cid: subresource requests.
         (view as? PMWebView)?.cidHandler?.images = inlineImages

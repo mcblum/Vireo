@@ -57,6 +57,7 @@ struct ReaderView: View {
     @State private var messages: [ParsedMessage] = []   // the whole thread, oldest → newest
     @State private var loadFailed = false               // showThread threw even after reconcile — show an error, not a blank
     @State private var reconciling = false              // reconciling a stale index path (notmuch new) — show a spinner
+    @State private var hoveredLink: LinkHoverInfo?      // link under the pointer → the destination capsule (LinkHover.swift)
     /// Seeded from `defaultMode` on first appearance and re-seeded per message
     /// unless the user asked the choice to stick (see keepModeAcrossMessages).
     @State private var mode: Mode = .reader
@@ -238,6 +239,19 @@ struct ReaderView: View {
         // them, so the bar closes rather than showing stale results.
         // dismiss() equality-guards, so these are free when the bar is closed.
         .onChange(of: loadedID) { dismissFindOnDisplayChange() }
+        // Link-hover destination capsule: the sink rides the environment down
+        // to every rendered web view (the readerCoveredByCompose idiom); the
+        // capsule floats bottom-leading and never takes hits. A display
+        // change drops it — a stale destination is worse than none.
+        .environment(\.onLinkHover) { hoveredLink = $0 }
+        .overlay(alignment: .bottomLeading) {
+            if let hoveredLink {
+                LinkHoverCapsule(display: LinkHoverDisplay.display(for: hoveredLink))
+                    .padding(10)
+            }
+        }
+        .onChange(of: loadedID) { hoveredLink = nil }
+        .onChange(of: selectedInThread) { hoveredLink = nil }
         .onChange(of: mode) { dismissFindOnDisplayChange(); rememberViewChoice() }
         // Changing the default in Settings retargets the OPEN message too — when
         // the choice isn't sticky, nothing else would show the new default until
