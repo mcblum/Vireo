@@ -584,49 +584,11 @@ private struct AssistantSettings: View {
                 }
             }
 
-            // Writing help in the composer (the sparkles menu). Its engine is
-            // independently steerable because writing is harder than
-            // screening — the on-device model that classifies spam fine
-            // measurably fumbles rewrites (2026-08-10 harness), so compose
-            // can point at a stronger server model without moving spam.
-            Section("Writing") {
-                VStack(alignment: .leading, spacing: 6) {
-                    Picker("Compose assist uses", selection: $draft.composeBackend) {
-                        Text("Same engine as the assistant").tag(AssistantBackend?.none)
-                        Text("Apple Intelligence (on-device)").tag(AssistantBackend?.some(.appleIntelligence))
-                            .selectionDisabled(aiAvailability == .deviceNotEligible
-                                               || aiAvailability == .osTooOld)
-                        Text("API endpoint (Ollama-compatible)").tag(AssistantBackend?.some(.api))
-                    }
-                    .pickerStyle(.radioGroup)
-                    .onChange(of: draft.composeBackend) { commit() }
-                    .disabled(!draft.enabled)
-                    Tip("Drafts and rewrites in the composer (the sparkles menu). Proposals always preview below the editor — nothing changes your draft until you apply it. On-device is fastest and most private; if its rewrites disappoint, point compose at a bigger server model — spam scanning keeps its own engine either way.", icon: "sparkles")
-                }
-                if draft.effectiveComposeBackend == .api {
-                    VStack(alignment: .leading, spacing: 6) {
-                        if assistant.availableModels.isEmpty {
-                            TextField("Compose model", text: $draft.composeModel,
-                                      prompt: Text("(same as detection model)"))
-                                .onSubmit { commit() }
-                                .disabled(!draft.enabled)
-                        } else {
-                            Picker("Compose model", selection: $draft.composeModel) {
-                                Text("Same as detection model").tag("")
-                                ForEach(summaryModelOptions, id: \.self) { Text($0).tag($0) }
-                            }
-                            .onChange(of: draft.composeModel) { commit() }
-                            .disabled(!draft.enabled)
-                        }
-                        if draft.baseURL.trimmingCharacters(in: .whitespaces).isEmpty {
-                            Text("Set the API endpoint URL above — compose assist stays hidden until its engine is reachable.")
-                                .font(.caption)
-                                .foregroundStyle(Color.orange)
-                                .fixedSize(horizontal: false, vertical: true)
-                        }
-                    }
-                }
-            }
+            // Named engines + per-task assignments (compose assist included).
+            // The compose engine is independently steerable because writing
+            // is harder than screening (2026-08-10 harness) — see the
+            // section's own tips.
+            AIProvidersSection(draft: $draft, commit: commit)
 
             // How the assistant acts on its verdicts.
             Section("Mode") {

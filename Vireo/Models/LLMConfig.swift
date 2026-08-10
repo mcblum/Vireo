@@ -90,36 +90,96 @@ struct LLMConfig: Codable, Equatable {
     static let `default` = LLMConfig()
 
     /// The single dormancy gate (BETA.md Gate B): AI surfaces render and model
-    /// calls fire only when the assistant is switched on AND pointed at an
-    /// endpoint. Everything else must work with zero AI setup.
+    /// calls fire only when the assistant is switched on AND its default
+    /// engine has what it needs. Everything else must work with zero AI setup.
     var isConfigured: Bool {
         guard enabled else { return false }
+        if let p = provider(withID: defaultProviderID) { return p.isReady }
         if backend == .appleIntelligence { return true }   // no endpoint to point at
         return !baseURL.trimmingCharacters(in: .whitespaces).isEmpty
     }
 
-    /// The chat engine for classification (and combined-call summaries).
-    func makeClient() -> any LLMChatting {
+    // MARK: - AI Providers
+
+    /// Additional named engines beyond the built-in assistant engine above
+    /// (the `backend`/`baseURL`/`model` trio, which remains the zero-setup
+    /// path): more Ollama boxes, OpenAI-compatible endpoints, the Claude API.
+    /// Each AI task resolves: its own override → the default provider → the
+    /// built-in engine. API keys live in the Keychain (`AIProviderKeyStore`),
+    /// never in this file.
+    var providers: [AIProvider] = []
+    /// Default engine for every task without an explicit override.
+    /// nil = the built-in assistant engine.
+    var defaultProviderID: UUID? = nil
+    /// Per-task overrides. nil = follow the default.
+    var detectionProviderID: UUID? = nil   // spam screening, flocks, metadata
+    var summaryProviderID: UUID? = nil
+    var composeProviderID: UUID? = nil
+
+    func provider(withID id: UUID?) -> AIProvider? {
+        id.flatMap { pid in providers.first { $0.id == pid } }
+    }
+
+    /// A task's provider after fallback — nil means "use the built-in engine".
+    func resolvedProvider(for taskOverride: UUID?) -> AIProvider? {
+        provider(withID: taskOverride) ?? provider(withID: defaultProviderID)
+    }
+
+    /// The chat engine for one provider. `modelOverride` serves the
+    /// per-workflow model choice; on-device has one model, so it only
+    /// applies to the URL-based kinds.
+    func makeClient(for provider: AIProvider, modelOverride: String? = nil) -> any LLMChatting {
+        let chosenModel = modelOverride ?? provider.model
+        switch provider.kind {
+        case .appleIntelligence:
+            #if canImport(FoundationModels)
+            if #available(macOS 26.0, *) { return AppleIntelligenceClient() }
+            #endif
+            return LLMClient(baseURL: baseURL, model: model)   // pre-26 fallback: built-in engine
+        case .ollama:
+            return LLMClient(baseURL: provider.baseURL, model: chosenModel)
+        case .openAICompatible:
+            return OpenAIChatClient(baseURL: provider.baseURL, model: chosenModel,
+                                    apiKey: AIProviderKeyStore.read(provider.id))
+        case .anthropic:
+            return AnthropicChatClient(baseURL: provider.baseURL, model: chosenModel,
+                                       apiKey: AIProviderKeyStore.read(provider.id))
+        }
+    }
+
+    /// The built-in assistant engine (legacy `backend` trio) with a model choice.
+    private func makeBuiltInClient(model chosenModel: String) -> any LLMChatting {
         if backend == .appleIntelligence {
             #if canImport(FoundationModels)
             if #available(macOS 26.0, *) { return AppleIntelligenceClient() }
             #endif
         }
-        return LLMClient(baseURL: baseURL, model: model)
+        return LLMClient(baseURL: baseURL, model: chosenModel)
     }
 
-    /// The engine for a workflow `llm` action's chosen model. On-device has
-    /// one model, so the per-workflow model choice only applies to the API backend.
-    func makeWorkflowClient(model: String) -> any LLMChatting {
-        if backend == .appleIntelligence { return makeClient() }
-        return LLMClient(baseURL: baseURL, model: model)
+    /// The chat engine for classification (and combined-call summaries).
+    func makeClient() -> any LLMChatting {
+        if let p = resolvedProvider(for: detectionProviderID) { return makeClient(for: p) }
+        return makeBuiltInClient(model: model)
     }
 
-    /// The engine for summary/metadata calls. On-device has one model, so the
-    /// separate-summary-model concept only applies to the API backend.
+    /// The engine for a workflow `llm` action's chosen model. Workflows run
+    /// on the DEFAULT engine; the per-workflow model choice applies wherever
+    /// the engine can host more than one model.
+    func makeWorkflowClient(model chosenModel: String) -> any LLMChatting {
+        if let p = resolvedProvider(for: nil) {
+            return p.kind == .appleIntelligence ? makeClient(for: p)
+                                                : makeClient(for: p, modelOverride: chosenModel)
+        }
+        if backend == .appleIntelligence { return makeBuiltInClient(model: model) }
+        return makeBuiltInClient(model: chosenModel)
+    }
+
+    /// The engine for summary/metadata calls. On the built-in engine the
+    /// legacy `summaryModel` override still applies.
     func makeSummaryClient() -> any LLMChatting {
-        if backend == .appleIntelligence { return makeClient() }
-        return LLMClient(baseURL: baseURL, model: effectiveSummaryModel)
+        if let p = resolvedProvider(for: summaryProviderID) { return makeClient(for: p) }
+        return makeBuiltInClient(model: effectiveSummaryModel)
     }
 
     // MARK: - Compose assist (writing help)
@@ -139,8 +199,10 @@ struct LLMConfig: Codable, Equatable {
     /// The model compose actually uses (meaningful for the API backend only).
     var effectiveComposeModel: String { composeModel.isEmpty ? model : composeModel }
 
-    /// The engine for compose-assist calls.
+    /// The engine for compose-assist calls: provider override first, then
+    /// the legacy built-in compose path (`composeBackend`/`composeModel`).
     func makeComposeClient() -> any LLMChatting {
+        if let p = resolvedProvider(for: composeProviderID) { return makeClient(for: p) }
         if effectiveComposeBackend == .appleIntelligence {
             #if canImport(FoundationModels)
             if #available(macOS 26.0, *) { return AppleIntelligenceClient() }
@@ -154,6 +216,7 @@ struct LLMConfig: Codable, Equatable {
     /// endpoint URL stays dormant rather than erroring on click.
     var isComposeConfigured: Bool {
         guard isConfigured else { return false }
+        if let p = resolvedProvider(for: composeProviderID) { return p.isReady }
         if effectiveComposeBackend == .appleIntelligence { return true }
         return !baseURL.trimmingCharacters(in: .whitespaces).isEmpty
     }
@@ -175,7 +238,7 @@ struct LLMConfig: Codable, Equatable {
     var summariesUseSeparateModel: Bool { !summaryModel.isEmpty && summaryModel != model }
 
     enum CodingKeys: String, CodingKey {
-        case enabled, backend, baseURL, model, spamDetection, mode, corrections, structuredCorrections, summaries, summaryModel, summaryStyle, spamGuidance, scanCharLimit, composeBackend, composeModel
+        case enabled, backend, baseURL, model, spamDetection, mode, corrections, structuredCorrections, summaries, summaryModel, summaryStyle, spamGuidance, scanCharLimit, composeBackend, composeModel, providers, defaultProviderID, detectionProviderID, summaryProviderID, composeProviderID
     }
     private enum LegacyKeys: String, CodingKey { case observeOnly }   // migrate the old bool
     init() {}
@@ -196,6 +259,11 @@ struct LLMConfig: Codable, Equatable {
         spamGuidance = try c.decodeIfPresent(String.self, forKey: .spamGuidance) ?? ""
         composeBackend = try c.decodeIfPresent(AssistantBackend.self, forKey: .composeBackend)
         composeModel = try c.decodeIfPresent(String.self, forKey: .composeModel) ?? ""
+        providers = try c.decodeIfPresent([AIProvider].self, forKey: .providers) ?? []
+        defaultProviderID = try c.decodeIfPresent(UUID.self, forKey: .defaultProviderID)
+        detectionProviderID = try c.decodeIfPresent(UUID.self, forKey: .detectionProviderID)
+        summaryProviderID = try c.decodeIfPresent(UUID.self, forKey: .summaryProviderID)
+        composeProviderID = try c.decodeIfPresent(UUID.self, forKey: .composeProviderID)
         if let m = try c.decodeIfPresent(AssistantMode.self, forKey: .mode) {
             mode = m
         } else if let observe = try? decoder.container(keyedBy: LegacyKeys.self)
