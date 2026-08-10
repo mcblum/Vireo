@@ -122,6 +122,42 @@ struct LLMConfig: Codable, Equatable {
         return LLMClient(baseURL: baseURL, model: effectiveSummaryModel)
     }
 
+    // MARK: - Compose assist (writing help)
+
+    /// Compose-assist engine override. nil = the assistant's backend. Exists
+    /// because writing is harder than screening: the on-device model that
+    /// classifies spam acceptably measurably fumbles rewrites (2026-08-10
+    /// harness), so compose can point at a stronger server model while spam
+    /// scanning stays wherever it is — or vice versa.
+    var composeBackend: AssistantBackend? = nil
+    /// Model for compose-assist calls (API backend only). Empty = the
+    /// assistant's model — the `summaryModel` convention.
+    var composeModel: String = ""
+
+    /// The backend compose actually uses.
+    var effectiveComposeBackend: AssistantBackend { composeBackend ?? backend }
+    /// The model compose actually uses (meaningful for the API backend only).
+    var effectiveComposeModel: String { composeModel.isEmpty ? model : composeModel }
+
+    /// The engine for compose-assist calls.
+    func makeComposeClient() -> any LLMChatting {
+        if effectiveComposeBackend == .appleIntelligence {
+            #if canImport(FoundationModels)
+            if #available(macOS 26.0, *) { return AppleIntelligenceClient() }
+            #endif
+        }
+        return LLMClient(baseURL: baseURL, model: effectiveComposeModel)
+    }
+
+    /// Compose assist obeys the same dormancy gate as everything else, plus
+    /// its own engine must be reachable: an API compose override with no
+    /// endpoint URL stays dormant rather than erroring on click.
+    var isComposeConfigured: Bool {
+        guard isConfigured else { return false }
+        if effectiveComposeBackend == .appleIntelligence { return true }
+        return !baseURL.trimmingCharacters(in: .whitespaces).isEmpty
+    }
+
     /// Free-text STYLE guidance for summaries ("max 10 words; always include
     /// dollar amounts"). Appended to the summary prompts as marked user
     /// preference — the app-owned contract (JSON format, length ceiling, the
@@ -139,7 +175,7 @@ struct LLMConfig: Codable, Equatable {
     var summariesUseSeparateModel: Bool { !summaryModel.isEmpty && summaryModel != model }
 
     enum CodingKeys: String, CodingKey {
-        case enabled, backend, baseURL, model, spamDetection, mode, corrections, structuredCorrections, summaries, summaryModel, summaryStyle, spamGuidance, scanCharLimit
+        case enabled, backend, baseURL, model, spamDetection, mode, corrections, structuredCorrections, summaries, summaryModel, summaryStyle, spamGuidance, scanCharLimit, composeBackend, composeModel
     }
     private enum LegacyKeys: String, CodingKey { case observeOnly }   // migrate the old bool
     init() {}
@@ -158,6 +194,8 @@ struct LLMConfig: Codable, Equatable {
             .clamped(to: LLMConfig.scanCharLimitRange)
         summaryStyle = try c.decodeIfPresent(String.self, forKey: .summaryStyle) ?? ""
         spamGuidance = try c.decodeIfPresent(String.self, forKey: .spamGuidance) ?? ""
+        composeBackend = try c.decodeIfPresent(AssistantBackend.self, forKey: .composeBackend)
+        composeModel = try c.decodeIfPresent(String.self, forKey: .composeModel) ?? ""
         if let m = try c.decodeIfPresent(AssistantMode.self, forKey: .mode) {
             mode = m
         } else if let observe = try? decoder.container(keyedBy: LegacyKeys.self)

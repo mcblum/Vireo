@@ -1,0 +1,267 @@
+import XCTest
+@testable import Vireo
+
+/// Compose assist: prompt-building and output-hygiene pins, the engine's
+/// phase machine against a fake chat client, the compose-engine config
+/// fallbacks, and the range clamp Apply relies on. No model, no network —
+/// the `LLMChatting` seam carries everything.
+final class ComposeAssistTests: XCTestCase {
+
+    // MARK: - Prompts
+
+    private let context = ComposeAssistEngine.Context(
+        senderName: "Matt", recipientName: "Priya", subject: "Q3 metrics")
+
+    func testDraftPromptCarriesInstructionAsUserTurn() {
+        let (system, user) = ComposeAssistEngine.prompts(
+            for: .draft("ask to move the review"), text: "", context: context)
+        XCTAssertEqual(user, "ask to move the review")
+        XCTAssertTrue(system.contains("no subject line"))
+        XCTAssertTrue(system.contains("Never write a placeholder like [Your Name]"))
+    }
+
+    func testRewritePromptCarriesInputAsUserTurn() {
+        let (_, user) = ComposeAssistEngine.prompts(
+            for: .firmer, text: "please maybe pay the invoice", context: context)
+        XCTAssertEqual(user, "please maybe pay the invoice")
+    }
+
+    func testShorterPromptDemandsHalfTheWords() {
+        let (system, _) = ComposeAssistEngine.prompts(for: .shorter, text: "x", context: context)
+        XCTAssertTrue(system.contains("no more than half the input's word count"))
+    }
+
+    func testProofreadPromptCallsOutHomophones() {
+        let (system, _) = ComposeAssistEngine.prompts(for: .proofread, text: "x", context: context)
+        XCTAssertTrue(system.contains("their/they're/there"))
+        XCTAssertTrue(system.contains("change nothing else"))
+    }
+
+    func testCustomPromptEmbedsInstruction() {
+        let (system, user) = ComposeAssistEngine.prompts(
+            for: .custom("make it rhyme"), text: "the text", context: context)
+        XCTAssertTrue(system.contains("Instruction: make it rhyme"))
+        XCTAssertEqual(user, "the text")
+    }
+
+    func testContextRidesInSystemPrompt() {
+        let (system, _) = ComposeAssistEngine.prompts(for: .friendlier, text: "x", context: context)
+        XCTAssertTrue(system.contains("they are Matt"))
+        XCTAssertTrue(system.contains("addressed to Priya"))
+        XCTAssertTrue(system.contains("subject is: Q3 metrics"))
+    }
+
+    func testEmptyContextAddsNoIdentityClauses() {
+        let (system, _) = ComposeAssistEngine.prompts(
+            for: .friendlier, text: "x", context: .init())
+        XCTAssertFalse(system.contains("they are "))
+        XCTAssertFalse(system.contains("addressed to"))
+        XCTAssertFalse(system.contains("subject is:"))
+        // The no-sign-off rule holds regardless of context.
+        XCTAssertTrue(system.contains("signature block"))
+    }
+
+    func testVerbLabelsAndReplaceSemantics() {
+        XCTAssertEqual(ComposeAssistEngine.Verb.draft("x").label, "Draft")
+        XCTAssertEqual(ComposeAssistEngine.Verb.custom("x").label, "Rewrite")
+        XCTAssertFalse(ComposeAssistEngine.Verb.draft("x").replacesInput)
+        for verb: ComposeAssistEngine.Verb in [.friendlier, .firmer, .shorter, .proofread, .custom("x")] {
+            XCTAssertTrue(verb.replacesInput, "\(verb.label) should replace its input")
+        }
+    }
+
+    // MARK: - Sanitizer
+
+    func testSanitizeStripsWrappingCodeFence() {
+        XCTAssertEqual(ComposeAssistEngine.sanitize("```\nHello there.\n```"), "Hello there.")
+        XCTAssertEqual(ComposeAssistEngine.sanitize("```text\nHello there.\n```"), "Hello there.")
+    }
+
+    func testSanitizeDropsLeadingSubjectLine() {
+        XCTAssertEqual(ComposeAssistEngine.sanitize("Subject: Meeting moved\n\nSee you Friday."),
+                       "See you Friday.")
+        XCTAssertEqual(ComposeAssistEngine.sanitize("subject: hi\nBody line."), "Body line.")
+    }
+
+    func testSanitizeRemovesPlaceholderOnlyLines() {
+        XCTAssertEqual(ComposeAssistEngine.sanitize("Thanks for your patience.\n\n[Your Name]"),
+                       "Thanks for your patience.")
+        // Brackets INSIDE a content line survive.
+        XCTAssertEqual(ComposeAssistEngine.sanitize("The ticket [VIR-12] is fixed."),
+                       "The ticket [VIR-12] is fixed.")
+    }
+
+    func testSanitizeCollapsesRunawayBlankLines() {
+        XCTAssertEqual(ComposeAssistEngine.sanitize("One.\n\n\n\nTwo."), "One.\n\nTwo.")
+    }
+
+    func testSanitizeLeavesCleanTextAlone() {
+        let clean = "Hi Dana,\n\nFollowing up on the March invoice.\n\nThanks."
+        XCTAssertEqual(ComposeAssistEngine.sanitize(clean), clean)
+    }
+
+    func testSanitizeSubjectMidTextSurvives() {
+        let text = "First line.\nSubject: this is body content, not a header."
+        XCTAssertEqual(ComposeAssistEngine.sanitize(text), text)
+    }
+
+    // MARK: - Engine phases (fake client)
+
+    private struct FakeChat: LLMChatting {
+        var reply: Result<String, Error>
+        var model: String { "fake-model" }
+        var service: String { "fake-service" }
+        func chat(system: String, user: String, jsonFormat: Bool,
+                  schema: [String: Any]?, timeout: TimeInterval) async throws -> String {
+            try reply.get()
+        }
+        func test() async throws -> Int { 1 }
+    }
+
+    private func configuredLLM() -> LLMConfig {
+        var c = LLMConfig()
+        c.enabled = true
+        c.baseURL = "http://ollama.test:11434"
+        return c
+    }
+
+    @MainActor
+    private func settle(_ engine: ComposeAssistEngine,
+                        until done: @escaping (ComposeAssistEngine.Phase) -> Bool) async throws {
+        let deadline = Date().addingTimeInterval(5)
+        while !done(engine.phase) {
+            guard Date() < deadline else {
+                XCTFail("engine never settled; phase = \(engine.phase)"); return
+            }
+            try await Task.sleep(nanoseconds: 5_000_000)
+        }
+    }
+
+    @MainActor
+    func testRunPublishesSanitizedProposal() async throws {
+        let engine = ComposeAssistEngine()
+        engine.makeClient = { _ in FakeChat(reply: .success("```\nBetter text.\n```")) }
+        engine.run(.firmer, on: "meh text", context: .init(), config: configuredLLM())
+        try await settle(engine) { if case .proposal = $0 { return true }; return false }
+        guard case .proposal(let p) = engine.phase else { return XCTFail() }
+        XCTAssertEqual(p.text, "Better text.")
+        XCTAssertEqual(p.verbLabel, "Firmer")
+        XCTAssertTrue(p.replacesInput)
+        XCTAssertEqual(p.engine, "fake-service")
+    }
+
+    @MainActor
+    func testAbstainBecomesFailedWithWhy() async throws {
+        let engine = ComposeAssistEngine()
+        engine.makeClient = { _ in
+            FakeChat(reply: .failure(LLMAbstainError(why: "content guardrail", detail: "nope")))
+        }
+        engine.run(.proofread, on: "text", context: .init(), config: configuredLLM())
+        try await settle(engine) { if case .failed = $0 { return true }; return false }
+        guard case .failed(let why) = engine.phase else { return XCTFail() }
+        XCTAssertTrue(why.contains("content guardrail"))
+    }
+
+    @MainActor
+    func testEmptyModelOutputFails() async throws {
+        let engine = ComposeAssistEngine()
+        engine.makeClient = { _ in FakeChat(reply: .success("   \n```\n```\n")) }
+        engine.run(.shorter, on: "text", context: .init(), config: configuredLLM())
+        try await settle(engine) { if case .failed = $0 { return true }; return false }
+    }
+
+    @MainActor
+    func testUnconfiguredRunFailsWithoutCallingClient() async throws {
+        let engine = ComposeAssistEngine()
+        engine.makeClient = { _ in
+            XCTFail("client must not be built when unconfigured")
+            return FakeChat(reply: .success("x"))
+        }
+        engine.run(.firmer, on: "text", context: .init(), config: LLMConfig())
+        guard case .failed = engine.phase else { return XCTFail("expected .failed") }
+    }
+
+    @MainActor
+    func testClearReturnsToIdle() async throws {
+        let engine = ComposeAssistEngine()
+        engine.makeClient = { _ in FakeChat(reply: .success("fine")) }
+        engine.run(.firmer, on: "x", context: .init(), config: configuredLLM())
+        try await settle(engine) { if case .proposal = $0 { return true }; return false }
+        engine.clear()
+        XCTAssertEqual(engine.phase, .idle)
+    }
+
+    // MARK: - Compose engine config
+
+    func testComposeDefaultsFollowAssistant() {
+        var c = configuredLLM()
+        c.model = "qwen2.5:7b-instruct"
+        XCTAssertEqual(c.effectiveComposeBackend, .api)
+        XCTAssertEqual(c.effectiveComposeModel, "qwen2.5:7b-instruct")
+        let client = c.makeComposeClient() as? LLMClient
+        XCTAssertEqual(client?.model, "qwen2.5:7b-instruct")
+    }
+
+    func testComposeModelOverrideRoutesTheAPIClient() {
+        var c = configuredLLM()
+        c.model = "small"
+        c.composeModel = "big"
+        let client = c.makeComposeClient() as? LLMClient
+        XCTAssertEqual(client?.model, "big")
+        // The assistant's own client is untouched by the compose override.
+        XCTAssertEqual((c.makeClient() as? LLMClient)?.model, "small")
+    }
+
+    func testComposeAPIOverrideWithoutURLStaysDormant() {
+        var c = LLMConfig()
+        c.enabled = true
+        c.backend = .appleIntelligence     // assistant itself is configured…
+        c.composeBackend = .api            // …but compose points at a URL-less API
+        XCTAssertTrue(c.isConfigured)
+        XCTAssertFalse(c.isComposeConfigured)
+    }
+
+    func testComposeGateFollowsAssistantGate() {
+        XCTAssertFalse(LLMConfig().isComposeConfigured)      // disabled = dormant
+        XCTAssertTrue(configuredLLM().isComposeConfigured)   // api + URL = live
+    }
+
+    func testLegacyConfigDecodesWithoutComposeKeys() throws {
+        let json = #"{"enabled":true,"baseURL":"http://x","model":"m"}"#
+        let c = try JSONDecoder().decode(LLMConfig.self, from: Data(json.utf8))
+        XCTAssertNil(c.composeBackend)
+        XCTAssertEqual(c.composeModel, "")
+        XCTAssertEqual(c.effectiveComposeBackend, .api)
+    }
+
+    func testComposeKeysRoundTrip() throws {
+        var c = configuredLLM()
+        c.composeBackend = .appleIntelligence
+        c.composeModel = "big"
+        let data = try JSONEncoder().encode(c)
+        let back = try JSONDecoder().decode(LLMConfig.self, from: data)
+        XCTAssertEqual(back.composeBackend, .appleIntelligence)
+        XCTAssertEqual(back.composeModel, "big")
+    }
+
+    // MARK: - Range clamp (what Apply trusts)
+
+    func testClampInsideStorageIsUntouched() {
+        XCTAssertEqual(RichTextController.clamped(NSRange(location: 3, length: 4), toLength: 10),
+                       NSRange(location: 3, length: 4))
+    }
+
+    func testClampPinsRunawayRange() {
+        XCTAssertEqual(RichTextController.clamped(NSRange(location: 8, length: 10), toLength: 10),
+                       NSRange(location: 8, length: 2))
+        XCTAssertEqual(RichTextController.clamped(NSRange(location: 25, length: 5), toLength: 10),
+                       NSRange(location: 10, length: 0))
+        XCTAssertEqual(RichTextController.clamped(NSRange(location: -2, length: 5), toLength: 10),
+                       NSRange(location: 0, length: 5))
+    }
+
+    func testClampOnEmptyStorage() {
+        XCTAssertEqual(RichTextController.clamped(NSRange(location: 5, length: 5), toLength: 0),
+                       NSRange(location: 0, length: 0))
+    }
+}

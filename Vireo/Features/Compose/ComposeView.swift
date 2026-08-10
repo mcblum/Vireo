@@ -266,6 +266,13 @@ struct ComposeView: View {
     @State private var fillBaseSubject = ""
     @State private var confirmingPlaceholders = false
     @State private var discardHover = false
+    /// Compose assist (writing help): per-composer engine, like the editor
+    /// controller — a rewrite in this window must not surface in another.
+    @StateObject private var assist = ComposeAssistEngine()
+    /// The editor range a running verb was invoked over; Apply replaces it.
+    @State private var assistRange: NSRange?
+    /// Which free-form verb is collecting its instruction in the popover.
+    @State private var assistPrompt: ComposeAssistPromptKind?
     @FocusState private var focusedField: Field?
 
     /// Height of the bottom "drop to attach" band (and the revealed drawer).
@@ -303,14 +310,32 @@ struct ComposeView: View {
                 Divider()
                 ZStack(alignment: .trailing) {
                     FormatBar(controller: editor)
-                    HoverIconButton(action: pickAttachments) {
-                        Image(systemName: "paperclip").font(.body).foregroundStyle(.secondary)
+                    HStack(spacing: 6) {
+                        if state.llm.isComposeConfigured {
+                            ComposeAssistMenu(onVerb: runAssist,
+                                              onPrompted: { assistPrompt = $0 })
+                                .popover(item: $assistPrompt) { kind in
+                                    ComposeAssistPromptSheet(kind: kind, onGo: { instruction in
+                                        assistPrompt = nil
+                                        runAssist(kind == .draft ? .draft(instruction)
+                                                                 : .custom(instruction))
+                                    }, onCancel: { assistPrompt = nil })
+                                }
+                                .help("Writing help — proposals appear below the editor; nothing changes until you apply.")
+                        }
+                        HoverIconButton(action: pickAttachments) {
+                            Image(systemName: "paperclip").font(.body).foregroundStyle(.secondary)
+                        }
+                        .help("Attach files")
                     }
-                    .help("Attach files")
                     .padding(.trailing, 14)
                 }
                 Divider()
                 editorArea
+                if assist.phase != .idle {
+                    Divider()
+                    ComposeAssistBand(engine: assist, onApply: applyAssist)
+                }
                 if let fwd = draft.forwardedOriginal {
                     Divider()
                     forwardedBand(fwd)
@@ -637,6 +662,46 @@ struct ComposeView: View {
     private func meltQuote(_ fwd: ForwardedOriginal) {
         editor.appendMeltedQuote(DraftBody.meltedQuote(from: fwd))
         draft.forwardedOriginal = nil
+    }
+
+    // MARK: - Compose assist
+
+    /// Kick off a writing verb. Rewrites capture their target range NOW —
+    /// the selection, or the caret's paragraph (the Writing-Tools
+    /// convention) — so the proposal knows what Apply replaces even if the
+    /// caret moves while the model runs. Draft targets the caret.
+    private func runAssist(_ verb: ComposeAssistEngine.Verb) {
+        if verb.replacesInput {
+            let ns = (editor.textView?.string ?? "") as NSString
+            let range = RichTextController.clamped(editor.caretParagraphRange(),
+                                                   toLength: ns.length)
+            let text = ns.substring(with: range)
+            guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                status = "Select text to rewrite — or use Draft… to write from scratch."
+                return
+            }
+            assistRange = range
+            assist.run(verb, on: text, context: assistContext, config: state.llm)
+        } else {
+            assistRange = editor.textView.map { NSRange(location: $0.selectedRange().location, length: 0) }
+            assist.run(verb, on: "", context: assistContext, config: state.llm)
+        }
+    }
+
+    /// Apply the current proposal into the editor at the captured range
+    /// (clamped inside the controller — the user may have edited meanwhile).
+    private func applyAssist() {
+        guard case .proposal(let p) = assist.phase else { return }
+        let fallback = editor.textView?.selectedRange() ?? NSRange(location: 0, length: 0)
+        editor.applyAssistText(p.text, in: assistRange ?? fallback)
+        assist.clear()
+        assistRange = nil
+    }
+
+    private var assistContext: ComposeAssistEngine.Context {
+        .init(senderName: nil,
+              recipientName: draft.to.first.map { $0.name ?? String($0.address.prefix(while: { $0 != "@" })) },
+              subject: draft.subject.isEmpty ? nil : draft.subject)
     }
 
     /// Announces the default metadata strip whenever a body image carries

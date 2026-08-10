@@ -108,6 +108,41 @@ final class RichTextController: ObservableObject {
         syncToDraft()
     }
 
+    /// Replace `range` with compose-assist output as body text, in one
+    /// undoable step. Unlike the style commands, this DESTROYS user text the
+    /// user may want back, so it goes through `shouldChangeText` — that call
+    /// is what registers the replacement with the text view's undo manager.
+    /// The range was captured when the verb was invoked; the user may have
+    /// edited since, so it's clamped to the current length rather than
+    /// trusted (worst case the proposal lands slightly off and ⌘Z fixes it).
+    func applyAssistText(_ text: String, in range: NSRange) {
+        guard let tv = textView, let ts = tv.textStorage else { return }
+        let r = Self.clamped(range, toLength: ts.length)
+        let run = NSAttributedString(string: text, attributes: DraftBody.bodyAttributes)
+        guard tv.shouldChangeText(in: r, replacementString: run.string) else { return }
+        withEdit(ts, tv) {
+            ts.replaceCharacters(in: r, with: run)
+        }
+        tv.setSelectedRange(NSRange(location: r.location + run.length, length: 0))
+        syncToDraft()
+    }
+
+    /// The caret's paragraph range — what rewrite verbs operate on when
+    /// nothing is selected (the Writing-Tools convention).
+    func caretParagraphRange() -> NSRange {
+        guard let tv = textView, let ts = tv.textStorage else { return NSRange(location: 0, length: 0) }
+        let sel = tv.selectedRange()
+        guard sel.length == 0 else { return sel }
+        return (ts.string as NSString).paragraphRange(for: sel)
+    }
+
+    /// `range` pinned inside a storage of `length` — pure, test-pinned.
+    nonisolated static func clamped(_ range: NSRange, toLength length: Int) -> NSRange {
+        let location = min(max(0, range.location), length)
+        let maxLen = length - location
+        return NSRange(location: location, length: min(max(0, range.length), maxLen))
+    }
+
     // MARK: - Inline image selection, resize, removal
 
     /// The payload + drawing cell of the inline image at `index`, if there is one.
