@@ -116,13 +116,13 @@ final class WorkflowSweepTests: XCTestCase {
             XCTAssertNotNil(state.workflowState.watermark(for: wf.id),
                             "priming pass must set “\(wf.name)”'s watermark")
         }
-        // Arm the arrival fire-floor at the primed revision — production does
-        // this when the first full sync settles (afterSync). Without it the pass
-        // treats the store as still mid initial-sync and adopts every arrival
-        // silently; these tests exercise the settled, live-arrival path.
-        state.arrivalFireFloorRevision = workflows.compactMap {
-            state.workflowState.watermark(for: $0.id)?.lastmod
-        }.max()
+        // Settle the store at the primed revision — production does this when
+        // the first full sync settles (afterSync → recordSettle). Without it
+        // the pass treats the store as still mid initial-sync and adopts every
+        // arrival silently; these tests exercise the settled, live-arrival path.
+        let revisionOptional = try await state.notmuch.databaseRevision()
+        let rev = try XCTUnwrap(revisionOptional)
+        state.workflowState.recordSettle(dbUUID: rev.uuid, revision: rev.revision)
         return state
     }
 
@@ -239,15 +239,19 @@ final class WorkflowSweepTests: XCTestCase {
         XCTAssertTrue(firstFiled, "below-cap arrivals are filed normally")
     }
 
-    /// The bulletproof gate: before the first full sync settles (fire-floor
-    /// still nil), the arrival pass fires NOTHING even for a tiny window — a new
-    /// account's backfill can't banner no matter how few messages a tick carries
-    /// (the connection-independent guarantee the size cap alone can't give).
-    /// Watermarks still advance, so nothing re-fires once the floor arms.
+    /// The bulletproof gate: before the store's initial download settles
+    /// (never `recordSettle`d), the arrival pass fires NOTHING even for a tiny
+    /// window — a new account's backfill can't banner no matter how few
+    /// messages a tick carries (the connection-independent guarantee the size
+    /// cap alone can't give). Watermarks still advance, so nothing re-fires
+    /// once the store settles.
     func test_beforeInitialSyncSettles_adoptsEverySilently() async throws {
         let wf = trashWorkflow()
-        let state = try await primedState([wf])
-        state.arrivalFireFloorRevision = nil    // undo the settle: initial sync still running
+        // Prime WITHOUT settling — the mid-initial-sync state.
+        try await notmuchNew()
+        let state = AppState()
+        state.workflows = [wf]
+        await state.runWorkflows()
         let markBefore = state.workflowState.watermark(for: wf.id)!.lastmod
 
         var outcomes = 0
@@ -530,10 +534,12 @@ final class FreshArrivalMarkerTests: XCTestCase {
                          actions: [.tag(add: ["handled"], remove: [], freeform: false)])
         state.workflows = [a]
         await state.runWorkflows()   // primes
-        // Arm the arrival fire-floor at the primed revision (production does this
-        // when the first full sync settles): without it the pass treats the store
+        // Settle the store at the primed revision (production does this when
+        // the first full sync settles): without it the pass treats the store
         // as still mid initial-sync and adopts every arrival silently.
-        state.arrivalFireFloorRevision = state.workflowState.watermark(for: a.id)?.lastmod
+        let revision0Optional = try await state.notmuch.databaseRevision()
+        let rev0 = try XCTUnwrap(revision0Optional)
+        state.workflowState.recordSettle(dbUUID: rev0.uuid, revision: rev0.revision)
 
         let mid = "fresh-1@x.example"
         try writeMessage(subject: "freshme now", messageID: mid)

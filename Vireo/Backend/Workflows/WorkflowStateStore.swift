@@ -63,6 +63,19 @@ final class WorkflowStateStore: ObservableObject {
     private var marks: [UUID: Mark] = [:]
     private var seenSets: [UUID: Set<String>] = [:]   // fast lookup mirror of each ring
     private var llmSpend: [UUID: LLMSpend] = [:]
+    /// The store incarnation (notmuch DB UUID) whose initial download has
+    /// settled — nil until the first full sync EVER completes (or after the
+    /// index is rebuilt under a new UUID). While the CURRENT incarnation is
+    /// unsettled, the arrival pass adopts every window silently; once settled,
+    /// windows come from each workflow's persisted mark alone, which is what
+    /// lets mail that arrived while Vireo was closed still fire on the next
+    /// launch (the 0.0.64 offline-gap fix).
+    private var settledDBUUID: String?
+    /// An account-add backfill is streaming in: suppress arrivals exactly like
+    /// the unsettled state until the next settle. PERSISTED (not session
+    /// state) — quitting mid-download must not turn the rest of the new
+    /// account's history into "arrivals" on relaunch.
+    private var backfillSettling = false
 
     private var storeURL: URL {
         BundledTools.supportDirectory.appendingPathComponent("workflow-state.json")
@@ -96,6 +109,41 @@ final class WorkflowStateStore: ObservableObject {
     }
 
     func watermark(for id: UUID) -> Mark? { marks[id] }
+
+    // MARK: - Settle state (the arrival pass's suppression gate, 0.0.64)
+
+    /// Has the initial download of THIS store incarnation ever settled?
+    /// False for a fresh store, a pre-0.0.64 state file (no stamp — the first
+    /// launch after upgrading adopts one last gap silently, then settles),
+    /// and a rebuilt index's new UUID.
+    func hasSettled(dbUUID: String) -> Bool { settledDBUUID == dbUUID }
+
+    /// An account-add backfill window is open (see `beginBackfillWindow`).
+    var isBackfillSettling: Bool { backfillSettling }
+
+    /// An account was added: its whole history is about to stream in as
+    /// genuinely-fresh sub-cap ticks that must not fire. Closed by the next
+    /// `recordSettle` (the full sync that finishes the download).
+    func beginBackfillWindow() {
+        guard !backfillSettling else { return }
+        backfillSettling = true
+        persist()
+    }
+
+    /// The download settled (AppState's afterSync, the same moment the
+    /// notification fire-floor arms): carry every current-incarnation mark to
+    /// the settle revision FIRST, then stamp the store settled and close any
+    /// backfill window. The order is the race-freedom — a pass that started
+    /// suppressed can only advance marks monotonically below the settle
+    /// revision, so nothing adopted can re-fire once the stamp lands.
+    func recordSettle(dbUUID: String, revision: Int) {
+        for (id, mark) in marks where mark.dbUUID == dbUUID && mark.lastmod < revision {
+            marks[id]?.lastmod = revision
+        }
+        settledDBUUID = dbUUID
+        backfillSettling = false
+        persist()
+    }
 
     /// First pass after enabling primes silently: record where the index is
     /// now, fire on nothing before it.
@@ -202,9 +250,13 @@ final class WorkflowStateStore: ObservableObject {
     /// On-disk shape since the llm action: `{marks, llmSpend}`. Files written
     /// before that were the bare marks dictionary (which UUID keys encode as a
     /// flat JSON array), so the legacy decode below can never false-match.
+    /// `settledDBUUID`/`backfillSettling` joined in 0.0.64 — absent in older
+    /// files, which therefore read as "never settled" (see `hasSettled`).
     private struct StoreFile: Codable {
         var marks: [UUID: Mark]
         var llmSpend: [UUID: LLMSpend]?
+        var settledDBUUID: String?
+        var backfillSettling: Bool?
     }
 
     private func load() {
@@ -212,6 +264,8 @@ final class WorkflowStateStore: ObservableObject {
         if let decoded = try? JSONDecoder().decode(StoreFile.self, from: data) {
             marks = decoded.marks
             llmSpend = decoded.llmSpend ?? [:]
+            settledDBUUID = decoded.settledDBUUID
+            backfillSettling = decoded.backfillSettling ?? false
         } else if let legacy = try? JSONDecoder().decode([UUID: Mark].self, from: data) {
             marks = legacy   // pre-llm file: watermarks only, no spend yet
         } else {
@@ -221,7 +275,10 @@ final class WorkflowStateStore: ObservableObject {
     }
 
     private func persist() {
-        guard let data = try? JSONEncoder().encode(StoreFile(marks: marks, llmSpend: llmSpend)) else { return }
+        guard let data = try? JSONEncoder().encode(StoreFile(marks: marks, llmSpend: llmSpend,
+                                                             settledDBUUID: settledDBUUID,
+                                                             backfillSettling: backfillSettling))
+        else { return }
         try? data.write(to: storeURL, options: .atomic)
     }
 }

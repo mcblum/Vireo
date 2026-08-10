@@ -223,6 +223,7 @@ final class PMWebView: WKWebView {
         guard covered != isCoveredByOverlay else { return }
         isCoveredByOverlay = covered
         if covered {
+            reportLinkHover(nil)
             takeSnapshot(with: nil) { [weak self] image, _ in
                 guard let self, self.isCoveredByOverlay, self.coverSnapshotView == nil else { return }
                 // A nil image (snapshot raced the load) still hides the view —
@@ -246,7 +247,10 @@ final class PMWebView: WKWebView {
 
     override func scrollWheel(with event: NSEvent) {
         if passesScrollToParent { nextResponder?.scrollWheel(with: event) }
-        else { super.scrollWheel(with: event) }
+        else {
+            super.scrollWheel(with: event)
+            probeLink(at: event.locationInWindow)   // content moved under the pointer
+        }
     }
 
     /// When a page finishes loading WebKit makes this view first responder, and AppKit
@@ -264,11 +268,122 @@ final class PMWebView: WKWebView {
     override func mouseMoved(with event: NSEvent) {
         guard isPointerTarget(at: event.locationInWindow) else { return }
         super.mouseMoved(with: event)
+        probeLink(at: event.locationInWindow)
     }
 
     override func mouseEntered(with event: NSEvent) {
         guard isPointerTarget(at: event.locationInWindow) else { return }
         super.mouseEntered(with: event)
+        probeLinkAtCurrentMouseLocation()   // entry is not throttled
+    }
+
+    override func mouseExited(with event: NSEvent) {
+        super.mouseExited(with: event)
+        trailingProbe?.cancel()             // a parked probe must not fire on stale coords
+        reportLinkHover(nil)
+    }
+
+    // MARK: - Link-hover destination (0.0.64, see LinkHover.swift)
+
+    /// Reports the link under the pointer (nil = none). Set per render by
+    /// `MailWebView` from the reader's environment; cleared on pool release.
+    /// Content JS is disabled, so detection is native: WebKit's own tracking
+    /// feeds `mouseMoved` above, and a throttled HOST-INITIATED
+    /// `elementFromPoint` hit-test (the measure channel's precedent) resolves
+    /// the anchor.
+    var onLinkHover: ((LinkHoverInfo?) -> Void)?
+    private var lastLinkProbe: TimeInterval = 0
+    private var lastReportedHref: String?
+    private var linkHoverTracking: NSTrackingArea?
+
+    /// Our OWN tracking area, because nobody else delivers hover here: plain
+    /// responder `mouseMoved` only reaches the FIRST responder, and WebKit's
+    /// internal tracking rides `_NSTrackingAreaAKManager` on macOS 26 —
+    /// bypassing these overrides entirely (the compose-cover saga above
+    /// proved it: "the mouseMoved/mouseEntered oracle gates below never see
+    /// these"). With an owner-`self` area the overrides fire regardless of
+    /// responder state; WebKit tolerates the extra `super.mouseMoved` fine
+    /// (cursor updates are idempotent).
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let linkHoverTracking { removeTrackingArea(linkHoverTracking) }
+        let area = NSTrackingArea(rect: .zero,
+                                  options: [.mouseMoved, .mouseEnteredAndExited,
+                                            .activeInKeyWindow, .inVisibleRect],
+                                  owner: self, userInfo: nil)
+        addTrackingArea(area)
+        linkHoverTracking = area
+    }
+
+    /// Probe wherever the pointer is RIGHT NOW, bypassing the throttle —
+    /// entry events and a document loading under a stationary pointer get no
+    /// mouseMoved to ride.
+    func probeLinkAtCurrentMouseLocation() {
+        guard let window, onLinkHover != nil else { return }
+        let windowPoint = window.convertPoint(fromScreen: NSEvent.mouseLocation)
+        guard bounds.contains(convert(windowPoint, from: nil)) else { return }
+        lastLinkProbe = 0
+        probeLink(at: windowPoint)
+    }
+
+    func reportLinkHover(_ info: LinkHoverInfo?) {
+        guard info?.href != lastReportedHref else { return }
+        lastReportedHref = info?.href
+        onLinkHover?(info)
+    }
+
+    /// One-shot launch tripwires: "probing live" proves the tracking area +
+    /// sink wiring; a hit-test failure proves the JS channel. Neither line
+    /// appearing while hovering = the events aren't arriving at all.
+    private static var probeAnnounced = false
+    private static var probeErrorAnnounced = false
+
+    private var trailingProbe: DispatchWorkItem?
+
+    private func probeLink(at locationInWindow: NSPoint) {
+        guard onLinkHover != nil, !isCoveredByOverlay else { return }
+        let now = ProcessInfo.processInfo.systemUptime
+        guard now - lastLinkProbe > 0.08 else {
+            // Trailing edge: gliding ONTO a link and stopping had its final
+            // position throttled away — the capsule only appeared after a
+            // wiggle (owner field find 2026-08-09). Re-probe the last seen
+            // point once the throttle window passes.
+            trailingProbe?.cancel()
+            let work = DispatchWorkItem { [weak self] in self?.probeLink(at: locationInWindow) }
+            trailingProbe = work
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.1, execute: work)
+            return
+        }
+        trailingProbe?.cancel()
+        lastLinkProbe = now
+        if !Self.probeAnnounced {
+            Self.probeAnnounced = true
+            DebugLog.log("reader: link-hover probing live")
+        }
+        let p = convert(locationInWindow, from: nil)
+        let y = isFlipped ? p.y : bounds.height - p.y
+        // `innerText` needs layout; `textContent` is the cheap fallback for
+        // display:none wrappers. Both sliced — mismatch detection only ever
+        // needs the first domain-looking token.
+        let js = """
+        (() => { const el = document.elementFromPoint(\(p.x), \(y));
+                 const a = el && el.closest ? el.closest('a[href]') : null;
+                 return a ? JSON.stringify({h: a.href, t: (a.innerText || a.textContent || '').slice(0, 200)}) : null; })()
+        """
+        evaluateJavaScript(js) { [weak self] result, error in
+            guard let self else { return }
+            if let error, !Self.probeErrorAnnounced {
+                Self.probeErrorAnnounced = true
+                DebugLog.log("reader: link-hover hit-test failed: \(error.localizedDescription)")
+            }
+            if let json = result as? String,
+               let obj = try? JSONSerialization.jsonObject(with: Data(json.utf8)) as? [String: String],
+               let href = obj["h"] {
+                self.reportLinkHover(LinkHoverInfo(href: href, text: obj["t"] ?? ""))
+            } else {
+                self.reportLinkHover(nil)
+            }
+        }
     }
 
     /// Prepend the message's reply/triage actions to WebKit's context menu, so a
@@ -352,6 +467,8 @@ final class WebViewPool {
         (view as? PMWebView)?.setCoveredByOverlay(false)            // never pool a hidden/snapshotted view
         (view as? PMWebView)?.findRegistrationIndex = nil           // a pooled view is never a ⌘F target
         (view as? PMWebView)?.cidHandler?.images = [:]              // drop the prior message's image bytes
+        (view as? PMWebView)?.reportLinkHover(nil)                  // the capsule must not outlive the render
+        (view as? PMWebView)?.onLinkHover = nil                     // drop the prior reader's hover sink
         if available.count < warmCount { available.append(view) }
     }
 

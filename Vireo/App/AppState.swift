@@ -237,6 +237,19 @@ final class AppState: ObservableObject {
                    let rev = (try? await self.notmuch.databaseRevision()) ?? nil {
                     self.arrivalFireFloorRevision = rev.revision
                     DebugLog.log("arrival notifications armed at revision \(rev.revision)")
+                    // The workflow engine's settle rides the same moment but is
+                    // PERSISTED (WorkflowStateStore): a first-ever download or an
+                    // open account-add backfill window settles here — marks
+                    // fast-forwarded, then stamped — after which arrival windows
+                    // come from each workflow's persisted mark alone, across
+                    // relaunches (the 0.0.64 offline-gap fix). On a routine
+                    // relaunch this is a no-op and the catch-up tick fires on
+                    // mail that arrived while Vireo was closed.
+                    if !self.workflowState.hasSettled(dbUUID: rev.uuid)
+                        || self.workflowState.isBackfillSettling {
+                        self.workflowState.recordSettle(dbUUID: rev.uuid, revision: rev.revision)
+                        DebugLog.log("workflow arrivals settled at revision \(rev.revision)")
+                    }
                 }
             }
             await self.reconcileSpamRouting()    // retry spam moves that never reached the server
@@ -1262,8 +1275,12 @@ final class AppState: ObservableObject {
         if replacingID == nil {
             // A newly-added account backfills its whole history: re-arm the
             // arrival floor so that download can never banner (it re-settles when
-            // this sync completes — see arrivalFireFloorRevision).
+            // this sync completes — see arrivalFireFloorRevision), and open the
+            // PERSISTED workflow backfill window so the same download can never
+            // fire workflows — even if the app quits mid-download and the rest
+            // of the history streams in on a later launch.
             arrivalFireFloorRevision = nil
+            workflowState.beginBackfillWindow()
             refreshMail()                          // pull mail right after adding an account
         }
         return .saved
@@ -1514,9 +1531,12 @@ final class AppState: ObservableObject {
         // could land while runWorkflows() was still running, flipping the flag
         // false before check() read it — and that tick's backfill tail bannered
         // into notify-enabled nests (the second-account onboarding case; audit
-        // find 2026-08-06). The workflow pass has no such race: it reads the
-        // floor once at pass start, and the floor value itself out-ranks any
-        // arm that lands mid-pass.
+        // find 2026-08-06). The workflow pass has no such race: it reads ITS
+        // gate (the WorkflowStateStore settle state — since 0.0.64 workflows
+        // no longer use this session floor, so mail that arrived while Vireo
+        // was closed still fires) once at pass start, and `recordSettle`
+        // fast-forwards marks before stamping, so an arm landing mid-pass
+        // can't change what that pass fires.
         let suppressNestBanners = arrivalFireFloorRevision == nil
         Task {
             await runWorkflows()

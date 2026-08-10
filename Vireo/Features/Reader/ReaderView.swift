@@ -57,6 +57,7 @@ struct ReaderView: View {
     @State private var messages: [ParsedMessage] = []   // the whole thread, oldest → newest
     @State private var loadFailed = false               // showThread threw even after reconcile — show an error, not a blank
     @State private var reconciling = false              // reconciling a stale index path (notmuch new) — show a spinner
+    @State private var hoveredLink: LinkHoverInfo?      // link under the pointer → the destination capsule (LinkHover.swift)
     /// Seeded from `defaultMode` on first appearance and re-seeded per message
     /// unless the user asked the choice to stick (see keepModeAcrossMessages).
     @State private var mode: Mode = .reader
@@ -238,6 +239,19 @@ struct ReaderView: View {
         // them, so the bar closes rather than showing stale results.
         // dismiss() equality-guards, so these are free when the bar is closed.
         .onChange(of: loadedID) { dismissFindOnDisplayChange() }
+        // Link-hover destination capsule: the sink rides the environment down
+        // to every rendered web view (the readerCoveredByCompose idiom); the
+        // capsule floats bottom-leading and never takes hits. A display
+        // change drops it — a stale destination is worse than none.
+        .environment(\.onLinkHover) { hoveredLink = $0 }
+        .overlay(alignment: .bottomLeading) {
+            if let hoveredLink {
+                LinkHoverCapsule(display: LinkHoverDisplay.display(for: hoveredLink))
+                    .padding(10)
+            }
+        }
+        .onChange(of: loadedID) { hoveredLink = nil }
+        .onChange(of: selectedInThread) { hoveredLink = nil }
         .onChange(of: mode) { dismissFindOnDisplayChange(); rememberViewChoice() }
         // Changing the default in Settings retargets the OPEN message too — when
         // the choice isn't sticky, nothing else would show the new default until
@@ -894,7 +908,8 @@ struct ReaderView: View {
                              + (drifted ? " — current view differs" : ""),
                        side: 28,                                  // flush with the cluster's
                        iconFont: .system(size: 13, weight: .medium),   // .regular controls
-                       activeTint: saved == nil ? nil : (drifted ? Theme.flag : Theme.accent)) {
+                       activeTint: saved == nil ? nil : (drifted ? Theme.flag : Theme.accent),
+                       capsuleTrack: true) {                      // visible hitbox beside the capsules
                 if let saved {
                     // State first, verbs after — the menu answers "what's
                     // saved?" before offering to change it.
@@ -1036,7 +1051,7 @@ struct ReaderView: View {
                 }
             }
             Divider()
-            Button(focused ? "Archive Message" : "Archive Thread") {
+            Button(focused || messages.count == 1 ? "Archive Message" : "Archive Thread") {
                 if focused { state.archive(messageID: m.id) } else { state.archiveThread(messageID: m.id) }
                 advancePastCurrent()
             }
@@ -1048,7 +1063,7 @@ struct ReaderView: View {
                     advancePastCurrent()
                 }
             } else {
-                Button(focused ? "Trash Message" : "Trash Thread") {
+                Button(focused || messages.count == 1 ? "Trash Message" : "Trash Thread") {
                     if focused { state.trash(messageID: m.id) } else { state.trashThread(messageID: m.id) }
                     advancePastCurrent()
                 }
@@ -1149,7 +1164,9 @@ struct ReaderView: View {
             }
             // Conversation view → act on the whole thread; a focused sub-message →
             // act on just that message.
-            TriageButton(systemName: "archivebox", help: focused ? "Archive message" : "Archive thread (e)") {
+            TriageButton(systemName: "archivebox",
+                         help: focused ? "Archive message"
+                             : (messages.count == 1 ? "Archive message (e)" : "Archive thread (e)")) {
                 if focused { state.archive(messageID: m.id) } else { state.archiveThread(messageID: m.id) }
                 advancePastCurrent()
             }
@@ -1164,7 +1181,9 @@ struct ReaderView: View {
                     advancePastCurrent()
                 }
             } else {
-                TriageButton(systemName: "trash", help: focused ? "Trash message" : "Trash thread (#)") {
+                TriageButton(systemName: "trash",
+                             help: focused ? "Trash message"
+                                 : (messages.count == 1 ? "Trash message (#)" : "Trash thread (#)")) {
                     if focused { state.trash(messageID: m.id) } else { state.trashThread(messageID: m.id) }
                     advancePastCurrent()
                 }

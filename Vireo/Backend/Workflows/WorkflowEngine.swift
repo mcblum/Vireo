@@ -254,11 +254,17 @@ extension AppState {
         guard !active.isEmpty else { return }
 
         // Which messages are NEW to each workflow since its watermark. The
-        // arrival fire-floor (AppState.arrivalFireFloorRevision) gates ALL of
-        // it: nil until the first full sync settles, so during an initial /
-        // new-account download every window is adopted silently and nothing
-        // fires; once armed it clamps each window's floor to the settle revision.
-        let fireFloor = arrivalFireFloorRevision
+        // suppression gate (0.0.64, replacing the session fire-floor): an
+        // UNSETTLED store (initial download, pre-0.0.64 upgrade, rebuilt
+        // index) or an open account-add backfill window adopts every window
+        // silently — the end-of-pass advance still carries the marks. A
+        // settled store fires from each PERSISTED mark alone, which is what
+        // lets mail that arrived while Vireo was closed still fire on the
+        // next launch's catch-up sync (the 2026-08-08 Medium-digest field
+        // find). Read ONCE at pass start — a settle landing mid-pass can't
+        // flip a running pass (the old floor's "a value, not a flip" rule).
+        let suppressed = workflowState.isBackfillSettling
+            || !workflowState.hasSettled(dbUUID: rev.uuid)
         var freshByWorkflow: [UUID: [String]] = [:]
         for wf in active {
             guard let mark = workflowState.watermark(for: wf.id), mark.dbUUID == rev.uuid else {
@@ -272,17 +278,16 @@ extension AppState {
                 }
                 continue
             }
-            // Initial sync still settling (no full sync has completed since
-            // launch or an account add) → adopt this window silently. Priming
-            // above set the watermark; the end-of-pass advance carries it past
-            // everything indexed, so once the floor arms nothing re-fires.
-            guard let fireFloor else { continue }
-            // "New" starts at the later of this workflow's watermark and the
-            // settle revision. Clamping to the floor is what makes arming
-            // race-free: a backfill a pass is mid-adopting when the floor lands
-            // sits at or below it, so it can never fire — the floor is a value,
-            // not a flip the running pass can lose to.
-            let windowFloor = max(mark.lastmod, fireFloor)
+            // Suppressed (see above) → adopt this window silently. The
+            // end-of-pass advance carries the mark past everything indexed,
+            // and `recordSettle` fast-forwards marks BEFORE stamping, so
+            // nothing adopted can re-fire once suppression lifts.
+            guard !suppressed else { continue }
+            // "New" starts at this workflow's persisted watermark — across
+            // relaunches, not clamped to the session: the offline gap is
+            // exactly the mark-to-now window. `vireo::fresh` below keeps
+            // retag storms out of it; the cap keeps mass imports out.
+            let windowFloor = mark.lastmod
             guard rev.revision > windowFloor else { continue }
             // `tag:vireo::fresh` is load-bearing: the lastmod window alone
             // fires on RETAGS (the v4 re-screen heal bumped 90k old messages
@@ -743,6 +748,11 @@ extension AppState {
     /// maildir tag wipe nor a lost verdict store reopens the hole. The store
     /// check is free; the tag probe only runs when the store didn't decide.
     func workflowMarkSpamBlocked(messageID mid: String) async -> Bool {
+        // The store prewarms async since 0.0.64 — an empty-because-loading
+        // answer here would let a workflow spam-file user-rescued mail, so
+        // this guard is one of the few readers that WAITS (sub-second, and
+        // only ever near launch).
+        await llmActivity.ready()
         let entry = llmActivity.byMessage[mid]
         if Self.userMarkedNotSpam(entry: entry, hasUserHamTag: false) { return true }
         let selector = Self.userNotSpamTagSelector(messageID: mid)

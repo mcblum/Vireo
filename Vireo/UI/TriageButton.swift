@@ -72,6 +72,11 @@ struct TriageMenu<Content: View>: View {
     /// Icon color when the menu represents an ACTIVE state (e.g. the reader's
     /// pin when the sender's saved view is in effect). nil = standard secondary.
     var activeTint: Color? = nil
+    /// Render on a quiet capsule TRACK (the CapsulePicker's fill) instead of
+    /// the square chip — for a control sitting flush in a capsule cluster
+    /// (the reader's pin; owner request 2026-08-09: beside the tall capsules
+    /// the faint square read as having no hitbox at all).
+    var capsuleTrack = false
     @ViewBuilder var content: () -> Content
 
     @State private var hovering = false
@@ -83,10 +88,18 @@ struct TriageMenu<Content: View>: View {
         } label: {
             Image(systemName: systemName)
                 .font(iconFont)
-                .frame(width: side, height: side)
+                .frame(width: capsuleTrack ? nil : side, height: side)
+                .padding(.horizontal, capsuleTrack ? 11 : 0)
                 .foregroundStyle(activeTint ?? Color.secondary)
-                .background(RoundedRectangle(cornerRadius: Theme.controlRadius)
-                    .fill(hovering ? Color.secondary.opacity(0.18) : Color.secondary.opacity(0.06)))
+                .background {
+                    if capsuleTrack {
+                        Capsule(style: .continuous)
+                            .fill(Color.secondary.opacity(hovering ? 0.18 : 0.10))
+                    } else {
+                        RoundedRectangle(cornerRadius: Theme.controlRadius)
+                            .fill(hovering ? Color.secondary.opacity(0.18) : Color.secondary.opacity(0.06))
+                    }
+                }
                 .contentShape(Rectangle())
         }
         .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
