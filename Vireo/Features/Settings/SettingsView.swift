@@ -517,9 +517,9 @@ private struct AssistantSettings: View {
                     }
                     Tip("Preview runs the model over your 20 most recent inbox messages and records what it would do in the Assistant panel (open it from the sidebar) — without changing anything, whatever the mode.", icon: "eye")
                 }
-                if !state.llm.corrections.isEmpty {
+                if assistant.learnedCorrectionCount > 0 {
                     HStack {
-                        Text("\(state.llm.corrections.count) learned correction\(state.llm.corrections.count == 1 ? "" : "s") from your 👎 feedback")
+                        Text("\(assistant.learnedCorrectionCount) learned correction\(assistant.learnedCorrectionCount == 1 ? "" : "s") from your 👎 feedback")
                             .font(.caption).foregroundStyle(.secondary)
                         Spacer()
                         Button("Clear") { assistant.clearAssistantCorrections() }
@@ -530,7 +530,10 @@ private struct AssistantSettings: View {
         }
         .formStyle(.grouped)
         .padding()
-        .onAppear { if !loaded { draft = state.llm; loaded = true } }
+        .onAppear {
+            if !loaded { draft = state.llm; loaded = true }
+            assistant.refreshCorrectionCount()
+        }
         .onDisappear { commit() }
     }
 

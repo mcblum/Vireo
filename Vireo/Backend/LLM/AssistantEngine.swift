@@ -67,13 +67,51 @@ final class AssistantEngine: ObservableObject {
     func resetErrorRequeueForTesting() { requeuedErrorsThisLaunch = false }
     private var llm: LLMConfig { hooks.llm() }
 
+    /// Learned corrections live in SQLite (`CorrectionStore`), not config —
+    /// they're user feedback, and growing lists bloated every config write.
+    private let corrections: CorrectionStore
+    /// Drives the Settings row ("N learned corrections"). Refreshed by the
+    /// migration, every record/clear, and `refreshCorrectionCount()`.
+    @Published private(set) var learnedCorrectionCount = 0
+    private var correctionsMigrated = false
+
     init(notmuch: NotmuchClient, llmActivity: LLMActivityLog,
-         senderRules: SenderRuleStore, folders: FolderStore, hooks: Hooks) {
+         senderRules: SenderRuleStore, folders: FolderStore, hooks: Hooks,
+         corrections: CorrectionStore = CorrectionStore()) {
         self.notmuch = notmuch
         self.llmActivity = llmActivity
         self.senderRules = senderRules
         self.folders = folders
         self.hooks = hooks
+        self.corrections = corrections
+    }
+
+    /// One-time move of config.json's correction arrays into the store —
+    /// zeroed in config only AFTER the import lands, so a crash in between
+    /// re-imports (deduped) rather than losing rulings. Lazy: runs before
+    /// the first read/write, never at engine construction (AppState may
+    /// still be initializing then).
+    private func migrateCorrectionsIfNeeded() {
+        guard !correctionsMigrated else { return }
+        correctionsMigrated = true
+        let config = llm
+        if !config.corrections.isEmpty || !config.structuredCorrections.isEmpty {
+            corrections.importLegacy(free: config.corrections,
+                                     structured: config.structuredCorrections)
+            var updated = config
+            updated.corrections = []
+            updated.structuredCorrections = []
+            hooks.setLLM(updated)
+            DebugLog.info("llm: migrated \(config.corrections.count + config.structuredCorrections.count) correction(s) from config.json into \(CorrectionStore.filename)")
+        }
+        learnedCorrectionCount = corrections.count
+    }
+
+    /// Settings calls this on pane appearance so the corrections row reflects
+    /// the store without waiting for a scan.
+    func refreshCorrectionCount() {
+        migrateCorrectionsIfNeeded()
+        learnedCorrectionCount = corrections.count
     }
 
     /// Excludes drafts AND the user's AUTHORED mail from every pass (ruled) —
@@ -132,9 +170,10 @@ final class AssistantEngine: ObservableObject {
     /// The standard classifier for a pass. Every construction site had drifted
     /// its own copy of this init; one builder keeps them aligned.
     private func classifier(mode: AssistantMode, summaries: Bool? = nil) -> LLMClassifier {
-        LLMClassifier(client: llm.makeClient(),
+        migrateCorrectionsIfNeeded()
+        return LLMClassifier(client: llm.makeClient(),
                       log: llmActivity, mode: mode,
-                      corrections: llm.corrections, structuredCorrections: llm.structuredCorrections,
+                      corrections: corrections.freeTexts(), structuredCorrections: corrections.all(),
                       summaries: summaries ?? llm.summaries,
                       summaryStyle: llm.summaryStyle, spamGuidance: llm.spamGuidance,
                       scanCharLimit: llm.scanCharLimit,
@@ -279,21 +318,17 @@ final class AssistantEngine: ObservableObject {
                                              isSpam: userSaysSpam, subject: subject,
                                              reason: (why?.isEmpty ?? true) ? nil : why,
                                              date: Date())
-        var updated = llm
-        // One correction per (sender, subject): a re-correction replaces the old
-        // ruling instead of piling contradictions into the prompt.
-        updated.structuredCorrections.removeAll { $0.sender == sender && $0.subject == subject }
-        updated.structuredCorrections.append(correction)
-        if updated.structuredCorrections.count > 200 {
-            updated.structuredCorrections.removeFirst(updated.structuredCorrections.count - 200)
-        }
-        hooks.setLLM(updated)   // AppState's didSet persists + rebuilds the pipeline
+        migrateCorrectionsIfNeeded()
+        // Replace-per-(sender, subject) and the 200-newest cap are enforced
+        // by the store itself.
+        corrections.record(correction)
+        learnedCorrectionCount = corrections.count
     }
 
     func clearAssistantCorrections() {
-        guard !llm.corrections.isEmpty || !llm.structuredCorrections.isEmpty else { return }
-        var updated = llm; updated.corrections = []; updated.structuredCorrections = []
-        hooks.setLLM(updated)
+        migrateCorrectionsIfNeeded()
+        corrections.clear()
+        learnedCorrectionCount = 0
     }
 
     /// Reconcile the assistant's record with a user spam/not-spam decision — the user is
