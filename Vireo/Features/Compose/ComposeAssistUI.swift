@@ -25,16 +25,18 @@ enum ComposeAssistPromptKind: String, Identifiable {
     }
 }
 
-/// The sparkles menu — same borderless-menu idiom as the format bar's block
-/// picker, sitting beside the paperclip. Rewrite verbs act on the selection,
-/// or on the caret's paragraph when nothing is selected (resolved at click
-/// time, so the menu never goes stale).
+/// The sparkles menu, on the house `TriageMenu` chrome (hover chip + pointer
+/// cursor + the borderless-menu tint gotchas already solved there), sitting
+/// beside the paperclip. Rewrite verbs act on the selection, or on the
+/// caret's paragraph when nothing is selected (resolved at click time, so
+/// the menu never goes stale).
 struct ComposeAssistMenu: View {
     var onVerb: (ComposeAssistEngine.Verb) -> Void
     var onPrompted: (ComposeAssistPromptKind) -> Void
 
     var body: some View {
-        Menu {
+        TriageMenu(systemName: "sparkles",
+                   help: "Writing help — proposals appear below the editor; nothing changes until you apply.") {
             Button("Draft…") { onPrompted(.draft) }
             Divider()
             Section("Rewrite selection") {
@@ -44,14 +46,6 @@ struct ComposeAssistMenu: View {
                 Button("Proofread") { onVerb(.proofread) }
                 Button("Custom…") { onPrompted(.custom) }
             }
-        } label: {
-            Image(systemName: "sparkles").font(.body).foregroundStyle(.secondary)
-        }
-        .menuStyle(.borderlessButton)
-        .menuIndicator(.hidden)
-        .fixedSize()
-        .onContinuousHover { phase in
-            if case .active = phase { NSCursor.pointingHand.set() } else { NSCursor.arrow.set() }
         }
     }
 }

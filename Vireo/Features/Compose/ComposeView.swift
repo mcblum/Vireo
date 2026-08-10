@@ -321,7 +321,6 @@ struct ComposeView: View {
                                                                  : .custom(instruction))
                                     }, onCancel: { assistPrompt = nil })
                                 }
-                                .help("Writing help — proposals appear below the editor; nothing changes until you apply.")
                         }
                         HoverIconButton(action: pickAttachments) {
                             Image(systemName: "paperclip").font(.body).foregroundStyle(.secondary)

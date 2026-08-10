@@ -587,15 +587,8 @@ struct ReaderView: View {
     /// the thresholds are sized so that never actually renders.
     private func actionButton(_ title: String, systemImage: String,
                               action: @escaping () -> Void) -> some View {
-        Button(action: action) {
-            if compactActions {
-                Label(title, systemImage: systemImage).labelStyle(.iconOnly)
-            } else {
-                Label(title, systemImage: systemImage)
-            }
-        }
-        .fixedSize()
-        .help(title)
+        HoverChipButton(title: title, systemImage: systemImage,
+                        iconOnly: compactActions, action: action)
     }
 
     private func toolbar(_ m: ParsedMessage?) -> some View {
@@ -639,11 +632,7 @@ struct ReaderView: View {
                         if let m = replyTarget { state.forward(m) }
                     }
                 }
-                .buttonStyle(.borderless)
                 .font(.callout)
-                // Borderless buttons render their label in the tint; the brand accent made
-                // these low-contrast. Force the primary label color so they stay readable.
-                .tint(.primary)
                 .disabled(m == nil)   // action buttons need a message; the Assistant toggle below doesn't
             }
             Spacer()
@@ -1572,5 +1561,50 @@ private struct WindowReader: NSViewRepresentable {
 
     func updateNSView(_ view: NSView, context: Context) {
         DispatchQueue.main.async { [weak view] in onWindow(view?.window) }
+    }
+}
+
+/// A LABELED toolbar action with `TriageButton`'s hover contract — faint chip
+/// always visible as the hit area, deepens on hover, pointing-hand cursor
+/// (STYLEGUIDE Rule #0). Sized by its label rather than the fixed square, for
+/// the reply cluster's Reply / Reply All / Forward; `iconOnly` collapses to
+/// the icon on narrow panes.
+private struct HoverChipButton: View {
+    let title: String
+    let systemImage: String
+    var iconOnly = false
+    let action: () -> Void
+
+    @State private var hovering = false
+    @State private var pushedCursor = false
+
+    var body: some View {
+        Button(action: action) {
+            Group {
+                if iconOnly {
+                    Label(title, systemImage: systemImage).labelStyle(.iconOnly)
+                        .frame(width: 24, height: 24)
+                } else {
+                    Label(title, systemImage: systemImage)
+                        .padding(.horizontal, 8)
+                        .frame(height: 24)
+                }
+            }
+            .background(RoundedRectangle(cornerRadius: Theme.controlRadius)
+                .fill(hovering ? Color.secondary.opacity(0.18) : Color.secondary.opacity(0.06)))
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .fixedSize()   // labels never wrap/truncate (toolbar rule)
+        .help(title)
+        .onHover { inside in
+            withAnimation(.easeInOut(duration: 0.12)) { hovering = inside }
+            if inside {
+                if !pushedCursor { NSCursor.pointingHand.push(); pushedCursor = true }
+            } else if pushedCursor {
+                NSCursor.pop(); pushedCursor = false
+            }
+        }
+        .onDisappear { if pushedCursor { NSCursor.pop(); pushedCursor = false } }
     }
 }

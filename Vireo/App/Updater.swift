@@ -89,12 +89,24 @@ final class AppUpdater: NSObject, ObservableObject, SPUStandardUserDriverDelegat
             self?.updateIsDownloaded = false
             self?.updateReady = version
         }
+        #if DEBUG
+        // A DEBUG build must NEVER self-update. Sparkle in a dev/test-host
+        // instance once found the public appcast ahead of the dev version,
+        // staged the release DMG, and installed it OVER the build products on
+        // quit (2026-08-10) — the dev build silently became the release and
+        // "the new feature isn't there" cost a debugging session. The updater
+        // is never started, so scheduled checks, the launch check below, and
+        // install-on-quit are all inert; "Check for Updates…" stays disabled
+        // via canCheckForUpdates. Release builds are unaffected.
+        DebugLog.info("sparkle: DEBUG build — updater deliberately not started")
+        #else
         do { try sparkleUpdater.start() } catch {
             // No fallback UI: updates just won't check this launch (the menu item
             // stays disabled via canCheckForUpdates). Log loudly — this is the
             // failure a broken Info.plist (missing SUFeedURL/SUPublicEDKey) causes.
             DebugLog.error("sparkle: updater failed to start: \(error)")
         }
+        #endif
         // Dev seam: `--demo-update-pill` stages a fake "ready" item so the sidebar
         // update pill can be summoned on demand for a look (the real trigger is a
         // background download, which is exactly what's been impossible to witness).
@@ -115,10 +127,12 @@ final class AppUpdater: NSObject, ObservableObject, SPUStandardUserDriverDelegat
         // easy to see during the beta) — goes through the gentle/background path below.
         // Respects the Settings ▸ Diagnostics toggle: if the user turned automatic
         // checks off, launch must not sneak one in (the toggle would be a lie).
+        #if !DEBUG
         DispatchQueue.main.asyncAfter(deadline: .now() + 4) { [weak self] in
             guard let self, self.updater.automaticallyChecksForUpdates else { return }
             self.updater.checkForUpdatesInBackground()
         }
+        #endif
     }
 
     var updater: SPUUpdater { sparkleUpdater }
