@@ -43,15 +43,7 @@ struct AIProvidersSection: View {
                     // ONE default, set from the row (owner correction: a
                     // per-sheet checkbox read as many defaults being possible).
                     if draft.defaultProviderID != provider.id, provider.isReady {
-                        Button { setDefault(provider.id) } label: {
-                            Text("Set as Default")
-                                .font(.caption2.weight(.semibold))
-                                .padding(.horizontal, 7).padding(.vertical, 2)
-                                .background(Capsule().fill(Theme.accent.opacity(0.15)))
-                                .foregroundStyle(Theme.accent)
-                        }
-                        .buttonStyle(.plain)
-                        .help("Make this the default engine for every AI task")
+                        SetDefaultPill { setDefault(provider.id) }
                     }
                     Button { remove(provider.id) } label: {
                         Image(systemName: "minus.circle.fill").foregroundStyle(.secondary)
@@ -137,6 +129,36 @@ struct AIProvidersSection: View {
         if draft.summaryProviderID == id { draft.summaryProviderID = nil }
         if draft.composeProviderID == id { draft.composeProviderID = nil }
         commit()
+    }
+}
+
+/// The row's hover-revealed "make this the default" action, with the full
+/// Rule #0 contract: capsule fill deepens on hover, pointing-hand cursor.
+private struct SetDefaultPill: View {
+    let action: () -> Void
+    @State private var hovering = false
+    @State private var pushedCursor = false
+
+    var body: some View {
+        Button(action: action) {
+            Text("Set as Default")
+                .font(.caption2.weight(.semibold))
+                .padding(.horizontal, 7).padding(.vertical, 2)
+                .background(Capsule().fill(Theme.accent.opacity(hovering ? 0.30 : 0.15)))
+                .foregroundStyle(Theme.accent)
+                .contentShape(Capsule())
+        }
+        .buttonStyle(.plain)
+        .help("Make this the default engine for every AI task")
+        .onHover { inside in
+            withAnimation(.easeInOut(duration: 0.12)) { hovering = inside }
+            if inside {
+                if !pushedCursor { NSCursor.pointingHand.push(); pushedCursor = true }
+            } else if pushedCursor {
+                NSCursor.pop(); pushedCursor = false
+            }
+        }
+        .onDisappear { if pushedCursor { NSCursor.pop(); pushedCursor = false } }
     }
 }
 
