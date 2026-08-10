@@ -235,6 +235,18 @@ enum HTMLSanitizer {
         declarations(of: style).contains { $0.prop == "color" && $0.value.hasPrefix("transparent") }
     }
 
+    /// Hidden SOLELY by the zero-font clause — the one hiding technique that
+    /// is also a layout idiom: MJML wraps every content column in
+    /// `font-size:0px` to collapse inter-cell whitespace, with the real text
+    /// resetting its own size inside. Such a wrapper must only be removed
+    /// when nothing inside restores a visible size (see
+    /// `removeHiddenElements`; 2026-08-10 field find — the Anthropic sign-in
+    /// mail carried 22 of these and rendered 100% blank).
+    static func zeroFontOnly(_ style: String) -> Bool {
+        let hiding = declarations(of: style).filter { hides(prop: $0.prop, value: $0.value) }
+        return !hiding.isEmpty && hiding.allSatisfy { $0.prop == "font-size" }
+    }
+
     private static func declarations(of style: String) -> [(prop: String, value: String)] {
         style.lowercased().components(separatedBy: ";").compactMap { decl in
             let parts = decl.split(separator: ":", maxSplits: 1)
@@ -352,7 +364,13 @@ enum HTMLSanitizer {
         try doc.select("[hidden]").remove()
         for el in try doc.select("[style]").array() {
             let style = (try? el.attr("style")) ?? ""
-            if isHiddenStyle(style) { try? el.remove(); continue }
+            if isHiddenStyle(style) {
+                // A zero-font WRAPPER whose descendants restore a visible
+                // size is the MJML column idiom, not hiding — keep it.
+                // Zero-font with nothing restoring inside is preheader ink.
+                if zeroFontOnly(style), restoresFontSize(el) { continue }
+                try? el.remove(); continue
+            }
             if hidesTextColor(style), ((try? el.select("img").array()) ?? []).isEmpty {
                 try? el.remove()
             }
@@ -362,6 +380,20 @@ enum HTMLSanitizer {
         for selector in hiddenSelectors(inCSS: css) {
             try? doc.select(selector).remove()
         }
+    }
+
+    /// Whether any DESCENDANT declares its own visible font size — what
+    /// separates an MJML column wrapper (keep) from preheader ink (remove).
+    private static func restoresFontSize(_ el: Element) -> Bool {
+        let candidates = (try? el.select("[style*=font-size]").array()) ?? []
+        for child in candidates where child !== el {
+            let style = (try? child.attr("style")) ?? ""
+            let restores = declarations(of: style).contains {
+                $0.prop == "font-size" && !hides(prop: $0.prop, value: $0.value)
+            }
+            if restores { return true }
+        }
+        return false
     }
 
     /// Preheader padding: long runs of zero-width/invisible characters

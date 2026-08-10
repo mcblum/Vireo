@@ -39,6 +39,62 @@ final class ReaderLinearizeTests: XCTestCase {
         XCTAssertFalse(HTMLSanitizer.isHiddenStyle(""))
     }
 
+    func test_zeroFontOnly_separatesTheMJMLIdiomFromRealHiding() {
+        // Hidden SOLELY by the zero-font clause → container-aware handling.
+        XCTAssertTrue(HTMLSanitizer.zeroFontOnly("font-size:0px;text-align:left;display:inline-block"))
+        XCTAssertTrue(HTMLSanitizer.zeroFontOnly("font-size:0"))
+        // Any other hiding declaration alongside → outright hidden.
+        XCTAssertFalse(HTMLSanitizer.zeroFontOnly("font-size:0; display:none"))
+        XCTAssertFalse(HTMLSanitizer.zeroFontOnly("display:none"))
+        // Not hidden at all.
+        XCTAssertFalse(HTMLSanitizer.zeroFontOnly("font-size:14px"))
+        XCTAssertFalse(HTMLSanitizer.zeroFontOnly(""))
+    }
+
+    // MARK: the MJML zero-font column idiom (sanitize)
+
+    func test_mjmlZeroFontColumnKeepsItsContent() {
+        // The Anthropic sign-in shape (2026-08-10, rendered 100% blank): MJML
+        // wraps every column in font-size:0px to collapse whitespace, and the
+        // real text resets its own size inside.
+        let html = """
+        <html><body>
+        <div style="font-size:0px;text-align:left;direction:ltr;display:inline-block;width:100%;">
+          <table><tr><td>
+            <div style="font-size:16px;line-height:1.5;">Click the button below to finish signing in.</div>
+            <a href="https://example.com/magic-link#token" style="font-size:14px;">Sign in</a>
+          </td></tr></table>
+        </div>
+        </body></html>
+        """
+        let out = HTMLSanitizer.sanitize(html).html
+        XCTAssertTrue(out.contains("finish signing in"), "MJML column content must survive")
+        XCTAssertTrue(out.contains("magic-link#token"), "the sign-in link must survive")
+    }
+
+    func test_zeroFontPreheaderStillRemoved() {
+        // Zero-font with nothing restoring inside is preheader ink — the
+        // original rule, unchanged.
+        let html = """
+        <html><body>
+        <div style="font-size:0px;max-height:0;">You won't see this preview padding text</div>
+        <p>Real body.</p>
+        </body></html>
+        """
+        let out = HTMLSanitizer.sanitize(html).html
+        XCTAssertFalse(out.contains("preview padding"), "preheader ink still dies")
+        XCTAssertTrue(out.contains("Real body."))
+    }
+
+    func test_zeroFontWrapperWithOnlyBareTextStillRemoved() {
+        // A zero-font div whose text never resets its size renders invisible
+        // in every real client — remove even without other hiding props.
+        let html = #"<html><body><div style="font-size:0px;">invisible ink chain</div><p>Kept.</p></body></html>"#
+        let out = HTMLSanitizer.sanitize(html).html
+        XCTAssertFalse(out.contains("invisible ink"))
+        XCTAssertTrue(out.contains("Kept."))
+    }
+
     // MARK: stylesheet scanning pins (pure)
 
     func test_hiddenSelectors_findsSimpleClassAndId() {
