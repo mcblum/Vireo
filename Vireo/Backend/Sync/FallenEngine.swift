@@ -144,7 +144,13 @@ final class FallenEngine {
     /// (the same exclusion lift the Junk/Trash views use, QueryBuilder §76).
     func snapshotCondemned(trashPaths: [String], junkPaths: [String]) async {
         guard let selector = Self.condemnedSelector(trashPaths: trashPaths, junkPaths: junkPaths) else {
-            try? await vaultStore.setCondemned([])
+            // No role paths — which is a COLD folder cache far more often
+            // than a user with no trash/junk roles. Keep the previous
+            // snapshot instead of wiping it: a stale condemned set only ever
+            // contains mail that really was sitting in Trash/Spam, so the
+            // worst case is correctly suppressing a purge — whereas an empty
+            // set on the first sync of the day turned Gmail's overnight
+            // 30-day purges into Fallen (2026-08-10, the 22).
             return
         }
         // No user gesture — background lane, per CLAUDE.md rule #1.
@@ -172,9 +178,13 @@ final class FallenEngine {
 
     func retireCondemnedFallen(trashPaths: [String], junkPaths: [String]) async {
         guard !retiredCondemnedFallen else { return }
-        retiredCondemnedFallen = true
         let folders = Set((trashPaths + junkPaths).map { "/\($0)/" })
+        // Cold folder cache → retry on a later pass. Latching the one-shot
+        // flag BEFORE this guard permanently disarmed the backfill on every
+        // launch whose first pass ran before roles resolved (2026-08-10 —
+        // which is why the 22 this pass was written for were still there).
         guard !folders.isEmpty else { return }
+        retiredCondemnedFallen = true
         let ids = await allFallenIDs()
         guard !ids.isEmpty else { return }
         let sets = (try? await notmuch.fileSets(forMessageIDs: ids, lane: .background)) ?? []

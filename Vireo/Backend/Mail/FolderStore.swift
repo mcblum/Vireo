@@ -97,6 +97,18 @@ final class FolderStore: ObservableObject {
         accountFolders[account.id] = applyFolderOrder(scanned, accountID: account.id)
     }
 
+    /// Warm only when the account has no cached folders yet. The vault pass
+    /// calls this every sync tick to guarantee role paths exist BEFORE the
+    /// condemned snapshot (a cold cache returned empty trash/junk paths, the
+    /// snapshot wiped itself, and the first sync of the day — the one
+    /// carrying Gmail's overnight 30-day purges — turned every routine purge
+    /// into Fallen; 2026-08-10, the 22). A per-tick unconditional scan would
+    /// be waste, hence the cold-only guard.
+    func warmFolderCacheIfCold(for account: Account) async {
+        guard accountFolders[account.id] == nil else { return }
+        await warmFolderCache(for: account)
+    }
+
     /// Refresh folders for every account we've already loaded (e.g. after a sync
     /// brings a new folder, or one we created is mirrored back).
     func refreshLoadedFolders() {

@@ -206,15 +206,19 @@ final class FallenCondemnedTests: XCTestCase {
         XCTAssertNil(FallenEngine.condemnedSelector(trashPaths: [], junkPaths: []))
     }
 
-    func test_noRolesConfiguredCondemnsNothing() async throws {
-        // An account with neither role mapped must not accidentally condemn the
-        // whole mailbox — the snapshot clears instead.
+    func test_emptyRolePathsKeepThePriorSnapshot() async throws {
+        // Empty role paths are a COLD folder cache far more often than a user
+        // with no trash/junk roles — and the old wipe-on-empty turned the
+        // first sync of the day (the one carrying Gmail's overnight 30-day
+        // purges) into a Fallen generator (2026-08-10, the 22). A stale
+        // snapshot only ever contains mail that really sat in Trash/Spam, so
+        // keeping it is the safe direction.
         let store = VaultStore()
         try await store.setCondemned(["stale@x"])
         let eng = engine(notmuch: NotmuchClient(), store: store)
         await eng.snapshotCondemned(trashPaths: [], junkPaths: [])
         let count = try await store.condemnedCount()
-        XCTAssertEqual(count, 0)
+        XCTAssertEqual(count, 1, "a cold cache must not wipe the condemned set")
     }
 
     // MARK: - one-shot backfill of pre-rule entries
@@ -243,6 +247,20 @@ final class FallenCondemnedTests: XCTestCase {
         await eng.retireCondemnedFallen(trashPaths: [trashPath], junkPaths: [junkPath])
         let fallen = try await isFallen(notmuch, id)
         XCTAssertTrue(fallen, "a genuine inbox loss must survive the backfill")
+    }
+
+    func test_backfillRetriesAfterAColdFolderCache() async throws {
+        // The launch's first pass often runs before folder roles resolve —
+        // empty paths must NOT latch the one-shot flag, or the backfill is
+        // permanently disarmed for the launch (2026-08-10: exactly why the
+        // 22 entries this pass was written for were still tagged).
+        let id = "cold-cache@example.com"
+        let (_, notmuch) = try await loseMessage(from: trashPath, id: id, snapshotting: false)
+        let eng = engine(notmuch: notmuch, store: VaultStore())
+        await eng.retireCondemnedFallen(trashPaths: [], junkPaths: [])   // cold cache: no-op
+        await eng.retireCondemnedFallen(trashPaths: [trashPath], junkPaths: [junkPath])
+        let fallen = try await isFallen(notmuch, id)
+        XCTAssertFalse(fallen, "the warm retry must still fire")
     }
 
     func test_backfillRunsOnlyOnce() async throws {

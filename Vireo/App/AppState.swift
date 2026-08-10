@@ -201,6 +201,16 @@ final class AppState: ObservableObject {
         vaultPass: { [weak self] accounts in
             guard let self else { return }
             await self.vaultKeeper.vault(accounts: accounts)
+            // The folder cache is COLD on a launch's first pass — role paths
+            // came back empty, the snapshot below wiped itself, and the first
+            // sync of the day (the one carrying Gmail's overnight 30-day
+            // purges) turned routine Trash purges into Fallen (2026-08-10,
+            // the 22). Warm it here: this is the background sync pass, not
+            // launch, so the 2026-07-08 never-block-launch rule doesn't
+            // apply — and the snapshot's correctness depends on these paths.
+            for account in accounts {
+                await self.folderStore.warmFolderCacheIfCold(for: account)
+            }
             // Same pre-mbsync window, same reason: capture what's condemned
             // (sitting in Trash/Spam) BEFORE this pass's expunges make the
             // folder unknowable. See FallenEngine.snapshotCondemned.
