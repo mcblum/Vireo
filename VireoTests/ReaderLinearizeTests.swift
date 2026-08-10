@@ -147,7 +147,11 @@ final class ReaderLinearizeTests: XCTestCase {
         </tr></table>
         </body></html>
         """
-        let out = HTMLSanitizer.sanitize(html).html
+        // allowRemoteImages: this test pins FLATTENING; with images blocked
+        // (the default), 0.0.64's placeholder pass would rightly swap the
+        // logo for a vireo-blocked-img div and the "real image kept"
+        // assertion would test the wrong feature.
+        let out = HTMLSanitizer.sanitize(html, allowRemoteImages: true).html
         XCTAssertFalse(out.contains("<table"), "scaffolding should flatten to divs")
         XCTAssertFalse(out.contains("spacer.gif"), "1×1 shim removed")
         XCTAssertTrue(out.contains("logo.png"), "real image kept")
