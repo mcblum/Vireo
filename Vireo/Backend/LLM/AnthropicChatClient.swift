@@ -63,6 +63,22 @@ struct AnthropicChatClient: LLMChatting, Sendable {
         return try Self.parseContent(data)
     }
 
+    /// Model ids via GET /v1/models (the API returns newest-first — keep its
+    /// order). Feeds the provider editor's model dropdown.
+    func availableModels() async throws -> [String] {
+        guard let apiKey, !apiKey.isEmpty else { throw ClientError.missingKey }
+        guard let url = URL(string: Self.trimmed(baseURL) + "/v1/models") else { throw ClientError.badURL }
+        var req = URLRequest(url: url, timeoutInterval: 15)
+        req.setValue(apiKey, forHTTPHeaderField: "x-api-key")
+        req.setValue(Self.apiVersion, forHTTPHeaderField: "anthropic-version")
+        let (data, resp) = try await Self.session.data(for: req)
+        guard let http = resp as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
+            throw ClientError.badResponse
+        }
+        let obj = try JSONSerialization.jsonObject(with: data) as? [String: Any]
+        return ((obj?["data"] as? [[String: Any]]) ?? []).compactMap { $0["id"] as? String }
+    }
+
     /// Reachability probe: the models list also validates the key.
     func test() async throws -> Int {
         guard let apiKey, !apiKey.isEmpty else { throw ClientError.missingKey }

@@ -499,10 +499,12 @@ private struct AssistantSettings: View {
                         .font(.caption).foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true)
                 }
             }
-            // The engine roster + per-task assignments — directly under the
-            // enable toggle (owner ruling 2026-08-10: Apple Intelligence is a
-            // listed provider like any other; no separate Engine section).
+            // The engine roster — directly under the enable toggle (owner
+            // ruling 2026-08-10: Apple Intelligence is a listed provider like
+            // any other; no separate Engine section). Task assignments are
+            // their own section, deliberately not part of the Add flow.
             AIProvidersSection(draft: $draft, commit: commit)
+            AIAssignmentsSection(draft: $draft, commit: commit)
 
             // Score the configured model on the labeled Flock corpus, live —
             // the same ground truth the FlockClassificationEval test uses, so a
