@@ -71,6 +71,12 @@ final class ComposeDraft: ObservableObject, Identifiable {
     /// creation. The blank-send check compares against this. Nil = unknown
     /// (a draft resumed from disk): only a genuinely empty body reads as blank.
     var prefillFurniturePlain: String? { didSet { refreshAttachmentReminder() } }
+    /// A template queued for insertion when the composer appears — the MCP
+    /// compose-with-template path (`AppState.newDraft(applying:)`). Transient
+    /// and non-Codable like `prefillFurniturePlain`: a draft saved and resumed
+    /// mid-flight simply loses the pending insert. ComposeView's onAppear
+    /// consumes it through the shipped `insertTemplate` path.
+    var pendingTemplateID: UUID?
     /// Attachments staged by the prefill (a forward's carried files). Not "new"
     /// to the blank-send check — only user-added files rescue a textless send.
     var prefillAttachmentIDs: Set<UUID> = []
@@ -278,18 +284,62 @@ struct ComposeView: View {
     /// Height of the bottom "drop to attach" band (and the revealed drawer).
     static let attachBandHeight: CGFloat = 96
 
+    /// Whether a reply/forward composer shows the carried original in a
+    /// read-only pane beside the editor (OriginalMessagePane). Sticky across
+    /// drafts and shared with the slide-in panel's width arithmetic
+    /// (VireoApp reads the same key to widen the panel). Default ON — the
+    /// pane exists because the panel covers the reader.
+    static let showOriginalKey = "pmComposeShowOriginal"
+    @AppStorage(ComposeView.showOriginalKey) private var showOriginalPane = true
+
     /// True when shown in its own window (no minimize-to-pill / pop-out controls).
     var windowed = false
 
+    /// The original pane's DRAWER SLICE: the exact width the slide-in panel
+    /// adds when the pane shows (ComposePanelFrame passes it, derived from
+    /// the window). Gating the toggle on this — never on current geometry —
+    /// is load-bearing: with the pane hidden the panel sits at column width,
+    /// where a pane never fits, and geometry-gating made the toggle hide
+    /// itself (pane off → narrow panel → no way back; owner repro
+    /// 2026-08-07). nil = a fixed surface (pop-out window): the pane shares
+    /// the window's own width instead.
+    var paneSliceWidth: CGFloat? = nil
+
     enum Field: Hashable { case to, cc, bcc, subject }
 
-    init(draft: ComposeDraft, windowed: Bool = false) {
+    init(draft: ComposeDraft, windowed: Bool = false, paneSliceWidth: CGFloat? = nil) {
         self.draft = draft
         self.windowed = windowed
+        self.paneSliceWidth = paneSliceWidth
         _editor = StateObject(wrappedValue: RichTextController(draft: draft))
     }
 
     var body: some View {
+        // The original-message pane rides LEFT of the compose column when a
+        // carried original exists, the toggle is on, and the surface is wide
+        // enough that the editor keeps its floor (pure arithmetic in
+        // ComposeOriginalPaneLayout — the panel may have widened for us, or
+        // this may be a pop-out window at whatever size the user gave it).
+        GeometryReader { geo in
+            // The drawer slice: the panel passes the exact width it grows by
+            // (the frame and this stay in lockstep — the compose column never
+            // changes size on toggle); a pop-out window derives a share of
+            // its own fixed width. The editor-floor guard keeps a mid-resize
+            // frame from crushing the column.
+            let slice = paneSliceWidth ?? ComposeOriginalPaneLayout.paneWidth(available: geo.size.width)
+            HStack(spacing: 0) {
+                if let fwd = draft.forwardedOriginal, showOriginalPane, let slice,
+                   geo.size.width - slice - 1 >= ComposeOriginalPaneLayout.editorMin {
+                    OriginalMessagePane(fwd: fwd)
+                        .frame(width: slice)
+                    Divider()
+                }
+                composeColumn(paneFits: slice != nil)
+            }
+        }
+    }
+
+    private func composeColumn(paneFits: Bool) -> some View {
         VStack(spacing: 0) {
             // Everything above the footer LOCKS during a template fill (the
             // footer ruling: the message pane shows the highlighted blank but
@@ -297,7 +347,7 @@ struct ComposeView: View {
             // dim scrim makes the focus shift VISIBLE (field find: without
             // it, the locked pane still read as the active surface).
             VStack(spacing: 0) {
-                topBar
+                topBar(showsPaneToggle: draft.forwardedOriginal != nil && paneFits)
                 Divider()
                 headerFields
                     // The recipient autocomplete hangs BELOW this row as an
@@ -387,6 +437,20 @@ struct ComposeView: View {
             // New message → cursor in To. Reply/Forward (To prefilled) → body.
             DispatchQueue.main.async {
                 if draft.to.isEmpty { focusedField = .to } else { editor.focus() }
+                // MCP compose-with-template (AppState.newDraft(applying:)):
+                // the deferred insert runs HERE, after the focus hop and after
+                // slashTemplateProvider injection below, through the SAME
+                // insertTemplate path the slash menu uses — embeds, auto-vars,
+                // only-empty prefill rules, and the footer fill flow all
+                // apply. Deliberately NOT requestedTemplateInsertID: that
+                // onChange demands the key window, racy for an MCP-opened
+                // draft. Cleared first so a re-appear never double-inserts.
+                if let pending = draft.pendingTemplateID {
+                    draft.pendingTemplateID = nil
+                    if let tpl = state.templates.first(where: { $0.id == pending }) {
+                        insertTemplate(tpl, state: state, controller: editor)
+                    }
+                }
             }
             // Compose templates ride the slash menu (0.0.55) — injected HERE,
             // composer-only: the Signature/Template editors build their own
@@ -433,8 +497,20 @@ struct ComposeView: View {
         return "New Message"
     }
 
-    private var topBar: some View {
+    private func topBar(showsPaneToggle: Bool) -> some View {
         HStack(spacing: 14) {
+            // The original-message pane's toggle — a sidebar-style control at
+            // the bar's leading edge, right beside the pane it governs. THE
+            // way back after hiding the pane (a band-level button below the
+            // editor proved undiscoverable — owner, 2026-08-07). Only offered
+            // when a pane would actually fit at the current width.
+            if showsPaneToggle {
+                HoverIconButton(action: { showOriginalPane.toggle() }) {
+                    Image(systemName: "sidebar.left").font(.body)
+                        .foregroundStyle(showOriginalPane ? Theme.accent : Color.secondary)
+                }
+                .help(showOriginalPane ? "Hide the original message" : "Show the original message")
+            }
             Text(title).font(.headline)
             Spacer()
             if !windowed {
@@ -458,7 +534,11 @@ struct ComposeView: View {
                 .accessibilityIdentifier("compose.minimize")
             }
         }
-        .padding(.horizontal, 24).padding(.vertical, 16)
+        .padding(.horizontal, 24)
+        // Pinned to the app-wide bar height (the reader toolbar / list search
+        // header height) so this bar and the original pane's header read as
+        // ONE continuous bar across the divider (owner request 2026-08-07).
+        .frame(height: Theme.toolbarHeight)
     }
 
     private var headerFields: some View {
@@ -1223,6 +1303,41 @@ struct ComposeWindowView: View {
 /// compose subtree, the only place drops land in an overlay) and drives the
 /// draft's drag state live: continuous location → which zone highlights, and the
 /// dragged item's type → whether the inline zone is offered at all.
+/// Sizes the slide-in composer for VireoApp's overlay. A separate view so it
+/// can OBSERVE the draft: melting the quote clears `forwardedOriginal`
+/// mid-session (nothing on AppState republishes), and the panel must narrow
+/// back the moment the pane loses its reason to exist. Width arithmetic
+/// lives in `ComposeOriginalPaneLayout`; the pane itself is ComposeView's.
+struct ComposePanelFrame: View {
+    @ObservedObject var draft: ComposeDraft
+    let size: CGSize
+    @AppStorage(ComposeView.showOriginalKey) private var showOriginalPane = true
+
+    var body: some View {
+        // The DRAWER model (owner rulings 2026-08-07, both directions tried
+        // and rejected): the compose column's width never changes on toggle —
+        // the panel widens by exactly pane+divider when the drawer opens and
+        // collapses exactly that much when it closes. All arithmetic in
+        // ComposeOriginalPaneLayout; the slice passed down and the frame
+        // width here are derived from the same window size, so the column is
+        // stable by construction.
+        let paneInPlay = draft.forwardedOriginal != nil
+        ComposeView(draft: draft,
+                    paneSliceWidth: ComposeOriginalPaneLayout.paneWidth(window: size.width))
+            .frame(width: ComposeOriginalPaneLayout.panelWidth(window: size.width,
+                                                               paneInPlay: paneInPlay,
+                                                               paneShown: paneInPlay && showOriginalPane),
+                   height: size.height)
+            // ONE opaque slab under the whole panel: the pooled web views draw
+            // transparent (WebViewPool "transparent → themed") and a hairline
+            // layout seam between pane / divider / column otherwise lets the
+            // dimmed reader behind bleed through (owner screenshot 2026-08-07).
+            .background(Color(nsColor: .windowBackgroundColor))
+            .frame(maxWidth: .infinity, alignment: .trailing)
+            .shadow(color: .black.opacity(0.28), radius: 20, x: -6, y: 0)
+    }
+}
+
 struct ComposePanelDropDelegate: DropDelegate {
     let draft: ComposeDraft
 

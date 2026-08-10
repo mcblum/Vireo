@@ -112,7 +112,7 @@ means the state on a fresh install with one mail account configured.
 
 | # | Destination | Trigger | What is sent | Default | Where to turn it off |
 |---|-------------|---------|--------------|---------|----------------------|
-| 1 | **Your IMAP server(s)** (hosts you configure) | Auto-sync every 5 min by default (user-settable 1–120 min in Settings ▸ Appearance; `App/SyncInterval.swift`), the ↻ button, queued mail ops (trash/move/spam routing via `UID MOVE`, sent-copy `APPEND`, draft-copy `APPEND` to your Drafts folder when a draft is minimized/pop-outed/stashed — scheduled Send Later drafts included), and — when the server advertises it — one persistent read-only IMAP IDLE connection per account listening for new INBOX mail (`Backend/Sync/IdleEngine.swift`; Settings ▸ Advanced ▸ "Instant new mail") | IMAP protocol: credentials (or XOAUTH2 token), full mailbox sync, flag changes, moves, appended sent messages. The IDLE connection authenticates and listens only — it never fetches, moves, or writes | **On** (it's a mail client) | Remove the account (Settings ▸ Accounts); IDLE alone: Settings ▸ Advanced |
+| 1 | **Your IMAP server(s)** (hosts you configure) | Auto-sync every 5 min by default (user-settable 1–120 min in Settings ▸ Appearance; `App/SyncInterval.swift`), the ↻ button, queued mail ops (trash/move/spam routing via `UID MOVE`, sent-copy `APPEND`, draft-copy `APPEND` to your Drafts folder when a draft is minimized/pop-outed/stashed — scheduled Send Later drafts included), and — when the server advertises it — one persistent read-only IMAP IDLE connection per account listening for new INBOX mail (`Backend/Sync/IdleEngine.swift`; Settings ▸ Advanced ▸ "Instant new mail") | IMAP protocol: credentials (or XOAUTH2 token), full mailbox sync, flag changes, moves, appended sent messages. Since 0.0.57 a spam filing or rescue also stamps the `$Junk` / `$NotJunk` keyword (one `UID STORE` alongside the move, `Backend/Net/IMAPClient.swift`), so servers that read it — Dovecot, Fastmail, Zimbra, Proton — receive the spam judgment itself rather than inferring it from the folder; fail-open, a server that refuses the keyword still gets the move. The IDLE connection authenticates and listens only — it never fetches, moves, or writes | **On** (it's a mail client) | Remove the account (Settings ▸ Accounts); IDLE alone: Settings ▸ Advanced |
 | 2 | **Your SMTP server(s)** | Clicking Send; a **scheduled send firing** (Send Later, 0.0.55 — a fire date you chose in the composer; local-only, fires while the app runs, `Backend/Send/ScheduledSendEngine.swift`); "verify" when saving an account | Credentials/token + the message you wrote, to your own submission server. **Inline body images are scrubbed before they ride along**: identifying metadata (GPS, EXIF capture data, camera make/model, IPTC, Apple maker notes) is stripped by default — lossless ImageIO container copy, pixels untouched (`Features/Compose/Editor/InlineImageSizing.swift`); images the user resized are additionally re-encoded to the chosen size. The composer shows a band whenever a body image carries such metadata, and its **Keep Metadata** button is the per-draft opt-out (choice persists with the draft) | **Strip** | The band's Keep Metadata button (per draft) |
 | 3 | **Your IMAP/SMTP host, TLS probe** | Saving/testing a server in Settings ▸ Servers | TLS handshake to host:port only — no credentials, no data (`Backend/Net/Connectivity.swift`). For a STARTTLS-mode server the probe is a bare TCP connect (the TLS layer only exists after an in-protocol upgrade); the full upgrade is exercised by account verification | On save only | — |
 | 4 | **accounts.google.com** (in your browser) + **oauth2.googleapis.com** (in-app POST) | Clicking "Sign in with Google…" on an OAuth account; then a token refresh before each sync/send | OAuth authorization (browser); client ID/secret + PKCE verifier + refresh token → access token (`Backend/Auth/OAuthService.swift`) | Off until you choose OAuth auth | Use password auth instead (Settings ▸ Accounts) |
@@ -126,6 +126,8 @@ means the state on a fresh install with one mail account configured.
 | 11 | **Your default browser / OS handlers** | Clicking a link in a message, a `mailto:`, "Open System Settings", the Gmail app-passwords help link | Nothing is fetched by Vireo — the URL is handed to macOS (`NSWorkspace.open`) | On click | — |
 | 12 | **Workflow webhook hosts** (HTTPS URLs you or your agent configure, e.g. hooks.slack.com) | A workflow with a `webhook` action firing on a matching message (since 0.0.36; `Backend/Workflows/WorkflowWebhook.swift`) | The rendered template body — only the fields it names: `{{subject}}`, `{{from}}`, `{{fromAddress}}`, `{{to}}`, `{{date}}`, `{{messageID}}`, `{{snippet}}` (first ~200 chars), `{{summary}}` (the assistant's one-liner), and `{{body}}` — **the full message text, plain-text, capped ~8,000 chars — leaves the machine if and only if the template names it**. HTTPS only; 10s timeout; 3 attempts then drop. Every firing is logged to the workflow activity view | **Off** — each distinct HOST must be explicitly authorized in the enable-workflow confirmation; unauthorized hosts fail closed. Webhooks are rate-capped per run (50/arrival tick, 20/retroactive apply) | Settings ▸ Workflows (disable the workflow, or Revoke the host under "Webhook access") |
 
+| 13 | **A spam sender's abuse desk** (`abuse@…`, derived from the message's own headers) — and **SpamCop** when you configure a submit address | You clicking **Send Report** on the Report Spam… review sheet (0.0.57; `Backend/Spam/AbuseReportEngine.swift`). Never automatic, never on marking spam — only that button | An RFC 5965 abuse report **sent through your own SMTP server** (so row 2 applies as well), From your own account address: your address, the reported domain, the arrival date, and **the complete original message including every header** attached (over 1 MB, the full header block goes instead of the whole message, and the report says so). SpamCop, when ticked, gets a **separate message** with the original attached — never a Cc on the complaint. **No lookup traffic:** recipients come from `Authentication-Results` / `DKIM-Signature` / `Return-Path` already on disk, resolved through a bundled static provider table (`Backend/Spam/ProviderDirectory.swift` — e.g. a Microsoft 365 tenant routes to Microsoft's abuse desk) — Vireo makes no RDAP, whois, or Abusix query. The report also states what YOUR OWN mail server concluded (`dkim=fail` domains and a `dmarc=fail`, read from the `Authentication-Results` header it wrote) — no verdict is computed locally, it is quoted. Recipients are offered ONLY when your own server verified the evidence (dkim=pass / spf=pass) or the domain maps into the provider table; provider contacts resting on a sender-written claim start **unchecked**, and when nothing qualifies the Report Spam… verb is disabled — no report can be aimed at a domain a spammer merely named (`Backend/Spam/SpamForensics.swift`). The sheet shows each recipient's evidence and the exact bytes it will submit | **Off** — nothing is sent until you click Send Report; SpamCop has no address preconfigured | Don't use Report Spam…; clear the SpamCop address in Settings ▸ Subscriptions |
+
 **Inbound, for completeness:** Settings ▸ MCP can start an in-app MCP server so
 local AI agents can drive Vireo. It is **off by default** and binds
 `127.0.0.1` only (`requiredLocalEndpoint` pins loopback,
@@ -137,17 +139,27 @@ Optionally
 (Settings ▸ MCP ▸ Require authentication, since 0.0.34) it also demands a
 Keychain-held bearer token on every request; see Known gap #4 for why that's
 opt-in rather than forced. Since 0.0.36 the MCP surface includes workflow
-tools (`list/upsert/delete/test/apply_workflow`) — an agent can PROPOSE a
-standing automation, but every MCP-created/updated workflow is saved
-**disabled + pending review** and cannot run until a human enables it in
-Settings ▸ Workflows (same posture as "no tool sends mail"); retroactive
-applies (`apply_workflow`) additionally require the workflow to be
-user-enabled — a disabled workflow gets a structured refusal, never a path
-around the enable gate — and a required, explicit `scope` (a message-count/
-age bound or an explicit id list) that composes with the condition via AND
-only, so an apply can never silently widen to "everything that matches".
-MCP-proposed workflows that add or change `llm` actions additionally lose
-their model-call approval — the human re-grants it at enable.
+tools (`list/upsert/delete/test/apply/enable/disable_workflow`) — an agent
+can PROPOSE a standing automation, but every MCP-created/updated workflow is
+saved **disabled + pending review** and cannot run until it is enabled: by a
+human in Settings ▸ Workflows, or — only for a workflow whose enabling
+requires NO new egress grant — via `enable_workflow`, only with the user's
+confirmation relayed from conversation (`confirm: true` is required, and the
+tool's refusal tells the model to ask the user first, never to confirm
+preemptively). Any enable that would grant new consent — a webhook host, a
+model-call budget — still happens only in Settings, where the app shows the
+user exactly what would leave the machine; `enable_workflow` returns a
+structured refusal there, never the grant (same posture as "no tool sends
+mail"). Retroactive applies (`apply_workflow`) additionally require the
+workflow to be enabled — a disabled workflow gets a structured refusal,
+never a path around the enable gate — plus the same relayed `confirm: true`
+handshake (an apply acts on existing mail, so the user's explicit go-ahead
+is asked for in conversation), and a required, explicit `scope` (a
+message-count/age bound or an explicit id list) that composes with the
+condition via AND only, so an apply can never silently widen to "everything
+that matches". MCP-proposed workflows that add or change `llm` actions
+additionally lose their model-call approval — the human re-grants it at
+enable.
 
 **Not in the app at all:** no analytics, no ad SDKs, no favicon or avatar
 fetching (contact photos come from your local macOS Contacts, with the

@@ -21,7 +21,13 @@ enum SenderScreener {
     /// Bump whenever the heuristics below change: `AppState.screenSenders()`
     /// compares it to the stamped version and re-screens the whole index, so a
     /// rule improvement reaches mail screened under the old rules.
-    static let rulesVersion = 3
+    /// v4 (2026-08-03): the deliberate HEAL for the contact-scan poisoning —
+    /// an unguarded launch scan marked ~20k strangers as correspondents, and
+    /// the stranger re-screen never revisits wrongly-`known` mail, so only a
+    /// full re-screen against the healed derived set removes the bad tags.
+    /// (Trash/junk-LOCATED mail also stops being screened at all in v4 —
+    /// see `screenCandidateSelector`.)
+    static let rulesVersion = 4
 
     /// Headers whose mere presence marks a message automated: the mailing-list
     /// verbs (RFC 2919 `List-Id`, RFC 2369, RFC 8058 one-click unsubscribe),

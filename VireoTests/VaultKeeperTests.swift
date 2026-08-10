@@ -245,4 +245,28 @@ final class VaultKeeperTests: XCTestCase {
         let rows = try await store.rowCount()
         XCTAssertEqual(rows, 1, "…and the maildir's own tmp/ must still be excluded")
     }
+
+    // MARK: - folderLocation vs vault copies (field find 2026-08-01: notmuch
+    // can list a vaulted message's Vault hardlink FIRST, so single-file
+    // location lookups resolved account "Vault" and the workflow move's
+    // auto-create never fired during a retroactive apply)
+
+    func test_folderLocation_vaultPath_resolvesNil() {
+        let root = MbsyncConfig.maildirRoot
+        XCTAssertNil(MaildirMessage.folderLocation("\(root)/Vault/acct/INBOX/cur/msg:2,S"),
+                     "a vault hardlink is a backup copy, not a mailbox location")
+        XCTAssertNotNil(MaildirMessage.folderLocation("\(root)/acct/INBOX/cur/msg:2,S"))
+    }
+
+    func test_locatableFile_skipsVaultCopy_fallsBackWhenOnlyVault() {
+        let root = MbsyncConfig.maildirRoot
+        let vault = "\(root)/Vault/acct/INBOX/cur/msg:2,S"
+        let real = "\(root)/acct/INBOX/cur/msg:2,S"
+        XCTAssertEqual(MaildirMessage.locatableFile([vault, real]), real,
+                       "the resolvable copy wins whatever the file order")
+        XCTAssertEqual(MaildirMessage.locatableFile([real, vault]), real)
+        XCTAssertEqual(MaildirMessage.locatableFile([vault]), vault,
+                       "a vault-only message (Fallen) still yields its file for content reads")
+        XCTAssertNil(MaildirMessage.locatableFile([]))
+    }
 }

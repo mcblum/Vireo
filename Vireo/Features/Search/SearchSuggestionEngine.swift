@@ -117,14 +117,29 @@ enum SearchSuggestionEngine {
                                      negated: negated, contacts: contacts)
         case "tag", "in":
             let p = partial.lowercased()
-            return searchableTags(tags)
+            var out: [SearchSuggestion] = []
+            // `in:` leads with the two PLACES it scopes to (they translate to
+            // the accounts' trash-/junk-role folders — see SearchQueryTranslator);
+            // the index tags follow, same as `tag:`.
+            if field == "in" {
+                out += inPlaces
+                    .filter { p.isEmpty || $0.value.hasPrefix(p) }
+                    .map { v in
+                        SearchSuggestion(label: "in:\(v.value)",
+                                         detail: negated ? "NOT " + v.detail : v.detail,
+                                         icon: v.icon,
+                                         action: .addChip(SearchChip(field: "in", value: v.value,
+                                                                     negated: negated)))
+                    }
+            }
+            out += searchableTags(tags)
                 .filter { p.isEmpty || $0.lowercased().contains(p) }
-                .prefix(maxSuggestions)
                 .map { tag in
                     SearchSuggestion(label: "tag:\(tag)", detail: nil, icon: "tag",
                                      action: .addChip(SearchChip(field: "tag", value: tag,
                                                                  negated: negated)))
                 }
+            return Array(out.prefix(maxSuggestions))
         case "is":
             let p = partial.lowercased()
             return isValues
@@ -154,6 +169,13 @@ enum SearchSuggestionEngine {
             return []
         }
     }
+
+    /// `in:` place values — mail that physically lives in the trash-/junk-role
+    /// folders (plus the tagged mail; SearchQueryTranslator owns the semantics).
+    private static let inPlaces: [(value: String, detail: String, icon: String)] = [
+        ("trash", "mail in the Trash folders", "trash"),
+        ("spam", "mail in the Spam folders", "xmark.bin"),
+    ]
 
     private static let datePresets: [(value: String, human: String)] = [
         ("today", "today"), ("yesterday", "yesterday"),
@@ -300,9 +322,13 @@ enum SearchSuggestionEngine {
     /// per-field and/or choices (the strip's toggle); absent fields use defaults.
     static func compile(chips: [SearchChip], typedText: String,
                         newsletterSenders: [String] = [],
+                        trashFolderPaths: [String] = [],
+                        junkFolderPaths: [String] = [],
                         groupOperators: [String: String] = [:]) -> String {
         func translate(_ s: String) -> String {
-            SearchQueryTranslator.translate(s, newsletterSenders: newsletterSenders)
+            SearchQueryTranslator.translate(s, newsletterSenders: newsletterSenders,
+                                            trashFolderPaths: trashFolderPaths,
+                                            junkFolderPaths: junkFolderPaths)
         }
         var parts: [String] = []
         var fieldOrder: [String] = []
@@ -367,10 +393,14 @@ enum SearchSuggestionEngine {
                                     currentChips: [SearchChip],
                                     typedText: String,
                                     newsletterSenders: [String] = [],
+                                    trashFolderPaths: [String] = [],
+                                    junkFolderPaths: [String] = [],
                                     groupOperators: [String: String] = [:]) -> String {
         compile(chips: currentChips + [chip],
                 typedText: head(of: typedText).trimmingCharacters(in: .whitespaces),
                 newsletterSenders: newsletterSenders,
+                trashFolderPaths: trashFolderPaths,
+                junkFolderPaths: junkFolderPaths,
                 groupOperators: groupOperators)
     }
 

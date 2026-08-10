@@ -24,6 +24,12 @@ struct ThreadSummary: Identifiable, Hashable {
     /// row's calendar glyph. Content isn't available at row level; the `event`
     /// tag is written by the post-index retag pass (SpamPipeline.eventTagClause).
     var hasEvent: Bool { tags.contains("event") }
+    /// A heuristic spam layer (rules/bogofilter) suspects this thread — the
+    /// row's "Spam?" chip. The message stays in the inbox (heuristics mark,
+    /// never file — the 0.0.63 posture, SpamPipeline.classificationTagPlan);
+    /// the chip is the visible question the user answers with Mark as Spam /
+    /// Not Spam.
+    var isSuspectedSpam: Bool { tags.contains("suspected-spam") }
     var isInInbox: Bool { tags.contains("inbox") }
     /// The thread contains an unsent draft (notmuch mirrors the maildir `D`
     /// flag as `draft`) — the row/menu should offer "Edit Draft", not reply verbs.

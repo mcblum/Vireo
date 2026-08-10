@@ -1,5 +1,6 @@
 import WebKit
 import AppKit
+import ImageIO
 
 /// Reply/triage actions for the message a `MailWebView` is showing. Injected into the
 /// web view's right-click menu so the reader pane offers the same actions as a list row.
@@ -70,23 +71,100 @@ final class CIDSchemeHandler: NSObject, WKURLSchemeHandler {
     /// Bare Content-ID → bytes for the document currently rendered.
     var images: [String: Resource] = [:]
 
+    /// The comparison key: brackets and whitespace stripped, case-folded —
+    /// senders reference with `<>`s, uppercase CID:, or folded headers.
+    static func normalized(_ cid: String) -> String {
+        // Whitespace FIRST: " <id> " must not shield the brackets from the trim.
+        cid.filter { !$0.isWhitespace }
+            .trimmingCharacters(in: CharacterSet(charactersIn: "<>"))
+            .lowercased()
+    }
+
     func webView(_ webView: WKWebView, start task: WKURLSchemeTask) {
         guard let url = task.request.url else { return }
         // A cid URL is opaque: everything after the scheme, percent-decoded.
         let raw = String(url.absoluteString.dropFirst("cid:".count))
-        let cid = raw.removingPercentEncoding ?? raw
-        guard let resource = images[cid] else {
+        let decoded = raw.removingPercentEncoding ?? raw
+        // Exact hit first; then the normalized scan (case/bracket-tolerant).
+        let cid = decoded
+        let resource = images[cid]
+            ?? images.first { Self.normalized($0.key) == Self.normalized(cid) }?.value
+        guard let resource else {
+            // A miss was silent for two years — this line is what turns "the
+            // image doesn't render" into a five-minute diagnosis.
+            DebugLog.log("reader: cid miss \(cid) — have [\(images.keys.sorted().joined(separator: ", "))]")
             task.didFailWithError(URLError(.fileDoesNotExist))
             return
         }
-        task.didReceive(URLResponse(url: url, mimeType: resource.mimeType,
-                                    expectedContentLength: resource.data.count,
+        // Trust the bytes over the declared type (senders lie; parts default
+        // to octet-stream), and hand WebKit only what it can decode: HEIC —
+        // every iPhone photo — is transcoded via ImageIO.
+        let served = ImageBytes.servable(resource)
+        task.didReceive(URLResponse(url: url, mimeType: served.mimeType,
+                                    expectedContentLength: served.data.count,
                                     textEncodingName: nil))
-        task.didReceive(resource.data)
+        task.didReceive(served.data)
         task.didFinish()
     }
 
     func webView(_ webView: WKWebView, stop task: WKURLSchemeTask) {}
+}
+
+/// Byte-level image identification + WebKit compatibility (pure; pinned by
+/// tests). The declared MIME is a claim; the magic bytes are the truth.
+enum ImageBytes {
+    /// Sniff the container from magic bytes. nil = not a recognizable image.
+    static func sniffedMIME(_ data: Data) -> String? {
+        guard data.count >= 12 else { return nil }
+        let b = [UInt8](data.prefix(12))
+        if b[0] == 0xFF, b[1] == 0xD8, b[2] == 0xFF { return "image/jpeg" }
+        if b[0] == 0x89, b[1] == 0x50, b[2] == 0x4E, b[3] == 0x47 { return "image/png" }
+        if b[0] == 0x47, b[1] == 0x49, b[2] == 0x46, b[3] == 0x38 { return "image/gif" }
+        if b[0] == 0x52, b[1] == 0x49, b[2] == 0x46, b[3] == 0x46,
+           b[8] == 0x57, b[9] == 0x45, b[10] == 0x42, b[11] == 0x50 { return "image/webp" }
+        if (b[0] == 0x49 && b[1] == 0x49 && b[2] == 0x2A) ||
+           (b[0] == 0x4D && b[1] == 0x4D && b[2] == 0x00) { return "image/tiff" }
+        // ISO-BMFF: "ftyp" at offset 4; heic/heix/hevc/mif1 brands = HEIF family.
+        if b[4] == 0x66, b[5] == 0x74, b[6] == 0x79, b[7] == 0x70 {
+            let brand = String(decoding: data.subdata(in: 8..<12), as: UTF8.self)
+            if ["heic", "heix", "hevc", "hevx", "mif1", "msf1"].contains(brand) { return "image/heic" }
+            if brand == "avif" || brand == "avis" { return "image/avif" }
+        }
+        return nil
+    }
+
+    /// What WebKit's <img> reliably decodes across the supported macOS range.
+    static func webKitRenderable(_ mime: String) -> Bool {
+        !["image/heic", "image/heif", "image/tiff"].contains(mime.lowercased())
+    }
+
+    /// The resource as WebKit should receive it: sniffed MIME when the bytes
+    /// disagree with the claim, and a JPEG transcode (ImageIO) for formats
+    /// <img> can't decode — a HEIC iPhone photo renders instead of vanishing.
+    /// Transcode failure falls back to the original bytes: a maybe-render
+    /// beats a guaranteed blank.
+    static func servable(_ resource: CIDSchemeHandler.Resource) -> CIDSchemeHandler.Resource {
+        let mime = sniffedMIME(resource.data) ?? resource.mimeType
+        guard !webKitRenderable(mime) else {
+            return CIDSchemeHandler.Resource(mimeType: mime, data: resource.data)
+        }
+        guard let jpeg = transcodedToJPEG(resource.data) else {
+            DebugLog.log("reader: \(mime) transcode FAILED (\(resource.data.count) bytes) — serving original")
+            return CIDSchemeHandler.Resource(mimeType: mime, data: resource.data)
+        }
+        DebugLog.log("reader: transcoded \(mime) → jpeg (\(resource.data.count) → \(jpeg.count) bytes)")
+        return CIDSchemeHandler.Resource(mimeType: "image/jpeg", data: jpeg)
+    }
+
+    static func transcodedToJPEG(_ data: Data) -> Data? {
+        guard let source = CGImageSourceCreateWithData(data as CFData, nil),
+              let image = CGImageSourceCreateImageAtIndex(source, 0, nil) else { return nil }
+        let out = NSMutableData()
+        guard let dest = CGImageDestinationCreateWithData(out, "public.jpeg" as CFString, 1, nil) else { return nil }
+        CGImageDestinationAddImage(dest, image, [kCGImageDestinationLossyCompressionQuality: 0.9] as CFDictionary)
+        guard CGImageDestinationFinalize(dest) else { return nil }
+        return out as Data
+    }
 }
 
 final class PMWebView: WKWebView {
@@ -145,6 +223,7 @@ final class PMWebView: WKWebView {
         guard covered != isCoveredByOverlay else { return }
         isCoveredByOverlay = covered
         if covered {
+            reportLinkHover(nil)
             takeSnapshot(with: nil) { [weak self] image, _ in
                 guard let self, self.isCoveredByOverlay, self.coverSnapshotView == nil else { return }
                 // A nil image (snapshot raced the load) still hides the view —
@@ -168,7 +247,10 @@ final class PMWebView: WKWebView {
 
     override func scrollWheel(with event: NSEvent) {
         if passesScrollToParent { nextResponder?.scrollWheel(with: event) }
-        else { super.scrollWheel(with: event) }
+        else {
+            super.scrollWheel(with: event)
+            probeLink(at: event.locationInWindow)   // content moved under the pointer
+        }
     }
 
     /// When a page finishes loading WebKit makes this view first responder, and AppKit
@@ -186,11 +268,122 @@ final class PMWebView: WKWebView {
     override func mouseMoved(with event: NSEvent) {
         guard isPointerTarget(at: event.locationInWindow) else { return }
         super.mouseMoved(with: event)
+        probeLink(at: event.locationInWindow)
     }
 
     override func mouseEntered(with event: NSEvent) {
         guard isPointerTarget(at: event.locationInWindow) else { return }
         super.mouseEntered(with: event)
+        probeLinkAtCurrentMouseLocation()   // entry is not throttled
+    }
+
+    override func mouseExited(with event: NSEvent) {
+        super.mouseExited(with: event)
+        trailingProbe?.cancel()             // a parked probe must not fire on stale coords
+        reportLinkHover(nil)
+    }
+
+    // MARK: - Link-hover destination (0.0.64, see LinkHover.swift)
+
+    /// Reports the link under the pointer (nil = none). Set per render by
+    /// `MailWebView` from the reader's environment; cleared on pool release.
+    /// Content JS is disabled, so detection is native: WebKit's own tracking
+    /// feeds `mouseMoved` above, and a throttled HOST-INITIATED
+    /// `elementFromPoint` hit-test (the measure channel's precedent) resolves
+    /// the anchor.
+    var onLinkHover: ((LinkHoverInfo?) -> Void)?
+    private var lastLinkProbe: TimeInterval = 0
+    private var lastReportedHref: String?
+    private var linkHoverTracking: NSTrackingArea?
+
+    /// Our OWN tracking area, because nobody else delivers hover here: plain
+    /// responder `mouseMoved` only reaches the FIRST responder, and WebKit's
+    /// internal tracking rides `_NSTrackingAreaAKManager` on macOS 26 —
+    /// bypassing these overrides entirely (the compose-cover saga above
+    /// proved it: "the mouseMoved/mouseEntered oracle gates below never see
+    /// these"). With an owner-`self` area the overrides fire regardless of
+    /// responder state; WebKit tolerates the extra `super.mouseMoved` fine
+    /// (cursor updates are idempotent).
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let linkHoverTracking { removeTrackingArea(linkHoverTracking) }
+        let area = NSTrackingArea(rect: .zero,
+                                  options: [.mouseMoved, .mouseEnteredAndExited,
+                                            .activeInKeyWindow, .inVisibleRect],
+                                  owner: self, userInfo: nil)
+        addTrackingArea(area)
+        linkHoverTracking = area
+    }
+
+    /// Probe wherever the pointer is RIGHT NOW, bypassing the throttle —
+    /// entry events and a document loading under a stationary pointer get no
+    /// mouseMoved to ride.
+    func probeLinkAtCurrentMouseLocation() {
+        guard let window, onLinkHover != nil else { return }
+        let windowPoint = window.convertPoint(fromScreen: NSEvent.mouseLocation)
+        guard bounds.contains(convert(windowPoint, from: nil)) else { return }
+        lastLinkProbe = 0
+        probeLink(at: windowPoint)
+    }
+
+    func reportLinkHover(_ info: LinkHoverInfo?) {
+        guard info?.href != lastReportedHref else { return }
+        lastReportedHref = info?.href
+        onLinkHover?(info)
+    }
+
+    /// One-shot launch tripwires: "probing live" proves the tracking area +
+    /// sink wiring; a hit-test failure proves the JS channel. Neither line
+    /// appearing while hovering = the events aren't arriving at all.
+    private static var probeAnnounced = false
+    private static var probeErrorAnnounced = false
+
+    private var trailingProbe: DispatchWorkItem?
+
+    private func probeLink(at locationInWindow: NSPoint) {
+        guard onLinkHover != nil, !isCoveredByOverlay else { return }
+        let now = ProcessInfo.processInfo.systemUptime
+        guard now - lastLinkProbe > 0.08 else {
+            // Trailing edge: gliding ONTO a link and stopping had its final
+            // position throttled away — the capsule only appeared after a
+            // wiggle (owner field find 2026-08-09). Re-probe the last seen
+            // point once the throttle window passes.
+            trailingProbe?.cancel()
+            let work = DispatchWorkItem { [weak self] in self?.probeLink(at: locationInWindow) }
+            trailingProbe = work
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.1, execute: work)
+            return
+        }
+        trailingProbe?.cancel()
+        lastLinkProbe = now
+        if !Self.probeAnnounced {
+            Self.probeAnnounced = true
+            DebugLog.log("reader: link-hover probing live")
+        }
+        let p = convert(locationInWindow, from: nil)
+        let y = isFlipped ? p.y : bounds.height - p.y
+        // `innerText` needs layout; `textContent` is the cheap fallback for
+        // display:none wrappers. Both sliced — mismatch detection only ever
+        // needs the first domain-looking token.
+        let js = """
+        (() => { const el = document.elementFromPoint(\(p.x), \(y));
+                 const a = el && el.closest ? el.closest('a[href]') : null;
+                 return a ? JSON.stringify({h: a.href, t: (a.innerText || a.textContent || '').slice(0, 200)}) : null; })()
+        """
+        evaluateJavaScript(js) { [weak self] result, error in
+            guard let self else { return }
+            if let error, !Self.probeErrorAnnounced {
+                Self.probeErrorAnnounced = true
+                DebugLog.log("reader: link-hover hit-test failed: \(error.localizedDescription)")
+            }
+            if let json = result as? String,
+               let obj = try? JSONSerialization.jsonObject(with: Data(json.utf8)) as? [String: String],
+               let href = obj["h"] {
+                self.reportLinkHover(LinkHoverInfo(href: href, text: obj["t"] ?? ""))
+            } else {
+                self.reportLinkHover(nil)
+            }
+        }
     }
 
     /// Prepend the message's reply/triage actions to WebKit's context menu, so a
@@ -274,6 +467,8 @@ final class WebViewPool {
         (view as? PMWebView)?.setCoveredByOverlay(false)            // never pool a hidden/snapshotted view
         (view as? PMWebView)?.findRegistrationIndex = nil           // a pooled view is never a ⌘F target
         (view as? PMWebView)?.cidHandler?.images = [:]              // drop the prior message's image bytes
+        (view as? PMWebView)?.reportLinkHover(nil)                  // the capsule must not outlive the render
+        (view as? PMWebView)?.onLinkHover = nil                     // drop the prior reader's hover sink
         if available.count < warmCount { available.append(view) }
     }
 

@@ -345,6 +345,72 @@ final class WorkflowTriggerScopeTests: XCTestCase {
     }
 }
 
+/// The trash/spam folder guard's pure decision seam (RULED 2026-08-01, after
+/// a retroactive `from:*chewy*` apply resurrected never-read mail out of
+/// Trash): workflows never act on mail LIVING in a trash-/junk-role folder
+/// unless the condition explicitly opts in. Folder-level, because externally
+/// deleted mail (moved by another client/server rule) carries no `deleted`
+/// tag — the tag exclusions can never catch it.
+final class WorkflowTrashSpamGuardTests: XCTestCase {
+    private let trash = ["acct/Trash", "gmail/[Gmail]/Trash"]
+    private let junk = ["acct/Spam"]
+
+    func test_defaultCondition_getsTheFolderExclusion() {
+        XCTAssertEqual(
+            AppState.trashSpamExclusion(condition: "from:*chewy*", trashPaths: trash, junkPaths: junk),
+            "not (folder:\"acct/Trash\" or folder:\"gmail/[Gmail]/Trash\" or folder:\"acct/Spam\")")
+    }
+
+    func test_sentPaths_areNotPartOfTheGuard() {
+        // The guard takes ONLY trash+junk — messageSent's slice lives in
+        // sent-role folders, which must stay matchable (unlike the nest
+        // guard, which excludes sent too).
+        let clause = AppState.trashSpamExclusion(condition: "q", trashPaths: trash, junkPaths: junk)
+        XCTAssertFalse(clause?.contains("Sent") ?? true)
+    }
+
+    func test_conditionNamingAFolderOrPath_optsOut() {
+        XCTAssertNil(AppState.trashSpamExclusion(condition: "folder:\"acct/Trash\"",
+                                                 trashPaths: trash, junkPaths: junk))
+        XCTAssertNil(AppState.trashSpamExclusion(condition: "path:acct/Archive/**",
+                                                 trashPaths: trash, junkPaths: junk))
+    }
+
+    func test_inTrashInSpamInJunk_optOut() {
+        for term in ["in:trash", "in:spam", "in:junk"] {
+            XCTAssertNil(AppState.trashSpamExclusion(condition: "is:unread \(term)",
+                                                     trashPaths: trash, junkPaths: junk),
+                         "\(term) is the workflow specifically stating it wants that mail")
+        }
+    }
+
+    func test_withTrashWithSpamWithJunk_optOut() {
+        for term in ["with:trash", "with:spam", "with:junk"] {
+            XCTAssertNil(AppState.trashSpamExclusion(condition: "from:boss@x.com \(term)",
+                                                     trashPaths: trash, junkPaths: junk),
+                         "the reveal-only terms are explicit opt-ins too")
+        }
+    }
+
+    func test_optOutDetection_isCaseInsensitive() {
+        XCTAssertNil(AppState.trashSpamExclusion(condition: "IN:TRASH",
+                                                 trashPaths: trash, junkPaths: junk))
+        XCTAssertNil(AppState.trashSpamExclusion(condition: "From:x With:Spam",
+                                                 trashPaths: trash, junkPaths: junk))
+    }
+
+    func test_noTrashOrJunkFoldersKnown_noClause() {
+        XCTAssertNil(AppState.trashSpamExclusion(condition: "q", trashPaths: [], junkPaths: []))
+    }
+
+    func test_taggyLookalikes_doNotOptOut() {
+        // `in:snoozed` / `with:attachment` are ordinary tag sugar — they name
+        // no trash/spam place, so the guard still applies.
+        XCTAssertNotNil(AppState.trashSpamExclusion(condition: "in:snoozed with:attachment",
+                                                    trashPaths: trash, junkPaths: junk))
+    }
+}
+
 /// Template rendering + the reminder-time parser (pure helpers).
 final class WorkflowTemplateTests: XCTestCase {
 

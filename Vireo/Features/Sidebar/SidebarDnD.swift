@@ -27,7 +27,12 @@ enum DropContainer: Equatable, Hashable {
     case groups
     case folders(String)   // account id
     case smart
+    /// The NESTS section's ONE unified top-level sequence — loose nests and
+    /// group headers interleave, so both nest and nestgroup drags target it
+    /// (indexes are merged-list positions).
     case nests
+    /// A named Nest group's members (indented under its header row).
+    case nestGroup(String)
     case sections
     /// The token builder's choice-option list (TokenBuilderCard) — its own
     /// SidebarDragState instance, so its drags never touch the sidebar's.
@@ -201,7 +206,11 @@ struct ReorderTail: View {
 
     var body: some View {
         Color.clear
-            .frame(height: active ? SidebarDnD.gapHeight : 10)
+            // At rest the tail is visually silent (2pt) — a standing 10pt strip
+            // read as uneven row spacing between loose items and groups (owner
+            // find 2026-08-02). It fattens to a catchable target only while a
+            // drag is actually live.
+            .frame(height: active ? SidebarDnD.gapHeight : (drag.draggedID != nil ? 10 : 2))
             .overlay { if active { ReorderPlaceholder().frame(height: SidebarDnD.gapHeight - 4) } }
             .contentShape(Rectangle())
             .onDrop(of: [.text], delegate: TailDropDelegate(
@@ -325,7 +334,11 @@ struct ReorderTailGapVisuals: ViewModifier {
 /// Pure string check, callable from anywhere.
 func isAccountDragID(_ id: String?) -> Bool {
     guard let id else { return false }
+    // NOTE: "nestgroup:" does NOT match the "nest:" prefix ("nestg…") — it
+    // needs its own exclusion or a dragged Nest-group header reads as an
+    // account drag.
     return !id.hasPrefix("folder:") && !id.hasPrefix("nest:") && !id.hasPrefix("group:")
+        && !id.hasPrefix("nestgroup:")
         && !id.hasPrefix("section:") && !id.hasPrefix("smart:") && !id.hasPrefix("option:")
         && !id.hasPrefix("template:") && !id.hasPrefix("tfolder:")
 }
@@ -447,6 +460,73 @@ struct GroupRowDropDelegate: DropDelegate {
                     }
                 } else if isAccountDragID(s) {
                     onMoveAccountIn(s, .group(groupName))
+                }
+                clear()
+                drag.end()
+            }
+        }
+        return true
+    }
+}
+
+/// Nest-group rows serve TWO drags at once, exactly like account-group rows
+/// (one routing delegate — stacked `.onDrop`s shadow each other): a
+/// NESTGROUP drag reorders within the UNIFIED top-level sequence (gap UX,
+/// `.nests` container — groups interleave among loose nests), while a NEST
+/// drag drops INTO the group (highlight ring + append — the
+/// TemplateFolderHeaderDelegate shape).
+struct NestGroupRowDropDelegate: DropDelegate {
+    let groupName: String
+    let index: Int                       // this row's index in the MERGED top-level list
+    let drag: SidebarDragState
+    @Binding var containerActive: DropContainer?
+    let onMoveNestIn: (String, String) -> Void          // (nest drag id, group name)
+    let onMoveGroup: (String, DropContainer, Int) -> Void
+
+    private var isGroupDrag: Bool { drag.draggedID?.hasPrefix("nestgroup:") == true }
+    private var isNestDrag: Bool {
+        guard let id = drag.draggedID else { return false }
+        return id.hasPrefix("nest:") && !id.hasPrefix("nestgroup:")
+    }
+
+    func validateDrop(info: DropInfo) -> Bool {
+        (isGroupDrag || isNestDrag) && info.hasItemsConforming(to: [.text])
+    }
+
+    func dropEntered(info: DropInfo) {
+        if isNestDrag { containerActive = .nestGroup(groupName) }
+    }
+
+    func dropUpdated(info: DropInfo) -> DropProposal? {
+        if isGroupDrag {
+            proposeRowSlot(container: .nests, index: index, location: info.location, drag: drag)
+            return DropProposal(operation: .move)
+        }
+        if isNestDrag { return DropProposal(operation: .move) }
+        return DropProposal(operation: .forbidden)
+    }
+
+    func dropExited(info: DropInfo) {
+        if containerActive == .nestGroup(groupName) { containerActive = nil }
+    }
+
+    func performDrop(info: DropInfo) -> Bool {
+        guard let provider = info.itemProviders(for: [.text]).first else { return false }
+        let target = drag.slot ?? DropSlot(container: .nests, index: index)
+        let groupName = self.groupName
+        let onMoveNestIn = self.onMoveNestIn
+        let onMoveGroup = self.onMoveGroup
+        let drag = self.drag
+        let clear = { self.containerActive = nil }
+        provider.loadObject(ofClass: NSString.self) { obj, _ in
+            guard let s = obj as? String else { return }
+            Task { @MainActor in
+                if s.hasPrefix("nestgroup:") {
+                    if !drag.isNoOp(target) {
+                        withAnimation(SidebarDnD.spring) { onMoveGroup(s, target.container, target.index) }
+                    }
+                } else if s.hasPrefix("nest:") {
+                    withAnimation(SidebarDnD.spring) { onMoveNestIn(s, groupName) }
                 }
                 clear()
                 drag.end()

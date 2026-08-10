@@ -368,9 +368,13 @@ struct WorkflowsSettings: View {
                         }
                         .fixedSize()
                     }
-                    Tip("\(state.workflowState.llmCallsToday(workflow.id)) of \(workflow.llmBudget ?? 0) model calls today", icon: "gauge")
+                    Text("\(state.workflowState.llmCallsToday(workflow.id)) of \(workflow.llmBudget ?? 0) model calls today")
+                        .font(.caption).foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
                 } else {
-                    Tip("Model use is approved when you enable the workflow — you'll set the daily call budget there.", icon: "checkmark.seal")
+                    Text("Model use is approved when you enable the workflow — you'll set the daily call budget there.")
+                        .font(.caption).foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
                 }
             }
         }
@@ -407,7 +411,9 @@ struct WorkflowsSettings: View {
                 }
             }
             if stagedTrigger == .reminderFired {
-                Tip("Fires only when a reminder or snooze you set wakes on a message matching this condition — never on a schedule or on arrival. The preview below shows everything the condition matches in the store today, as a sanity check; it isn't a forecast of which reminder will wake next.", icon: "bell")
+                Text("Fires only when a reminder or snooze you set wakes on a message matching this condition — never on a schedule or on arrival. The preview below shows everything the condition matches in the store today, as a sanity check; it isn't a forecast of which reminder will wake next.")
+                    .font(.caption).foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
             }
             conditionEditor
         }
@@ -439,7 +445,9 @@ struct WorkflowsSettings: View {
             SearchConditionEditor(chips: $stagedChips, text: $stagedText,
                                   groupOps: $stagedGroupOps)
             if stagedTrigger == .scheduled {
-                Tip("Each day at \(stagedScheduleAt), finds every message matching this and runs the actions on the result. Notifications batch into one banner; no matches means no actions run.", icon: "calendar.badge.clock")
+                Text("Each day at \(stagedScheduleAt), finds every message matching this and runs the actions on the result. Notifications batch into one banner; no matches means no actions run.")
+                    .font(.caption).foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
             }
         }
         .padding(.vertical, 2)
@@ -638,7 +646,9 @@ struct WorkflowsSettings: View {
     private var webhookHostsSection: some View {
         card("Webhook access") {
             if state.authorizedWebhookHosts.isEmpty {
-                Tip("No hosts authorized. A workflow with a webhook action asks for its host the first time you enable it — nothing leaves your machine without that consent.", icon: "link")
+                Text("No hosts authorized. A workflow with a webhook action asks for its host the first time you enable it — nothing leaves your machine without that consent.")
+                    .font(.caption).foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
             } else {
                 ForEach(state.authorizedWebhookHosts, id: \.self) { host in
                     HoverRow {
@@ -884,14 +894,19 @@ struct WorkflowsSettings: View {
             state.updateWorkflow(w)
             return
         }
-        guard !workflow.actions.isEmpty else { return }
-        let missing = workflow.webhookHosts.filter { !state.authorizedWebhookHosts.contains($0) }
-        // Budget presence IS consent: enabling a workflow with llm actions
-        // and no stored budget must pass the alert first.
-        let llmAsk = workflow.hasLLMActions && workflow.llmBudget == nil
-        guard missing.isEmpty, !llmAsk else {
+        // One rulebook with MCP's enable_workflow (WorkflowEnableRule): hard
+        // blockers stay silent (the toggle is disabled for them anyway);
+        // consent blockers open the alert. Budget presence IS consent:
+        // enabling a workflow with llm actions and no stored budget must
+        // pass the alert first.
+        let blockers = WorkflowEnableRule.blockers(for: workflow,
+                                                   authorizedHosts: state.authorizedWebhookHosts)
+        guard !blockers.emptyActions, !blockers.needsNewerVireo else { return }
+        guard !blockers.needsConsent else {
             consentBudgetText = String(Workflow.defaultLLMBudget)
-            consentRequest = WorkflowConsentRequest(workflow: workflow, hosts: missing, llmAsk: llmAsk)
+            consentRequest = WorkflowConsentRequest(workflow: workflow,
+                                                    hosts: blockers.missingHosts,
+                                                    llmAsk: blockers.needsLLMBudget)
             return
         }
         enable(workflow)
@@ -1340,30 +1355,23 @@ struct WorkflowActionDraftRow: View {
                     .help("Off (default): a templated tag name must come from a field with allowed values, so the model can't invent tags. On: any model answer becomes a tag, sanitized to the tag charset — a stray tag is recoverable, so this is allowed where free-form folders are not.")
             }
         case .notify:
-            LabeledPicker(label: "Priority", selection: $draft.priority) {
-                ForEach(NotificationPipeline.Priority.allCases, id: \.self) {
-                    Text($0.label).tag($0)
-                }
-            }
+            LabeledCapsulePicker(label: "Priority", selection: $draft.priority,
+                                 options: NotificationPipeline.Priority.allCases) { Text($0.label) }
             Toggle("Play a sound", isOn: $draft.notifySound)
                 .disabled(draft.priority == .quiet)   // quiet never sounds
             LabeledField(label: "Message", text: $draft.notifyBody,
                          help: "Optional. Variables: {{subject}} {{from}} {{fromAddress}} {{to}} {{date}} {{snippet}} {{summary}} — {{sender}}/{{recipient}} work too, and {{summary|snippet}} falls back when no summary exists. {{llm}} / {{llm.field}} read an earlier “Ask model” action's answer (empty until it runs). {{count}} and {{matches}} only have values in batched/scheduled runs (empty otherwise; chains apply) — e.g. “{{count}} newsletters today:\\n{{matches}}”. Using {{summary}} waits for the assistant (up to 45s), so the banner lands a little later. Empty = “sender — subject”.")
         case .setReminder:
-            LabeledPicker(label: "Remind", selection: $draft.reminderMode) {
-                ForEach(WorkflowActionDraft.ReminderMode.allCases) {
-                    Text($0.rawValue).tag($0)
-                }
-            }
+            LabeledCapsulePicker(label: "Remind", selection: $draft.reminderMode,
+                                 options: WorkflowActionDraft.ReminderMode.allCases) { Text($0.rawValue) }
             LabeledField(label: draft.reminderMode == .after ? "Delay" : "Time",
                          text: $draft.reminderValue,
                          help: draft.reminderMode == .after ? "30m, 2h, or 1d" : "24-hour clock, e.g. 18:00")
         case .webhook:
             LabeledField(label: "URL", text: $draft.url,
                          help: "HTTPS only. The host must be authorized when you enable the workflow.")
-            LabeledPicker(label: "Method", selection: $draft.method) {
-                ForEach(["POST", "PUT", "GET"], id: \.self) { Text($0).tag($0) }
-            }
+            LabeledCapsulePicker(label: "Method", selection: $draft.method,
+                                 options: ["POST", "PUT", "GET"]) { Text($0) }
             LabeledField(label: "Body", text: $draft.body,
                          help: "Optional. Variables: {{subject}} {{from}} {{fromAddress}} {{to}} {{date}} {{messageID}} {{snippet}} {{summary}} {{body}} (full plain text, capped ~8,000 chars) — {{sender}}/{{recipient}} work too, and {{summary|snippet}} falls back when no summary exists ({{summary}} waits for the assistant, up to 45s). {{llm}} / {{llm.field}} read an earlier “Ask model” action's answer; {{count}} and {{matches}} only have values in batched/scheduled runs (empty otherwise). When the content type is JSON (the default), values are JSON-escaped automatically — quotes and newlines in mail can't corrupt the payload. Single braces stay literal.")
         case .llm:

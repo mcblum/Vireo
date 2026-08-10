@@ -1,5 +1,6 @@
 import Foundation
 import SwiftUI
+import SQLite3
 
 /// Persistent first-characters-of-body store for the list's preview line
 /// (Appearance ▸ "First characters of the message").
@@ -11,6 +12,17 @@ import SwiftUI
 /// lookup. A fixed 400-character snippet is stored — display truncates to the
 /// user's preview-length setting, so changing that setting never invalidates
 /// the store. The reader backfills snippets for free when a message is opened.
+///
+/// Storage is SQLite (0.0.64, `snippets.sqlite`, the VaultStore/ContactsStore
+/// shape) — snippets.json before it grew to ~10MB, and "the store is small"
+/// assumptions had its whole-file decode + poisoning heal running on the main
+/// thread at every launch (~9s of the 2026-08-08 launch stall) and every
+/// debounced persist re-encoding the entire store on the main actor. Rows now
+/// upsert individually off-main; the in-memory dictionary rows render from is
+/// prewarmed off-main at init and announces itself via `revision` (first
+/// render shows blank previews for the prewarm beat instead of a frozen app).
+/// Write-once is enforced at the DB too (INSERT OR IGNORE). A legacy
+/// snippets.json imports once — healed, then renamed `.imported`.
 @MainActor
 final class SnippetStore: ObservableObject {
     /// Stored length — the settings maximum, truncated at display time.
@@ -22,18 +34,61 @@ final class SnippetStore: ObservableObject {
     private var cache: [String: String] = [:]
     private var inFlight = Set<String>()
     private var fetchTask: Task<Void, Never>?
-    private var persistTask: Task<Void, Never>?
+    /// Row writes in flight — awaited by `flushPendingWrites()` (tests, and
+    /// anything that must see the DB caught up); entries remove themselves.
+    private var pendingWrites: [UUID: Task<Void, Never>] = [:]
+    /// Lands when the off-main prewarm (legacy import + full row read) has
+    /// merged into `cache`. `request()` no-ops until then — the prewarm's
+    /// `revision` bump re-triggers the caller's rebuild, which re-requests.
+    private(set) var prewarmTask: Task<Void, Never>?
+    private var prewarmed = false
     private let notmuch: NotmuchClient
-
-    private var storeURL: URL {
-        BundledTools.supportDirectory.appendingPathComponent("snippets.json")
-    }
+    private let db: SnippetDB
 
     init(notmuch: NotmuchClient) {
         self.notmuch = notmuch
-        if let data = try? Data(contentsOf: storeURL),
-           let stored = try? JSONDecoder().decode([String: String].self, from: data) {
-            cache = stored
+        let support = BundledTools.supportDirectory
+        let db = SnippetDB(url: support.appendingPathComponent("snippets.sqlite"))
+        self.db = db
+        let legacyURL = support.appendingPathComponent("snippets.json")
+        prewarmTask = Task { [weak self] in
+            // One-time legacy import: decode + heal OFF-main (the two main-
+            // thread stalls the move exists to kill), rows INSERT OR IGNOREd,
+            // then the JSON renamed `.imported` — rollback insurance for one
+            // version, and the rename is what makes the import one-time.
+            if FileManager.default.fileExists(atPath: legacyURL.path) {
+                let healed = await Task.detached(priority: .utility) { () -> [String: String] in
+                    guard let data = try? Data(contentsOf: legacyURL),
+                          let stored = try? JSONDecoder().decode([String: String].self, from: data)
+                    else { return [:] }
+                    return Self.healed(stored)
+                }.value
+                await db.insertIgnoring(healed)
+                let importedURL = legacyURL.appendingPathExtension("imported")
+                try? FileManager.default.removeItem(at: importedURL)
+                try? FileManager.default.moveItem(at: legacyURL, to: importedURL)
+            }
+            let rows = await db.all()
+            guard let self, !Task.isCancelled else { return }
+            // The DB is the write-once authority: for any id both sides know,
+            // its row won (a racing `note()` lost its INSERT OR IGNORE too).
+            self.cache.merge(rows) { _, dbRow in dbRow }
+            self.prewarmed = true
+            if !rows.isEmpty { self.revision += 1 }   // blank previews refill
+        }
+    }
+
+    /// Entries that are recognizably raw markup, removed — applied when a
+    /// legacy snippets.json imports. Deliberately narrow — a plain-text
+    /// snippet legitimately starting with "<3" must survive; whole-document
+    /// markers can only come from an unflattened HTML body (the 0.0.62
+    /// note()-stored-raw damage, permanent under write-once). Pure so tests
+    /// pin it.
+    nonisolated static func healed(_ stored: [String: String]) -> [String: String] {
+        stored.filter {
+            !($0.value.localizedCaseInsensitiveContains("<!doctype")
+              || $0.value.localizedCaseInsensitiveContains("<html")
+              || $0.value.localizedCaseInsensitiveContains("<blockquote"))
         }
     }
 
@@ -41,16 +96,38 @@ final class SnippetStore: ObservableObject {
 
     /// Write-once backfill from a path that already has the body in hand (the
     /// reader, thread previews) — no fetch ever needed for mail you've opened.
-    func note(messageID mid: String, body: String) {
-        guard cache[mid] == nil else { return }
-        cache[mid] = Self.clean(body)
-        schedulePersist()
+    /// HTML bodies are flattened OFF-MAIN before storing: this path used to
+    /// trust its caller and stored raw markup verbatim, which put
+    /// "<!DOCTYPE html>…" in a fresh draft's preview line whenever the
+    /// expansion backfill won the race against the tag-stripping fetch path.
+    func note(messageID mid: String, body: String, isHTML: Bool) {
+        guard cache[mid] == nil, !inFlight.contains(mid) else { return }
+        guard isHTML else {
+            let cleaned = Self.clean(body)
+            cache[mid] = cleaned
+            persistRows([mid: cleaned])
+            return
+        }
+        inFlight.insert(mid)
+        Task { [weak self] in
+            let flat = await Task.detached(priority: .utility) {
+                HTMLSanitizer.plainText(from: body)
+            }.value
+            guard let self else { return }
+            self.inFlight.remove(mid)
+            guard self.cache[mid] == nil else { return }
+            let cleaned = Self.clean(flat)
+            self.cache[mid] = cleaned
+            self.revision += 1   // async land — rows re-render with the clean text
+            self.persistRows([mid: cleaned])
+        }
     }
 
     /// Ask for snippets the view is missing. Ids already stored or in flight
     /// are ignored; the rest fetch in one debounced background pass, then
     /// `revision` bumps so rows re-render. Safe to call on every rebuild.
     func request(_ mids: [String]) {
+        guard prewarmed else { return }   // prewarm's bump re-triggers the rebuild that called us
         let missing = mids.filter { cache[$0] == nil && !inFlight.contains($0) }
         guard !missing.isEmpty else { return }
         inFlight.formUnion(missing)
@@ -75,8 +152,15 @@ final class SnippetStore: ObservableObject {
             guard !found.isEmpty else { return }
             self.cache.merge(found) { old, _ in old }   // write-once
             self.revision += 1
-            self.schedulePersist()
+            self.persistRows(found)
         }
+    }
+
+    /// Wait until every enqueued row write has committed (tests; the fetch
+    /// pass's own write rides `fetchTask`).
+    func flushPendingWrites() async {
+        if let fetchTask { await fetchTask.value }
+        for task in pendingWrites.values { await task.value }
     }
 
     nonisolated private static func clean(_ body: String) -> String {
@@ -85,17 +169,91 @@ final class SnippetStore: ObservableObject {
                    .prefix(storedLength))
     }
 
-    /// Debounced full rewrite — the store is small (a few hundred bytes per
-    /// viewed message) and append-heavy, so a whole-file write every couple of
-    /// seconds of activity is the simple correct thing.
-    private func schedulePersist() {
-        persistTask?.cancel()
-        persistTask = Task { [weak self] in
-            try? await Task.sleep(for: .seconds(2))
-            guard let self, !Task.isCancelled else { return }
-            if let data = try? JSONEncoder().encode(self.cache) {
-                try? data.write(to: self.storeURL, options: .atomic)
-            }
+    /// Row-level, off-main persistence — what replaced the debounced
+    /// whole-file rewrite (encoding a ~10MB dictionary on the main actor
+    /// every couple of seconds of activity).
+    private func persistRows(_ rows: [String: String]) {
+        let id = UUID()
+        let db = self.db
+        pendingWrites[id] = Task { [weak self] in
+            await db.insertIgnoring(rows)
+            self?.pendingWrites[id] = nil
         }
     }
 }
+
+/// The snippet store's SQLite sidecar — raw SQLite3 in WAL mode, modeled on
+/// `VaultStore`/`ContactsStore`. One table, message-id keyed; write-once is
+/// INSERT OR IGNORE (message bodies are immutable — the first snippet is the
+/// right one forever). Lives in Application Support next to the store it
+/// replaced.
+actor SnippetDB {
+    private let url: URL
+    private var db: OpaquePointer?
+
+    private static let schema = """
+    PRAGMA journal_mode = WAL;
+    PRAGMA synchronous  = NORMAL;
+
+    CREATE TABLE IF NOT EXISTS snippets (
+      message_id TEXT PRIMARY KEY,
+      snippet    TEXT NOT NULL
+    );
+    """
+
+    init(url: URL) { self.url = url }
+
+    private func ensureOpen() -> OpaquePointer? {
+        if let db { return db }
+        var handle: OpaquePointer?
+        guard sqlite3_open(url.path, &handle) == SQLITE_OK, let opened = handle else {
+            if let handle { sqlite3_close(handle) }
+            return nil
+        }
+        sqlite3_exec(opened, Self.schema, nil, nil, nil)
+        db = opened
+        return opened
+    }
+
+    /// Batch write-once insert — one transaction per batch, existing rows
+    /// kept (the first write wins, cache and DB agreeing by construction).
+    func insertIgnoring(_ rows: [String: String]) {
+        guard !rows.isEmpty, let db = ensureOpen() else { return }
+        sqlite3_exec(db, "BEGIN IMMEDIATE", nil, nil, nil)
+        var stmt: OpaquePointer?
+        let sql = "INSERT OR IGNORE INTO snippets (message_id, snippet) VALUES (?, ?)"
+        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {
+            sqlite3_exec(db, "ROLLBACK", nil, nil, nil)
+            return
+        }
+        defer { sqlite3_finalize(stmt) }
+        for (mid, snippet) in rows {
+            sqlite3_bind_text(stmt, 1, mid, -1, SQLITE_TRANSIENT)
+            sqlite3_bind_text(stmt, 2, snippet, -1, SQLITE_TRANSIENT)
+            sqlite3_step(stmt)
+            sqlite3_reset(stmt)
+            sqlite3_clear_bindings(stmt)
+        }
+        sqlite3_exec(db, "COMMIT", nil, nil, nil)
+    }
+
+    /// The prewarm's one full read — a single table scan off the main actor,
+    /// replacing the launch-time whole-file JSON decode.
+    func all() -> [String: String] {
+        guard let db = ensureOpen() else { return [:] }
+        var stmt: OpaquePointer?
+        guard sqlite3_prepare_v2(db, "SELECT message_id, snippet FROM snippets",
+                                 -1, &stmt, nil) == SQLITE_OK else { return [:] }
+        defer { sqlite3_finalize(stmt) }
+        var out: [String: String] = [:]
+        while sqlite3_step(stmt) == SQLITE_ROW {
+            if let mid = sqlite3_column_text(stmt, 0),
+               let snippet = sqlite3_column_text(stmt, 1) {
+                out[String(cString: mid)] = String(cString: snippet)
+            }
+        }
+        return out
+    }
+}
+
+private let SQLITE_TRANSIENT = unsafeBitCast(-1, to: sqlite3_destructor_type.self)

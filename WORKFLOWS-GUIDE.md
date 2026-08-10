@@ -13,10 +13,14 @@ how-to.
 
 A workflow an agent creates always arrives **switched off**, badged "Needs
 review," in Settings ▸ Workflows. Nothing runs until you read the
-plain-English summary and flip it on — same as "an agent can never send mail
-on your behalf." Once a workflow can reach outside your Mac (a webhook, or the
-assistant model), turning it on asks you, once, exactly what leaves, where it
-goes, and how much — and you can revoke that at any time by disabling the
+plain-English summary and say yes — by flipping it on in Settings, or by
+telling the agent to turn it on in chat (the agent must relay the summary,
+get your explicit yes, and only then call the enable tool — it's built to
+refuse a preemptive enable). Same as "an agent can never send mail on your
+behalf." Once a workflow can reach outside your Mac (a webhook, or the
+assistant model), turning it on always goes through Settings: the app asks
+you, once, exactly what leaves, where it goes, and how much — an agent can
+never make that grant — and you can revoke it at any time by disabling the
 workflow. And your explicit not-spam click always outranks a workflow rule:
 a workflow's Mark spam quietly skips any message you've rescued yourself.
 
@@ -48,6 +52,16 @@ what a condition matches, paste it into the search bar and look. Every
 trigger except "A reminder fires" (which is scoped to the one message that
 woke) and "Run Workflow ▸" (which is scoped to your selection) evaluates this
 condition to decide what to act on.
+
+One safety rail: **a condition never matches mail sitting in your Trash or
+Spam folders** — a broad workflow can't drag deleted or spam-filed messages
+back out. If you *want* a workflow to reach in there, say so in the
+condition: name a folder (`folder:…`), scope with `in:trash` / `in:spam`
+("only mail in that place"), or add `with:trash` / `with:spam` ("normal
+search, but include the mail that's usually hidden"). The same terms work in
+the search bar and in Nests — `from:boss@example.com with:spam` makes a Nest
+that keeps showing an important sender even when the spam filter eats their
+mail.
 
 ## Actions — what a workflow does
 
@@ -197,15 +211,21 @@ says '23 messages over the last 4 days' then I want to ask it for a preview
    count, a day-by-day breakdown, and a small sample of real matches. No mail
    is touched.
 2. Claude calls **`upsert_workflow`** to create it. It's saved **disabled**,
-   badged "Needs review." Claude tells you to go look at it in Settings ▸
-   Workflows.
-3. You read the plain-English summary and flip it on — this is also where
-   you'd approve any webhook host or model budget it needs.
+   badged "Needs review." Claude relays the plain-English summary.
+3. You say yes — either by flipping it on in Settings ▸ Workflows, or by
+   telling Claude "turn it on," after which it calls **`enable_workflow`**
+   (the tool refuses unless Claude passes `confirm: true`, which it may only
+   do after your explicit yes). If the workflow needs a webhook host or a
+   model budget, only Settings can grant that — Claude gets a refusal that
+   says so, and you approve it in the app, which shows you exactly what
+   would leave your Mac. Enabling never touches existing mail.
 4. Claude calls **`test_workflow`** again, this time with a `scope` (e.g. "the
    last 30 days") — the exact dry run for what it's about to apply.
-5. Claude calls **`apply_workflow`** with that same scope — it runs for real,
-   for exactly that bounded set, logged and undoable as one ⌘Z.
+5. You give the go-ahead, and Claude calls **`apply_workflow`** with that
+   same scope and `confirm: true` — it runs for real, for exactly that
+   bounded set, logged and undoable as one ⌘Z.
 
 An agent can never skip straight to step 5: `apply_workflow` refuses outright
-if the workflow isn't enabled yet, and a `scope` is mandatory — there's no
-"apply to everything" without you having seen the number first.
+if the workflow isn't enabled yet, refuses without your relayed `confirm`,
+and a `scope` is mandatory — there's no "apply to everything" without you
+having seen the number and said yes first.

@@ -37,6 +37,19 @@ and Claude creates it through the MCP server. You review and enable it.
    MCP tools use. It already does AND/OR/NOT/parens/regex, and every LLM that
    can drive Vireo's `search_mail` can already write one. Testability for free:
    paste the condition into the search bar and SEE what matches.
+   **Conditions never match mail living in a Trash or Spam/Junk folder unless
+   they explicitly opt in** (RULED 2026-08-01, after a retroactive
+   `from:*chewy*` apply resurrected never-read mail out of Trash — externally
+   deleted mail carries no `deleted` tag, so only its folder identifies it).
+   The opt-in is the condition "specifically stating" it wants that mail:
+   naming a folder (`folder:`/`path:`), scoping with `in:trash`/`in:spam`
+   (only that place), or revealing with `with:trash`/`with:spam` (normal
+   scope plus the normally-hidden mail). The guard is a folder exclusion
+   composed once in `workflowMatchSelector`
+   (`AppState.trashSpamExclusion` — pure, tested), so every automatic
+   trigger slice, the preview pane, MCP `test_workflow`, and retroactive
+   apply all share it. Sent-role folders are deliberately NOT excluded — the
+   `messageSent` trigger lives there.
 2. **Actions are the existing verbs.** Move/archive/tag/flag/read run through
    AppState's triage machinery on the mail-events bus — undo, spam training,
    assistant reconcile, and the activity log all keep working. A workflow is
@@ -47,8 +60,13 @@ and Claude creates it through the MCP server. You review and enable it.
 4. **Agents propose, the user disposes.** A workflow created via MCP arrives
    **disabled** with a pending-review flag. Vireo surfaces it (badge on
    Settings ▸ Workflows + a banner); the user reads the plain-English summary
-   and clicks Enable. No standing automation ever starts running because an
-   LLM said so. (Same posture as "agents can never send mail".)
+   and enables it — by clicking Enable in Settings, or by telling the agent
+   to in chat, in which case the agent relays the summary and calls
+   `enable_workflow` with `confirm: true` only after the user's explicit yes
+   (a workflow that still needs a webhook-host or model-call grant refuses:
+   those grants are Settings-only). No standing automation ever starts
+   running because an LLM said so — the yes is always the human's. (Same
+   posture as "agents can never send mail".)
 5. **Nothing leaves the machine without opt-in, ever.** The `webhook` action is
    the one egress: each distinct host is authorized once, explicitly, at
    enable time, and every firing is logged. SECURITY.md gains a row.
@@ -108,12 +126,63 @@ v1 shipped ONE trigger; the enum exists so more slot in without migration.
 
 `messageReceived` semantics (the NestNotifier/pipeline machinery, generalized):
 - Evaluated once per index tick over the lastmod window (the splice pipeline
-  already computes changed threads — reuse it; no whole-store rescans).
+  already computes changed threads — reuse it; no whole-store rescans) —
+  **ANDed with the `vireo::fresh` arrival marker since 0.0.58** (stamped by
+  `new.tags` on messages genuinely new to the store, stripped once the
+  tick's consumers run). The lastmod window alone fired on RETAGS: the v4
+  re-screen heal bumped 90k old messages into every workflow's window and
+  notify pipelines announced weeks-old mail (field find 2026-08-04).
+  Consequences: mass retags of any origin can never impersonate arrivals;
+  and an adoption re-inboxing a KNOWN message no longer fires
+  `messageReceived` (it isn't new to the store — the spec's own words).
+  Nest notifications consume the same marker (NestNotifier).
+- **Two-phase since 0.0.57 (no-flash filing; whole-firing shape owner-ruled
+  2026-08-03).** Phase one is the *visibility sweep*: the same arrival pass
+  run inline inside the index tick BEFORE the `inboxVersion` bump, so a
+  workflow-filed arrival never appears in the inbox (Apple Mail files rules
+  before the inbox shows the message; so do we). The sweep runs WHOLE
+  firings — not split halves — for workflows without `llm` actions: verb tag
+  writes are awaited, webhook transport detaches (guards/budget/receipt
+  still spend inline), notify banners keep their deferred `{{summary}}`
+  transport, and captures never retry via the sync chain (the sweep runs
+  inside it). Phase two is the detached pass, unchanged: it completes
+  everything the sweep deferred — llm workflows (a model gate deciding
+  visibility can't be pre-render, so those still flash), backfill-sized
+  ticks (≥ `workflowArrivalCap` fresh ids abort the sweep wholesale, before
+  any markSeen — render latency outranks the polish), overlapped passes
+  (the sweep skips rather than waits), and an unstopped llm workflow's
+  later-in-array successors on a message (its gate may stop them; the pass
+  re-walks that message in array order). The sweep never primes and never
+  advances watermarks — the pass stays the sole watermark owner, so an
+  interrupted sweep loses nothing; the seen-ring (marked by whichever phase
+  executes) keeps at-most-once, receipts stay one per firing stamped
+  `arrival`, and undo stays one ⌘Z group per firing.
 - **Once per message per workflow.** A persisted seen-watermark
   (`workflow-state.json`: per-workflow lastmod + recent message-id ring)
   guarantees at-most-once even across relaunches. First pass after enabling
   primes silently (no retroactive storm over 87k messages — the NestNotifier
   lesson).
+- **The offline gap fires; downloads don't (0.0.64, RULED 2026-08-08).**
+  Arrival windows come from each workflow's PERSISTED watermark alone —
+  across relaunches — so mail that arrived while Vireo was closed still gets
+  "Email is received" processing (and no-flash filing, via the sweep) on the
+  next launch's catch-up sync. The pre-0.0.64 session fire-floor
+  re-armed at every launch and silently swallowed exactly that gap (field
+  find 2026-08-08: the Medium digest filed at 8:10 every morning the app was
+  running, stranded in the inbox the one morning it wasn't). What suppresses
+  instead (`WorkflowStateStore` settle state, both persisted):
+  an UNSETTLED store — first-ever download, pre-0.0.64 upgrade (one last
+  gap adopts silently at update, then it settles), or a rebuilt index's new
+  dbUUID — and an open account-add **backfill window**
+  (`beginBackfillWindow`, survives quitting mid-download). Both adopt every
+  window silently while watermarks advance; the settle (`recordSettle`, at
+  afterSync's floor-arming moment) fast-forwards marks THEN stamps — the
+  order is the race-freedom. The storm guards are unchanged and carry the
+  load the floor used to: `vireo::fresh` keeps retag storms out of the
+  mark-to-now window, `workflowArrivalCap` keeps mass imports out, and the
+  dbUUID check re-primes rebuilt indexes. Visible consequence, intended: a
+  notify workflow now banners at launch for matching mail that arrived while
+  closed (batched per workflow per tick, capped).
 - A message can match several workflows: they run in array order;
   `stopProcessing` short-circuits (Mail.app rules semantics).
 - **Drafts never fire workflows** (RULED 2026-07-12): both index-driven
@@ -151,10 +220,13 @@ executor, never the index tick):
   `schedule` key means the deterministic fallback (daily 09:00), and a missing
   `kind` means daily. UI: the trigger picker's "Every day at a time" + an At
   field; MCP `upsert_workflow` validates kind and time.
-- **Store slice: the whole store.** A scheduled evaluation re-asks the
-  CONDITION (which carries its own constraints — `is:unread`, `date:..7d`);
-  no arrival scoping, because a retention sweep's whole point is matching mail
-  that arrived long ago. Standard exclusions (deleted/spam) still apply.
+- **Store slice: the whole store** — minus Trash/Spam folders. A scheduled
+  evaluation re-asks the CONDITION (which carries its own constraints —
+  `is:unread`, `date:..7d`); no arrival scoping, because a retention sweep's
+  whole point is matching mail that arrived long ago. Standard exclusions
+  (deleted/spam tags) still apply, and so does the trash/spam FOLDER guard
+  (§1): a sweep never touches mail living in Trash or Spam unless its
+  condition opts in with `folder:`/`in:trash`/`in:spam`/`with:…`.
 - **At-most-once per window, dedupe BY window.** Each run covers one slot
   (that day's fire time). The slot is recorded — and the per-window acted ring
   reset — BEFORE acting (`WorkflowStateStore.beginScheduledRun`), so a
@@ -305,6 +377,16 @@ model, and the preview pane never simulates one.
   action logs and CONTINUES to the next (a dead Slack hook must not strand
   the move). Exception: if `move` fails, dependent later actions still run —
   they're message-scoped, not folder-scoped.
+- **Sweep vs pass (0.0.57):** an arrival firing executes in whichever phase
+  reaches it first (§3's two-phase `messageReceived`), and exactly one of
+  them — the sweep marks the seen-ring before executing, so the pass's
+  `hasSeen` filter skips swept messages; a swept firing is never split, so
+  nothing here changes: one receipt (origin `arrival`), one runID / ⌘Z
+  group, same verb path. The only observable differences in a swept firing:
+  it completed before the message could render, and a `webhook` receipt
+  reads "(sending)" — transport detached so the render edge never sits
+  behind a 10s attempt; late failures still land via the retry chain's
+  failure receipts.
 - **Loop safety:** actions do not re-trigger workflows. The seen-set is
   checked before evaluation, and workflow-initiated tag/move changes are
   attributed (`source: workflow`) on the mail-events bus so the engine skips
@@ -349,15 +431,19 @@ New tools (all behind the existing opt-in server + its auth token):
 |---|---|
 | `list_workflows`   | Full definitions + enabled/pending state + recent activity counts |
 | `upsert_workflow`  | Create/update. Validates schema, compiles the condition, resolves folder names, rejects unknown actions. **Created/updated workflows are DISABLED + pending-review** — the response says so and tells the agent to direct the user to Settings ▸ Workflows |
-| `delete_workflow`  | Only workflows with `source: "mcp"`; user-created ones refuse |
+| `delete_workflow`  | Only workflows with `source: "mcp"`; user-created ones refuse. Requires `confirm: true` — the user may have edited it since the agent created it (agents ask before destroying anything) |
 | `test_workflow`    | Dry-run: evaluates the SAME condition × trigger slice a real firing sees (`workflowMatchSelector`) and returns the true total match count, a daily histogram (last 7 days + older), a small sample (date/from/subject), and the static action plan. No side effects. The agent's self-check loop — same evaluation the UI preview pane (§7) renders. Works on enabled AND disabled workflows |
-| `apply_workflow`   | v1.5, rescoped 0.0.38: retroactive apply over a scoped slice of existing matches (§9 item 2, §6.1 below). Requires the workflow to be USER-ENABLED already, and requires an explicit `scope` (max_messages / newer_than_days / message_ids) — no confirm handshake; naming the scope IS the confirmation |
+| `apply_workflow`   | v1.5, rescoped 0.0.38: retroactive apply over a scoped slice of existing matches (§9 item 2, §6.1 below). Requires the workflow to be ENABLED already, an explicit `scope` (max_messages / newer_than_days / message_ids), **and `confirm: true`** — the user's explicit go-ahead relayed from conversation. Naming the scope is no longer the confirmation by itself |
+| `enable_workflow`  | Flips an existing workflow ON — only with the user's relayed yes (`confirm: true` required; without it the error tells the model to ask the user first) and only when enabling needs NO new grant. A workflow still needing webhook-host or model-budget consent gets a structured refusal (`webhook_consent_needed` / `llm_consent_needed`) naming Settings ▸ Workflows — those grants are Settings-only. Enabling primes the watermark; nothing fires retroactively |
+| `disable_workflow` | Flips a workflow OFF — no confirm handshake (turning automation off is the conservative direction). Routes through the same state path as the Settings toggle, so the watermark drops and re-enabling never back-fires over the disabled stretch |
 | `run_workflow`     | Shipped 0.0.39: runs an ENABLED workflow on an explicit `message_ids` list — the manual "Run Workflow ▸" origin over MCP (macro semantics: condition not re-evaluated, repeatable, no seen-set; refuses disabled workflows, unlike the in-app context menu) |
 
 Authoring flow Claude follows: `test_workflow` the condition → refine →
-`upsert_workflow` → tell Matt "review and enable in Settings ▸ Workflows" →
-once enabled, `test_workflow` again (now scoped) to confirm impact →
-`apply_workflow` with that same scope.
+`upsert_workflow` → relay the summary; Matt enables in Settings ▸ Workflows,
+or says "turn it on" and Claude calls `enable_workflow` with `confirm: true`
+(webhook/model grants stay Settings-only) → once enabled, `test_workflow`
+again (now scoped) to confirm impact → ask Matt, then `apply_workflow` with
+that same scope and `confirm: true`.
 
 ### 6.1 MCP three-step flow (SHIPPED 0.0.38)
 
@@ -381,14 +467,19 @@ to run the workflow." The three MCP calls that answer that, in order:
    ids from step 1's `sample`) — "here's the dry run for exactly what I'm
    about to run." Same read-only contract; the selector is the identical one
    `apply_workflow` would use with that same scope object.
-3. **`apply_workflow`**, id + that same `scope` — runs it for real, through
-   `AppState.applyWorkflowRetroactively` (`origin: .apply`), the same
-   executor the Settings ▸ Workflows "Apply" button and the retroactive-apply
-   caps use (§9 item 2): 2,000 messages / 20 webhooks / 20 llm calls per apply,
-   daily llm budget respected, every firing logged. **Requires the workflow
-   to be enabled** — a disabled workflow gets a structured `refused` reply
-   naming Settings ▸ Workflows, never a way to apply around the enable
-   gate (that's also where webhook-host and model-call consent live). The
+3. **`apply_workflow`**, id + that same `scope` + `confirm: true` — runs it
+   for real, through `AppState.applyWorkflowRetroactively` (`origin: .apply`),
+   the same executor the Settings ▸ Workflows "Apply" button and the
+   retroactive-apply caps use (§9 item 2): 2,000 messages / 20 webhooks /
+   20 llm calls per apply, daily llm budget respected, every firing logged.
+   **Requires the user's explicit go-ahead in conversation** — without
+   `confirm: true` the tool refuses and tells the model to ask first; the
+   scope alone stopped being the confirmation when `enable_workflow` landed.
+   **Requires the workflow to be enabled** — a disabled workflow gets a
+   structured `refused` reply naming the enable paths (Settings ▸ Workflows,
+   or `enable_workflow` with the user's relayed yes), never a way to apply
+   around the enable gate (webhook-host and model-call consent live in
+   Settings only). The
    response states the true `matched_in_scope` count, `applied` (post-cap),
    per-action `action_tallies`, and `skipped` reasons — silent truncation is
    forbidden: a scope matching more than the cap says so explicitly
@@ -397,6 +488,10 @@ to run the workflow." The three MCP calls that answer that, in order:
 `scope` composes with the workflow's condition via **AND only** — it can
 narrow what runs, never widen it. `message_ids` still has to pass the
 condition (an id that no longer matches is dropped, not force-run).
+An apply also rides the trash/spam folder guard (§1): a retroactive run
+never drags mail out of Trash or Spam folders unless the condition opted in
+(`folder:`/`in:trash`/`in:spam`/`with:…`) — the resurrection incident that
+ruled this was precisely an apply.
 `max_messages` is a ceiling on the query's `limit`, not a match filter, so
 `test_workflow`'s `total_matches` (unbounded by `max_messages`) and
 `apply_workflow`'s `matched_in_scope` can legitimately exceed what actually
@@ -476,6 +571,13 @@ How it landed (`PipelineWorkflowMigration`):
    (§10). The newsletter-digest trigger is the most requested non-arrival shape;
    it drags in timer infra + dedupe-by-window, and reuses the batched-notify path
    shipped in 0.0.37 (§8). SHIPPED 0.0.38 — semantics in §3.
+5. **Mail that arrived while Vireo was closed fires arrival workflows.**
+   RULED (Matt, 2026-08-08): "once we have that timestamp set and the initial
+   sync is complete, use it — if messages arrived after it, they get the
+   workflows, even if Vireo was totally closed." The timestamp IS the
+   persisted per-workflow watermark; suppression became explicit persisted
+   state (unsettled store / account-add backfill window) instead of a
+   session floor. SHIPPED 0.0.64 — semantics in §3's offline-gap bullet.
 
 ## 10. Sequencing
 

@@ -43,6 +43,19 @@ rule, not a preference).
 Never launch a second Vireo against the real maildir (SingleInstanceLock exists
 because a dev build beside the release corrupted state once).
 
+## Release branches
+
+Version work lands on a **release branch**, never directly on `main`. For version
+`X.Y.Z`, cut `release/X.Y.Z` off `main` and push *that* branch; open its MR to
+`main` only when the version is ready to ship (merge → CI green → cut). When a
+version's changes want scoping into independent, separately-reviewable pieces,
+branch `feat/X.Y.Z-<slug>` off the release branch and merge each back into
+`release/X.Y.Z` — still nothing straight to `main`. `main` stays protected +
+FF-only; `release/X.Y.Z` is the integration point. Dotted versions match the
+tags/appcast/ReleaseNotes; sub-features live under `feat/` so they never collide
+with the `release/X.Y.Z` ref (a `release/X.Y.Z/...` child ref can't exist while
+`release/X.Y.Z` does).
+
 ## The ten rules agents break most often
 
 1. Code that runs without a user gesture passes `lane: .background` on every
@@ -65,11 +78,15 @@ because a dev build beside the release corrupted state once).
    against real config/mail. Run the unit suite before declaring done.
 10. **Never commit to `main` — it is protected on starfish, the source of
     truth.** Every change, including the maintainers', lands via a feature
-    branch + a **starfish merge request**, merged only after GitHub Actions
-    is green on the branch (`github` is the CI mirror — no runner on
-    starfish). Branch (`git switch -c <type>/<slug>`), commit, push the
-    branch to BOTH remotes (`origin` = starfish, `github`), open the MR on
-    starfish. After a merge, sync the mirror: `git push github main`.
+    branch + a **starfish merge request**, merged only after CI is green on
+    the branch. CI runs on starfish's own **self-hosted macOS runner** (a Tart
+    VM, tag `macos`); `.gitlab-ci.yml` is the pipeline. Branch
+    (`git switch -c <type>/<slug>`), commit, push to `origin` (starfish), open
+    the MR. MRs **squash to one commit** onto a **fast-forward-only** linear
+    `main` — put the full rationale in the MR description (the squash message
+    defaults to the MR title), and rebase if the branch falls behind. (GitHub
+    Actions was the stopgap CI while starfish had no runner — it returns when
+    Vireo open-sources.)
 
 ## Conventions
 

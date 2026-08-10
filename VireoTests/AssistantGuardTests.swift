@@ -192,10 +192,12 @@ final class AssistantGuardTests: XCTestCase {
         XCTAssertEqual(log.byMessage["fresh@x"]?.resolved, true)
     }
 
-    func test_userDecisionSurvivesReload() {
+    func test_userDecisionSurvivesReload() async {
         let first = LLMActivityLog()
         first.setUserDecision(messageID: "m@x", spam: false)
-        let reloaded = LLMActivityLog()   // re-reads llm-verdicts.json
+        await first.flushPendingWrites()             // row write commits (0.0.64 SQLite store)
+        let reloaded = LLMActivityLog()              // re-reads the row store
+        await reloaded.ready()                       // prewarm is async since 0.0.64
         XCTAssertEqual(reloaded.byMessage["m@x"]?.verdict, "ham")
         XCTAssertEqual(reloaded.byMessage["m@x"]?.userDecided, true)
     }
@@ -209,6 +211,73 @@ final class AssistantGuardTests: XCTestCase {
         log.record(verdict("spam", summary: "Weekly recipes newsletter"))
         XCTAssertEqual(log.byMessage["m@x"]?.verdict, "ham")
         XCTAssertEqual(log.byMessage["m@x"]?.summary, "Weekly recipes newsletter")
+    }
+
+    private func trusted(mid: String = "m@x", summary: String?, kind: String?) -> LLMActivity {
+        LLMActivity(date: Date(), from: "a@b.com", subject: "s", messageID: mid,
+                    model: "test", verdict: "trusted", confidence: nil, category: nil,
+                    reason: "trusted sender", latencyMs: 1, applied: false,
+                    summary: summary, kind: kind)
+    }
+
+    func test_trustedReReviewMergesOntoUserHam() {
+        // The Not-Spam rescue flow (field find 2026-08-06): the user rescues a
+        // flagged message, then the trusted re-review lands its summary + kind.
+        // The old guard discarded that wholesale — the row wore the STALE SPAM
+        // REASON forever, with no flock glyph. A trusted result AGREES with the
+        // user's ham call, so it must merge: fresh summary/kind/reason adopted,
+        // verdict and userDecided untouched.
+        let log = LLMActivityLog()
+        log.record(LLMActivity(date: Date(), from: "a@b.com", subject: "s",
+                               messageID: "m@x", model: "test", verdict: "spam",
+                               confidence: 0.9, category: nil,
+                               reason: "unsolicited promo blast", latencyMs: 1,
+                               applied: false))
+        log.setUserDecision(messageID: "m@x", spam: false)      // the rescue
+        log.record(trusted(summary: "Getaway ideas for Spring Green",
+                           kind: "notification"))                // the re-review
+        let e = log.byMessage["m@x"]
+        XCTAssertEqual(e?.verdict, "ham", "the user's call is untouched")
+        XCTAssertEqual(e?.userDecided, true)
+        XCTAssertEqual(e?.summary, "Getaway ideas for Spring Green")
+        XCTAssertEqual(e?.kind, "notification", "the flock glyph's source")
+        XCTAssertEqual(e?.reason, "trusted sender", "the stale spam reason is gone")
+    }
+
+    func test_rescuedWithoutKind_selectsOnlyDroppedRescues() {
+        // The launch heal's roster: user-ham entries with no kind = rescues whose
+        // trusted re-review was dropped by the 0.0.59/0.0.60 races. Everything
+        // else — completed re-reviews, user-spam calls, automatic hams — stays out.
+        let log = LLMActivityLog()
+        log.record(verdict("spam", mid: "drop@x"))
+        log.setUserDecision(messageID: "drop@x", spam: false)      // rescue, review dropped
+        log.record(verdict("spam", mid: "done@x"))
+        log.setUserDecision(messageID: "done@x", spam: false)
+        log.record(trusted(mid: "done@x", summary: "s", kind: "newsletter"))  // completed
+        log.record(verdict("ham", mid: "spam@x"))
+        log.setUserDecision(messageID: "spam@x", spam: true)       // user said SPAM
+        log.record(verdict("ham", mid: "auto@x"))                  // automatic, not a rescue
+        XCTAssertEqual(log.rescuedWithoutKind(), ["drop@x"])
+    }
+
+    func test_trustedReReviewNeverFollowsUserSpam_orOverridesUserFlock() {
+        let log = LLMActivityLog()
+        // User said SPAM: a trusted entry contradicts — discarded wholesale.
+        log.record(verdict("ham", mid: "s@x"))
+        log.setUserDecision(messageID: "s@x", spam: true)
+        log.record(trusted(mid: "s@x", summary: "nope", kind: "newsletter"))
+        XCTAssertEqual(log.byMessage["s@x"]?.verdict, "spam")
+        XCTAssertNil(log.byMessage["s@x"]?.kind)
+
+        // User chose the Flock: the merge adopts summary but keeps their kind.
+        log.record(verdict("spam", mid: "k@x"))
+        log.setUserDecision(messageID: "k@x", spam: false)
+        log.setUserKind(messageID: "k@x", slug: "personal")
+        log.record(trusted(mid: "k@x", summary: "fresh", kind: "newsletter"))
+        XCTAssertEqual(log.byMessage["k@x"]?.kind, "personal",
+                       "a user-chosen Flock outranks the re-review")
+        XCTAssertEqual(log.byMessage["k@x"]?.kindUserDecided, true)
+        XCTAssertEqual(log.byMessage["k@x"]?.summary, "fresh")
     }
 
     func test_normalReviewStillReplaces() {

@@ -135,6 +135,39 @@ final class AssistantBadgeTests: XCTestCase {
         XCTAssertEqual(badge?.summary, "Your package shipped")
     }
 
+    // MARK: forRow — the Flock glyph that leads the summary line
+
+    func test_forRow_flockGlyphWhenFlocksOnAndKindNestable() {
+        var a = activity(verdict: "ham", summary: "Order total $42")
+        a.kind = "receipt"
+        let badge = AssistantBadge.forRow(entry: a, isTrusted: false, line: "Order total $42",
+                                          isQueued: false, isWorking: false, badgesHidden: false,
+                                          flocksEnabled: true)
+        XCTAssertEqual(badge?.flockKind, .receipt)
+    }
+
+    func test_forRow_noFlockGlyphWhenFlocksOff() {
+        var a = activity(verdict: "ham", summary: "x")
+        a.kind = "receipt"
+        let badge = AssistantBadge.forRow(entry: a, isTrusted: false, line: "x",
+                                          isQueued: false, isWorking: false, badgesHidden: false,
+                                          flocksEnabled: false)
+        XCTAssertNil(badge?.flockKind)
+    }
+
+    func test_forRow_noFlockGlyphForOtherOrMissingKind() {
+        var withOther = activity(verdict: "ham", summary: "x")
+        withOther.kind = "other"   // non-nestable → no glyph
+        XCTAssertNil(AssistantBadge.forRow(entry: withOther, isTrusted: false, line: "x",
+                                           isQueued: false, isWorking: false, badgesHidden: false,
+                                           flocksEnabled: true)?.flockKind)
+        // No kind at all → no glyph.
+        XCTAssertNil(AssistantBadge.forRow(entry: activity(verdict: "ham", summary: "x"),
+                                           isTrusted: false, line: "x",
+                                           isQueued: false, isWorking: false, badgesHidden: false,
+                                           flocksEnabled: true)?.flockKind)
+    }
+
     func test_forRow_queuedShowsTheWaitingDot() {
         let badge = AssistantBadge.forRow(entry: nil, isTrusted: false, line: "Your package shipped",
                                           isQueued: true, isWorking: false, badgesHidden: false)

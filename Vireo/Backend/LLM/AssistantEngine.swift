@@ -55,10 +55,13 @@ final class AssistantEngine: ObservableObject {
     private let notmuch: NotmuchClient
     private let llmActivity: LLMActivityLog
     private let senderRules: SenderRuleStore
+    private let senderKinds: SenderKindStore
     private let folders: FolderStore
     private let hooks: Hooks
     /// See catchUpAssistant: errored mail re-queues once per launch.
     private var requeuedErrorsThisLaunch = false
+    /// See healDroppedRescues: dropped Not-Spam re-reviews heal once per launch.
+    private var healedRescuesThisLaunch = false
     /// See catchUpAssistant: the spam-detection-off skip logs once per launch.
     private var loggedSpamDetectionOff = false
     /// See catchUpAssistant: the empty-window state logs once per launch.
@@ -76,11 +79,13 @@ final class AssistantEngine: ObservableObject {
     private var correctionsMigrated = false
 
     init(notmuch: NotmuchClient, llmActivity: LLMActivityLog,
-         senderRules: SenderRuleStore, folders: FolderStore, hooks: Hooks,
+         senderRules: SenderRuleStore, senderKinds: SenderKindStore,
+         folders: FolderStore, hooks: Hooks,
          corrections: CorrectionStore = CorrectionStore()) {
         self.notmuch = notmuch
         self.llmActivity = llmActivity
         self.senderRules = senderRules
+        self.senderKinds = senderKinds
         self.folders = folders
         self.hooks = hooks
         self.corrections = corrections
@@ -183,7 +188,11 @@ final class AssistantEngine: ObservableObject {
                       },
                       onAbstain: { [weak self] mid in
                           await self?.markReviewedWithoutVerdict(messageID: mid)
-                      })
+                      },
+                      onKind: { [weak self] mid, slug in
+                          await self?.applyKindTag(messageID: mid, slug: slug)
+                      },
+                      senderKinds: senderKinds.snapshot())
     }
 
     // MARK: - The sender-rule gate
@@ -243,6 +252,31 @@ final class AssistantEngine: ObservableObject {
                                lane: .background)
     }
 
+    /// Persist a message's mail-KIND as its `kind/<slug>` notmuch tag — the durable,
+    /// queryable signal behind the Flocks. Mutually exclusive: a message has at most
+    /// one kind, so every other `kind/*` tag is cleared in the same write. `slug` is
+    /// already a validated MailKind raw value (the classifier never reports `.other`).
+    func applyKindTag(messageID mid: String, slug: String) async {
+        let others = MailKind.allCases.map(\.tag).filter { $0 != "kind/\(slug)" }
+        // Automatic path: never clobber a hand-chosen Flock (`kind-user`), and never
+        // write a kind onto spam/trashed mail — a ham→spam re-review would otherwise
+        // leave a stale `kind/*` behind (invisible in flocks, but wrong).
+        try? await notmuch.tag(add: ["kind/\(slug)"], remove: others,
+                               matching: NotmuchClient.idTerm(mid)
+                                   + " and not tag:kind-user and not tag:spam and not tag:deleted",
+                               lane: .background)
+    }
+
+    /// The user's explicit Flock choice — ground truth. Interactive lane (a gesture),
+    /// mutually exclusive, and stamped `kind-user` so no automatic pass overwrites it.
+    /// Also records the choice in the durable store (so it survives a maildir re-download).
+    func userSetKind(messageID mid: String, kind: MailKind) async {
+        let others = MailKind.allCases.map(\.tag).filter { $0 != kind.tag }
+        try? await notmuch.tag(add: [kind.tag, "kind-user"], remove: others,
+                               matching: NotmuchClient.idTerm(mid))   // interactive lane (default)
+        llmActivity.setUserKind(messageID: mid, slug: kind.rawValue)
+    }
+
     /// Watermark an ABSTAINED message (the model declined its content — a
     /// guardrail trip, an unsupported language) as seen WITHOUT a verdict:
     /// `llm-reviewed` only. No `llm-spam`/`llm-ham` — an abstention is not a
@@ -287,7 +321,70 @@ final class AssistantEngine: ObservableObject {
         if healed > 0 {
             DebugLog.log("assistant: healed \(healed) already-reviewed message(s) from the verdict store — no model calls")
         }
+        // Re-apply Flock tags too: a maildir re-download erases `kind/*` like it does
+        // `llm-*`. Bucket by kind and batch — no model calls. Legacy entries (pre-kind
+        // field) fold their old free-text category through the normalizer.
+        await reapplyKindTags(ids)
         return virgin
+    }
+
+    /// Batch-apply the `kind/<slug>` tag for each id whose stored verdict implies a
+    /// nestable kind — shared by heal (after a tag wipe) and the one-time backlog
+    /// backfill. No model calls; mutually exclusive per message.
+    func reapplyKindTags(_ ids: [String]) async {
+        var auto: [String: [String]] = [:]     // model / legacy kinds
+        var user: [String: [String]] = [:]     // user-chosen (re-stamped kind-user)
+        for mid in ids {
+            guard let entry = llmActivity.byMessage[mid],
+                  let slug = Self.persistedKindSlug(entry) else { continue }
+            if entry.kindUserDecided == true { user[slug, default: []].append(mid) }
+            else { auto[slug, default: []].append(mid) }
+        }
+        for (slug, mids) in user { await applyKindBucket(slug, mids, userDecided: true) }
+        for (slug, mids) in auto { await applyKindBucket(slug, mids, userDecided: false) }
+    }
+
+    /// Batch-tag one kind slug over `mids` (200/write). Automatic writes never clobber a
+    /// `kind-user` message; user-decided writes re-stamp `kind-user` unconditionally.
+    private func applyKindBucket(_ slug: String, _ mids: [String], userDecided: Bool) async {
+        let others = MailKind.allCases.map(\.tag).filter { $0 != "kind/\(slug)" }
+        let add = userDecided ? ["kind/\(slug)", "kind-user"] : ["kind/\(slug)"]
+        for start in stride(from: 0, to: mids.count, by: 200) {
+            var sel = AppState.idSelector(Array(mids[start..<min(start + 200, mids.count)]))
+                + " and not tag:spam and not tag:deleted"   // a kind never belongs on spam/trashed mail
+            if !userDecided { sel += " and not tag:kind-user" }
+            try? await notmuch.tag(add: add, remove: others, matching: sel, lane: .background)
+        }
+    }
+
+    /// The nestable kind slug an activity entry should carry, or nil — from the
+    /// stored `kind`, else folded from the legacy free-text `category` (non-spam only).
+    static func persistedKindSlug(_ entry: LLMActivity?) -> String? {
+        guard let entry, entry.verdict != "spam" else { return nil }
+        if let k = entry.kind, let kind = MailKind(rawValue: k), kind.nestable { return kind.rawValue }
+        if let cat = entry.category, let kind = MailKind.normalize(cat), kind.nestable { return kind.rawValue }
+        return nil
+    }
+
+    /// One-time backlog migration (runs once per install): the pre-taxonomy verdict
+    /// store holds a mail-kind only as legacy free-text `category`. Fold each non-spam
+    /// entry into a canonical MailKind, write its `kind/<slug>` tag, and stamp the slug
+    /// back onto the store — lighting up the Flocks for existing mail with zero model
+    /// calls. Idempotent; guarded by a UserDefaults flag.
+    func backfillKindTagsIfNeeded() async {
+        let key = "flocksKindBackfillV1"
+        guard !UserDefaults.standard.bool(forKey: key) else { return }
+        let ids = Array(llmActivity.byMessage.keys)
+        if !ids.isEmpty {
+            await reapplyKindTags(ids)
+            let slugByMessage = ids.reduce(into: [String: String]()) { map, mid in
+                if let slug = Self.persistedKindSlug(llmActivity.byMessage[mid]) { map[mid] = slug }
+            }
+            llmActivity.stampKinds(slugByMessage)
+            hooks.bumpInboxVersion()
+            DebugLog.log("assistant: backfilled Flock (kind/*) tags for \(slugByMessage.count) of \(ids.count) stored verdict(s) — no model calls")
+        }
+        UserDefaults.standard.set(true, forKey: key)
     }
 
     /// Explicit, deliberate reset: forget every assistant decision — remove the
@@ -296,6 +393,10 @@ final class AssistantEngine: ObservableObject {
         Task {
             try? await notmuch.tag(remove: ["llm-reviewed", "llm-spam", "llm-ham", "llm-user"], matching: "tag:llm-reviewed")
             try? await notmuch.tag(remove: ["llm-error"], matching: "tag:llm-error")   // let errored mail re-process
+            // Strip every Flock tag (incl. the user-choice marker) — the reset forgets
+            // all assistant decisions. Sender→kind RULES persist (like sender spam rules).
+            let kindTags = MailKind.allCases.map(\.tag) + ["kind-user"]
+            try? await notmuch.tag(remove: kindTags, matching: kindTags.map { "tag:\($0)" }.joined(separator: " or "))
             llmActivity.reset()
             hooks.bumpInboxVersion()
         }
@@ -351,6 +452,92 @@ final class AssistantEngine: ObservableObject {
             }
             Task { await applyLLMTags(messageID: mid, spam: spam, userDecided: true) }
         }
+    }
+
+    /// Force a fresh review of specific messages on the TRUSTED path — the "Not Spam"
+    /// rescue path. Mail already reviewed (as spam) is skipped by the auto-pass, so it
+    /// never earns a Flock; `reviewTrusted` assigns a kind + a trusted verdict and
+    /// NEVER spam-scans or auto-files, so a just-rescued message can't bounce back.
+    /// Bounded to `ids`; the kind write's own guard skips anything still tagged
+    /// spam/deleted, and a hand-chosen Flock (`kind-user`) is never clobbered.
+    /// Re-review rescued (Not Spam) mail on the trusted path so it earns a Flock.
+    /// Runs async after the rescue publishes — by which point the rescue MOVE may
+    /// already have relocated the maildir file out of Spam. The message-id is the
+    /// durable handle: use the event's captured pre-move path only while it's still
+    /// on disk, and otherwise resolve where the file landed by id. Trusting the
+    /// captured path alone silently no-oped every time the move won the race —
+    /// `reviewTrusted`'s `extract` returned nil, so no model call, no Flock, no
+    /// summary, nothing logged (field find 2026-08-06: a "Clear Health" rescue was
+    /// never re-reviewed — its file had already moved to INBOX). An earlier fix
+    /// (9675a0a) swapped id→file for the OPPOSITE race; the real answer is to try
+    /// both, because mbsync and `notmuch new` run paired — once the file has
+    /// physically moved, notmuch already knows its new path.
+    func reviewMessages(ids: [String], files: [String]) async {
+        guard llm.isConfigured, !ids.isEmpty else { return }
+        let classifier = classifier(mode: .previewOnly, summaries: llm.summaries)
+        // Captured paths keyed by id — a fast hint, trusted only while on disk.
+        let hintByID = Dictionary(
+            files.compactMap { f in MaildirMessage.messageID(fromFile: f).map { ($0, f) } },
+            uniquingKeysWith: { first, _ in first })
+        var seen = Set<String>()
+        for mid in ids where seen.insert(mid).inserted {   // one review per message
+            guard let file = await reviewFile(id: mid, hint: hintByID[mid]) else {
+                // Never silent (the 0.0.59/0.0.60 drops were): the launch heal
+                // (healDroppedRescues) re-runs anything that ends here.
+                DebugLog.warn("not-spam re-review: no readable file for \(mid) after retries — flock/summary skipped; will heal next launch")
+                continue
+            }
+            guard !excludedFiles([file]) else { continue }
+            llmActivity.beginProcessing(mid)
+            await classifier.reviewTrusted(file: file)
+            llmActivity.endProcessing(mid)
+        }
+        hooks.bumpInboxVersion()
+    }
+
+    /// Once per launch: re-run the trusted re-review for user-rescued (Not Spam)
+    /// mail that never earned a Flock. A COMPLETED re-review always records a
+    /// kind on the activity entry (`.other` included), so `kind == nil` on a
+    /// user-ham entry reliably means the re-review was dropped — the
+    /// 0.0.59/0.0.60 rescue races left exactly this state in the field (Breck,
+    /// Airbnb, …): stale spam-scan summary showing, no flock glyph. Bounded by
+    /// `rescuedWithoutKind`'s cap; files resolve at rest, so no race here.
+    func healDroppedRescues() {
+        guard llm.isConfigured, !healedRescuesThisLaunch else { return }
+        healedRescuesThisLaunch = true
+        Task {
+            // The launch heal reads the DURABLE store — wait for the 0.0.64
+            // async prewarm, or an empty-because-loading read would silently
+            // skip this launch's heal.
+            await llmActivity.ready()
+            let dropped = llmActivity.rescuedWithoutKind()
+            guard !dropped.isEmpty else { return }
+            DebugLog.log("assistant: healing \(dropped.count) rescued message(s) that never earned a Flock")
+            await reviewMessages(ids: dropped, files: [])
+        }
+    }
+
+    /// The current maildir file for a message being re-reviewed. The rescue's
+    /// LOCAL move can outrun both the captured `hint` AND notmuch's index —
+    /// notmuch serves the stale pre-move path until the post-rescue reindex
+    /// lands, about a dozen seconds later (0.0.60 field find: Breck's re-review
+    /// resolved a dead path, extract failed, and the flock/summary silently
+    /// never arrived — the third face of the same race). So resolution trusts
+    /// nothing but the disk: use the hint only while it exists, accept a
+    /// notmuch path only if it EXISTS, and otherwise wait out the reindex with
+    /// a bounded retry. nil only when the message is truly gone.
+    func reviewFile(id: String, hint: String?, attempts: Int = 12,
+                    retryDelay: Duration = .seconds(2.5)) async -> String? {
+        for attempt in 0..<max(1, attempts) {
+            if attempt > 0 { try? await Task.sleep(for: retryDelay) }
+            if let hint, FileManager.default.fileExists(atPath: hint) { return hint }
+            let paths = (try? await notmuch.files(matching: NotmuchClient.idTerm(id),
+                                                  lane: .background)) ?? []
+            if let live = paths.first(where: { FileManager.default.fileExists(atPath: $0) }) {
+                return live
+            }
+        }
+        return nil
     }
 
     /// Fill an activity entry's empty from/subject from the message file (the
@@ -468,12 +655,24 @@ final class AssistantEngine: ObservableObject {
     /// on a huge backlog — successive syncs work through it. (Older history is left
     /// for the on-demand "Scan" button.) Called after each sync's classification pass.
     func catchUpAssistant() async {
+        // The catch-up dedupes against the durable verdict store (already-
+        // reviewed mail is re-tagged, never re-classified) — wait for the
+        // 0.0.64 async prewarm so an empty-because-loading store can't send
+        // weeks of reviewed mail back to the model.
+        await llmActivity.ready()
+        // One-time: fold pre-taxonomy verdicts into Flock (kind/*) tags before the
+        // config guard, so the backlog migrates even on a sync where nothing new
+        // needs classifying. Idempotent and self-guarding.
+        await backfillKindTagsIfNeeded()
         // Every skip states its reason: "new mail never gets a badge" is
         // undiagnosable when the pass declines silently (field find 2026-07-15 —
         // summaries kept working via summarize-on-view, so the assistant LOOKED
         // alive while classification never ran). Config-state skips log once per
         // launch (they'd repeat every sync); transient ones log each time.
         guard llm.isConfigured else { return }
+        // Heal dropped rescues before the spam-detection gate: the rescue
+        // re-review is the TRUSTED path, wanted even when spam scanning is off.
+        healDroppedRescues()
         guard llm.spamDetection else {
             if !loggedSpamDetectionOff {
                 loggedSpamDetectionOff = true

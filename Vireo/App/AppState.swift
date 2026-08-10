@@ -116,6 +116,10 @@ final class AppState: ObservableObject {
     // Backend services (off-the-shelf glue).
     let notmuch = NotmuchClient()
     let draftStore = DraftStore()
+    /// Discarded drafts whose server copy may still exist (see DraftTombstones).
+    /// Written here on discard; OutboxEngine guards saves against it and its
+    /// post-sync reconcile retires each entry once the server has heard the delete.
+    let draftTombstones = DraftTombstones()
     let signatureStore = SignatureStore()
     let templateStore = TemplateStore()
     let contactsStore = ContactsStore()
@@ -133,6 +137,20 @@ final class AppState: ObservableObject {
     @Published var defaultAccount: String?
     @Published var groups: [MailGroup] = []
     @Published var savedSearches: [SavedSearch] = []
+    /// Sidebar Nest groups (visual grouping only; membership = each nest's
+    /// `group` field). Justified on the root: it's a config-store array like
+    /// `groups`/`templateFolderOrder` — the config store IS AppState's domain,
+    /// and extensions can't add stored properties. Intents live in
+    /// AppState+NestGroups.swift.
+    @Published var nestGroups: [NestGroup] = []
+    /// The NESTS section's unified top-level display order — mixed
+    /// "saved:<uuid>" / "nestgroup:<name>" ids, so groups interleave among
+    /// loose nests. Justified on the root exactly like `nestGroups` /
+    /// `templateFolderOrder`: a config-store display-order array (extensions
+    /// can't add stored properties). Always read through
+    /// `nestSidebarDisplayOrder`, which reconciles it against the live
+    /// nests/groups. Intents live in AppState+NestGroups.swift.
+    @Published var nestSidebarOrder: [String] = []
     /// The signature library (Settings ▸ Signatures). Metadata {id, name}
     /// persists in config.json; rich bodies are keyed-archive files
     /// (`SignatureStore`), hydrated here on load. Accounts reference by id.
@@ -211,11 +229,34 @@ final class AppState: ObservableObject {
             if !scopedPass {
                 self.refreshContactsAfterSync()   // date-scoped top-up (full rescan at most daily)
                 self.reconcileSubscriptions()     // sidebar auto-matches server subscriptions (LSUB)
+                // Arm arrival notifications at the first full sync's settle point
+                // (see arrivalFireFloorRevision): captured HERE, after this pass's
+                // final indexNewMail, so every backfilled message is at or below
+                // the floor and can never banner — only mail arriving after it does.
+                if self.arrivalFireFloorRevision == nil,
+                   let rev = (try? await self.notmuch.databaseRevision()) ?? nil {
+                    self.arrivalFireFloorRevision = rev.revision
+                    DebugLog.log("arrival notifications armed at revision \(rev.revision)")
+                    // The workflow engine's settle rides the same moment but is
+                    // PERSISTED (WorkflowStateStore): a first-ever download or an
+                    // open account-add backfill window settles here — marks
+                    // fast-forwarded, then stamped — after which arrival windows
+                    // come from each workflow's persisted mark alone, across
+                    // relaunches (the 0.0.64 offline-gap fix). On a routine
+                    // relaunch this is a no-op and the catch-up tick fires on
+                    // mail that arrived while Vireo was closed.
+                    if !self.workflowState.hasSettled(dbUUID: rev.uuid)
+                        || self.workflowState.isBackfillSettling {
+                        self.workflowState.recordSettle(dbUUID: rev.uuid, revision: rev.revision)
+                        DebugLog.log("workflow arrivals settled at revision \(rev.revision)")
+                    }
+                }
             }
             await self.reconcileSpamRouting()    // retry spam moves that never reached the server
             await self.reconcileNotSpamRouting() // …and stranded not-spam rescues, the other direction
             await self.reconcileRestoreRouting() // …and undone deletes still stuck in Trash
             await self.reconcileTrashRouting()   // …and deletes the server never heard about
+            await self.outbox.reconcileDiscardedDrafts() // …and discarded drafts the server kept
             // Runs LAST (BACKUPS.md §2.2): a message mid-transit between
             // Trash/Spam/Inbox this same sync must resolve via the four
             // reconciles above FIRST, so it isn't falsely flagged vault-only.
@@ -451,6 +492,17 @@ final class AppState: ObservableObject {
     /// as a "Sending — Undo" toast at the bottom of the window.
     @Published var pendingSends: [PendingSend] = []
 
+    /// The Send Later booking ceremony (STYLEGUIDE ▸ Toasts): shown for ~2.5s
+    /// after `scheduleSend`. Root-level `@Published` justified (DESIGN.md
+    /// "AppState stays spare"): the composer closes at booking, so the
+    /// ceremony must outlive the view that caused it — the same cross-window
+    /// overlay shape as `pendingSends`, with no engine to own it.
+    struct ScheduledToast: Identifiable, Equatable {
+        let id: UUID
+        let fireDate: Date
+    }
+    @Published var scheduledToast: ScheduledToast?
+
     /// Harvested contacts live on ContactStore (cut #8); non-observing
     /// convenience for internal logic. Views observe the store.
     var contacts: [Contact] { contactStore.contacts }
@@ -527,6 +579,9 @@ final class AppState: ObservableObject {
             refreshMail: { [weak self] in self?.refreshMail() }))
     var spamFilter: SpamFilter { spamPipeline.spamFilter }
     let senderOverrides = SenderOverrideStore()
+    /// Per-sender FLOCK rulings — "mail from this address is always kind X" (the kind
+    /// analog of senderRules). Set by the "Change Flock ▸ … · Always file here" correction.
+    let senderKinds = SenderKindStore()
     /// Reader view-state memory: per-thread within the session, per-sender as
     /// an explicit standing rule (see ReaderViewMemoryStore).
     let readerViewMemory = ReaderViewMemoryStore()
@@ -746,6 +801,9 @@ final class AppState: ObservableObject {
     /// Mailing lists the user is on (harvested from List-Unsubscribe headers as mail
     /// is opened) — drives the Subscriptions screen + one-click unsubscribe.
     let subscriptions = SubscriptionStore()
+    /// Audit log of abuse reports sent (0.0.57) — read by the report sheet
+    /// ("you've reported this sender before") and Settings ▸ Subscriptions.
+    let abuseReports = AbuseReportStore()
     /// The user's RSVP per calendar invite (keyed by invite UID) — its own
     /// ObservableObject so only the reader's invite bar observes the churn,
     /// never the root store. See `rsvp(_:to:in:)`.
@@ -755,7 +813,7 @@ final class AppState: ObservableObject {
     /// engine. Views observe it directly (`.environmentObject(state.assistant)`).
     private(set) lazy var assistant = AssistantEngine(
         notmuch: notmuch, llmActivity: llmActivity, senderRules: senderRules,
-        folders: folderStore,
+        senderKinds: senderKinds, folders: folderStore,
         hooks: .init(
             llm: { [weak self] in self?.llm ?? .default },
             setLLM: { [weak self] in self?.llm = $0 },   // didSet persists + rebuilds the pipeline
@@ -861,8 +919,14 @@ final class AppState: ObservableObject {
         mailEvents.sink { [weak self] event in
             guard let self else { return }
             switch event {
-            case let .spamDecision(ids, _, isSpam, reason, source):
-                if source == .user { self.assistant.reconcileAssistant(messageIDs: ids, spam: isSpam, reason: reason) }
+            case let .spamDecision(ids, files, isSpam, reason, source):
+                if source == .user {
+                    self.assistant.reconcileAssistant(messageIDs: ids, spam: isSpam, reason: reason)
+                    // Not Spam: re-review the rescued mail on the trusted path so it earns
+                    // a Flock (kind). Uses the event's captured (pre-move) files — the id
+                    // lookup raced the rescue move and came back empty.
+                    if !isSpam { Task { await self.assistant.reviewMessages(ids: ids, files: files) } }
+                }
             case let .outcome(o):
                 self.llmActivity.note(messageIDs: Set(o.messageIDs), outcome: o.label)
             case .undone:
@@ -971,6 +1035,15 @@ final class AppState: ObservableObject {
         accounts = cfg.accounts
         groups = cfg.groups
         savedSearches = cfg.savedSearches
+        // Adopt orphan memberships (a hand-edited nest naming a group with no
+        // entry) so every grouped nest actually renders — the templateFolders
+        // adopt-and-append idiom.
+        nestGroups = Self.adoptedNestGroups(cfg.nestGroups, members: cfg.savedSearches)
+        // Reconcile the unified NESTS order against what actually exists — a
+        // config without the key (or with stale ids) renders exactly as the
+        // old two-strip layout did: loose nests first, then groups.
+        nestSidebarOrder = Self.mergedNestSidebarOrder(cfg.nestSidebarOrder,
+                                                       nests: savedSearches, groups: nestGroups)
         signatures = hydratedSignatures(cfg.signatures)
         templates = hydratedTemplates(cfg.templates)
         templateFolderOrder = cfg.templateFolderOrder
@@ -980,12 +1053,12 @@ final class AppState: ObservableObject {
         // first engine tick (no retroactive storm).
         let pipelineMigration = PipelineWorkflowMigration.migrate(pipelines: cfg.pipelines,
                                                                   into: cfg.workflows)
-        // A TRUE first run (no config.json yet) seeds the New Mail notification
-        // pipeline — a fresh install must notify like a mail client unless the
-        // user says otherwise (the onboarding Notifications step asks, toggle
-        // pre-on). Config existence is the once-ever gate: the `!existed` save
-        // below writes config.json, so deletions are permanent and existing
-        // installs never get a surprise workflow. See FirstRunSeed.
+        // New-mail notifications are OFF by default: FirstRunSeed is now a
+        // deliberate no-op (a first-time account add otherwise bannered years
+        // of backfilled mail — field report 2026-08-06). The user opts in via
+        // onboarding (toggle defaults off) or the Settings starter. The `!existed`
+        // save below still writes config.json as the once-ever first-run gate.
+        // See FirstRunSeed.
         workflows = FirstRunSeed.seed(workflows: pipelineMigration.workflows,
                                       configExisted: existed).workflows
         authorizedWebhookHosts = cfg.authorizedWebhookHosts
@@ -999,13 +1072,25 @@ final class AppState: ObservableObject {
             accounts = migration.accounts
             signatures = migration.signatures
         }
-        if !existed || hadBuiltinServer || migration.changed || pipelineMigration.changed { saveConfig() }   // materialize seed / drop stored built-ins / drop legacy signatures / fold pipelines into workflows
+        // Pre-uuid configs mint nest identities at decode — persist them now,
+        // or the sidebar ids (and any persisted selection) change every launch.
+        let mintedNestUUIDs = savedSearches.contains(where: \.uuidWasMinted)
+        if !existed || hadBuiltinServer || migration.changed || pipelineMigration.changed || mintedNestUUIDs { saveConfig() }   // materialize seed / drop stored built-ins / drop legacy signatures / fold pipelines into workflows / persist minted nest uuids
         // A restored nest selection must re-activate: the property initializer
         // (UserDefaults) doesn't fire didSet, and the nests weren't loaded yet
-        // anyway. A nest that no longer exists falls back to the inbox.
+        // anyway. A selection stored by a pre-uuid Vireo is name-keyed
+        // ("saved:<Name>") — remap it onto the nest's uuid id (the
+        // purgatory→fallen shape). A nest that no longer exists falls back to
+        // the inbox.
         if let sel = sidebarSelection, sel.hasPrefix("saved:") {
-            if let saved = savedSearches.first(where: { $0.id == sel }) {
-                loadSavedSearch(saved)
+            let legacyName = String(sel.dropFirst("saved:".count))
+            if let saved = savedSearches.first(where: { $0.id == sel })
+                ?? savedSearches.first(where: { $0.name == legacyName }) {
+                if sidebarSelection != saved.id {
+                    sidebarSelection = saved.id   // didSet re-persists + loads the nest
+                } else {
+                    loadSavedSearch(saved)   // equal value: didSet won't fire — activate directly
+                }
             } else {
                 sidebarSelection = "inbox"
             }
@@ -1018,7 +1103,11 @@ final class AppState: ObservableObject {
 
     private var currentConfig: MailConfig {
         MailConfig(servers: servers, accounts: accounts, groups: groups,
-                   savedSearches: savedSearches, signatures: signatures,
+                   savedSearches: savedSearches, nestGroups: nestGroups,
+                   // Serialize the RECONCILED order — config.json always
+                   // carries the full explicit sequence, never stale ids.
+                   nestSidebarOrder: nestSidebarDisplayOrder,
+                   signatures: signatures,
                    templates: templates, templateFolderOrder: templateFolderOrder,
                    pipelines: [],   // §8: pipelines now live in `workflows` (marked .pipeline)
                    workflows: workflows,
@@ -1044,6 +1133,9 @@ final class AppState: ObservableObject {
         accounts = cfg.accounts
         groups = cfg.groups
         savedSearches = cfg.savedSearches
+        nestGroups = Self.adoptedNestGroups(cfg.nestGroups, members: cfg.savedSearches)
+        nestSidebarOrder = Self.mergedNestSidebarOrder(cfg.nestSidebarOrder,
+                                                       nests: savedSearches, groups: nestGroups)
         signatures = hydratedSignatures(cfg.signatures)
         templates = hydratedTemplates(cfg.templates)
         templateFolderOrder = cfg.templateFolderOrder
@@ -1180,7 +1272,17 @@ final class AppState: ObservableObject {
             outbox.clearPasswordCache()   // a credential changed → re-read on next use
         }
         upsertAccount(account, replacingID: replacingID)
-        if replacingID == nil { refreshMail() }   // pull mail right after adding an account
+        if replacingID == nil {
+            // A newly-added account backfills its whole history: re-arm the
+            // arrival floor so that download can never banner (it re-settles when
+            // this sync completes — see arrivalFireFloorRevision), and open the
+            // PERSISTED workflow backfill window so the same download can never
+            // fire workflows — even if the app quits mid-download and the rest
+            // of the history streams in on a later launch.
+            arrivalFireFloorRevision = nil
+            workflowState.beginBackfillWindow()
+            refreshMail()                          // pull mail right after adding an account
+        }
         return .saved
     }
 
@@ -1381,6 +1483,16 @@ final class AppState: ObservableObject {
         // hygiene, watermarked, cheap no-op steady-state.
         let adopted = await inboxAdoption.reconcile()
         if changed {
+            // The pre-render visibility sweep (no-flash workflow filing): file
+            // this tick's workflow-matched arrivals BEFORE the version bump so
+            // they never appear in the inbox — Apple Mail files rules before
+            // the inbox ever shows the message; so do we. Same shape as the
+            // awaited retagAfterIndex above (spam filing already never
+            // flashes). Bounded: llm workflows and backfill-sized ticks defer
+            // wholesale to the detached pass below, and the sweep skips rather
+            // than wait if a pass is mid-flight — it delays the render only by
+            // its own tag writes, never by a model, a webhook, or a backlog.
+            await sweepWorkflows()
             await notmuch.clearThreadCache()
             mailArrived += 1              // new mail → the list does a full re-query (not a scoped reconcile)
             inboxVersion += 1              // surface new mail NOW — never blocked on the LLM
@@ -1389,6 +1501,50 @@ final class AppState: ObservableObject {
             // message dropped out of the inbox) — the list must re-query to show it.
             await notmuch.clearThreadCache()   // row tags are baked into cached summaries
             inboxVersion += 1
+        }
+        // The detached tail, in deliberate order: workflow tick FIRST so its
+        // discovery queries enter the background lane ahead of the unbounded
+        // screening/assistant backfills (the 2026-07-16 class of delay — a
+        // firing queued minutes behind a backlog — shrinks to "behind
+        // nothing"; matters even for the tag/notify workflows the sweep never
+        // covers). Best-effort ordering, not a guarantee: the filing
+        // GUARANTEE for visibility verbs is the sweep above.
+        //
+        // Workflows (incl. §8 notification pipelines): evaluate the fresh-
+        // marked lastmod window, at-most-once per message per workflow
+        // (durable seen-watermark), notify banners batched per workflow per
+        // tick. Overlapped ticks coalesce into a follow-up pass. Runs on
+        // QUIET passes too (near-free: one revision read when nothing moved)
+        // so an arrival missed under an overlap is caught within one sync
+        // interval. Also the completion pass for everything the sweep
+        // deferred (llm workflows, backfills, overlaps).
+        //
+        // ONE chained task, order load-bearing: nest notifications consume
+        // the same `vireo::fresh` markers the workflow windows do (they run
+        // unconditionally, not just on changed passes, so a late-caught
+        // overlap arrival still banners), and the STRIP must run only after
+        // both consumers have — mid-tick arrivals keep their marker for the
+        // next window (bounded by workflowLastArrivalRev).
+        // Settle gate for nest banners, captured at SPAWN — this tick belongs to
+        // the sync pass that spawned it. Evaluating inside the task raced
+        // afterSync's arming: on the FINAL tick of an account download the arm
+        // could land while runWorkflows() was still running, flipping the flag
+        // false before check() read it — and that tick's backfill tail bannered
+        // into notify-enabled nests (the second-account onboarding case; audit
+        // find 2026-08-06). The workflow pass has no such race: it reads ITS
+        // gate (the WorkflowStateStore settle state — since 0.0.64 workflows
+        // no longer use this session floor, so mail that arrived while Vireo
+        // was closed still fires) once at pass start, and `recordSettle`
+        // fast-forwards marks before stamping, so an arm landing mid-pass
+        // can't change what that pass fires.
+        let suppressNestBanners = arrivalFireFloorRevision == nil
+        Task {
+            await runWorkflows()
+            // Same settle gate as the workflow pass: until the first full sync
+            // arms the arrival floor, nests adopt new matches silently (no banner).
+            await nestNotifier.check(nests: savedSearches, notmuch: notmuch,
+                                     suppressBanners: suppressNestBanners)
+            await clearFreshArrivalMarkers()
         }
         // The assistant's LLM review is the slow part (model calls), so run it DETACHED:
         // the list already shows the mail; verdict badges fill in when it finishes.
@@ -1401,19 +1557,6 @@ final class AppState: ObservableObject {
         // and even steady-state it must never delay new mail appearing. Runs on quiet
         // passes too (cheap no-op once the backlog is clear). Self-guarded.
         Task { await screenSenders() }
-        // Nest notifications: announce new unread matches. Detached; the first
-        // pass after launch primes silently.
-        if changed {
-            Task { await nestNotifier.check(nests: savedSearches, notmuch: notmuch) }
-        }
-        // Workflows (incl. §8 notification pipelines): evaluate the lastmod
-        // window, at-most-once per message per workflow (durable seen-watermark),
-        // notify banners batched per workflow per tick. Detached like the nest
-        // notifier; overlapped ticks coalesce into a follow-up pass. Runs on
-        // QUIET passes too (near-free: one revision read when nothing moved) so
-        // an arrival missed under an overlap is caught within one sync interval,
-        // not at the whim of the next changed pass.
-        Task { await runWorkflows() }
     }
 
     /// Reconcile the index when the reader hits a stale path (a message file renamed/moved
@@ -1487,13 +1630,19 @@ final class AppState: ObservableObject {
     /// Outgoing-mail machinery (decomposition cut #6): auth/credential
     /// resolution, SMTP send + optimistic local Sent append, server drafts.
     private(set) lazy var outbox = OutboxEngine(
-        mailer: mailer, oauth: oauth,
+        mailer: mailer, oauth: oauth, tombstones: draftTombstones,
         hooks: .init(
             accounts: { [weak self] in self?.accounts ?? [] },
             sendingAccount: { [weak self] in self?.sendingAccount },
             mailServer: { [weak self] in self?.mailServer(for: $0) },
             indexNewMail: { [weak self] in await self?.indexNewMail() },
-            purgeLocalDraftFiles: { [weak self] in self?.purgeLocalDraftFiles(messageID: $0) }))
+            purgeLocalDraftFiles: { [weak self] in self?.purgeLocalDraftFiles(messageID: $0, lane: $1) },
+            localDraftFiles: { [weak self] mid in
+                guard let self else { return [] }
+                let paths = (try? await self.notmuch.files(matching: NotmuchClient.idTerm(mid),
+                                                           lane: .background)) ?? []
+                return paths.filter { $0.hasPrefix("\(MbsyncConfig.maildirRoot)/") }
+            }))
 
     func oauthClient(for server: MailServer) -> (id: String, secret: String)? {
         outbox.oauthClient(for: server)
@@ -1541,7 +1690,8 @@ final class AppState: ObservableObject {
             scope: { [weak self] in
                 guard let self else { return .init(groups: [], accounts: [], nests: []) }
                 return .init(groups: self.groups + [self.allAccountsGroup],
-                             accounts: self.accounts, nests: self.savedSearches)
+                             accounts: self.accounts, nests: self.savedSearches,
+                             countKinds: self.llm.isConfigured)
             },
             allMailExclusion: { [weak self] in self?.allMailFolderExclusion(unless: $0) }))
     func refreshUnreadCounts() { unreadCounter.refresh() }
@@ -1706,6 +1856,7 @@ final class AppState: ObservableObject {
         QueryBuilder(
             accounts: accounts,
             savedSearches: savedSearches,
+            nestGroups: nestGroups,
             sidebarSelection: sidebarSelection,
             activeSavedSearch: activeSavedSearch,
             searchTerms: queryLayerSearchString,
@@ -1792,7 +1943,9 @@ final class AppState: ObservableObject {
     private var queryLayerSearchString: String {
         SearchSuggestionEngine.compile(
             chips: searchChips, typedText: debouncedSearchText,
-            newsletterSenders: newsletterSenders, groupOperators: searchGroupOps)
+            newsletterSenders: newsletterSenders,
+            trashFolderPaths: trashFolderPaths(), junkFolderPaths: junkFolderPaths(),
+            groupOperators: searchGroupOps)
     }
 
     /// The effective query = selected sidebar item, narrowed by the search chips +
@@ -1878,6 +2031,8 @@ final class AppState: ObservableObject {
     var currentSearchQueryString: String {
         SearchSuggestionEngine.compile(chips: searchChips, typedText: searchText,
                                        newsletterSenders: newsletterSenders,
+                                       trashFolderPaths: trashFolderPaths(),
+                                       junkFolderPaths: junkFolderPaths(),
                                        groupOperators: searchGroupOps)
     }
 
@@ -1894,8 +2049,14 @@ final class AppState: ObservableObject {
 
     /// The saved search whose definition currently occupies the search bar
     /// (set by selecting it in the sidebar). Drives the Save / Save As… / Revert
-    /// affordances.
-    @Published var activeSavedSearch: String?
+    /// affordances. Keyed by uuid (not name) so renaming the active nest can't
+    /// strand this — not persisted, so no migration.
+    @Published var activeSavedSearch: UUID?
+
+    /// Display name for the active saved search (SearchBarView's labels).
+    var activeSavedSearchName: String? {
+        savedSearches.first { $0.uuid == activeSavedSearch }?.name
+    }
 
     /// Load a saved search's definition into the bar. Legacy entries (compiled
     /// string only) load as raw query text — still editable, and re-saving
@@ -1905,21 +2066,21 @@ final class AppState: ObservableObject {
         searchGroupOps = saved.groupOps
         searchText = (saved.chips.isEmpty && saved.text.isEmpty) ? saved.query : saved.text
         commitSearchTextNow()
-        activeSavedSearch = saved.name
+        activeSavedSearch = saved.uuid
     }
 
     /// The bar has diverged from the active saved search's stored definition.
     var activeSavedSearchIsDirty: Bool {
-        guard let name = activeSavedSearch,
-              let saved = savedSearches.first(where: { $0.name == name }) else { return false }
+        guard let uuid = activeSavedSearch,
+              let saved = savedSearches.first(where: { $0.uuid == uuid }) else { return false }
         return currentSearchQueryString != saved.query
     }
 
     /// Datadog's "Save current view": overwrite the active saved search with
     /// what's in the bar now.
     func updateActiveSavedSearch() {
-        guard let name = activeSavedSearch,
-              let i = savedSearches.firstIndex(where: { $0.name == name }) else { return }
+        guard let uuid = activeSavedSearch,
+              let i = savedSearches.firstIndex(where: { $0.uuid == uuid }) else { return }
         savedSearches[i].chips = searchChips
         savedSearches[i].text = searchText
         savedSearches[i].groupOps = searchGroupOps
@@ -1930,8 +2091,8 @@ final class AppState: ObservableObject {
 
     /// Throw away bar edits and reload the active saved search's definition.
     func revertActiveSavedSearch() {
-        guard let name = activeSavedSearch,
-              let saved = savedSearches.first(where: { $0.name == name }) else { return }
+        guard let uuid = activeSavedSearch,
+              let saved = savedSearches.first(where: { $0.uuid == uuid }) else { return }
         loadSavedSearch(saved)
     }
 
@@ -1946,18 +2107,20 @@ final class AppState: ObservableObject {
         let query = currentSearchQueryString
         guard !trimmed.isEmpty, !query.isEmpty,
               !savedSearches.contains(where: { $0.name == trimmed }) else { return false }
-        savedSearches.append(SavedSearch(name: trimmed, query: query, chips: searchChips,
-                                         text: searchText, groupOps: searchGroupOps))
+        let nest = SavedSearch(name: trimmed, query: query, chips: searchChips,
+                               text: searchText, groupOps: searchGroupOps)
+        savedSearches.append(nest)
         saveConfig()
-        sidebarSelection = "saved:\(trimmed)"   // didSet loads it back as active
+        sidebarSelection = nest.id   // didSet loads it back as active
         refreshUnreadCounts()
         return true
     }
 
     func deleteSavedSearch(_ name: String) {
-        savedSearches.removeAll { $0.name == name }
-        if activeSavedSearch == name { activeSavedSearch = nil; clearSearch() }
-        if sidebarSelection == "saved:\(name)" { sidebarSelection = "inbox" }
+        guard let nest = savedSearches.first(where: { $0.name == name }) else { return }
+        savedSearches.removeAll { $0.uuid == nest.uuid }
+        if activeSavedSearch == nest.uuid { activeSavedSearch = nil; clearSearch() }
+        if sidebarSelection == nest.id { sidebarSelection = "inbox" }
         saveConfig()
     }
 
@@ -2054,6 +2217,8 @@ final class AppState: ObservableObject {
                                    groupOps: [String: String]) -> String {
         SearchSuggestionEngine.compile(chips: chips, typedText: text,
                                        newsletterSenders: newsletterSenders,
+                                       trashFolderPaths: trashFolderPaths(),
+                                       junkFolderPaths: junkFolderPaths(),
                                        groupOperators: groupOps)
     }
 
@@ -2118,16 +2283,9 @@ final class AppState: ObservableObject {
         commitSearchTextNow()
     }
 
-    /// Reorder a nest in the sidebar (drag-and-drop). `index` is the insertion
-    /// slot in the pre-move array (same convention as moveFolder). Persists —
-    /// the NESTS section order is the savedSearches array order.
-    func moveSavedSearch(named name: String, toIndex index: Int) {
-        guard let from = savedSearches.firstIndex(where: { $0.name == name }) else { return }
-        let moved = savedSearches.remove(at: from)
-        let dest = min(max(from < index ? index - 1 : index, 0), savedSearches.count)
-        savedSearches.insert(moved, at: dest)
-        saveConfig()
-    }
+    // (moveSavedSearch lives in AppState+NestGroups.swift — since Nest groups
+    // it is a section-aware move: `savedSearches` array order is the display
+    // order WITHIN each group section, the Template idiom.)
 
     /// Toggle a nest's new-mail notification. Authorization is requested on
     /// first enable — the moment of expressed intent.
@@ -2145,7 +2303,7 @@ final class AppState: ObservableObject {
         savedSearches[i].inboxOnly = on
         saveConfig()
         refreshUnreadCounts()
-        if activeSavedSearch == name { inboxVersion += 1 }   // re-query the visible list
+        if activeSavedSearch == savedSearches[i].uuid { inboxVersion += 1 }   // re-query the visible list
     }
 
     /// Account-row "Change Icon…". Same nil semantics as the nest version.
@@ -2170,7 +2328,9 @@ final class AppState: ObservableObject {
               !savedSearches.contains(where: { $0.name == trimmed }),
               let i = savedSearches.firstIndex(where: { $0.name == oldName }) else { return }
         savedSearches[i].name = trimmed
-        if sidebarSelection == "saved:\(oldName)" { sidebarSelection = "saved:\(trimmed)" }
+        // No selection rewrite needed: the sidebar id and activeSavedSearch key
+        // on the uuid, so a selected/active nest follows its rename for free
+        // (the old name-keyed id left Save/Revert dead after a rename).
         saveConfig()
     }
 
@@ -2544,6 +2704,15 @@ final class AppState: ObservableObject {
         queryWorkbenchActive = false
     }
 
+    /// Start a brand-new Nest: a blank query in the workbench, ready to build and
+    /// "Save as Nest". The from-scratch counterpart to "Save as Nest…" (which pins
+    /// the search you're already looking at) — so a Nest can be made without running
+    /// a search first (the sidebar's New Nest).
+    func newNest() {
+        clearSearch()                 // blank slate (drops chips + any melt snapshot)
+        queryWorkbenchActive = true   // open the builder on the empty query
+    }
+
     /// The sender address of one message — for the include/exclude-sender search
     /// affordances, where the list row only has a display string. Reads the From
     /// header straight from the maildir file; no notmuch show round-trip.
@@ -2563,7 +2732,9 @@ final class AppState: ObservableObject {
     func count(accepting chip: SearchChip) async -> Int? {
         let terms = SearchSuggestionEngine.projectedQueryTerms(
             accepting: chip, currentChips: searchChips, typedText: searchText,
-            newsletterSenders: newsletterSenders, groupOperators: searchGroupOps)
+            newsletterSenders: newsletterSenders,
+            trashFolderPaths: trashFolderPaths(), junkFolderPaths: junkFolderPaths(),
+            groupOperators: searchGroupOps)
         let key = SuggestionCountCache.key(terms: terms, scope: selectedQuery.string,
                                            includeSnoozed: isExplicitSearch)
         if let cached = suggestionCounts.value(for: key) { return cached }
@@ -2581,6 +2752,8 @@ final class AppState: ObservableObject {
         let head = SearchSuggestionEngine.head(of: text)
         let terms = SearchSuggestionEngine.compile(chips: chips + [chip], typedText: head,
                                                    newsletterSenders: newsletterSenders,
+                                                   trashFolderPaths: trashFolderPaths(),
+                                                   junkFolderPaths: junkFolderPaths(),
                                                    groupOperators: groupOps)
         guard !terms.isEmpty else { return nil }
         let key = SuggestionCountCache.key(terms: terms, scope: "workflow", includeSnoozed: false)
@@ -2597,6 +2770,8 @@ final class AppState: ObservableObject {
         let remaining = searchChips.filter { $0.id != chip.id }
         let terms = SearchSuggestionEngine.compile(chips: remaining, typedText: searchText,
                                                    newsletterSenders: newsletterSenders,
+                                                   trashFolderPaths: trashFolderPaths(),
+                                                   junkFolderPaths: junkFolderPaths(),
                                                    groupOperators: searchGroupOps)
         let q = terms.isEmpty ? selectedQuery : selectedQuery.and(.freeText(terms))
         return try? await notmuch.count(q, includeSnoozed: isExplicitSearch)
@@ -2657,7 +2832,8 @@ final class AppState: ObservableObject {
     // pure logic off the root store (DESIGN.md: "AppState stays spare").
 
     /// Apply a tag edit to a selector, then refresh the list (forwarded).
-    private func applyTags(add: [String] = [], remove: [String] = [], to selector: String) {
+    @discardableResult
+    private func applyTags(add: [String] = [], remove: [String] = [], to selector: String) -> Task<Void, Never> {
         triage.applyTags(add: add, remove: remove, to: selector)
     }
 
@@ -2736,12 +2912,18 @@ final class AppState: ObservableObject {
 
     // Message-level (reader, single-message focus). `source` defaults to the
     // user; the workflow engine passes `.workflow` so events attribute (undo
-    // grouping, loop safety) without a second mutation path.
-    func archive(messageID id: String, source: MailEventSource = .user) {
-        archiveWithMove(selector: selector(message: id), source: source)
+    // grouping, loop safety) without a second mutation path. The returned Task
+    // (discardable) is the tag write's completion — awaited only by the
+    // pre-render sweep, which also passes `captureRetry: false`.
+    @discardableResult
+    func archive(messageID id: String, source: MailEventSource = .user,
+                 captureRetry: Bool = true) -> Task<Void, Never> {
+        archiveWithMove(selector: selector(message: id), source: source, captureRetry: captureRetry)
     }
-    func trash(messageID id: String, source: MailEventSource = .user) {
-        trashWithMove(selector: selector(message: id), source: source)
+    @discardableResult
+    func trash(messageID id: String, source: MailEventSource = .user,
+               captureRetry: Bool = true) -> Task<Void, Never> {
+        trashWithMove(selector: selector(message: id), source: source, captureRetry: captureRetry)
     }
     /// Un-delete a trashed message back to the Inbox. Scoped to the trash-side
     /// copies: locally soft-deleted (`tag:deleted` — named, which also lifts
@@ -2847,13 +3029,15 @@ final class AppState: ObservableObject {
             await self.fallenEngine.deleteForever(ids: ids)
         }
     }
-    func move(messageID id: String, to folder: MailFolder, source: MailEventSource = .user) {
+    @discardableResult
+    func move(messageID id: String, to folder: MailFolder, source: MailEventSource = .user) -> Task<Void, Never> {
         moveToFolder(selector: selector(message: id), to: folder, source: source)
     }
     /// Raw notmuch tag edit on one message — the workflow `tag` action
     /// (power users; feeds nests/queries). Same path as flag/read: tag-only,
     /// not undoable, mbsync propagates flags on the normal cadence.
-    func setWorkflowTags(add: [String], remove: [String], messageID id: String) {
+    @discardableResult
+    func setWorkflowTags(add: [String], remove: [String], messageID id: String) -> Task<Void, Never> {
         applyTags(add: add, remove: remove, to: selector(message: id))
     }
 
@@ -2876,8 +3060,31 @@ final class AppState: ObservableObject {
     let workflowActivity = WorkflowActivityLog()
     /// Engine overlap guard — one evaluation pass at a time.
     var workflowRunInFlight = false
+    /// Highest revision the FULL arrival pass has processed — the fresh-marker
+    /// strip (clearFreshArrivalMarkers) clears `vireo::fresh` only up to here,
+    /// so an arrival landing mid-tick keeps its marker for the next window.
+    var workflowLastArrivalRev: Int?
     /// A workflow tick arrived while a pass was running — re-run when it ends.
     var workflowRerunRequested = false
+    /// The revision where "new mail" begins for arrival notifications. `nil`
+    /// until the FIRST full sync after launch (or after an account is added)
+    /// settles — while nil the arrival pass fires NOTHING and adopts every
+    /// window silently, so a new account's years of backfilled history can never
+    /// banner, however it's batched across sync ticks (the connection-
+    /// independent guarantee the size cap alone can't give). `afterSync` arms it
+    /// AFTER that sync's final index, so every backfilled message sits at or
+    /// below it and can never fire; genuinely new mail arrives above it. Adding
+    /// an account resets it to nil. It is a REVISION, not a flag: clamping each
+    /// window's floor to it means a backfill a pass is mid-adopting when the arm
+    /// lands still can't fire — arming can never race a running pass. Matt's
+    /// ruling 2026-08-06 (a first account add bannered mail back to 2021).
+    ///
+    /// Failure direction is always SILENT, never a storm: if arming's revision
+    /// read fails the floor stays nil (no banners until the next full sync
+    /// settles), and after a mid-session index REBUILD a stale floor from the
+    /// old uuid can suppress banners until revisions catch up or next launch —
+    /// a rebuilt index is a backfill-shaped event, so quiet is correct there too.
+    var arrivalFireFloorRevision: Int?
     /// Test seam for the workflow `llm` action: substitute a fake model
     /// client (WorkflowEngineLLM.swift builds the real `LLMClient` otherwise).
     var workflowLLMChatOverride: ((_ model: String) -> LLMChatting)?
@@ -3056,11 +3263,13 @@ final class AppState: ObservableObject {
         markSpam(messageID: mid, reason: reason)
     }
 
-    // Role-derived folder paths — forwarded to the store.
+    // Role-derived folder paths — forwarded to the store. trash/junk are
+    // internal (not private): the workflow engine's trash/spam guard and the
+    // MCP search path inject them into SearchQueryTranslator.
     private func draftsFolderPaths() -> [String] { folderStore.draftsFolderPaths() }
     private func sentFolderPaths() -> [String] { folderStore.sentFolderPaths() }
-    private func trashFolderPaths() -> [String] { folderStore.trashFolderPaths() }
-    private func junkFolderPaths() -> [String] { folderStore.junkFolderPaths() }
+    func trashFolderPaths() -> [String] { folderStore.trashFolderPaths() }
+    func junkFolderPaths() -> [String] { folderStore.junkFolderPaths() }
     private func inboxFolderClause() -> String { folderStore.inboxFolderClause() }
     func sentFolderClause() -> String { folderStore.sentFolderClause() }
 
@@ -3101,8 +3310,11 @@ final class AppState: ObservableObject {
     /// Mark message(s) as spam: tag locally + relocate to the server Spam folder, then
     /// publish the decision so every listener reacts (classifiers train, the assistant
     /// syncs). `source: .automatic` is for the app's own auto-filing (skips training).
-    func markSpam(messageID id: String, reason: String? = nil, source: MailEventSource = .user) {
-        applySpamLabel(selector: NotmuchClient.idTerm(id), spam: true, reason: reason, source: source)
+    @discardableResult
+    func markSpam(messageID id: String, reason: String? = nil, source: MailEventSource = .user,
+                  captureRetry: Bool = true) -> Task<Void, Never> {
+        applySpamLabel(selector: NotmuchClient.idTerm(id), spam: true, reason: reason,
+                       source: source, captureRetry: captureRetry)
     }
     /// Thread-level: only the received copies in an INBOX folder — never the user's
     /// own Sent copy of a thread they replied to.
@@ -3189,22 +3401,34 @@ final class AppState: ObservableObject {
     var mailOps: MailOpQueue { triage.mailOps }
 
     // Verb cores forwarded to the engine (the wrappers below keep their shape).
-    private func trashWithMove(selector: String, source: MailEventSource = .user) {
-        triage.trashWithMove(selector: selector, source: source)
+    // Each forwards the engine's inner Task so the workflow sweep can await the
+    // tag write pre-render; every other call site stays fire-and-forget.
+    // `captureRetry: false` = the sweep's in-sync-chain mode (see TriageEngine).
+    @discardableResult
+    private func trashWithMove(selector: String, source: MailEventSource = .user,
+                               captureRetry: Bool = true) -> Task<Void, Never> {
+        triage.trashWithMove(selector: selector, source: source, captureRetry: captureRetry)
     }
-    private func restoreWithMove(selector: String, source: MailEventSource = .user) {
+    @discardableResult
+    private func restoreWithMove(selector: String, source: MailEventSource = .user) -> Task<Void, Never> {
         triage.restoreWithMove(selector: selector, source: source)
     }
-    private func archiveWithMove(selector: String, source: MailEventSource = .user) {
-        triage.archiveWithMove(selector: selector, source: source)
+    @discardableResult
+    private func archiveWithMove(selector: String, source: MailEventSource = .user,
+                                 captureRetry: Bool = true) -> Task<Void, Never> {
+        triage.archiveWithMove(selector: selector, source: source, captureRetry: captureRetry)
     }
+    @discardableResult
     private func moveToFolder(selector: String, to folder: MailFolder,
-                              source: MailEventSource = .user) {
+                              source: MailEventSource = .user) -> Task<Void, Never> {
         triage.moveToFolder(selector: selector, to: folder, source: source)
     }
+    @discardableResult
     private func applySpamLabel(selector: String, spam: Bool, reason: String? = nil,
-                                source: MailEventSource = .user) {
-        triage.applySpamLabel(selector: selector, spam: spam, reason: reason, source: source)
+                                source: MailEventSource = .user,
+                                captureRetry: Bool = true) -> Task<Void, Never> {
+        triage.applySpamLabel(selector: selector, spam: spam, reason: reason,
+                              source: source, captureRetry: captureRetry)
     }
 
     /// Reverse the most recent reversible op (⌘Z / the list toast's Undo). LIFO.
@@ -3222,9 +3446,10 @@ final class AppState: ObservableObject {
         Task { for o in ops { await self.triage.applyInverse(o) } }
     }
 
-    func setFlag(_ on: Bool, messageID id: String) {
+    @discardableResult
+    func setFlag(_ on: Bool, messageID id: String) -> Task<Void, Never> {
         optimisticFlagState[id] = on   // menus read the effective state before notmuch commits
-        applyTags(add: on ? ["flagged"] : [], remove: on ? [] : ["flagged"], to: selector(message: id))
+        return applyTags(add: on ? ["flagged"] : [], remove: on ? [] : ["flagged"], to: selector(message: id))
     }
 
     // MARK: - Live message-action state (the oracle's inputs)
@@ -3264,7 +3489,15 @@ final class AppState: ObservableObject {
                        scope: scope,
                        hasKnownSubscription: sub != nil,
                        isUnsubscribed: sub?.unsubscribed == true,
-                       pendingHandOffNote: sub.flatMap { unsubscribeEngine.acknowledgedHandOffs[$0.id]?.label })
+                       // The reader always has exactly one real message in hand —
+                       // the abuse report needs its raw bytes.
+                       isSingleMessage: true,
+                       // Grey Report Spam… when the forensics already know there is
+                       // nowhere real to send one (nil = unknown → stays enabled).
+                       reportAbuseEnabled: abuseReportEngine.reportability(for: m) ?? true,
+                       pendingHandOffNote: sub.flatMap { unsubscribeEngine.acknowledgedHandOffs[$0.id]?.label },
+                       flocksEnabled: llm.isConfigured,
+                       currentKind: MailKind.allCases.first { m.tags.contains($0.tag) })
     }
 
     /// Thread-row variant (list surfaces). The row's `ThreadSummary` already
@@ -3286,7 +3519,18 @@ final class AppState: ObservableObject {
                        count: count,
                        hasKnownSubscription: sub != nil,
                        isUnsubscribed: sub?.unsubscribed == true,
-                       pendingHandOffNote: sub.flatMap { unsubscribeEngine.acknowledgedHandOffs[$0.id]?.label })
+                       // A one-message thread DOES name one message: `topMessageID`.
+                       // Only a multi-message thread is ambiguous about whose
+                       // headers would be reported.
+                       isSingleMessage: count == 1 && t.total == 1,
+                       // Cache-only here (a summary row carries no file path); a
+                       // miss kicks a background resolve and stays enabled.
+                       reportAbuseEnabled: count == 1 && t.total == 1
+                           ? (abuseReportEngine.reportability(messageID: t.topMessageID) ?? true)
+                           : true,
+                       pendingHandOffNote: sub.flatMap { unsubscribeEngine.acknowledgedHandOffs[$0.id]?.label },
+                       flocksEnabled: llm.isConfigured,
+                       currentKind: MailKind.allCases.first { t.tags.contains($0.tag) })
     }
 
     /// The recorded subscription behind a message's sender (exact address
@@ -3296,6 +3540,19 @@ final class AppState: ObservableObject {
         subscriptions.items[m.from.address.lowercased()]
     }
 
+    /// Correct a message's Flock: re-file it (user = ground truth) and, when `remember`,
+    /// pin the sender to this kind so future mail files here without a model guess. A
+    /// local metadata edit — an interactive-lane tag write, then a list re-query so the
+    /// message leaves its old Flock and the sidebar badges follow.
+    func setMessageKind(messageID mid: String, kind: MailKind, sender: String?, remember: Bool) {
+        if remember, let sender, !sender.isEmpty { senderKinds.set(sender, kind) }
+        Task {
+            await assistant.userSetKind(messageID: mid, kind: kind)
+            inboxVersion += 1
+            refreshUnreadCounts()
+        }
+    }
+
     /// Thread-row variant: summaries carry display AUTHORS, not addresses, so
     /// match the recorded sender NAME against the author list (heuristic; only
     /// senders the user has opened are in the store). Most-recently-seen wins
@@ -3303,9 +3560,10 @@ final class AppState: ObservableObject {
     func knownSubscription(for t: ThreadSummary) -> Subscription? {
         subscriptions.all.first { t.authors.localizedCaseInsensitiveContains($0.senderName) }
     }
-    func setUnread(_ on: Bool, messageID id: String) {
+    @discardableResult
+    func setUnread(_ on: Bool, messageID id: String) -> Task<Void, Never> {
         if on { optimisticallyRead.remove(id) }   // explicit "mark unread" wins over an optimistic read
-        applyTags(add: on ? ["unread"] : [], remove: on ? [] : ["unread"], to: selector(message: id))
+        return applyTags(add: on ? ["unread"] : [], remove: on ? [] : ["unread"], to: selector(message: id))
     }
 
     /// Mark the opened message's whole thread read (called when the reader opens it).
@@ -3492,6 +3750,25 @@ final class AppState: ObservableObject {
         startNewDraft(draft)
     }
 
+    /// MCP compose-with-template: a fresh draft built the way `newDraft()`
+    /// builds one (signature body, prefill baseline), carrying the template as
+    /// a PENDING insertion — ComposeView's onAppear performs it through the
+    /// composer's own `insertTemplate` path (embeds, auto-vars, only-empty
+    /// To/Cc/subject prefill, the footer fill flow), so MCP and the slash menu
+    /// share one insertion rulebook. Routed through `startNewDraft` so the
+    /// windowed-vs-panel preference holds.
+    func newDraft(applying template: Template, to: [EmailAddress] = [],
+                  cc: [EmailAddress] = [], bcc: [EmailAddress] = [],
+                  subject: String = "") {
+        let account = sendingAccount
+        let draft = ComposeDraft(to: to, cc: cc, bcc: bcc, subject: subject,
+                                 body: DraftBody.newMessage(signature: signatureBody(for: account)),
+                                 fromAddress: account?.address)
+        draft.markBodyAsPrefill()
+        draft.pendingTemplateID = template.id
+        startNewDraft(draft)
+    }
+
     /// Start a new message addressed to one person (contact-card action).
     func composeNew(to recipient: EmailAddress) {
         let account = sendingAccount
@@ -3556,6 +3833,28 @@ final class AppState: ObservableObject {
             presentDraft: { [weak self] in self?.composeDraft = $0 },
             sendingAccountAddress: { [weak self] in self?.sendingAccount?.address },
             openInBrowser: { NSWorkspace.shared.open($0) }))
+
+    /// The abuse-report subsystem (0.0.57) — the tier below unsubscribe, for
+    /// mail whose unsubscribe is dead. Like the unsubscribe engine it owns its
+    /// own sheet request, so a report invalidates one sheet node rather than
+    /// every AppState observer (`.environmentObject(state.abuseReportEngine)`).
+    private(set) lazy var abuseReportEngine = AbuseReportEngine(
+        notmuch: notmuch,
+        store: abuseReports,
+        hooks: .init(
+            accounts: { [weak self] in self?.accounts ?? [] },
+            mailServer: { [weak self] in self?.mailServer(for: $0) },
+            smtpAuth: { [weak self] account, server in
+                guard let self else { throw AbuseReportEngine.AppGoneError() }
+                return try await self.outbox.smtpAuth(for: account, server: server)
+            },
+            spamCopAddress: { SpamCopSubmission.Setting.address }))
+
+    /// Open the review sheet for a message. Local reads only — nothing is sent
+    /// until the sheet's Send button (SECURITY.md egress row 13).
+    func reportAbuse(messageID id: String) {
+        Task { await abuseReportEngine.prepareReport(messageID: id) }
+    }
 
     // Verb forwarders to the engine (DESIGN.md blesses these) — the reader,
     // list, and Subscriptions tab keep dispatching through AppState.
@@ -3692,13 +3991,16 @@ final class AppState: ObservableObject {
         draft.markBodyAsPrefill()
         composeDraft = draft
         loadCarriedInlineImages(into: draft, from: m)
-        // A forward carries the original's file attachments (inline images the
-        // quoted body renders are already excluded from `attachments`). Bytes
-        // load async via notmuch; the draft is a reference type, so the chips
-        // appear as they land — same staging as a manual attach.
-        guard !m.attachments.isEmpty else { return }
+        // A forward carries the original's files: the chips PLUS orphan images
+        // (no Content-ID — the iPhone-photo shape; before 0.0.57 these were in
+        // neither list, so the forward of a photo mail went out empty — the
+        // 2026-08-03 field find). Bytes load async via notmuch; the draft is a
+        // reference type, so the chips appear as they land — same staging as a
+        // manual attach.
+        let carried = m.forwardableAttachments
+        guard !carried.isEmpty else { return }
         Task {
-            let attachments = await Self.forwardedAttachments(of: m) { id, part in
+            let attachments = await Self.forwardedAttachments(of: carried, messageID: m.id) { id, part in
                 try await notmuch.attachmentData(messageID: id, partID: part)
             }
             // Carried files are prefill, not user content — a comment-less
@@ -3734,16 +4036,17 @@ final class AppState: ObservableObject {
     }
 
     /// Assemble a forward's staged attachments: filename/MIME carried over from
-    /// the original's parts, bytes loaded per part (the same notmuch path the
-    /// attachment chips use). A part whose bytes can't load is skipped — never
-    /// attach an empty file — and order is preserved.
+    /// the original's parts (chips + synthetic-named orphan images — see
+    /// `ParsedMessage.forwardableAttachments`), bytes loaded per part (the
+    /// same notmuch path the attachment chips use). A part whose bytes can't
+    /// load is skipped — never attach an empty file — and order is preserved.
     nonisolated static func forwardedAttachments(
-        of m: ParsedMessage,
+        of attachments: [Attachment], messageID: String,
         dataFor: (String, Int) async throws -> Data
     ) async -> [ComposeAttachment] {
         var result: [ComposeAttachment] = []
-        for att in m.attachments {
-            guard let data = try? await dataFor(m.id, att.partID), !data.isEmpty else { continue }
+        for att in attachments {
+            guard let data = try? await dataFor(messageID, att.partID), !data.isEmpty else { continue }
             result.append(ComposeAttachment(filename: att.filename, mimeType: att.mimeType, data: data))
         }
         return result
@@ -3760,8 +4063,9 @@ final class AppState: ObservableObject {
     ) async -> [ForwardedOriginal.InlineImage] {
         var result: [ForwardedOriginal.InlineImage] = []
         var seen = Set<String>()
+        let lower = html.lowercased()
         for part in m.inlineParts
-        where html.contains("cid:\(part.contentID)") && seen.insert(part.contentID).inserted {
+        where lower.contains("cid:\(part.contentID.lowercased())") && seen.insert(part.contentID).inserted {
             guard let data = try? await dataFor(m.id, part.partID), !data.isEmpty else { continue }
             result.append(ForwardedOriginal.InlineImage(cid: part.contentID,
                                                         mimeType: part.mimeType, data: data))
@@ -3795,7 +4099,7 @@ final class AppState: ObservableObject {
             return nil
         }
         stashCurrent()
-        let file = m.filenames.first
+        let file = MaildirMessage.locatableFile(m.filenames)
         let headers = file.flatMap { MaildirMessage.rawHeaders(atPath: $0) } ?? [:]
         let draft = DraftOpener.compose(
             from: m,
@@ -3848,7 +4152,7 @@ final class AppState: ObservableObject {
             discard(live)
             return
         }
-        let file = m.filenames.first
+        let file = MaildirMessage.locatableFile(m.filenames)
         let headers = file.flatMap { MaildirMessage.rawHeaders(atPath: $0) } ?? [:]
         discard(DraftOpener.compose(
             from: m,
@@ -3928,6 +4232,13 @@ final class AppState: ObservableObject {
         scheduledSends.forget(draft.id) // a scheduled entry dies with its draft
         stopDraftAutosave(draft.id)     // a late debounce tick must not resurrect it
         draftStore.delete(draft.id)     // sent or discarded → drop the saved copy (attachments sidecar too)
+        // Tombstone BEFORE the server delete: if the delete can't reach the
+        // server (or an in-flight save would land after it), the post-sync
+        // reconcile keeps killing every copy until the server has heard it —
+        // without this, a discard during an outage came back as a ghost
+        // thread item the reader could never get rid of (2026-08-07).
+        draftTombstones.add(messageID: Self.draftMessageID(for: draft),
+                            accountAddress: draft.fromAddress)
         serverDeleteDraft(draft)        // …and the server copy, if it was synced there
         purgeLocalDraftFiles(messageID: Self.draftMessageID(for: draft))   // …and any already-synced maildir copies, NOW
         outbox.supersedeOrigin(of: draft)      // …and the foreign original it was opened from
@@ -3938,15 +4249,21 @@ final class AppState: ObservableObject {
     /// send and the next mbsync the thread view would still show the draft — and
     /// notmuch dedup can serve a STALE earlier save of it, which reads as "my sent
     /// email is missing a paragraph".
-    private func purgeLocalDraftFiles(messageID mid: String) {
+    private func purgeLocalDraftFiles(messageID mid: String,
+                                      lane: NotmuchClient.Lane = .interactive) {
         Task {
-            guard let paths = try? await notmuch.files(matching: NotmuchClient.idTerm(mid)),
+            guard let paths = try? await notmuch.files(matching: NotmuchClient.idTerm(mid), lane: lane),
                   !paths.isEmpty else { return }
-            var removed = false
+            var maildirCopies = false
             for p in paths where p.hasPrefix("\(MbsyncConfig.maildirRoot)/") {
-                if (try? FileManager.default.removeItem(atPath: p)) != nil { removed = true }
+                maildirCopies = true
+                try? FileManager.default.removeItem(atPath: p)
             }
-            guard removed else { return }
+            // The index knew these files — whether we just removed them or a
+            // sync already renamed/moved them from under us, the index is
+            // stale either way: reindex unconditionally, or the ghost keeps
+            // rendering off dead paths.
+            guard maildirCopies else { return }
             try? await sync.reindex()            // drop them from the notmuch index too
             await notmuch.clearThreadCache()
             inboxVersion += 1                    // an open thread re-fetches without the ghost
@@ -4016,6 +4333,15 @@ final class AppState: ObservableObject {
         minimizedDrafts.removeAll { $0.id == draft.id }
         stopDraftAutosave(draft.id)     // closed for editing; the engine owns it now
         scheduledSends.schedule(draft, at: date)
+        // The booking ceremony — the only confirmation the user gets, since
+        // the composer just closed. Auto-dismisses; a fresh booking replaces
+        // a lingering toast (the id check keeps the old task from clearing it).
+        let toast = ScheduledToast(id: UUID(), fireDate: date)
+        scheduledToast = toast
+        Task { [weak self] in
+            try? await Task.sleep(for: .seconds(2.5))
+            if self?.scheduledToast?.id == toast.id { self?.scheduledToast = nil }
+        }
     }
 
     /// Cancel a scheduled send back to an editable draft. `toComposer` opens

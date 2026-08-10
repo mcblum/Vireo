@@ -79,13 +79,13 @@ struct AccountPane: View {
 
 // MARK: - Notifications (the "silent by default" ask)
 
-/// The notifications ask. A fresh install seeds the New Mail rule at first
-/// launch (`FirstRunSeed`) so mail never lands silently — this step is where
-/// the user gets to say no. The toggle is a live lens over "does the New Mail
-/// rule exist" (pre-ON on a fresh install, honest on a Help ▸ Setup Wizard
-/// re-run), so what it shows is always what's true. Continue with it on asks
-/// macOS for banner permission — the moment of expressed intent; toggled off,
-/// the rule is deleted and nothing is asked.
+/// The notifications ask. New-mail notifications are OFF by default (no seed —
+/// a first-time account add otherwise bannered years of backfilled mail, field
+/// report 2026-08-06), so this step is where the user opts IN. The toggle is a
+/// live lens over "does the New Mail rule exist" (defaults OFF on a fresh
+/// install, honest on a Help ▸ Setup Wizard re-run), so what it shows is always
+/// what's true. Continue with it on asks macOS for banner permission — the
+/// moment of expressed intent; left off, nothing is created and nothing is asked.
 struct NotificationsPane: View {
     @EnvironmentObject var state: AppState
 
@@ -97,7 +97,7 @@ struct NotificationsPane: View {
                 .font(.system(size: 40))
                 .foregroundStyle(notifying ? Theme.accent : .secondary)
             Text("Get a notification when new mail arrives").font(Theme.title)
-            Text("A system banner for each new message that lands in your inbox. Turn it off if you'd rather check mail on your own time.")
+            Text("A system banner for each new message that lands in your inbox. Leave it off to check mail on your own time.")
                 .font(.caption).foregroundStyle(.secondary)
                 .multilineTextAlignment(.center)
                 .fixedSize(horizontal: false, vertical: true)
@@ -172,13 +172,15 @@ struct AssistantOptInPane: View {
                     }
                     Tip("Each message's sender, subject, and the beginning of its text are processed on this Mac by Apple Intelligence. Mail content never leaves your machine.",
                         icon: "lock.shield",
-                        link: ("Privacy policy", URL(string: "https://dearvireo.com/privacy.html")!))
+                        link: ("Privacy policy", URL(string: "https://dearvireo.com/privacy.html")!),
+                        alwaysExpanded: true)
                 } else {
                     LabeledField(label: "Ollama server", text: $url,
                                  placeholder: "https://ollama.example.com")
                     Tip("Each message's sender, subject, and the beginning of its text are sent to this server — and nowhere else. Use a server you trust.",
                         icon: "network",
-                        link: ("Privacy policy", URL(string: "https://dearvireo.com/privacy.html")!))
+                        link: ("Privacy policy", URL(string: "https://dearvireo.com/privacy.html")!),
+                        alwaysExpanded: true)
                 }
             }
             HStack {

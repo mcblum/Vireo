@@ -67,7 +67,12 @@ final class SystemNotificationScheduler: NotificationScheduling {
         // rebuild a reminder without a notmuch round-trip.
         content.userInfo = ["messageID": reminder.messageID, "kind": reminder.kind.rawValue,
                             "subject": reminder.subject, "sender": reminder.sender]
-        content.categoryIdentifier = NotificationCategory.mailReminder
+        // A reminder's ping gets its own category: the defer button reads
+        // "Remind Me in 1 Hour" there — a reminder's "snooze" defers the PING,
+        // never the mail (NotificationDelegate.hourDefer).
+        content.categoryIdentifier = reminder.kind == .reminder
+            ? NotificationCategory.mailReminderPing
+            : NotificationCategory.mailReminder
         let comps = Calendar.current.dateComponents([.year, .month, .day, .hour, .minute, .second],
                                                     from: reminder.fireDate)
         let trigger = UNCalendarNotificationTrigger(dateMatching: comps, repeats: false)

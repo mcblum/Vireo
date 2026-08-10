@@ -115,7 +115,10 @@ enum BundledTools {
     /// unread+inbox; spam/deleted are excluded from search; flags sync back.
     static func ensureNotmuchConfig() {
         let url = notmuchConfig
-        guard !FileManager.default.fileExists(atPath: url.path) else { return }
+        guard !FileManager.default.fileExists(atPath: url.path) else {
+            migrateNotmuchConfigFreshTag(at: url)
+            return
+        }
         let mailRoot = MbsyncConfig.maildirRoot
         try? FileManager.default.createDirectory(atPath: mailRoot, withIntermediateDirectories: true)
         let content = """
@@ -123,7 +126,7 @@ enum BundledTools {
         path=\(mailRoot)
 
         [new]
-        tags=unread;inbox;
+        tags=unread;inbox;\(NotmuchClient.freshTag);
         ignore=
 
         [search]
@@ -133,6 +136,21 @@ enum BundledTools {
         synchronize_flags=true
         """
         try? content.write(to: url, atomically: true, encoding: .utf8)
+    }
+
+    /// 0.0.58 migration: `vireo::fresh` joins `new.tags` so genuinely-new
+    /// messages are distinguishable from retagged old ones — "message
+    /// received" used to mean "lastmod moved", and the v4 re-screen heal's
+    /// 90k retags fired notify pipelines/nests over weeks-old mail (field
+    /// find 2026-08-04). Idempotent string surgery on our own generated file.
+    static func migrateNotmuchConfigFreshTag(at url: URL) {
+        guard let content = try? String(contentsOf: url, encoding: .utf8),
+              !content.contains(NotmuchClient.freshTag),
+              content.contains("tags=unread;inbox;") else { return }
+        let migrated = content.replacingOccurrences(
+            of: "tags=unread;inbox;",
+            with: "tags=unread;inbox;\(NotmuchClient.freshTag);")
+        try? migrated.write(to: url, atomically: true, encoding: .utf8)
     }
 
     static var childEnvironment: [String: String] {

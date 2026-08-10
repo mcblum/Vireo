@@ -37,7 +37,10 @@ notmuch database.**
 ├───────────────────────────────────────────────────────────────────────────┤
 │ L3  SYNC + RECONCILE                                        post-drain     │
 │     syncMail (serialized chain) → retagAfterIndex → inbox adoption →       │
-│     the self-heal matrix:                                                  │
+│     workflow visibility sweep (0.0.57 no-flash filing: non-llm workflow    │
+│     firings complete BEFORE the inboxVersion bump; capped + skip-never-    │
+│     wait) → version bump → detached tail in order:                         │
+│     workflows → nests → assistant → screening — then the self-heal matrix: │
 │     reconcileSpamRouting / NotSpam / Restore / Trash (incl. orphan purge)  │
 │     ONE sync per queue drain — never one per click. Reconciles run after   │
 │     each OK sync and re-route anything the server didn't hear about.      │
@@ -153,7 +156,9 @@ is per data dir, so `--smoke`/test runs with `VIREO_DATA_DIR` never collide.
    the timer, the ↻ button, the queue's drain, the IDLE doorbell (IdleEngine —
    an IMAP server push requests a sync through the same serialized chain,
    scoped to the ringing account's INBOX and promoted to a full pass on
-   multi-account bursts), and (rarely) explicit user flows like adding an
+   multi-account bursts), the MCP `sync_now` tool (an explicit user-driven
+   flow relayed by an agent — it joins or awaits the same serialized chain,
+   never a parallel pass), and (rarely) explicit user flows like adding an
    account, spam retrain, or Empty Trash. (Send does NOT sync: it appends the
    sent copy to the local Sent maildir and reindexes — see OutboxEngine.) If
    you think you need a sync "so the change shows up", what you actually need

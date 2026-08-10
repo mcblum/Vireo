@@ -153,13 +153,13 @@ Commit messages follow conventional commits (`feat:`, `fix:`, `polish:`,
 
 ## Submitting changes
 
-Vireo's public home is GitHub — contributions come in as pull requests.
-`main` is protected: every change, including the maintainers', lands via a
-feature branch + review, merged only after GitHub Actions CI (unit tests +
-self-smoke, `.github/workflows/ci.yml`) is green on the branch. (Core
-developers with access to the canonical repo work via merge requests there —
-GitHub is the public home and the CI mirror; see `TESTING.md` ▸ CI. Outside
-contributions come in exactly as below.)
+Vireo's canonical repo is on starfish; `main` is protected there and every
+change — maintainers included — lands via a feature branch + a **merge
+request**, merged only after CI is green on the branch. CI runs on starfish's
+self-hosted macOS runner (`.gitlab-ci.yml`; see `TESTING.md` ▸ CI), squashed
+onto a linear `main`. (When Vireo open-sources, GitHub becomes the public home
+and pull requests + GitHub Actions come back — outside contributions then come
+in as below.)
 
 1. Fork the repo and branch from `main`.
 2. Make the change; add or update tests for anything behavioral.
@@ -172,12 +172,12 @@ contributions come in exactly as below.)
 5. Expect review against `DESIGN.md`/`ARCHITECTURE.md` — pointing at the rule
    you followed speeds things up.
 
-> **CI runner notes:** the hosted macos-15 runner has a smaller Swift
-> type-check budget than local Xcode — a big SwiftUI modifier chain that
-> builds locally can fail CI type-checking; split it into sub-expressions or
-> properties. And macOS-26-SDK-only symbols need compile-time guards
-> (`#if compiler(>=6.2)` or `#if canImport`) — `#available` only gates
-> runtime. Details in `TESTING.md`'s CI section.
+> **CI runner notes:** CI runs on a self-hosted macOS runner (Xcode 26 SDK on
+> macOS 15). A macOS-26-only API compiles there but crashes at runtime, so gate
+> it with a runtime skip (`guard #available(macOS 26, *) else { throw XCTSkip }`)
+> — `@available` alone won't stop XCTest from invoking it. Big SwiftUI modifier
+> chains can also blow the runner's type-check budget; split them up. Details in
+> `TESTING.md`'s CI section.
 
 ## What makes a good first contribution
 

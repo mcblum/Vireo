@@ -45,12 +45,37 @@ struct MessageActions {
     /// That known list is already marked unsubscribed (a one-click 2xx, a DoH
     /// confirm, or the user's word via the drawer row menu).
     var isUnsubscribed: Bool = false
+    /// The surface names exactly ONE real message with a file on disk — the
+    /// abuse report needs that message's raw bytes and headers.
+    ///
+    /// True on the reader's message surfaces, and on a list row whose thread
+    /// holds a single message (`ThreadSummary.topMessageID` then names it
+    /// unambiguously). False for a MULTI-message thread, where there is no
+    /// obvious answer to "whose headers get reported", and for a multi-select.
+    /// Scoping this to the reader alone was the 2026-08-02 field find: the Spam
+    /// folder is a list, so the verb was missing from the one place a user goes
+    /// to act on junk.
+    var isSingleMessage: Bool = false
+    /// Whether the shown Report Spam… verb is ENABLED. False = greyed (owner
+    /// ruling 2026-08-03): the forensics found nothing real to report to —
+    /// every claim in the message is spoofed and none maps to a known
+    /// provider — so the verb states that up front instead of opening a
+    /// dead-end alert. Resolved by `AppState.messageActions` from the engine's
+    /// reachability cache at menu-open time; unknown reads as enabled (never
+    /// grey on a guess — a wrong grey hides a working report).
+    var reportAbuseEnabled: Bool = true
     /// This app-run already handed this sender's unsubscribe off without a
     /// knowable outcome (browser tab / mailto draft) — the engine's
     /// acknowledgment note (`UnsubscribeAttempt.Method.label`, e.g. "Opened
     /// in browser"). Consumed ONLY by `headerUnsubscribe`: menus keep the
     /// live verb so retry is never blocked.
     var pendingHandOffNote: String? = nil
+    /// The assistant is configured, so Flocks (and thus the Change-Flock correction)
+    /// exist. Resolved from `llm.isConfigured` at menu-open time.
+    var flocksEnabled: Bool = false
+    /// The message's current Flock (its `kind/*` tag), or nil — so the submenu can
+    /// disable the one it is already in.
+    var currentKind: MailKind? = nil
 
     // MARK: - Collapses
 
@@ -70,13 +95,32 @@ struct MessageActions {
     /// copy and would no-op or corrupt state on vault-only mail. Reading is
     /// unaffected — this governs the ACTION surfaces only.
     var showsTriage: Bool { !isDraft && !isFallen }
+    /// The "Change Flock" correction — offered on a single, live, triageable message
+    /// when the assistant is on. Multi-select, drafts, and fallen mail don't get it.
+    var showsChangeFlock: Bool { flocksEnabled && showsTriage && count == 1 }
 
     // MARK: - State-toggling verbs
 
     /// Read/unread toggle. `markUnread` is the action the button performs.
+    /// SINGLE-message surfaces only — for a multi-select, use the explicit
+    /// pair below (`showsBothReadActions`).
     var readToggle: (label: String, systemImage: String, markUnread: Bool) {
         isUnread ? ("Mark as Read", "envelope.open", false)
                  : ("Mark as Unread", "envelope.badge", true)
+    }
+
+    /// A multi-selection gets BOTH read verbs, unconditionally (owner ruling
+    /// 2026-08-03). A selection can be mixed, and the clicked row's state
+    /// routinely misrepresents the rest — worse, the old menu's label came
+    /// from the clicked row while the batched action took its own vote
+    /// ("any unread → mark all read"), so the menu could SAY "Mark as
+    /// Unread" and DO mark-all-read. Two explicit verbs cannot lie.
+    var showsBothReadActions: Bool { count > 1 }
+    var markReadAction: (label: String, systemImage: String) {
+        ("Mark \(count) as Read", "envelope.open")
+    }
+    var markUnreadAction: (label: String, systemImage: String) {
+        ("Mark \(count) as Unread", "envelope.badge")
     }
 
     /// Flag/unflag toggle. `flag` is the action the button performs.
@@ -129,6 +173,27 @@ struct MessageActions {
         if isUnsubscribed { return ("Unsubscribed", false) }
         if let note = pendingHandOffNote { return (note, false) }
         return ("Unsubscribe", true)
+    }
+
+    // MARK: - Report abuse
+
+    /// The tier BELOW unsubscribe (0.0.57): report the message to the operator
+    /// who put it on the wire. Offered where unsubscribe deliberately is not —
+    /// in spam contexts — because a dead unsubscribe is the signature of mail
+    /// that was never a real list, and that is exactly when the abuse desk is
+    /// the only remaining lever. Also offered outside a spam context: the user
+    /// may want to report without filing.
+    ///
+    /// Single messages only (`isSingleMessage`): a report carries one message's
+    /// raw bytes and headers, so there is nothing coherent to send for a
+    /// multi-select. Suppressed on drafts and Fallen with the rest of the triage
+    /// cluster — a vault-only message has no live copy to report on.
+    var showsReportAbuse: Bool { showsTriage && isSingleMessage && count == 1 }
+
+    /// Ellipsis because it opens a review sheet — reporting is never silent.
+    var reportAbuseAction: (label: String, systemImage: String, help: String) {
+        ("Report Spam…", "exclamationmark.shield",
+         "Report this message to the mail host that sent it")
     }
 
     // MARK: - Count/scope-aware labels

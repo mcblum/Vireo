@@ -10,6 +10,17 @@ import Foundation
 ///   3. bogofilter (opt-in) — classify genuinely NEW inbox arrivals, after a
 ///      one-time cold-start bootstrap from the user's own mail.
 ///
+/// FILING POSTURE (owner ruling 2026-08-07, 0.0.63): a heuristic layer (rules,
+/// bogofilter) may only SUSPECT, never file — its verdict adds the
+/// `suspected-spam` marker and the message STAYS in the inbox, visibly
+/// flagged, until the user (or the server) decides. Only the server's own
+/// filing (the mirror above) and user-derived decisions — an explicit mark,
+/// a sender rule the user created (the definitive blocklist), the assistant's
+/// opt-in full-auto mode, a workflow — ever put mail in the Spam view. This
+/// is what keeps Vireo's Spam view a truthful reflection of the server's
+/// ("legit mail in Vireo's Spam that Gmail has never heard of" — twice-
+/// reported beta bug class, fixed by construction here).
+///
 /// Plus the `is:human` sender screen (header heuristics + the correspondent
 /// set) and the classifier pipeline itself (`SpamFilter`: allowlist →
 /// blocklist → rules → bogofilter). The LLM is deliberately NOT in the
@@ -192,7 +203,10 @@ final class SpamPipeline {
     /// so a too-early run (Spam folder not synced) retries next pass.
     private func bootstrap(inboxClause: String) async {
         let spamFiles = (try? await notmuch.files(matching: "tag:spam", lane: .background)) ?? []
-        let hamFiles = (try? await notmuch.files(matching: "(\(inboxClause)) and not tag:spam", lane: .background)) ?? []
+        // Ham excludes suspected mail: it's unvetted — training it as ham would
+        // teach bogofilter that its own (and the rules') suspects are clean.
+        let hamFiles = (try? await notmuch.files(
+            matching: "(\(inboxClause)) and not tag:spam and not tag:suspected-spam", lane: .background)) ?? []
         guard !hamFiles.isEmpty else { return }   // nothing indexed yet — wait
         await spamFilter.train(files: Array(spamFiles.prefix(5000)), asSpam: true)
         await spamFilter.train(files: Array(hamFiles.prefix(3000)), asSpam: false)
@@ -201,33 +215,48 @@ final class SpamPipeline {
         DebugLog.log("spam: bootstrapped (\(min(spamFiles.count, 5000)) spam, \(min(hamFiles.count, 3000)) ham)")
     }
 
-    /// Run bogofilter over inbox messages not yet checked; tag spam + drop inbox.
-    /// Bounded per pass — new arrivals are few once bootstrapped.
+    /// The tag plan for one spam verdict on new inbox mail (the 0.0.63 filing
+    /// posture, pure pin — SuspectedSpamTests): only a DEFINITIVE verdict (the
+    /// user's own sender rule replaying via the blocklist) may FILE — tag spam,
+    /// owe the server the move, leave the inbox. A heuristic guess (rules,
+    /// bogofilter) only MARKS: `suspected-spam` + the checked watermark, and
+    /// the message stays in the inbox until the user or the server decides.
+    nonisolated static func classificationTagPlan(definitive: Bool) -> (add: [String], remove: [String]) {
+        definitive ? (add: ["spam", "spam-checked", "spam-routing"], remove: ["inbox"])
+                   : (add: ["suspected-spam", "spam-checked"], remove: [])
+    }
+
+    /// Run the classifier stack over inbox messages not yet checked. A definitive
+    /// (user-ruled sender) verdict files; a heuristic verdict only marks the
+    /// message `suspected-spam` (see `classificationTagPlan`). Ham clears any
+    /// stale suspicion (a retrain re-check can exonerate). Bounded per pass —
+    /// new arrivals are few once bootstrapped.
     private func classifyNewInbox(inboxClause: String) async {
         let selector = "tag:inbox and not tag:spam-checked and (\(inboxClause))"
         let files = (try? await notmuch.files(matching: selector, lane: .background)) ?? []
-        var spamIDs: [String] = []
+        var filedIDs: [String] = []       // definitive: the user ruled this sender spam
+        var suspectedIDs: [String] = []   // heuristic guess: mark, never file
         var hamIDs: [String] = []
         for path in files.prefix(500) {
             guard let mid = MaildirMessage.messageID(fromFile: path) else { continue }
             if let verdict = await spamFilter.classify(file: path), verdict.isSpam {
-                spamIDs.append(mid)
-                DebugLog.log("spam: flagged \(mid) (\(verdict.source) \(verdict.score))")
+                if verdict.definitive { filedIDs.append(mid) } else { suspectedIDs.append(mid) }
+                DebugLog.log("spam: \(verdict.definitive ? "flagged" : "suspected") \(mid) (\(verdict.source) \(verdict.score))")
             } else {
                 hamIDs.append(mid)
             }
         }
         // Batched: one `notmuch tag` per ~200 ids instead of one per message (≈500
-        // subprocesses → ≤3). Chunked to stay under the command-line length limit.
-        for start in stride(from: 0, to: spamIDs.count, by: 200) {
-            let sel = AppState.idSelector(Array(spamIDs[start..<min(start + 200, spamIDs.count)]))
-            // `spam-routing`: the reconcile owes the server this move — the marker is
-            // what lets it tell a pending filing from an external "Not spam" rescue.
-            try? await notmuch.tag(add: ["spam", "spam-checked", "spam-routing"], remove: ["inbox"], matching: sel, lane: .background)
-        }
-        for start in stride(from: 0, to: hamIDs.count, by: 200) {
-            let sel = AppState.idSelector(Array(hamIDs[start..<min(start + 200, hamIDs.count)]))
-            try? await notmuch.tag(add: ["spam-checked"], matching: sel, lane: .background)
+        // subprocesses → a handful). Chunked to stay under the command-line length limit.
+        for (ids, plan) in [(filedIDs, Self.classificationTagPlan(definitive: true)),
+                            (suspectedIDs, Self.classificationTagPlan(definitive: false)),
+                            (hamIDs, (add: ["spam-checked"], remove: ["suspected-spam"]))] {
+            for start in stride(from: 0, to: ids.count, by: 200) {
+                let sel = AppState.idSelector(Array(ids[start..<min(start + 200, ids.count)]))
+                // Filed: `spam-routing` = the reconcile owes the server this move — the
+                // marker is what tells a pending filing from an external "Not spam" rescue.
+                try? await notmuch.tag(add: plan.add, remove: plan.remove, matching: sel, lane: .background)
+            }
         }
     }
 
@@ -243,6 +272,21 @@ final class SpamPipeline {
     /// Two reset triggers: a rules-version bump re-screens EVERYTHING; a change
     /// in the correspondent set re-screens only the strangers (new correspondents
     /// get promoted to `known`; automated verdicts can't change with the set).
+    /// The screener's candidate selector (pure pin): unscreened mail,
+    /// excluding anything LOCATED in a trash/junk folder. Externally-trashed
+    /// mail (another client's delete) carries no `deleted`/`spam` tags, so
+    /// notmuch's tag-based exclusions can't hide it — screening it anyway
+    /// handed it `screened`/`known` and floated dead spam into the Human nest
+    /// (field find 2026-08-03). Excluded here, such mail simply never gains
+    /// the watermark; the loop converges because the query can't see it.
+    nonisolated static func screenCandidateSelector(trashPaths: [String],
+                                                    junkPaths: [String]) -> String {
+        let paths = trashPaths + junkPaths
+        guard !paths.isEmpty else { return "not tag:screened" }
+        let clause = paths.map { "folder:\"\($0)\"" }.joined(separator: " or ")
+        return "not tag:screened and not (\(clause))"
+    }
+
     func screenSenders() async {
         guard !isScreening else { return }
         // The known-check needs the correspondent set; against an unprimed store
@@ -263,25 +307,58 @@ final class SpamPipeline {
             UserDefaults.standard.set(SenderScreener.rulesVersion, forKey: versionKey)
         }
         // New correspondents promote their old mail: when the set changes,
-        // un-watermark just the strangers so they re-screen against it.
-        // RATE-LIMITED: this re-screens EVERY stranger (~10k messages, tens of
-        // seconds of notmuch traffic), and the set changes every time you email
-        // someone new — two of these back-to-back is what made search feel
-        // broken while testing sends. Deferred, not dropped: the stored hash
-        // only advances when the un-watermark actually runs, so a gated change
-        // retries after the window. New mail from a new correspondent still
-        // screens correctly right away — only the retroactive promotion of
-        // their OLD stranger mail waits.
+        // un-watermark so their mail re-screens against it. DELTA-BASED since
+        // 0.0.64: the previous set is snapshotted to disk, so a change
+        // un-screens ONLY the changed senders' mail (tens of messages) instead
+        // of EVERY stranger (~10k messages, tens of seconds of notmuch traffic
+        // — the pre-64 behavior, which fired within 6h of almost every launch
+        // because the first contacts top-up always changes the set, and was a
+        // main ingredient of "the app feels bad after relaunch": thousands of
+        // background batch tag writes holding the Xapian write lock under the
+        // user's interactive reads). Deltas are cheap enough to run UNGATED,
+        // so promotion is immediate now, not 6-hourly. The bulk path survives
+        // as the fallback (no snapshot yet — the first 0.0.64 pass — or an
+        // oversized delta like a contacts re-prime), still behind the 6h gate,
+        // and still only advancing the stored hash when it actually ran so a
+        // gated change retries after the window.
         let knownHashKey = "screenerKnownSetHash"
         let rescreenAtKey = "screenerStrangerRescreenAt"
         let knownHash = AppState.stableHash(of: knownSenders)
-        if UserDefaults.standard.string(forKey: knownHashKey) != knownHash,
-           AppState.shouldRescreenStrangers(last: UserDefaults.standard.object(forKey: rescreenAtKey) as? Date) {
-            try? await notmuch.tag(remove: ["screened"],
-                                   matching: "tag:screened and not tag:automated and not tag:known",
-                                   lane: .background)
-            UserDefaults.standard.set(knownHash, forKey: knownHashKey)
-            UserDefaults.standard.set(Date(), forKey: rescreenAtKey)
+        if UserDefaults.standard.string(forKey: knownHashKey) != knownHash {
+            switch Self.strangerRescreenPlan(previous: loadKnownSenderSnapshot(), current: knownSenders) {
+            case .none:
+                // Same set, different hash can't happen (the hash is stable) —
+                // but a stale hash against an unchanged snapshot just settles.
+                UserDefaults.standard.set(knownHash, forKey: knownHashKey)
+            case .delta(let added, let removed):
+                // Newly-known senders: their stranger mail re-screens (and will
+                // now classify as known). No-longer-known senders: their
+                // known-tagged mail re-screens (and will demote). Chunked so a
+                // single tag call never carries an unbounded from-clause.
+                for chunk in stride(from: 0, to: added.count, by: 20).map({ Array(added[$0..<min($0 + 20, added.count)]) }) {
+                    try? await notmuch.tag(remove: ["screened"],
+                                           matching: "tag:screened and not tag:automated and not tag:known and \(Self.senderClause(chunk))",
+                                           lane: .background)
+                }
+                for chunk in stride(from: 0, to: removed.count, by: 20).map({ Array(removed[$0..<min($0 + 20, removed.count)]) }) {
+                    try? await notmuch.tag(remove: ["screened", "known"],
+                                           matching: "tag:screened and tag:known and not tag:automated and \(Self.senderClause(chunk))",
+                                           lane: .background)
+                }
+                DebugLog.log("screen: known-set delta — promoted \(added.count) added, demoted \(removed.count) removed sender(s)")
+                UserDefaults.standard.set(knownHash, forKey: knownHashKey)
+                saveKnownSenderSnapshot(knownSenders)
+            case .full:
+                if AppState.shouldRescreenStrangers(last: UserDefaults.standard.object(forKey: rescreenAtKey) as? Date) {
+                    DebugLog.log("screen: known-set changed with no usable delta — bulk stranger rescreen")
+                    try? await notmuch.tag(remove: ["screened"],
+                                           matching: "tag:screened and not tag:automated and not tag:known",
+                                           lane: .background)
+                    UserDefaults.standard.set(knownHash, forKey: knownHashKey)
+                    UserDefaults.standard.set(Date(), forKey: rescreenAtKey)
+                    saveKnownSenderSnapshot(knownSenders)
+                }
+            }
         }
         let chunk = 1000
         var total = 0
@@ -299,7 +376,9 @@ final class SpamPipeline {
             // message re-screens forever (~420 msgs on Matt's index did exactly
             // that). Canonical ids always round-trip through `tag`, so every
             // message screened here gains the watermark and the loop converges.
-            let ids = (try? await notmuch.messageIDs(matching: "not tag:screened", limit: chunk, lane: .background)) ?? []
+            let candidates = Self.screenCandidateSelector(trashPaths: folders.trashFolderPaths(),
+                                                          junkPaths: folders.junkFolderPaths())
+            let ids = (try? await notmuch.messageIDs(matching: candidates, limit: chunk, lane: .background)) ?? []
             guard !ids.isEmpty else { break }
             let pairs = (try? await notmuch.firstFiles(forMessageIDs: ids, lane: .background)) ?? []
             // A full chunk yielding no (id, file) pairs (show failure) would loop
@@ -331,11 +410,18 @@ final class SpamPipeline {
                 }
                 return (automated, known, stranger)
             }.value
+            // 50-id batches (was 200, 0.0.64): each batch is one `notmuch tag`
+            // subprocess holding the Xapian WRITE lock start-to-finish — the
+            // InteractiveGate parks new background calls while a user gesture
+            // is in flight, but an interactive write issued mid-batch still
+            // waits out the batch (the 300–700ms "interactive tag took"
+            // warnings during backfills). Smaller batches shorten that worst
+            // case ~4× for ~1s more spawn overhead across a full 5k pass.
             for (tags, ids) in [(["automated", "screened"], automatedIDs),
                                 (["known", "screened"], knownIDs),
                                 (["screened"], strangerIDs)] {
-                for start in stride(from: 0, to: ids.count, by: 200) {
-                    let sel = AppState.idSelector(Array(ids[start..<min(start + 200, ids.count)]))
+                for start in stride(from: 0, to: ids.count, by: 50) {
+                    let sel = AppState.idSelector(Array(ids[start..<min(start + 50, ids.count)]))
                     try? await notmuch.tag(add: tags, matching: sel, lane: .background)
                 }
             }
@@ -375,6 +461,51 @@ final class SpamPipeline {
     nonisolated static func shouldContinueScreening(chunksDone: Int, lastChunkCount: Int,
                                                     chunkSize: Int) -> Bool {
         lastChunkCount >= chunkSize && chunksDone < screenChunksPerPass
+    }
+
+    // MARK: - Known-set delta rescreen (0.0.64)
+
+    /// How a known-correspondent-set change promotes/demotes old mail. Pure so
+    /// tests pin it: no snapshot (first 0.0.64 run) or an oversized delta (a
+    /// contacts re-prime) falls back to the bulk stranger rescreen; an
+    /// unchanged set is a no-op; anything else names the exact senders.
+    enum StrangerRescreen: Equatable {
+        case none
+        case delta(added: [String], removed: [String])
+        case full
+    }
+
+    nonisolated static func strangerRescreenPlan(previous: Set<String>?, current: Set<String>,
+                                                 cap: Int = 100) -> StrangerRescreen {
+        guard let previous else { return .full }
+        let added = current.subtracting(previous)
+        let removed = previous.subtracting(current)
+        if added.isEmpty, removed.isEmpty { return .none }
+        if added.count + removed.count > cap { return .full }
+        return .delta(added: added.sorted(), removed: removed.sorted())
+    }
+
+    /// `(from:"a" or from:"b")` — exact-address clause, lowercased like every
+    /// other sender query in this file (the `setSenderOverride` precedent).
+    nonisolated static func senderClause(_ senders: [String]) -> String {
+        "(" + senders.map { "from:\"\($0.lowercased())\"" }.joined(separator: " or ") + ")"
+    }
+
+    /// The previous known-sender set, persisted so set CHANGES can be diffed
+    /// (`screener-known-senders.txt`, one address per line). nil until the
+    /// first 0.0.64 delta/bulk pass writes it.
+    private var knownSenderSnapshotURL: URL {
+        BundledTools.supportDirectory.appendingPathComponent("screener-known-senders.txt")
+    }
+
+    private func loadKnownSenderSnapshot() -> Set<String>? {
+        guard let raw = try? String(contentsOf: knownSenderSnapshotURL, encoding: .utf8) else { return nil }
+        return Set(raw.split(separator: "\n").map(String.init))
+    }
+
+    private func saveKnownSenderSnapshot(_ set: Set<String>) {
+        try? set.sorted().joined(separator: "\n")
+            .write(to: knownSenderSnapshotURL, atomically: true, encoding: .utf8)
     }
 
     /// Record the user's screening verdict for a sender ("Treat sender as

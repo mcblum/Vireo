@@ -27,15 +27,32 @@ final class MessageActionsTests: XCTestCase {
                         fallen: Bool = false,
                         scope: MessageActions.Scope = .message, count: Int = 1,
                         hasSubscription: Bool = false, unsubscribed: Bool = false,
+                        singleMessage: Bool = false,
                         handOffNote: String? = nil) -> MessageActions {
         MessageActions(isUnread: unread, isFlagged: flagged, isDraft: draft,
                        inSpamContext: spamContext, inSnoozedContext: snoozed,
                        isTrashed: trashed, isFallen: fallen, scope: scope, count: count,
                        hasKnownSubscription: hasSubscription, isUnsubscribed: unsubscribed,
+                       isSingleMessage: singleMessage,
                        pendingHandOffNote: handOffNote)
     }
 
     // MARK: - Pure decisions
+
+    func test_multiSelect_getsBothReadVerbs_unconditionally() {
+        // Owner ruling 2026-08-03: a selection can be MIXED, and the old single
+        // toggle labeled itself from the clicked row while the batched action
+        // took its own any-unread vote — the menu could SAY "Mark as Unread"
+        // and DO mark-all-read. Two explicit verbs cannot lie.
+        XCTAssertFalse(oracle().showsBothReadActions, "a single message keeps the live toggle")
+        for unread in [true, false] {
+            let multi = oracle(unread: unread, count: 3)
+            XCTAssertTrue(multi.showsBothReadActions,
+                          "both verbs regardless of the clicked row's state (unread=\(unread))")
+            XCTAssertEqual(multi.markReadAction.label, "Mark 3 as Read")
+            XCTAssertEqual(multi.markUnreadAction.label, "Mark 3 as Unread")
+        }
+    }
 
     func test_readToggle_previewsTheResult() {
         let unread = oracle(unread: true).readToggle
@@ -129,6 +146,29 @@ final class MessageActionsTests: XCTestCase {
         XCTAssertFalse(state.messageActions(for: live).isFallen)
     }
 
+    func test_reportAbuse_reachesTheLISTRow_forASingleMessageThread() {
+        // The 2026-08-02 field find: scoping Report Spam… to the reader alone
+        // made it invisible in the Spam FOLDER, which is a list — the one place
+        // a user goes to act on junk. A one-message thread's `topMessageID`
+        // names the message unambiguously, so the verb belongs on the row.
+        let state = AppState()
+        state.sidebarSelection = "inbox"
+        addTeardownBlock { @MainActor in state.sidebarSelection = "inbox" }
+
+        func summary(total: Int) -> ThreadSummary {
+            ThreadSummary(threadID: "t", topMessageID: "m", authors: "Spammer",
+                          subject: "s", date: Date(timeIntervalSince1970: 1_784_200_000),
+                          dateRelative: "today", tags: ["inbox"], matched: 1, total: total)
+        }
+
+        XCTAssertTrue(state.messageActions(for: summary(total: 1)).showsReportAbuse,
+                      "a one-message thread DOES name one message")
+        XCTAssertFalse(state.messageActions(for: summary(total: 3)).showsReportAbuse,
+                       "a multi-message thread is ambiguous about whose headers get reported")
+        XCTAssertFalse(state.messageActions(for: summary(total: 1), count: 4).showsReportAbuse,
+                       "a multi-select carries no single message either")
+    }
+
     func test_nonFallenContext_leavesTheOracleUnaffected() {
         // Sanity: adding isFallen must not perturb the existing isTrashed
         // decisions the oracle already made (field find 2026-07-16 was
@@ -210,6 +250,28 @@ final class MessageActionsTests: XCTestCase {
                       "the list outlives one trashed mail")
         XCTAssertTrue(oracle(hasSubscription: true, unsubscribed: true).showsUnsubscribe,
                       "already unsubscribed still SHOWS state — never a silent disappearance")
+    }
+
+    // MARK: - Report abuse (0.0.57: the tier BELOW unsubscribe)
+
+    func test_reportAbuse_visibility() {
+        XCTAssertTrue(oracle(singleMessage: true).showsReportAbuse)
+        XCTAssertTrue(oracle(spamContext: true, singleMessage: true).showsReportAbuse,
+                      "offered exactly where unsubscribe is NOT — a dead unsubscribe is "
+                      + "the signature of mail that was never a real list")
+        XCTAssertFalse(oracle().showsReportAbuse,
+                       "a multi-message thread names no single message to report")
+        XCTAssertFalse(oracle(draft: true, singleMessage: true).showsReportAbuse,
+                       "drafts collapse triage")
+        XCTAssertFalse(oracle(fallen: true, singleMessage: true).showsReportAbuse,
+                       "a vault-only message has no live copy to report on")
+        XCTAssertFalse(oracle(count: 3, singleMessage: true).showsReportAbuse,
+                       "a report carries ONE message's raw bytes")
+    }
+
+    func test_reportAbuse_labelSignalsASheet() {
+        XCTAssertTrue(oracle(singleMessage: true).reportAbuseAction.label.hasSuffix("…"),
+                      "reporting is never silent — the ellipsis promises a review step")
     }
 
     func test_headerUnsubscribe_isALinkThenCalmStateText() {

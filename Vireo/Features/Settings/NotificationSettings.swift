@@ -15,7 +15,8 @@ struct NotificationSettings: View {
         Form {
             Section("Snoozed & reminders") {
                 if state.reminders.items.isEmpty {
-                    Tip("Nothing scheduled. Snooze a conversation or set a reminder from a message's right-click menu (or the reader's clock).", icon: "bell.slash")
+                    Text("Nothing scheduled. Snooze a conversation or set a reminder from a message's right-click menu (or the reader's clock).")
+                        .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                 } else {
                     ForEach(pending) { reminder in
                         HStack(spacing: 10) {
@@ -39,9 +40,7 @@ struct NotificationSettings: View {
                 }
             }
 
-            Section("Pipelines") {
-                Tip("Notification rules built on search — any query can carry a bell. **Time Sensitive** breaks through Focus, **Quiet** files into Notification Center without a banner.", icon: "bell.badge")
-
+            Section {
                 // One-click starters, each hidden once a pipeline covers its
                 // query (pipelineCovers/addPipelinePreset — the same shared
                 // pair the onboarding Notifications step uses). New Mail is the
@@ -68,9 +67,14 @@ struct NotificationSettings: View {
                 }
 
                 PipelineAddRow()
+            } header: {
+                HStack(spacing: 5) {
+                    Text("Pipelines")
+                    Tip("Notification rules built on search — any query can carry a bell. **Time Sensitive** breaks through Focus, **Quiet** files into Notification Center without a banner.", icon: "bell.badge")
+                }
             }
 
-            Section("Nest notifications") {
+            Section {
                 if state.savedSearches.isEmpty {
                     Text("Save a search as a Nest and it can notify you when new mail matches.")
                         .font(.caption).foregroundStyle(.secondary)
@@ -83,6 +87,10 @@ struct NotificationSettings: View {
                             Label(nest.name, systemImage: nest.icon ?? NestStyle.defaultIcon)
                         }
                     }
+                }
+            } header: {
+                HStack(spacing: 5) {
+                    Text("Nest notifications")
                     Tip("A banner posts when NEW unread mail starts matching a Nest. Also in each Nest's right-click menu.", icon: "bell")
                 }
             }
@@ -103,7 +111,9 @@ struct NotificationSettings: View {
                     // Style is a USER setting apps can't change — surface it while
                     // it's Banners so "my reminder vanished in seconds" has a fix.
                     if styleIsBanner == true {
-                        Tip("Notifications are set to the style that disappears after a few seconds. In System Settings, set Vireo's alert style to \u{201C}Persistent\u{201D} (called \u{201C}Alerts\u{201D} before macOS 26) and reminders stay on screen until you dismiss them.", icon: "hourglass")
+                        Text("Notifications are set to the style that disappears after a few seconds. In System Settings, set Vireo's alert style to \u{201C}Persistent\u{201D} (called \u{201C}Alerts\u{201D} before macOS 26) and reminders stay on screen until you dismiss them.")
+                            .font(.caption).foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
                     }
                 }
             }
@@ -159,14 +169,12 @@ private struct PipelineRow: View {
                 }
             }
             Spacer()
-            Picker("", selection: Binding(
+            CapsulePicker(selection: Binding(
                 get: { pipeline.priority },
-                set: { state.updatePipeline(with(\.priority, $0)) })) {
-                ForEach(NotificationPipeline.Priority.allCases, id: \.self) {
-                    Text($0.label).tag($0)
-                }
+                set: { state.updatePipeline(with(\.priority, $0)) }),
+                options: NotificationPipeline.Priority.allCases) {
+                Text($0.label)
             }
-            .labelsHidden().fixedSize()
             Button {
                 state.updatePipeline(with(\.sound, !pipeline.sound))
             } label: {

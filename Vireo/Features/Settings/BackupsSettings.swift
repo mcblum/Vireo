@@ -28,8 +28,11 @@ struct BackupsSettings: View {
     var body: some View {
         Form {
             Section("Vault") {
-                Toggle("Keep deleted messages", isOn: $state.vaultEnabled)
-                Tip("Vireo keeps a hardlinked copy of every message locally, at no extra disk cost until the server's copy is gone. Turn this off and Vireo stops preserving mail the server deletes.", icon: "externaldrive.badge.checkmark")
+                HStack {
+                    TipLabel("Keep deleted messages", "Vireo keeps a hardlinked copy of every message locally, at no extra disk cost until the server's copy is gone. Turn this off and Vireo stops preserving mail the server deletes.", icon: "externaldrive.badge.checkmark")
+                    Spacer()
+                    Toggle("", isOn: $state.vaultEnabled).labelsHidden()
+                }
                 retentionPicker
                 LabeledContent("Vault size", value: loaded ? byteString : "Calculating…")
                 LabeledContent("Messages preserved", value: loaded ? "\(stats.messageCount)" : "—")
@@ -46,12 +49,14 @@ struct BackupsSettings: View {
 
     /// The retention row + its confirm, together on one dedicated node.
     private var retentionPicker: some View {
-        Picker("Keep vault-only messages", selection: Binding(
-            get: { state.vaultRetentionYears },
-            set: { requestRetention($0) }
-        )) {
-            ForEach(Self.retentionChoices, id: \.years) { choice in
-                Text(choice.label).tag(choice.years)
+        HStack {
+            Text("Keep vault-only messages")
+            Spacer()
+            CapsulePicker(selection: Binding(
+                get: { state.vaultRetentionYears },
+                set: { requestRetention($0) }
+            ), options: Self.retentionChoices.map(\.years)) { years in
+                Text(Self.retentionChoices.first { $0.years == years }?.label ?? "\(years)")
             }
         }
         .alert(retentionAlertTitle, isPresented: Binding(

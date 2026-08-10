@@ -13,10 +13,9 @@ struct TLSModePicker: View {
     let onChange: (TLSMode) -> Void
 
     var body: some View {
-        LabeledPicker(label: label,
-                      selection: Binding(get: { mode }, set: { onChange($0) }),
-                      help: help) {
-            ForEach(TLSMode.allCases) { Text($0.label).tag($0) }
-        }
+        LabeledCapsulePicker(label: label,
+                             help: help.isEmpty ? nil : help,
+                             selection: Binding(get: { mode }, set: { onChange($0) }),
+                             options: TLSMode.allCases) { Text($0.label) }
     }
 }

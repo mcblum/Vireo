@@ -7,6 +7,11 @@ enum Theme {
     // Spacing scale (keep it small and consistent).
     static let gutter: CGFloat = 16
 
+    /// Leading indent for rows INSIDE an expanded sidebar group (account
+    /// members, nest members). Deliberately subtle — Notion-style: one clear
+    /// step against the 18pt icon column, not a full column's worth.
+    static let sidebarMemberIndent: CGFloat = 10
+
     // Corner radii — reference these, never a literal (see STYLEGUIDE.md).
     static let controlRadius: CGFloat = 6   // buttons, rows, inputs, small chips
     static let radius: CGFloat = 8          // larger container surfaces
@@ -19,6 +24,15 @@ enum Theme {
     /// Height of the bottom bars (sidebar Settings row, list sync/count footer)
     /// so their top dividers line up across columns.
     static let bottomBarHeight: CGFloat = 40
+
+    // Motion tokens (STYLEGUIDE ▸ Motion). Reference these, never inline
+    // curves: motion is only ever a response to the user's own action.
+    /// The micro-interaction spring — same curve as `SidebarDnD.spring` (the
+    /// sidebar chevron/reorder motion), promoted app-wide for the sweetness
+    /// pass (capsule slide, star pop, toast entry).
+    static let spring = Animation.spring(response: 0.28, dampingFraction: 0.85)
+    /// One-shot draw-on strokes (the checkmark ceremony). Short and done.
+    static let draw = Animation.easeOut(duration: 0.35)
 
     /// The macOS 26 (Tahoe) sidebar floats with a small bottom inset, so the list
     /// footer (anchored to the window edge) must be this much taller for its top
@@ -58,6 +72,17 @@ enum Theme {
     static func listRowHeight(withSummary: Bool, textSize ts: TextSize) -> CGFloat {
         ts.scaled(withSummary ? 86 : 56)
     }
+
+    /// Single-line row height for the BOTTOM reading-pane layout. A full-width
+    /// horizontal list wants the classic columns-style density every
+    /// bottom-preview client (Apple Mail classic, Outlook, Thunderbird) switches
+    /// to — the two-line card row reads as bloat there. One line of list type
+    /// plus breathing room.
+    static func compactListRowHeight(textSize ts: TextSize) -> CGFloat { ts.scaled(30) }
+
+    /// The compact row's fixed sender column, so subjects align down the
+    /// full-width list like a real column view.
+    static func compactSenderWidth(_ ts: TextSize) -> CGFloat { ts.scaled(180) }
 
     // MARK: - Message-list row margins
     //

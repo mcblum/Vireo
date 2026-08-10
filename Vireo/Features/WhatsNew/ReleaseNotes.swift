@@ -20,6 +20,101 @@ struct ReleaseNote: Identifiable {
 enum ReleaseNotes {
     static let all: [ReleaseNote] = [
         ReleaseNote(
+            version: "0.0.64",
+            date: "August 2026",
+            headline: "Fast where you feel it \u{2014} and every link shows its hand",
+            changes: [
+                "Workflows now catch mail that arrived while Vireo was closed. A workflow that files your morning newsletter used to work only if Vireo was running when it landed \u{2014} mail from the hours in between quietly stayed put. Now the first sync after launch runs your workflows over exactly what you missed: nothing more, nothing twice, and never a storm \u{2014} a first-time setup or a newly added account still downloads its history untouched.",
+                "When a workflow files a message, it leaves the list instantly. \u{201C}Run Workflow\u{201D} on a message used to act immediately but linger in the list for a beat \u{2014} now anything a workflow moves, archives, or trashes vanishes the moment it acts, the same as pressing the button yourself.",
+                "Hover any link to see where it really goes. A small capsule at the bottom of the reader shows the true destination \u{2014} the site in bold \u{2014} before you click. And when a link\u{2019}s text says one domain but points at another (the oldest phishing trick there is), the capsule says so in orange: Text shows \u{201C}paypal.com\u{201D} \u{2014} goes to somewhere-else.example.",
+                "Vireo got noticeably faster. Launch no longer freezes on big mailboxes (a nine-second stall on a 145,000-message store is now under one), previews and assistant verdicts moved to a proper database that never rewrites itself wholesale, and the background housekeeping that used to make the app feel sluggish right after a relaunch now touches only what actually changed.",
+                "Small things, straightened: archiving or trashing a one-message conversation now says \u{201C}message,\u{201D} not \u{201C}thread\u{201D}; and the reader\u{2019}s view pin sits on a proper visible button beside the Reader / Original switch.",
+            ]),
+        ReleaseNote(
+            version: "0.0.63",
+            date: "August 2026",
+            headline: "The reading pane goes wide \u{2014} and spam waits for your word",
+            changes: [
+                "Put the reading pane where you like it. View \u{25B8} Reading Pane (or Settings \u{25B8} Appearance) moves the reader below the message list \u{2014} and the list switches to a classic single-line column view: a From | Subject | Date header with draggable column widths, one message per line, and the sync bar tucked at the very bottom of the window like a proper status bar. Drag the divider between the panes to share the space; every width and height you choose is remembered, separately for each layout.",
+                "Vireo\u{2019}s spam filter now asks instead of acting. When the built-in filter suspects a message, it stays right in your inbox wearing a small \u{201C}Spam?\u{201D} tag \u{2014} nothing is hidden or moved until you decide, or your mail server files it first. Open the message and answer in one click: Mark as Spam files it and teaches the filter; Not Spam clears the tag and vouches for the sender. And anything an earlier version filed away locally that your server never heard about comes back to your inbox with the tag \u{2014} from now on, Vireo\u{2019}s Spam folder always agrees with your server\u{2019}s.",
+                "Summaries describe the message, never the verdict. When the assistant judged something spam, its summary line could read like an accusation \u{2014} \u{201C}transaction mismatch; sender domain does not match\u{201D} \u{2014} even on mail that wasn\u{2019}t spam at all. The judging now stays with the verdict where it belongs, summaries only ever say what the message says, and any old accusatory lines quietly heal back to the message\u{2019}s real text.",
+                "The View menu grew up. Reading Pane, Text Size, Theme, how messages open, the list\u{2019}s preview line, and quick Show/Hide toggles for summaries, badges, and Flocks \u{2014} all in the View menu, always in perfect agreement with Settings \u{25B8} Appearance.",
+            ]),
+        ReleaseNote(
+            version: "0.0.62",
+            date: "August 2026",
+            headline: "Read what you\u{2019}re answering \u{2014} and gone means gone",
+            changes: [
+                "Reply with the original in view. When you reply or forward, the message you\u{2019}re answering now sits in its own pane right beside the composer \u{2014} scrollable, readable, images blocked until you ask (same as the reader). Slide it away with the sidebar button at the top of the composer and the drawer closes without your writing space moving an inch; the button brings it back whenever you want it.",
+                "Discarded drafts stay discarded. Discarding a draft while your mail server was unreachable used to bring it back from the dead \u{2014} the next sync resurrected it as a phantom in the thread that Discard couldn\u{2019}t kill. Vireo now remembers every discard and keeps finishing the job until the server has truly heard it, however flaky the network was in the moment.",
+                "Snoozing a reminder means \u{201C}remind me later.\u{201D} When a reminder\u{2019}s notification pops up, its button now says what it does \u{2014} Remind Me in 1 Hour \u{2014} and it only resets the reminder\u{2019}s clock. The message stays right where it was; nothing quietly leaves your inbox anymore. (Snoozed mail returning still offers Snooze 1 Hour, which re-snoozes it \u{2014} that one means it.)",
+                "Previews always read like mail. A brand-new draft\u{2019}s preview line could briefly show raw code instead of its words \u{2014} previews now always show the message\u{2019}s actual text, and any old garbled ones quietly fix themselves.",
+            ]),
+        ReleaseNote(
+            version: "0.0.61",
+            date: "August 2026",
+            headline: "Not Spam sticks the landing",
+            changes: [
+                "Rescuing a message with Not Spam now reliably earns it a fresh summary and its Flock. The re-check used to race the rescue itself \u{2014} the message\u{2019}s file moves out of Spam the instant you click \u{2014} and when the race went badly, the row kept the old \u{201C}why this was flagged\u{201D} text where the summary belongs, with no Flock icon. The re-check now waits for the move to settle instead of giving up.",
+                "And it heals the past: on launch, Vireo finds messages you\u{2019}d already rescued that never got their Flock \u{2014} today\u{2019}s casualties included \u{2014} and quietly finishes the job.",
+            ]),
+        ReleaseNote(
+            version: "0.0.60",
+            date: "August 2026",
+            headline: "Flock colors, from Vireo\u{2019}s own palette",
+            changes: [
+                "Flock colors now come from Vireo\u{2019}s own palette \u{2014} the same seven light-and-dark-tuned colors you pick when styling a nest \u{2014} instead of stock system tints. Personal is blue, Calendar amber, Security raspberry, Receipt green, Travel violet, Newsletter teal, Promotion orange; Notification stays quietly neutral, like an unstyled nest.",
+            ]),
+        ReleaseNote(
+            version: "0.0.59",
+            date: "August 2026",
+            headline: "Flocks find their colors \u{2014} and setup never floods you",
+            changes: [
+                "Adding an account never storms you. A new account\u{2019}s whole history \u{2014} years of it \u{2014} syncs in quietly now: no wall of \u{201C}new message\u{201D} notifications for mail from 2021, and nothing crazy happens behind the scenes (the assistant classifies only your recent inbox, a little at a time, never your whole archive). And new-mail notifications start OFF \u{2014} you turn them on when you want them, in the setup wizard or Settings \u{25B8} Notifications.",
+                "Flocks have color. The sidebar Flocks now each carry their own tint \u{2014} Personal blue, Security red, Receipt green, and so on \u{2014} so you find the one you want at a glance. The message list stays calm and neutral, as it should. Two new switches in Settings \u{25B8} Appearance: hide Flocks entirely, or keep them but drop the little category icon from the message summary line.",
+                "The assistant sorts more accurately. A deterministic security check plus sharper prompts lifted Flock accuracy to 86% on our eval \u{2014} and you can see it for yourself: Settings \u{25B8} Assistant \u{25B8} Test my model runs your own model against a labeled set and shows exactly what it got right.",
+                "Wrong Flock, made right \u{2014} everywhere. Change Flock now lives in the shared message menu (list and reader), \u{201C}Always file this sender here\u{201D} makes it a standing rule, and Settings \u{25B8} Assistant lists every sender rule so you can see and prune them. Rescue a message from Spam with Not Spam and it earns the right Flock on the way back.",
+                "A calmer Settings. Every panel now uses the same tidy pill selectors that slide between choices, and the long explanations tuck behind a small \u{24D8} you tap only when you want them \u{2014} the screens read at a glance again.",
+                "The reader got quicker and smoother. Switching a message between Reader and Original now slides instead of snapping, and the reader itself is noticeably more responsive.",
+                "Sharper spam sense. Vireo now catches \u{201C}snowshoe\u{201D} spam \u{2014} a sender whose name claims to be postal, delivery, tracking, or billing while its address is a string of random letters \u{2014} even when the domain isn\u{2019}t a look-alike.",
+            ]),
+        ReleaseNote(
+            version: "0.0.58",
+            date: "August 2026",
+            headline: "Your inbox sorts itself into flocks \u{2014} and you get the last word",
+            changes: [
+                "Flocks. When the assistant is on, it sorts your mail by KIND \u{2014} Personal, Calendar, Security, Receipt, Travel, Newsletter, Promotion, Notification \u{2014} into a new FLOCKS section in the sidebar. Click a flock to see just that kind of mail, each with its own unread count. Hide the ones you don\u{2019}t care about (right-click \u{25B8} Hide) and bring them back from \u{201C}Show hidden.\u{201D} The moment you turn it on, your already-reviewed mail files into flocks too \u{2014} no waiting.",
+                "Wrong flock? You decide. Right-click any message \u{2014} or use the reader\u{2019}s \u{2026} menu \u{2014} and Change Flock re-files it on the spot. Choose \u{201C}Always File This Sender Here\u{201D} and every future message from that sender lands in the right flock automatically, with no model guesswork. What you set by hand is the last word \u{2014} the assistant never overrides it.",
+                "Receipts mean money. A message files as a Receipt only when it actually names an amount \u{2014} an order confirmation or shipping update with no dollar figure is a Notification now, not a receipt.",
+            ]),
+        ReleaseNote(
+            version: "0.0.57",
+            date: "August 2026",
+            headline: "Mail files itself before you see it \u{2014} and pictures just work",
+            changes: [
+                "Workflow-filed mail no longer flashes through your inbox. When a message arrives and one of your workflows moves, archives, or deletes it, that happens BEFORE the inbox draws \u{2014} the way Apple Mail files rules. You never see mail you asked not to see. (Workflows that ask the assistant to decide still run right after the message appears \u{2014} a model can\u{2019}t answer before the paint.)",
+                "Pictures, actually properly this time. A photo attached from a phone \u{2014} the most common image email there is \u{2014} used to render nowhere in Vireo: not in the message, not as an attachment, and a forward quietly dropped it. Every image in a message now shows: attached photos render inline below the text (iPhone HEIC included), forwards carry them, blocked remote images show a visible \u{201C}Image blocked\u{201D} placeholder instead of nothing, and Load Images only appears when a message actually has remote images to load. A message that went blank after your Mac slept now restores itself, too.",
+                "Some mail won\u{2019}t let you leave. When a sender\u{2019}s unsubscribe link is broken \u{2014} or was never real \u{2014} Report Spam\u{2026} on the message works out who actually put it on the wire from the message\u{2019}s own headers, and sends them a standard abuse report. That\u{2019}s usually the sending platform (SendGrid, Mailchimp, Klaviyo\u{2026}), and they do terminate customers over it. Vireo shows you exactly who it\u{2019}s going to, why it picked them, and the full report, before anything is sent \u{2014} and anything resting on a claim the sender could have forged starts switched off. If you have a SpamCop account, add your submit address in Settings \u{25B8} Subscriptions and the sheet will offer to copy them too.",
+                "Marking spam now also tells your mail server it was spam (the $Junk flag), not just which folder to put it in \u{2014} Fastmail, Proton, and Dovecot servers learn from it.",
+                "A round of interface sweetness: the flag star gives a tiny pop when you flag something (and shows in the list instantly, even mid-sync); mode switches and filters are capsule controls now; copying your MCP snippet draws a small check; and scheduling a Send Later finally confirms itself \u{2014} a quiet \u{201C}Sending later \u{2014} 5:00 PM\u{201D} toast with the check drawing on.",
+                "A one-time cleanup pass runs quietly after this update: a launch-timing bug could mark thousands of strangers as people you\u{2019}ve emailed, which quietly skewed spam filtering and the Human nest. This release fixes the cause and re-screens your mail against the corrected list \u{2014} you may notice a few busy minutes on first launch while it works.",
+                "Small honesty fixes: the multi-select menu\u{2019}s read/unread verbs now say exactly what they\u{2019}ll do to the whole selection, and deleting unread mail properly records its \u{2318}Z undo (it silently didn\u{2019}t).",
+            ]),
+        ReleaseNote(
+            version: "0.0.56",
+            date: "August 2026",
+            headline: "Group your nests \u{2014} and your agent can set up everything",
+            changes: [
+                "Nest groups. Gather related nests under a named group in the sidebar \u{2014} give it an icon and a color, drag nests in and out, and drop the group itself anywhere among your top-level nests. Click a group to see all its members\u{2019} mail as one combined view, with one badge counting the lot. Right-click empty sidebar space for New Nest Group.",
+                "The sidebar had a design day: everything sits flush left with the disclosure chevron after the name (\u{201C}Personal \u{203A}\u{201D}, rotating smoothly when it opens), group members step in just a touch instead of a full column, row spacing is even everywhere, and a new Appearance setting can hide the icons on accounts inside groups for a tighter list.",
+                "Search can finally see into Spam and Trash \u{2014} when you ask. Those folders have always been hidden from search results; now in:spam and in:trash search only there, and with:spam / with:trash run a normal search that includes them (\u{201C}from:boss with:spam\u{201D} finds the mail the filter grabbed). These work in the search bar, in saved Nests \u{2014} pin a rescue nest for an important sender whose mail keeps getting spam-filed \u{2014} and in workflow conditions.",
+                "Workflows leave your Trash and Spam alone. A workflow condition never matches mail sitting in those folders unless it says in:trash or in:spam explicitly \u{2014} running a rule over your existing mail can no longer resurrect things you (or your server) threw away.",
+                "For agents, the MCP server can now set up basically everything: create, update, rename, restyle, group, and delete Nests; create templates with fillable blanks and open drafts from them; enable or disable a workflow \u{2014} only after asking you in the conversation, and never one that would grant new webhook or model access (that stays in Settings); apply a workflow to existing mail or delete one, also only with your say-so; trigger a sync and wait for it; and see scheduled sends. Everything an agent does that touches your mail stays undoable with \u{2318}Z.",
+                "Retroactive workflow runs now actually move old mail. Two long-standing bugs surfaced the first time an agent filed thousands of messages: backed-up (vaulted) messages could be mistaken for living in the backup rather than their real folder, and servers that separate folders with dots (very common) rejected moves involving nested folders. Both fixed \u{2014} bulk filing works against the whole store now.",
+                "New account presets: Proton Mail (via Proton Mail Bridge), Yahoo, and AOL \u{2014} pick the provider and Vireo fills in the servers.",
+                "Renaming things is safer: a renamed nest keeps its identity everywhere \u{2014} the sidebar selection follows, saved views stay attached, and nothing goes stale.",
+            ]),
+        ReleaseNote(
             version: "0.0.55",
             date: "July 2026",
             headline: "Everything you send looks right, whenever you want it sent",

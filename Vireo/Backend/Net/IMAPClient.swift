@@ -107,6 +107,55 @@ actor IMAPClient {
     private var tagSeq = 0
     private func nextTag() -> String { tagSeq += 1; return "t\(tagSeq)" }
 
+    // MARK: - Hierarchy-delimiter mapping (local '/' ↔ server separator)
+
+    /// The server's hierarchy delimiter, probed once per instance via the
+    /// RFC 3501 `LIST "" ""` idiom. Local maildir folder names nest with '/'
+    /// (mbsync's on-disk rendering of the server tree), but Dovecot commonly
+    /// separates with '.' — sending a local name verbatim gets
+    /// `NO [CANNOT] Invalid mailbox name` (field find 2026-08-01: every
+    /// nested-source batch of a retroactive workflow apply failed against the
+    /// '.'-separator servers). Instance-cached: a client is built per server,
+    /// whose delimiter never changes. `.some(nil)` = probed, server reported
+    /// no hierarchy.
+    private var probedDelimiter: String??
+
+    private func serverDelimiter() async -> String? {
+        if case .some(let cached) = probedDelimiter { return cached }
+        // A failed probe (dead connection) is transient — don't cache it.
+        guard let lines = try? await run("LIST \"\" \"\"") else { return nil }
+        let found = lines.compactMap { Self.delimiter(fromListLine: $0) }.first
+        probedDelimiter = .some(found)
+        return found
+    }
+
+    /// A LOCAL '/'-nested folder name in the server's form. No-op for names
+    /// without '/', for '/'-delimiter servers (Gmail), and for already-server-
+    /// form names — so it is safe to translate every mailbox argument at the
+    /// wire, and slash-free operations never pay the probe round-trip.
+    private func serverMailboxName(_ local: String) async -> String {
+        guard local.contains("/") else { return local }
+        return Self.mappedMailboxName(local, delimiter: await serverDelimiter())
+    }
+
+    /// Pure mapping — unit-tested directly.
+    nonisolated static func mappedMailboxName(_ local: String, delimiter: String?) -> String {
+        guard let delimiter, !delimiter.isEmpty, delimiter != "/" else { return local }
+        return local.replacingOccurrences(of: "/", with: delimiter)
+    }
+
+    /// The delimiter (the quoted field after the flags) from a
+    /// `* LIST (flags) "sep" name` line — `NIL` (no hierarchy) → nil.
+    nonisolated static func delimiter(fromListLine line: String) -> String? {
+        guard let close = line.firstIndex(of: ")") else { return nil }
+        let rest = line[line.index(after: close)...].trimmingCharacters(in: .whitespaces)
+        guard rest.hasPrefix("\"") else { return nil }   // NIL or malformed
+        let afterQuote = rest.dropFirst()
+        guard let end = afterQuote.firstIndex(of: "\"") else { return nil }
+        let found = String(afterQuote[..<end])
+        return found.isEmpty ? nil : found
+    }
+
     /// Save a copy of a sent message to the account's Sent folder (IMAP APPEND).
     /// Best-effort: callers send first, then save, so a save failure doesn't lose
     /// the sent mail.
@@ -158,14 +207,61 @@ actor IMAPClient {
     /// folder (already moved/expunged elsewhere). Connection/transient failures
     /// throw instead, so a returned location is a fact about server state, not a
     /// guess — the spam reconcile uses it to purge stale local orphans.
+    /// `stampingJunk` additionally reports the message to the SERVER's spam
+    /// filter as it is filed — see `JunkKeyword`. Nil (the default) for an
+    /// ordinary move-to-folder, which is not a spam judgment.
     @discardableResult
     func move(locations: [(folder: String, messageID: String)],
               toMailbox destination: String, username: String,
-              auth: SMTPClient.Auth) async throws -> [(folder: String, messageID: String)] {
+              auth: SMTPClient.Auth,
+              stampingJunk: JunkKeyword? = nil) async throws -> [(folder: String, messageID: String)] {
         guard !locations.isEmpty, !destination.isEmpty else { return [] }
         let connection = try await openSession(username: username, auth: auth)
         defer { connection.cancel(); conn = nil; buffer.removeAll(); tagSeq = 0 }
-        return try await moveLocations(locations, to: destination)
+        return try await moveLocations(locations, to: destination, stampingJunk: stampingJunk)
+    }
+
+    /// IMAP has no standard "report spam" verb. `$Junk` / `$NotJunk` (RFC 5788
+    /// keyword registry) are what Dovecot's antispam plugin, Fastmail, Zimbra,
+    /// and Proton Bridge read as the user's report; Gmail ignores them
+    /// harmlessly, where the folder move alone IS the report. Stamping costs
+    /// one STORE per batch and is the difference between "I filed this" and
+    /// "I told the server this was spam".
+    enum JunkKeyword {
+        case junk, notJunk
+
+        /// The keyword this stamps, and the one it must clear. They are
+        /// mutually exclusive: a rescued message still carrying `$Junk` leaves
+        /// the server's filter reading a contradiction, so every stamp clears
+        /// its opposite first.
+        var setFlag: String { self == .junk ? "$Junk" : "$NotJunk" }
+        var clearFlag: String { self == .junk ? "$NotJunk" : "$Junk" }
+    }
+
+    /// The STORE commands for a junk stamp, in order (clear the opposite, then
+    /// set). Pure — the tests pin the wire strings, since a live assertion
+    /// needs a server that permits custom keywords.
+    nonisolated static func junkStoreCommands(uidSet: String, keyword: JunkKeyword) -> [String] {
+        ["UID STORE \(uidSet) -FLAGS.SILENT (\(keyword.clearFlag))",
+         "UID STORE \(uidSet) +FLAGS.SILENT (\(keyword.setFlag))"]
+    }
+
+    /// Does this mailbox accept arbitrary keywords? A SELECT response advertises
+    /// `* OK [PERMANENTFLAGS (\Answered … \*)]`, and the `\*` is the server
+    /// saying "you may create new keywords here" (RFC 3501 §6.3.1). Without it,
+    /// `$Junk` will not persist — some servers say NO, others answer OK and
+    /// silently drop it, which is why the flag's absence can't be inferred from
+    /// the STORE result alone.
+    ///
+    /// Pure so it's testable; the caller only uses it to LOG, never to skip the
+    /// attempt — a server that under-advertises still gets its stamp tried.
+    nonisolated static func permitsCustomKeywords(_ selectResponse: [String]) -> Bool {
+        for line in selectResponse where line.uppercased().contains("PERMANENTFLAGS") {
+            guard let open = line.range(of: "PERMANENTFLAGS", options: .caseInsensitive),
+                  let close = line[open.upperBound...].firstIndex(of: ")") else { continue }
+            if line[open.upperBound..<close].contains("\\*") { return true }
+        }
+        return false
     }
 
     /// The mailboxes the account is SUBSCRIBED to (IMAP LSUB), so the sidebar can hide
@@ -184,7 +280,7 @@ actor IMAPClient {
                        username: String, auth: SMTPClient.Auth) async throws {
         let connection = try await openSession(username: username, auth: auth)
         defer { connection.cancel(); conn = nil; buffer.removeAll(); tagSeq = 0 }
-        try await run("\(subscribed ? "SUBSCRIBE" : "UNSUBSCRIBE") \(quote(mailbox))")
+        try await run("\(subscribed ? "SUBSCRIBE" : "UNSUBSCRIBE") \(quote(await serverMailboxName(mailbox)))")
     }
 
     /// Save (or replace) a draft on the server Drafts folder via IMAP APPEND with the
@@ -210,7 +306,7 @@ actor IMAPClient {
 
     /// SELECT `mailbox`, find the message with `messageID`, mark it `\Deleted` + expunge it.
     private func deleteByMessageID(_ messageID: String, in mailbox: String) async throws {
-        try await run("SELECT \(quote(mailbox))")
+        try await run("SELECT \(quote(await serverMailboxName(mailbox)))")
         guard let uid = try await uid(forMessageID: messageID) else { return }
         try? await run("UID STORE \(uid) +FLAGS (\\Deleted)")
         try? await run("UID EXPUNGE \(uid)")
@@ -234,14 +330,22 @@ actor IMAPClient {
     /// `destination` (COPY + mark-deleted fallback for servers without RFC 6851
     /// MOVE). Skips locations already in `destination`. Returns the locations
     /// whose Message-ID resolved to no UID in their source folder (see `move`).
+    /// `stampingJunk` writes the `$Junk`/`$NotJunk` keyword BEFORE the move, so
+    /// the flag rides along with the message (both `UID MOVE` and the `UID COPY`
+    /// fallback carry flags to the destination). **Fail-open on purpose:** custom
+    /// keywords are only storable when the mailbox's `PERMANENTFLAGS` advertises
+    /// `\*`, and a server that refuses one must not cost us the move — which is
+    /// the load-bearing half of filing spam.
     @discardableResult
     private func moveLocations(_ locations: [(folder: String, messageID: String)],
-                               to destination: String) async throws -> [(folder: String, messageID: String)] {
+                               to destination: String,
+                               stampingJunk: JunkKeyword? = nil) async throws -> [(folder: String, messageID: String)] {
         var unresolved: [(folder: String, messageID: String)] = []
         var destinationEnsured = false   // CREATE the destination at most once, lazily on [TRYCREATE]
+        let dest = await serverMailboxName(destination)
         let byFolder = Dictionary(grouping: locations, by: { $0.folder })
         for (folder, locs) in byFolder where folder.caseInsensitiveCompare(destination) != .orderedSame {
-            try await run("SELECT \(quote(folder))")
+            let selectResponse = try await run("SELECT \(quote(await serverMailboxName(folder)))")
             var uids: [String] = []
             for loc in locs {
                 if let uid = try await uid(forMessageID: loc.messageID) { uids.append(uid) }
@@ -249,8 +353,28 @@ actor IMAPClient {
             }
             guard !uids.isEmpty else { continue }
             let set = uids.joined(separator: ",")
+            if let stampingJunk {
+                // Fail-open (see the doc comment) but never SILENT: a spam
+                // judgment the server quietly discarded is exactly the class of
+                // thing TriageEngine logs rather than swallows. The
+                // PERMANENTFLAGS note is the decisive half — a server can answer
+                // OK to the STORE and still drop an unsupported keyword.
+                let permitted = Self.permitsCustomKeywords(selectResponse)
+                var refusal: String?
+                for command in Self.junkStoreCommands(uidSet: set, keyword: stampingJunk) {
+                    do { _ = try await run(command) }
+                    catch { refusal = error.localizedDescription }
+                }
+                if let refusal {
+                    DebugLog.log("imap: \(stampingJunk.setFlag) REFUSED on \(folder) "
+                                 + "(\(uids.count) msg, permanentflags \\* = \(permitted)) — \(refusal)")
+                } else {
+                    DebugLog.log("imap: stamped \(stampingJunk.setFlag) on \(uids.count) msg in "
+                                 + "\(folder) (server accepts custom keywords: \(permitted))")
+                }
+            }
             do {
-                try await moveOrCopy(set, to: destination)
+                try await moveOrCopy(set, to: dest)
             } catch {
                 // The server rejected the move because the destination mailbox
                 // doesn't exist (`NO [TRYCREATE]`). The RFC 3501 idiom is exactly
@@ -258,10 +382,10 @@ actor IMAPClient {
                 // isn't there yet" MAKES it server-side (mbsync mirrors it back
                 // down on the drain sync). CREATE at most once per session.
                 guard !destinationEnsured, Self.isTryCreate(error) else { throw error }
-                try await run("CREATE \(quote(destination))")
-                try? await run("SUBSCRIBE \(quote(destination))")   // so LSUB-filtering clients see it
+                try await run("CREATE \(quote(dest))")
+                try? await run("SUBSCRIBE \(quote(dest))")   // so LSUB-filtering clients see it
                 destinationEnsured = true
-                try await moveOrCopy(set, to: destination)
+                try await moveOrCopy(set, to: dest)
             }
         }
         return unresolved
@@ -318,8 +442,9 @@ actor IMAPClient {
     func createMailbox(_ name: String, username: String, auth: SMTPClient.Auth) async throws {
         let connection = try await openSession(username: username, auth: auth)
         defer { connection.cancel(); conn = nil; buffer.removeAll(); tagSeq = 0 }
-        try? await run("CREATE \(quote(name))")   // may already exist; SUBSCRIBE is the goal
-        try await run("SUBSCRIBE \(quote(name))")
+        let mailbox = await serverMailboxName(name)
+        try? await run("CREATE \(quote(mailbox))")   // may already exist; SUBSCRIBE is the goal
+        try await run("SUBSCRIBE \(quote(mailbox))")
     }
 
     /// Rename a mailbox server-side (RFC 3501 RENAME). Caller renames the matching
@@ -328,7 +453,7 @@ actor IMAPClient {
                        username: String, auth: SMTPClient.Auth) async throws {
         let connection = try await openSession(username: username, auth: auth)
         defer { connection.cancel(); conn = nil; buffer.removeAll(); tagSeq = 0 }
-        try await run("RENAME \(quote(name)) \(quote(newName))")
+        try await run("RENAME \(quote(await serverMailboxName(name))) \(quote(await serverMailboxName(newName)))")
     }
 
     /// Empty a mailbox: SELECT, flag every message `\Deleted`, EXPUNGE. No-op on
@@ -337,7 +462,7 @@ actor IMAPClient {
     func emptyMailbox(_ name: String, username: String, auth: SMTPClient.Auth) async throws {
         let connection = try await openSession(username: username, auth: auth)
         defer { connection.cancel(); conn = nil; buffer.removeAll(); tagSeq = 0 }
-        let selected = try await run("SELECT \(quote(name))")
+        let selected = try await run("SELECT \(quote(await serverMailboxName(name)))")
         guard Self.existsCount(in: selected) > 0 else { return }
         try await run("STORE 1:* +FLAGS.SILENT (\\Deleted)")
         try await run("EXPUNGE")
@@ -349,7 +474,7 @@ actor IMAPClient {
     func deleteMailbox(_ name: String, username: String, auth: SMTPClient.Auth) async throws {
         let connection = try await openSession(username: username, auth: auth)
         defer { connection.cancel(); conn = nil; buffer.removeAll(); tagSeq = 0 }
-        try await run("DELETE \(quote(name))")
+        try await run("DELETE \(quote(await serverMailboxName(name)))")
     }
 
     /// Message count from a SELECT response's `* <n> EXISTS` line. Tolerates
@@ -433,7 +558,7 @@ actor IMAPClient {
             .replacingOccurrences(of: "\n", with: "\r\n")
         let bytes = Data(crlf.utf8)
         let tag = nextTag()
-        try await send("\(tag) APPEND \(quote(folder)) \(flags) {\(bytes.count)}")
+        try await send("\(tag) APPEND \(quote(await serverMailboxName(folder))) \(flags) {\(bytes.count)}")
         let cont = try await readLine()
         guard cont.hasPrefix("+") else { throw IMAPError.auth(cont) }   // server ready for literal
         try await sendData(bytes)

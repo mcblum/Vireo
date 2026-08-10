@@ -22,7 +22,8 @@ final class ForwardAttachmentsTests: XCTestCase {
 
     func testForwardedAttachmentsMatchTheOriginal() async {
         let bytes: [Int: Data] = [2: Data([1, 2, 3]), 3: Data([9, 8, 7, 6, 5])]
-        let atts = await AppState.forwardedAttachments(of: fixtureMessage()) { id, part in
+        let atts = await AppState.forwardedAttachments(of: fixtureMessage().forwardableAttachments,
+                                                   messageID: "msg-1@example") { id, part in
             XCTAssertEqual(id, "msg-1@example")   // bytes fetched from the original message
             guard let d = bytes[part] else { throw PartUnavailable() }
             return d
@@ -33,7 +34,8 @@ final class ForwardAttachmentsTests: XCTestCase {
     }
 
     func testUnloadablePartIsSkippedNotAttachedEmpty() async {
-        let atts = await AppState.forwardedAttachments(of: fixtureMessage()) { _, part in
+        let atts = await AppState.forwardedAttachments(of: fixtureMessage().forwardableAttachments,
+                                                   messageID: "msg-1@example") { _, part in
             guard part == 3 else { throw PartUnavailable() }
             return Data([9, 8, 7, 6, 5])
         }
@@ -43,7 +45,8 @@ final class ForwardAttachmentsTests: XCTestCase {
     func testMessageWithoutAttachmentsStagesNone() async {
         var m = fixtureMessage()
         m.attachments = []
-        let atts = await AppState.forwardedAttachments(of: m) { _, _ in Data([1]) }
+        let atts = await AppState.forwardedAttachments(of: m.forwardableAttachments,
+                                                   messageID: m.id) { _, _ in Data([1]) }
         XCTAssertTrue(atts.isEmpty)
     }
 }

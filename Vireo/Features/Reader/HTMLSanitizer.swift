@@ -25,29 +25,56 @@ enum HTMLSanitizer {
         do {
             return try HTMLGate.locked {
                 let parsed = try SwiftSoup.parse(rawHTML)
+                // Protocol-relative sources (`//cdn…`) are legal HTML the old
+                // clean() pass silently STRIPPED (no base URI to resolve
+                // against) — the img survived with no src, rendering nothing.
+                // Normalize to https before anything else looks at them.
+                for img in try parsed.select("img[src], source[srcset]").array() {
+                    for attr in ["src", "srcset"] {
+                        let v = (try? img.attr(attr)) ?? ""
+                        if v.hasPrefix("//") { try img.attr(attr, "https:" + v) }
+                    }
+                }
+                let remote = try parsed.select("img[src]").array().filter {
+                    (try? $0.attr("src").hasPrefix("http")) ?? false
+                }
+                if !allowRemoteImages {
+                    // The network layer hard-blocks these anyway — but a
+                    // blocked img renders as a ZERO-SIZE box, so the user saw
+                    // nothing and had no idea anything was missing. Substitute
+                    // a visible placeholder (styled by reader.css); Load
+                    // Images re-sanitizes with allowRemoteImages true.
+                    for img in remote {
+                        let ph = try parsed.createElement("div")
+                        try ph.addClass("vireo-blocked-img")
+                        try ph.text("Image blocked — use Load Images to show it")
+                        try img.replaceWith(ph)
+                    }
+                }
 
                 if stripQuotes { try removeQuotes(from: parsed) }
-                try linearize(parsed)
-
-                // Count remote images for the "load images" affordance — after
-                // linearize, so removed hidden/spacer images don't inflate it.
-                let remoteImages = try parsed.select("img[src]").array().filter {
-                    (try? $0.attr("src").hasPrefix("http")) ?? false
-                }.count
                 let source = (try? parsed.body()?.html()) ?? rawHTML
 
                 // Allowlist: relaxed semantic tags + a few we want to keep.
                 let allow = try Whitelist.relaxed()
-                    .addTags("hr", "u", "s", "strike", "del", "span", "div", "br")
+                    .addTags("hr", "u", "s", "strike", "del", "span", "div", "br",
+                             "picture", "source")
                     .addAttributes("a", "href")
-                    .addAttributes("img", "src", "alt")
+                    .addAttributes("img", "src", "alt", "srcset", "sizes")
+                    .addAttributes("source", "srcset", "sizes", "type", "media")
+                    .addAttributes("div", "class")
                     // relaxed() limits img src to http/https: data: carries the
                     // resolved inline (cid:) images ReaderHTML embeds, and bare
                     // cid: survives so an unresolvable part shows a broken
                     // image rather than silently vanishing.
                     .addProtocols("img", "src", "data", "cid")
-                let cleaned = try SwiftSoup.clean(source, allow) ?? ""
-                return Result(html: cleaned, blockedRemoteImageCount: remoteImages)
+                // The base URI matters: without one, SwiftSoup's protocol check
+                // removes any src it can't resolve to an absolute URL. The
+                // host is deliberately unresolvable — it exists only so the
+                // attribute SURVIVES (srcset isn't protocol-checked; the
+                // network rule list is the real enforcement layer).
+                let cleaned = try SwiftSoup.clean(source, "https://invalid.invalid/", allow) ?? ""
+                return Result(html: cleaned, blockedRemoteImageCount: remote.count)
             }
         } catch {
             return Result(html: rawHTML, blockedRemoteImageCount: 0)
@@ -164,7 +191,11 @@ enum HTMLSanitizer {
     private static let signaturePatterns: [NSRegularExpression] = compileCruft([
         #"sent from my\s.+"#,          // "Sent from my iPhone"
         #"get outlook for\s.+"#,       // "Get Outlook for iOS"
-        #"sent via\s.+"#,
+        // Capped at three words ("Sent via Superhuman", "Sent via mobile
+        // device") — the old `.+` matched any sentence starting "Sent via"
+        // and, with the missing media guard below, once deleted an image
+        // living in the same div.
+        #"sent via\s\S+(\s\S+){0,2}"#,
     ])
 
     private static func matchesAny(_ line: String, _ patterns: [NSRegularExpression]) -> Bool {
@@ -175,254 +206,6 @@ enum HTMLSanitizer {
     private static func isCruftLine(_ line: String) -> Bool {
         matchesAny(line, attributionPatterns) || matchesAny(line, signaturePatterns)
     }
-
-    // MARK: - Reader linearization (pre-clean pass)
-    //
-    // clean() strips attributes WITHOUT interpreting them, which has two ugly
-    // consequences for marketing mail (field find 2026-08-01, VCA + Stripe):
-    // text hidden with inline styles — preview "preheader" copy, repeated a
-    // dozen times — UNHIDES, because the style is gone but the text isn't;
-    // and multi-column table scaffolding survives as a ghost grid of stranded
-    // cells and voids. This pass runs on the parsed doc while the styles are
-    // still visible: remove what the sender hid, flatten what was scaffolding,
-    // and let reader.css lay out one clean column. View-only, like sanitize()
-    // itself — forwardableHTML/stripQuotesHTML (Original mode) never call it.
-
-    /// Inline-style declarations that hide an element in every real client.
-    /// Pure + test-pinned (ReaderLinearizeTests).
-    static func isHiddenStyle(_ style: String) -> Bool {
-        declarations(of: style).contains { hides(prop: $0.prop, value: $0.value) }
-    }
-
-    /// `color: transparent` hides TEXT but not images — handled separately so
-    /// an image wrapped in a transparent-text container isn't thrown away.
-    static func hidesTextColor(_ style: String) -> Bool {
-        declarations(of: style).contains { $0.prop == "color" && $0.value.hasPrefix("transparent") }
-    }
-
-    private static func declarations(of style: String) -> [(prop: String, value: String)] {
-        style.lowercased().components(separatedBy: ";").compactMap { decl in
-            let parts = decl.split(separator: ":", maxSplits: 1)
-            guard parts.count == 2 else { return nil }
-            return (parts[0].trimmingCharacters(in: .whitespaces),
-                    parts[1].trimmingCharacters(in: .whitespaces))
-        }
-    }
-
-    private static func hides(prop: String, value: String) -> Bool {
-        switch prop {
-        case "display":     return value.hasPrefix("none")
-        case "visibility":  return value.hasPrefix("hidden")
-        case "mso-hide":    return value.hasPrefix("all")
-        case "opacity":     return leadingNumber(value) == 0
-        case "max-height", "height":
-            return leadingNumber(value) == 0
-        case "font-size":
-            guard let n = leadingNumber(value) else { return false }
-            return n == 0 || (n <= 1 && value.contains("px"))
-        case "text-indent":
-            guard let n = leadingNumber(value) else { return false }
-            return n <= -999
-        default:            return false
-        }
-    }
-
-    private static func leadingNumber(_ value: String) -> Double? {
-        let prefix = value.prefix { "-0123456789.".contains($0) }
-        guard !prefix.isEmpty else { return nil }
-        return Double(prefix) ?? Double(prefix.hasPrefix(".") ? "0\(prefix)" : "")
-    }
-
-    /// Top-level `selector { body }` rules of a stylesheet, comments removed,
-    /// at-rule blocks (@media …) skipped WHOLE: responsive templates hide one
-    /// variant in the default rules and the OTHER inside @media — honor only
-    /// the default, or both variants die and the message goes blank.
-    /// Pure + test-pinned.
-    static func topLevelCSSRules(_ css: String) -> [(selectors: String, body: String)] {
-        let stripped = css.replacingOccurrences(
-            of: "(?s)/\\*.*?\\*/", with: "", options: .regularExpression)
-        var out: [(selectors: String, body: String)] = []
-        var selector = ""
-        var body = ""
-        var depth = 0
-        var skippingAtRule = false
-        for ch in stripped {
-            if depth == 0 {
-                switch ch {
-                case "{":
-                    depth = 1
-                    skippingAtRule = selector
-                        .trimmingCharacters(in: .whitespacesAndNewlines).hasPrefix("@")
-                    body = ""
-                case "}", ";": selector = ""   // stray brace / @import line
-                default: selector.append(ch)
-                }
-            } else {
-                switch ch {
-                case "{":
-                    depth += 1
-                    if !skippingAtRule { body.append(ch) }
-                case "}":
-                    depth -= 1
-                    if depth == 0 {
-                        if !skippingAtRule { out.append((selector, body)) }
-                        selector = ""
-                    } else if !skippingAtRule { body.append(ch) }
-                default:
-                    if !skippingAtRule { body.append(ch) }
-                }
-            }
-        }
-        return out
-    }
-
-    /// Bare `.class` / `#id` selectors that a `<style>` block hides
-    /// unconditionally. Only the unambiguous declarations count here
-    /// (display:none / visibility:hidden / mso-hide) — stylesheet font-size
-    /// or color rules are too broad to treat as hiding.
-    static func hiddenSelectors(inCSS css: String) -> [String] {
-        var found: [String] = []
-        for rule in topLevelCSSRules(css) {
-            let hidden = declarations(of: rule.body).contains {
-                ($0.prop == "display" && $0.value.hasPrefix("none"))
-                    || ($0.prop == "visibility" && $0.value.hasPrefix("hidden"))
-                    || ($0.prop == "mso-hide" && $0.value.hasPrefix("all"))
-            }
-            guard hidden else { continue }
-            for raw in rule.selectors.split(separator: ",") {
-                let sel = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-                guard sel.count > 1, sel.hasPrefix(".") || sel.hasPrefix("#") else { continue }
-                let name = sel.dropFirst()
-                let isSimple = name.allSatisfy { $0.isLetter || $0.isNumber || $0 == "-" || $0 == "_" }
-                if isSimple, !found.contains(sel) { found.append(sel) }
-            }
-        }
-        return found
-    }
-
-    #if canImport(SwiftSoup)
-    private static func linearize(_ doc: Document) throws {
-        try removeHiddenElements(from: doc)
-        try removeInvisiblePadding(from: doc)
-        try removeSpacerImages(from: doc)
-        try flattenLayoutTables(in: doc)
-        // Kept (data) tables size to their content — the sender's fixed pixel
-        // widths are what strand text in ghost columns.
-        for el in try doc.select("table[width], td[width], th[width], col[width], colgroup[width]").array() {
-            try? el.removeAttr("width")
-        }
-    }
-
-    private static func removeHiddenElements(from doc: Document) throws {
-        try doc.select("[hidden]").remove()
-        for el in try doc.select("[style]").array() {
-            let style = (try? el.attr("style")) ?? ""
-            if isHiddenStyle(style) { try? el.remove(); continue }
-            if hidesTextColor(style), ((try? el.select("img").array()) ?? []).isEmpty {
-                try? el.remove()
-            }
-        }
-        let css = ((try? doc.select("style").array()) ?? [])
-            .map { $0.data() }.joined(separator: "\n")
-        for selector in hiddenSelectors(inCSS: css) {
-            try? doc.select(selector).remove()
-        }
-    }
-
-    /// Preheader padding: long runs of zero-width/invisible characters
-    /// (`&zwnj;&nbsp;` chains, U+034F, soft hyphens) that pad the inbox
-    /// preview. A text node that is ONLY invisible ink is removed so it can't
-    /// open phantom gaps; short whitespace nodes stay (they're real spacing).
-    private static let invisibleInk = CharacterSet(
-        charactersIn: "\u{00A0}\u{00AD}\u{034F}\u{200B}\u{200C}\u{200D}\u{2060}\u{FEFF}"
-    ).union(.whitespacesAndNewlines)
-
-    private static func removeInvisiblePadding(from doc: Document) throws {
-        for el in try doc.select("*").array() {
-            for node in el.getChildNodes() {
-                guard let textNode = node as? TextNode else { continue }
-                let text = textNode.getWholeText()
-                guard text.count > 8 else { continue }
-                if text.unicodeScalars.allSatisfy({ invisibleInk.contains($0) }) {
-                    try? textNode.remove()
-                }
-            }
-        }
-    }
-
-    /// 1×1 trackers and shim/spacer images only reserve ghost space (remote
-    /// loads are blocked anyway) — remove them outright.
-    private static func removeSpacerImages(from doc: Document) throws {
-        for img in try doc.select("img").array() {
-            let w = Int((try? img.attr("width")) ?? "")
-            let h = Int((try? img.attr("height")) ?? "")
-            if (w != nil && w! <= 3) || (h != nil && h! <= 3) { try? img.remove() }
-        }
-    }
-
-    /// A table is SCAFFOLDING (not data) when it says so (role=presentation),
-    /// when it nests other tables, when it has no real grid (≤1 row or ≤1
-    /// column), or when its cells hold block content (images, headings,
-    /// multiple paragraphs). Data tables — anything with th/caption, or a
-    /// real grid of short text — keep their rows and columns.
-    static func isLayoutTable(_ table: Element) throws -> Bool {
-        if ((try? table.attr("role")) ?? "").lowercased() == "presentation" { return true }
-        if !(try table.select("th, caption").array().isEmpty) { return false }
-        if try table.select("table").array().count > 1 { return true }   // self + nested
-        let rows = try table.select("tr").array()
-        let maxCells = rows.map { (try? $0.select("td").array().count) ?? 0 }.max() ?? 0
-        if rows.count <= 1 || maxCells <= 1 { return true }
-        for cell in try table.select("td").array() {
-            if !(try cell.select("img, h1, h2, h3, h4, h5, h6").array().isEmpty) { return true }
-            if try cell.select("p, div").array().count > 1 { return true }
-        }
-        return false
-    }
-
-    private static func flattenLayoutTables(in doc: Document) throws {
-        // Fixpoint: each pass unwraps every layout table currently attached;
-        // unwrapping an outer table re-exposes nested ones for the next pass.
-        // Bounded — every unwrap permanently removes a table element.
-        while true {
-            var unwrappedAny = false
-            for table in try doc.select("table").array() {
-                guard table.parent() != nil else { continue }   // dropped with an empty cell
-                guard try isLayoutTable(table) else { continue }
-                try unwrapTable(table)
-                unwrappedAny = true
-            }
-            if !unwrappedAny { return }
-        }
-    }
-
-    /// Replace a scaffolding table with its cells' content in document order —
-    /// each cell becomes a `<div>`; spacer cells (no text, no media) drop.
-    private static func unwrapTable(_ table: Element) throws {
-        for cell in try ownCells(of: table) {
-            let text = ((try? cell.text()) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-            let media = ((try? cell.select("img, hr, table").array()) ?? [])
-            guard !text.isEmpty || !media.isEmpty else { continue }
-            let div = Element(try Tag.valueOf("div"), "")
-            for child in Array(cell.getChildNodes()) { try div.appendChild(child) }
-            try table.before(div)
-        }
-        try table.remove()
-    }
-
-    /// The table's own cells — those whose NEAREST ancestor table is this one
-    /// (a nested table's cells travel with their own table).
-    private static func ownCells(of table: Element) throws -> [Element] {
-        try table.select("td, th").array().filter { cell in
-            var node: Element? = cell.parent()
-            while let n = node {
-                if n === table { return true }
-                if n.tagName() == "table" { return false }
-                node = n.parent()
-            }
-            return false
-        }
-    }
-    #endif
 
     #if canImport(SwiftSoup)
     /// Quote containers across the common mail clients.
@@ -445,11 +228,15 @@ enum HTMLSanitizer {
         }
         // Some clients (Postbox, Apple Mail) put the "On … wrote:" attribution — or
         // a mobile signature — in a sibling element, NOT inside the blockquote.
-        // Remove any element that is JUST one of those cruft lines.
+        // Remove any element that is JUST one of those cruft lines. The media
+        // guard mirrors removeTrailingBlanks: `el.text()` can't see an <img>,
+        // so a "Sent from my iPhone" div CARRYING the photo used to take the
+        // photo with it (2026-08-03 image audit).
         for el in try doc.select("div, p, span").array() {
             let text = ((try? el.text()) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
             guard !text.isEmpty, text.count < 160 else { continue }
-            if isCruftLine(text) { try? el.remove() }
+            let noMedia = ((try? el.select("img, hr, table").array().isEmpty) ?? true)
+            if isCruftLine(text), noMedia { try? el.remove() }
         }
         try removeTrailingBlanks(from: doc)
     }
@@ -471,9 +258,32 @@ enum HTMLSanitizer {
             if el.parents().contains(where: { (try? $0.iS(containers)) == true }) { return }
             guard let next = nextContent(after: el) else { return }
             if let nextEl = next as? Element, (try? nextEl.iS(containers)) == true { return }
+            // Refuse to truncate ACROSS an image: this pass is a heuristic for
+            // unmarked bare-div quotes, and a misfire that eats a photo is far
+            // worse than a visible quote (2026-08-03 image audit). Marked
+            // containers still strip normally via the selector pass.
+            if followingContainsImage(el) { return }
             try removeSelfAndFollowing(el)
             return
         }
+    }
+
+    /// Does anything AFTER `el` in document order contain an <img>? Walks the
+    /// same region `removeSelfAndFollowing` would delete.
+    private static func followingContainsImage(_ el: Element) -> Bool {
+        var node: Node? = el
+        while let n = node, n.nodeName() != "body", n.nodeName() != "#root" {
+            var sib = n.nextSibling()
+            while let s = sib {
+                if let e = s as? Element,
+                   e.tagName() == "img" || ((try? e.select("img").array().isEmpty) == false) {
+                    return true
+                }
+                sib = s.nextSibling()
+            }
+            node = n.parent()
+        }
+        return false
     }
 
     /// The next node with visible content after `el` in document order (following

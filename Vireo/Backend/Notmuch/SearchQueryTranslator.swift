@@ -9,7 +9,11 @@ import Foundation
 ///   from:*sunflycargo.cn  → from:/[sS]…\.[cC][nN]/   "contains" via notmuch regex
 ///   subject:r*tes         → subject:/…/              inner wildcards via regex
 ///   to:*domain.com        → to:"domain.com"          phrase fallback (to/body have no regex)
-///   is:unread, has:attachment, in:spam, is:starred   tag sugar
+///   is:unread, has:attachment, is:starred            tag sugar
+///   in:trash / in:spam    → (folder:"…/Trash" or … or tag:deleted)  the accounts'
+///     trash-/junk-ROLE folder paths OR'd with the tag: folder membership catches
+///     externally-deleted mail (no local tag), and naming the tag lifts notmuch's
+///     exclude_tags so the results aren't silently empty (in:junk = in:spam)
 ///   newer:7d / older:1m   → date:7d.. / date:..1m    relative dates
 ///
 /// Semantics notes (learned against a live index, notmuch 0.40):
@@ -27,16 +31,32 @@ enum SearchQueryTranslator {
     /// Bare tokens that are notmuch operators, passed through untouched.
     private static let operators: Set<String> = ["and", "or", "not", "xor", "adj", "near"]
 
+    /// Injected store context the sugar draws on (same pattern for every field):
+    /// callers with no store pass nothing and the sugar degrades safely.
+    private struct Context {
+        let newsletterSenders: [String]
+        let trashFolderPaths: [String]
+        let junkFolderPaths: [String]
+    }
+
     /// `newsletterSenders`: addresses from the subscriptions store (List-Unsubscribe
-    /// senders) — the data behind `is:newsletter`. Callers with no store pass nothing.
-    static func translate(_ input: String, newsletterSenders: [String] = []) -> String {
-        tokenize(input).map { translateToken($0, newsletterSenders: newsletterSenders) }
+    /// senders) — the data behind `is:newsletter`. `trashFolderPaths` /
+    /// `junkFolderPaths`: the accounts' trash-/junk-ROLE folder paths (the same
+    /// derivation as `QueryBuilder`'s guards) — the data behind `in:trash` /
+    /// `in:spam`. Callers with no store pass nothing.
+    static func translate(_ input: String, newsletterSenders: [String] = [],
+                          trashFolderPaths: [String] = [],
+                          junkFolderPaths: [String] = []) -> String {
+        let ctx = Context(newsletterSenders: newsletterSenders,
+                          trashFolderPaths: trashFolderPaths,
+                          junkFolderPaths: junkFolderPaths)
+        return tokenize(input).map { translateToken($0, ctx: ctx) }
             .joined(separator: " ")
     }
 
     // MARK: - Per-token translation
 
-    private static func translateToken(_ token: String, newsletterSenders: [String]) -> String {
+    private static func translateToken(_ token: String, ctx: Context) -> String {
         if operators.contains(token.lowercased()) { return token }
 
         var t = Substring(token)
@@ -45,13 +65,13 @@ enum SearchQueryTranslator {
 
         // `field:(a OR b)` — expand ourselves: notmuch does NOT distribute a field
         // over a group (`from:(a OR b)` silently matches nothing, verified live).
-        if let expanded = expandGroup(String(t), newsletterSenders: newsletterSenders) {
+        if let expanded = expandGroup(String(t), ctx: ctx) {
             return negated ? "not \(expanded)" : expanded
         }
         // Any other parenthesized token is the user writing raw notmuch — hands off.
         if t.contains("(") || t.contains(")") { return token }
 
-        let body = translateBareOrField(String(t), newsletterSenders: newsletterSenders)
+        let body = translateBareOrField(String(t), ctx: ctx)
         // Fold `-` against sugar that already carries a `not` (e.g. -is:read → tag:unread).
         if negated {
             return body.hasPrefix("not ") ? String(body.dropFirst(4)) : "not \(body)"
@@ -62,7 +82,7 @@ enum SearchQueryTranslator {
     /// `from:(a OR b)` / `from:(a, b)` → `(from:a or from:b)`, or nil when the token
     /// isn't a field group. Each element gets the full per-value treatment
     /// (wildcards → regex, aliases), so `from:(*@x.org OR *@y.org)` works too.
-    private static func expandGroup(_ t: String, newsletterSenders: [String]) -> String? {
+    private static func expandGroup(_ t: String, ctx: Context) -> String? {
         guard let colon = t.firstIndex(of: ":"), colon != t.startIndex,
               t[..<colon].allSatisfy({ $0.isLetter }),
               t.index(after: colon) < t.endIndex, t[t.index(after: colon)] == "(",
@@ -74,11 +94,11 @@ enum SearchQueryTranslator {
             .map(String.init)
             .filter { !["or", "and", "||"].contains($0.lowercased()) }
         guard !values.isEmpty else { return nil }
-        let parts = values.map { translateField(field, $0, newsletterSenders: newsletterSenders) }
+        let parts = values.map { translateField(field, $0, ctx: ctx) }
         return parts.count == 1 ? parts[0] : "(" + parts.joined(separator: " or ") + ")"
     }
 
-    private static func translateBareOrField(_ t: String, newsletterSenders: [String]) -> String {
+    private static func translateBareOrField(_ t: String, ctx: Context) -> String {
         // A quoted phrase (with no field prefix) passes through untouched.
         if t.first == "\"" { return t }
         // Split "field:value" — only at a colon BEFORE any quote, so "re: hi" isn't a field.
@@ -86,7 +106,7 @@ enum SearchQueryTranslator {
            t[..<colon].allSatisfy({ $0.isLetter }) {
             let field = t[..<colon].lowercased()
             let value = String(t[t.index(after: colon)...])
-            return translateField(field, value, newsletterSenders: newsletterSenders)
+            return translateField(field, value, ctx: ctx)
         }
         return translateBareWord(t)
     }
@@ -103,7 +123,7 @@ enum SearchQueryTranslator {
     }
 
     private static func translateField(_ field: String, _ value: String,
-                                       newsletterSenders: [String] = []) -> String {
+                                       ctx: Context) -> String {
         // Sugar aliases first.
         switch (field, value.lowercased()) {
         case ("is", "unread"):       return "tag:unread"
@@ -113,8 +133,8 @@ enum SearchQueryTranslator {
         case ("is", "newsletter"):
             // Backed by the subscriptions store (senders seen with a
             // List-Unsubscribe header). No data yet → match nothing, not everything.
-            guard !newsletterSenders.isEmpty else { return "tag:vireo-impossible" }
-            let parts = newsletterSenders.map { "from:\($0)" }
+            guard !ctx.newsletterSenders.isEmpty else { return "tag:vireo-impossible" }
+            let parts = ctx.newsletterSenders.map { "from:\($0)" }
             return parts.count == 1 ? parts[0] : "(" + parts.joined(separator: " or ") + ")"
         case ("is", "human"):
             // Verdict tags from SenderScreener's pass (Backend/Mail/): no bulk
@@ -131,9 +151,31 @@ enum SearchQueryTranslator {
             // The machinery verdict (newsletters, notifications, receipts, bounces…).
             return "tag:automated"
         case ("is", let v):          return "tag:\(v)"
+        // `in:trash` / `in:spam` — SCOPE to mail that physically lives in the
+        // accounts' trash-/junk-ROLE folders. The tag is OR'd in for two
+        // reasons: folder membership catches EXTERNALLY-deleted mail (moved to
+        // Trash by another client/server rule, so it carries no local
+        // `deleted` tag — the resurrection case), and explicitly naming the
+        // tag lifts notmuch's `search.exclude_tags` (the documented mention
+        // rule — `unexcludedSelector` is the in-repo precedent), so the query
+        // isn't a silent, confident zero. No folders known yet → the tag arm
+        // alone still finds tagged mail.
+        case ("in", "trash"):        return folderScope(ctx.trashFolderPaths, tag: "deleted")
+        case ("in", "spam"),
+             ("in", "junk"):         return folderScope(ctx.junkFolderPaths, tag: "spam")
         case ("in", let v):          return "tag:\(v)"
         case ("has", "attachment"),
              ("with", "attachment"): return "tag:attachment"
+        // `with:trash` / `with:spam` — REVEAL-ONLY: the search keeps its normal
+        // scope, but the exclusion-hidden mail is allowed into the results. An
+        // always-true clause that names the excluded tag lifts that tag's
+        // exclusion without narrowing anything (same trick as
+        // `NotmuchClient.unexcludedSelector` / `strandedTrashSelector`) — it
+        // survives both exclusion layers, because `NotmuchClient.excluding`
+        // and notmuch's own exclude_tags share the mention-opt-in rule.
+        case ("with", "trash"):      return "(tag:deleted or not tag:deleted)"
+        case ("with", "spam"),
+             ("with", "junk"):       return "(tag:spam or not tag:spam)"
         case ("has", let v),
              ("with", let v):        return "tag:\(v)"
         case ("newer", let v),
@@ -162,6 +204,13 @@ enum SearchQueryTranslator {
         }
         let stripped = value.replacingOccurrences(of: "*", with: "")
         return "\(field):\"\(stripped)\""
+    }
+
+    /// The `in:trash` / `in:spam` scope: the role folders OR'd with the tag.
+    /// A single arm (no folders yet) stays bare so `-in:trash` negates cleanly.
+    private static func folderScope(_ paths: [String], tag: String) -> String {
+        let arms = paths.map { "folder:\"\($0)\"" } + ["tag:\(tag)"]
+        return arms.count == 1 ? arms[0] : "(" + arms.joined(separator: " or ") + ")"
     }
 
     /// A `/…/` notmuch regex for a wildcarded value: `*` → `.*`, letters → `[xX]`

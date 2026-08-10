@@ -105,3 +105,23 @@ final class ReminderTests: XCTestCase {
         XCTAssertEqual(spy.cancelled, [future.id.uuidString])
     }
 }
+
+/// What a banner's hour-defer button means, by the banner's origin (the
+/// 2026-08-07 Breck ruling): a REMINDER's ping defers the PING — the mail
+/// keeps its inbox place; only a SNOOZE wake (or an unknown/legacy banner)
+/// re-snoozes the thread.
+final class HourDeferTests: XCTestCase {
+
+    func test_reminderBanner_defersThePing() {
+        XCTAssertEqual(NotificationDelegate.hourDefer(forBannerKind: "reminder"), .reRemind)
+    }
+
+    func test_snoozeWakeBanner_reSnoozesTheThread() {
+        XCTAssertEqual(NotificationDelegate.hourDefer(forBannerKind: "snooze"), .reSnooze)
+    }
+
+    func test_legacyBannerWithoutKind_fallsBackToSnooze() {
+        XCTAssertEqual(NotificationDelegate.hourDefer(forBannerKind: nil), .reSnooze)
+        XCTAssertEqual(NotificationDelegate.hourDefer(forBannerKind: "garbage"), .reSnooze)
+    }
+}

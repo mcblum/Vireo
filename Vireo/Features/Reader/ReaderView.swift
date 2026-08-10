@@ -57,6 +57,7 @@ struct ReaderView: View {
     @State private var messages: [ParsedMessage] = []   // the whole thread, oldest → newest
     @State private var loadFailed = false               // showThread threw even after reconcile — show an error, not a blank
     @State private var reconciling = false              // reconciling a stale index path (notmuch new) — show a spinner
+    @State private var hoveredLink: LinkHoverInfo?      // link under the pointer → the destination capsule (LinkHover.swift)
     /// Seeded from `defaultMode` on first appearance and re-seeded per message
     /// unless the user asked the choice to stick (see keepModeAcrossMessages).
     @State private var mode: Mode = .reader
@@ -65,6 +66,9 @@ struct ReaderView: View {
     // Local mirrors of the open message's tags, for responsive toolbar icons
     // (the index update is async; we don't reload the message to see it).
     @State private var flagged = false
+    /// Flag micro-bounce trigger — bumped ONLY in the flag gesture closures
+    /// (never by the `flagged` reseeds on selection change / thread load).
+    @State private var flagPop = 0
     @State private var unread = false
     // "Discard Draft" pending confirmation (destructive → always confirm) —
     // one item-based dialog for every reader discard path: the toolbar button,
@@ -235,6 +239,19 @@ struct ReaderView: View {
         // them, so the bar closes rather than showing stale results.
         // dismiss() equality-guards, so these are free when the bar is closed.
         .onChange(of: loadedID) { dismissFindOnDisplayChange() }
+        // Link-hover destination capsule: the sink rides the environment down
+        // to every rendered web view (the readerCoveredByCompose idiom); the
+        // capsule floats bottom-leading and never takes hits. A display
+        // change drops it — a stale destination is worse than none.
+        .environment(\.onLinkHover) { hoveredLink = $0 }
+        .overlay(alignment: .bottomLeading) {
+            if let hoveredLink {
+                LinkHoverCapsule(display: LinkHoverDisplay.display(for: hoveredLink))
+                    .padding(10)
+            }
+        }
+        .onChange(of: loadedID) { hoveredLink = nil }
+        .onChange(of: selectedInThread) { hoveredLink = nil }
         .onChange(of: mode) { dismissFindOnDisplayChange(); rememberViewChoice() }
         // Changing the default in Settings retargets the OPEN message too — when
         // the choice isn't sticky, nothing else would show the new default until
@@ -274,6 +291,7 @@ struct ReaderView: View {
                 reminderStrip()
                 calendarInviteStrip()
                 assistantBanner(active)
+                suspectedSpamBanner(active)
                 if !displayedAttachments.isEmpty { attachmentBar }
                 Divider()
                 messageBody()
@@ -402,30 +420,61 @@ struct ReaderView: View {
     /// mail, so an in-progress conversation picks up replies live.
     private func refreshOpenThread() async {
         guard let id = sourceID, !messages.isEmpty else { return }
-        guard let thread = try? await state.notmuch.showThread(messageID: id),
-              !thread.isEmpty else { return }
-        messages = await resolveInlineImages(scopedToSolo(thread))
+        if let thread = try? await state.notmuch.showThread(messageID: id), !thread.isEmpty {
+            messages = await resolveInlineImages(scopedToSolo(thread))
+            return
+        }
+        // The anchor id itself vanished from the index — a discarded draft
+        // whose file was just purged anchors the thread when the list keyed
+        // the row on it. Bailing here froze the ghost on screen ("Discard
+        // Draft does nothing", 2026-08-07): re-resolve through any other
+        // member of the displayed thread, and only a fully-vanished thread
+        // flows to the next conversation (the triage convention).
+        for member in messages.reversed() where member.id != id {
+            if let thread = try? await state.notmuch.showThread(messageID: member.id),
+               !thread.isEmpty {
+                messages = await resolveInlineImages(scopedToSolo(thread))
+                return
+            }
+        }
+        advancePastCurrent()
     }
 
-    /// Fetch the bytes of every inline part a message's HTML actually
-    /// references (cid:), so ReaderHTML can rewrite them to data: URIs —
-    /// WebKit can't resolve the cid: scheme, and without this every embedded
-    /// image rendered as the broken-image "?". Runs on the reader's own load
-    /// (a user gesture); parts the body never cites are not fetched.
+    /// Fetch the bytes of every image the reader will show: inline parts the
+    /// HTML references via `cid:`, PLUS the unrendered set — orphan images
+    /// (no Content-ID; the iPhone-photo shape) and cid images the body never
+    /// cites — which ReaderHTML appends below the body, Apple Mail-style.
+    /// Runs on the reader's own load (a user gesture). One summary log line
+    /// per message with images: the line that answers "the image doesn't
+    /// render" field reports (2026-08-03).
     private func resolveInlineImages(_ thread: [ParsedMessage]) async -> [ParsedMessage] {
         var out = thread
         for i in out.indices {
             let m = out[i]
-            guard m.isHTML, !m.inlineParts.isEmpty, m.inlineData.isEmpty,
-                  m.body.contains("cid:") else { continue }
+            let unrendered = m.unrenderedImageParts
+            guard m.inlineData.isEmpty,
+                  (m.isHTML && !m.inlineParts.isEmpty
+                    && m.body.range(of: "cid:", options: .caseInsensitive) != nil)
+                    || !unrendered.isEmpty else { continue }
             var resolved: [String: Data] = [:]
-            for part in m.inlineParts where m.body.contains("cid:\(part.contentID)") {
+            var referenced = 0
+            if m.isHTML {
+                for part in m.inlineParts where m.references(part) {
+                    referenced += 1
+                    guard let bytes = try? await state.notmuch.attachmentData(messageID: m.id,
+                                                                              partID: part.partID),
+                          !bytes.isEmpty else { continue }
+                    resolved[part.contentID] = bytes
+                }
+            }
+            for part in unrendered where resolved[part.contentID] == nil {
                 guard let bytes = try? await state.notmuch.attachmentData(messageID: m.id,
                                                                           partID: part.partID),
                       !bytes.isEmpty else { continue }
                 resolved[part.contentID] = bytes
             }
             out[i].inlineData = resolved
+            DebugLog.log("reader: images for \(m.id) — inline=\(m.inlineParts.count) referenced=\(referenced) unrendered=\(unrendered.count) resolved=\(resolved.count)")
         }
         return out
     }
@@ -521,9 +570,11 @@ struct ReaderView: View {
             restoreFromFallen: { state.restoreFromFallen(messageID: m.id); leaveView() },
             restoreFromFallenToOriginal: { state.restoreFromFallenToOriginal(messageID: m.id); leaveView() },
             deleteForever: { deleteForeverTarget = [m.id] },
-            spam:         { state.messageActions(for: m).spamAction.isRescue
-                              ? state.markNotSpam(messageID: m.id)
-                              : state.markSpam(messageID: m.id)
+            spam:         { if state.messageActions(for: m).spamAction.isRescue {
+                                state.markNotSpam(messageID: m.id)
+                            } else {
+                                state.markSpam(messageID: m.id)
+                            }
                             leaveView() },
             viewRawSource: { state.openRawSourceWindow?(RawSourceRequest(messageID: m.id, subject: m.subject)) },
             // A draft body's right-click collapses to the draft verbs (see
@@ -549,7 +600,12 @@ struct ReaderView: View {
     /// the thread without the draft (via inboxVersion → refreshOpenThread).
     private func discardDraft(_ m: ParsedMessage) {
         state.discardDraftMessage(m)
-        if messages.count == 1 { advancePastCurrent() }
+        if messages.count == 1 { advancePastCurrent(); return }
+        // Mixed thread: drop the draft block NOW rather than waiting on the
+        // async purge → reindex → refresh round-trip (refreshOpenThread
+        // confirms once the index catches up).
+        messages.removeAll { $0.id == m.id }
+        if selectedInThread == m.id { selectedInThread = nil }
     }
 
     /// After triaging the open message, advance to the next one (updates both the list
@@ -722,13 +778,15 @@ struct ReaderView: View {
                 // was .small next to a .regular segmented control, and the pin
                 // floated at its own 24pt (field screenshot 2026-07-29).
                 HStack(spacing: 10) {
-                    if !loadRemote {
+                    // Gated on the message ACTUALLY carrying remote images —
+                    // the pill used to show for every message while remote
+                    // loading was off, conveying nothing (2026-08-03 audit).
+                    if !loadRemote, Self.hasRemoteImages(m) {
                         loadImagesButton(iconOnly: false)
                     }
-                    Picker("", selection: $mode) {
-                        ForEach(Mode.allCases, id: \.self) { Text($0.rawValue).tag($0) }
+                    CapsulePicker(selection: $mode, options: Mode.allCases) {
+                        Text($0.rawValue)
                     }
-                    .pickerStyle(.segmented).fixedSize()
                     senderViewMenu(m)
                 }
                 .controlSize(.regular)
@@ -839,7 +897,8 @@ struct ReaderView: View {
                              + (drifted ? " — current view differs" : ""),
                        side: 28,                                  // flush with the cluster's
                        iconFont: .system(size: 13, weight: .medium),   // .regular controls
-                       activeTint: saved == nil ? nil : (drifted ? Theme.flag : Theme.accent)) {
+                       activeTint: saved == nil ? nil : (drifted ? Theme.flag : Theme.accent),
+                       capsuleTrack: true) {                      // visible hitbox beside the capsules
                 if let saved {
                     // State first, verbs after — the menu answers "what's
                     // saved?" before offering to change it.
@@ -866,20 +925,22 @@ struct ReaderView: View {
         }
     }
 
+    /// Does this HTML body carry any remote image the Load Images pill could
+    /// reveal? Cheap regex probe; pure test pin.
+    nonisolated static func hasRemoteImages(_ m: ParsedMessage) -> Bool {
+        guard m.isHTML else { return false }
+        return m.body.range(of: #"<img[^>]{0,2000}?src\s*=\s*["']?(https?:)?//"#,
+                            options: [.regularExpression, .caseInsensitive]) != nil
+    }
+
     private func loadImagesButton(iconOnly: Bool) -> some View {
-        Button { loadRemote = true; rememberViewChoice() } label: {
-            if iconOnly {
-                Label("Load Images", systemImage: "photo").labelStyle(.iconOnly)
-            } else {
-                Label("Load Images", systemImage: "photo")
-            }
+        // Capsule pill matching the CapsulePicker beside it (owner request
+        // 2026-08-03): same silhouette/height as a picker segment on its
+        // track, but accent-filled — it's the cluster's one primary action.
+        CapsuleActionButton(title: iconOnly ? nil : "Load Images",
+                            systemImage: "photo", help: "Load Images") {
+            loadRemote = true; rememberViewChoice()
         }
-        .buttonStyle(.borderedProminent)
-        // No local controlSize/font — the pill inherits the view-rendering
-        // cluster's, so it always matches the mode toggle beside it.
-        .tint(Theme.accent)
-        .fixedSize()
-        .help("Load Images")
     }
 
     /// The middle icon block by NAME behind one triage-style "…" — shown only
@@ -929,7 +990,8 @@ struct ReaderView: View {
                 Divider()
             }
             Button(flagged ? "Unflag" : "Flag") {
-                flagged.toggle(); state.setFlag(flagged, messageID: m.id)
+                flagged.toggle(); if flagged { flagPop += 1 }
+                state.setFlag(flagged, messageID: m.id)
             }
             Button(unread ? "Mark as Read" : "Mark as Unread") {
                 unread.toggle(); state.setUnread(unread, messageID: m.id)
@@ -966,8 +1028,19 @@ struct ReaderView: View {
                     advancePastCurrent()
                 }
             }
+            // Change Flock — correct the assistant's mail-kind for this message; the
+            // nested "Always File … Here" pins the sender. Assistant-only.
+            let flockActions = state.messageActions(for: m)
+            if flockActions.showsChangeFlock {
+                Menu("Change Flock") {
+                    ChangeFlockItems(current: flockActions.currentKind, senderLabel: m.from.address) { kind, remember in
+                        state.setMessageKind(messageID: m.id, kind: kind,
+                                             sender: remember ? m.from.address : nil, remember: remember)
+                    }
+                }
+            }
             Divider()
-            Button(focused ? "Archive Message" : "Archive Thread") {
+            Button(focused || messages.count == 1 ? "Archive Message" : "Archive Thread") {
                 if focused { state.archive(messageID: m.id) } else { state.archiveThread(messageID: m.id) }
                 advancePastCurrent()
             }
@@ -979,7 +1052,7 @@ struct ReaderView: View {
                     advancePastCurrent()
                 }
             } else {
-                Button(focused ? "Trash Message" : "Trash Thread") {
+                Button(focused || messages.count == 1 ? "Trash Message" : "Trash Thread") {
                     if focused { state.trash(messageID: m.id) } else { state.trashThread(messageID: m.id) }
                     advancePastCurrent()
                 }
@@ -1026,9 +1099,14 @@ struct ReaderView: View {
 
     private func triageBarStandard(_ m: ParsedMessage, focused: Bool) -> some View {
         HStack(spacing: 2) {
+            // `pop` increments only in the gesture closures (here + the … menu)
+            // and only when flagging ON — the selection-change reseeds of
+            // `flagged` can never replay it (STYLEGUIDE ▸ Motion).
             TriageButton(systemName: flagged ? "star.fill" : "star",
-                         help: flagged ? "Unflag" : "Flag", active: flagged, activeTint: Theme.flag) {
-                flagged.toggle(); state.setFlag(flagged, messageID: m.id)
+                         help: flagged ? "Unflag" : "Flag", active: flagged, activeTint: Theme.flag,
+                         pop: flagPop) {
+                flagged.toggle(); if flagged { flagPop += 1 }
+                state.setFlag(flagged, messageID: m.id)
             }
             // Icon + label preview the resulting state: read shows a closed envelope
             // ("Mark as Unread"); unread shows an open one ("Mark as Read").
@@ -1075,7 +1153,9 @@ struct ReaderView: View {
             }
             // Conversation view → act on the whole thread; a focused sub-message →
             // act on just that message.
-            TriageButton(systemName: "archivebox", help: focused ? "Archive message" : "Archive thread (e)") {
+            TriageButton(systemName: "archivebox",
+                         help: focused ? "Archive message"
+                             : (messages.count == 1 ? "Archive message (e)" : "Archive thread (e)")) {
                 if focused { state.archive(messageID: m.id) } else { state.archiveThread(messageID: m.id) }
                 advancePastCurrent()
             }
@@ -1090,7 +1170,9 @@ struct ReaderView: View {
                     advancePastCurrent()
                 }
             } else {
-                TriageButton(systemName: "trash", help: focused ? "Trash message" : "Trash thread (#)") {
+                TriageButton(systemName: "trash",
+                             help: focused ? "Trash message"
+                                 : (messages.count == 1 ? "Trash message (#)" : "Trash thread (#)")) {
                     if focused { state.trash(messageID: m.id) } else { state.trashThread(messageID: m.id) }
                     advancePastCurrent()
                 }
@@ -1259,6 +1341,46 @@ struct ReaderView: View {
         let top = messages.first { $0.id == id } ?? activeMessage
         assistant.resummarize(messageID: id, from: top?.from.display ?? "",
                           subject: top?.subject ?? "")
+    }
+
+    /// "Mark as Spam / Not Spam" answered on a suspected message this session —
+    /// hides its banner immediately (`m.tags` is a parse-time snapshot that
+    /// doesn't refresh in place, unlike the assistant banner's live activity log).
+    @State private var answeredSuspects: Set<String> = []
+
+    /// The deterministic twin of `assistantBanner`: a heuristic spam layer
+    /// (rules/bogofilter) suspects this message. Heuristics mark, never file
+    /// (the 0.0.63 posture — SpamPipeline.classificationTagPlan), so the mail
+    /// sits in the inbox with this banner asking the user to answer. Hidden
+    /// while the assistant's own spam banner is up — one question at a time.
+    @ViewBuilder private func suspectedSpamBanner(_ m: ParsedMessage) -> some View {
+        let assistantAsking = activity.byMessage[m.id].map {
+            $0.verdict == "spam" && $0.applied != true && $0.resolved != true
+        } ?? false
+        if m.tags.contains("suspected-spam"), !answeredSuspects.contains(m.id), !assistantAsking {
+            HStack(spacing: 10) {
+                Image(systemName: "questionmark.diamond").foregroundStyle(.orange)
+                VStack(alignment: .leading, spacing: 1) {
+                    Text("Vireo thinks this might be spam").font(.callout.weight(.medium))
+                    Text("It stays in your inbox until you decide \u{2014} your mail server hasn\u{2019}t flagged it.")
+                        .font(.caption).foregroundStyle(.secondary).lineLimit(2)
+                }
+                Spacer(minLength: 8)
+                TextPillButton(title: "Mark as Spam", tint: .orange, filled: true) {
+                    answeredSuspects.insert(m.id)
+                    state.markSpam(messageID: m.id)
+                    advancePastCurrent()   // filed to spam → flow to the next message
+                }
+                // "Not Spam" clears the flag and vouches for the sender — the
+                // message stays right here, so don't advance.
+                TextPillButton(title: "Not Spam", tint: .secondary) {
+                    answeredSuspects.insert(m.id)
+                    state.markNotSpam(messageID: m.id)
+                }
+            }
+            .padding(.horizontal, Theme.gutter).padding(.vertical, 8)
+            .background(Color.orange.opacity(0.10))
+        }
     }
 
     @ViewBuilder private func assistantBanner(_ m: ParsedMessage) -> some View {
@@ -1529,20 +1651,39 @@ enum ReaderHTML {
         // HTML stays small. An early data:-URI rewrite here pushed multi-MB
         // base64 strings through TWO SwiftSoup parses per message (field report:
         // "a very long time to load").
+        let body: String
         if reader {
-            guard m.isHTML else {
+            if m.isHTML {
+                let sanitized = HTMLSanitizer.sanitize(m.body, allowRemoteImages: loadRemote, stripQuotes: stripQuotes).html
+                body = Linkify.linkify(inSanitizedHTML: sanitized)
+            } else {
                 let text = stripQuotes ? HTMLSanitizer.stripQuotesPlaintext(m.body) : m.body
-                return "<div style=\"white-space:pre-wrap\">\(Linkify.escapedLinkified(text))</div>"
+                body = "<div style=\"white-space:pre-wrap\">\(Linkify.escapedLinkified(text))</div>"
             }
-            let sanitized = HTMLSanitizer.sanitize(m.body, allowRemoteImages: loadRemote, stripQuotes: stripQuotes).html
-            return Linkify.linkify(inSanitizedHTML: sanitized)
         } else {
-            guard m.isHTML else {
+            if m.isHTML {
+                body = stripQuotes ? HTMLSanitizer.stripQuotesHTML(m.body) : m.body
+            } else {
                 let text = stripQuotes ? HTMLSanitizer.stripQuotesPlaintext(m.body) : m.body
-                return "<pre>\(Linkify.escapedLinkified(text))</pre>"
+                body = "<pre>\(Linkify.escapedLinkified(text))</pre>"
             }
-            return stripQuotes ? HTMLSanitizer.stripQuotesHTML(m.body) : m.body
         }
+        return body + unrenderedImagesHTML(m)
+    }
+
+    /// The images the body itself won't show — orphans (no Content-ID; the
+    /// iPhone-photo shape) and uncited cid parts — appended below the body in
+    /// BOTH modes, the way Apple Mail renders attached photos. Served through
+    /// the same cid: handler; styles inline because Original mode has no
+    /// reader.css. Empty string when there's nothing to append (cache-safe:
+    /// derived from the message alone).
+    private nonisolated static func unrenderedImagesHTML(_ m: ParsedMessage) -> String {
+        let parts = m.unrenderedImageParts
+        guard !parts.isEmpty else { return "" }
+        let imgs = parts.map {
+            "<img src=\"cid:\($0.contentID)\" alt=\"\" style=\"display:block;max-width:100%;height:auto;margin:12px 0 0;border-radius:6px\">"
+        }.joined()
+        return "<div class=\"vireo-attached-images\">\(imgs)</div>"
     }
 }
 

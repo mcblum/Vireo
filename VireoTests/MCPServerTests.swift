@@ -180,13 +180,18 @@ final class MCPServerTests: XCTestCase {
         }
         // The committed surface — renaming a tool is a breaking change for agents.
         XCTAssertEqual(seen, ["search_mail", "read_thread", "triage",
-                              "list_mailboxes", "save_nest", "compose_draft",
+                              "list_mailboxes", "save_nest", "delete_nest", "compose_draft",
+                              // 0.0.56 template surface:
+                              "list_templates", "upsert_template", "delete_template",
                               "list_workflows", "upsert_workflow", "delete_workflow",
                               "test_workflow", "apply_workflow",
+                              "enable_workflow", "disable_workflow",
                               // 0.0.39 surface completion:
                               "raw_message", "manage_folder",
                               "list_reminders", "set_reminder", "cancel_reminder",
                               "list_drafts", "open_draft", "discard_draft",
-                              "run_workflow"])
+                              "run_workflow",
+                              // 0.0.56 sync surface:
+                              "sync_now"])
     }
 }

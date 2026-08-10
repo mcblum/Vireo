@@ -6,11 +6,14 @@ import AppKit
 ///
 /// - `filled`: a subtle colored fill in `tint` (e.g. the spam red), matching the
 ///   verdict pills. Otherwise the background is transparent and it's plain text.
+/// - `check`: draws a `CheckmarkDraw` before the title while true — the copy
+///   ceremony ("Copied"); the stroke animates on, the reset is instant.
 /// Both variants gain a faint hover background and the hand cursor.
 struct TextPillButton: View {
     let title: String
     var tint: Color = .secondary
     var filled: Bool = false
+    var check: Bool = false
     let action: () -> Void
 
     @State private var hovering = false
@@ -18,7 +21,13 @@ struct TextPillButton: View {
 
     var body: some View {
         Button(action: action) {
-            Text(title)
+            HStack(spacing: 4) {
+                if check {
+                    CheckmarkDraw(drawn: check, tint: tint, lineWidth: 1.6)
+                        .frame(width: 9, height: 9)
+                }
+                Text(title)
+            }
                 .font(.caption.weight(.medium))
                 .padding(.horizontal, 8).padding(.vertical, 2)
                 .background(Capsule().fill(background))

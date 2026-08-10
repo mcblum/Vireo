@@ -44,4 +44,21 @@ final class WindowFloorsTests: XCTestCase {
         // open) is smaller than the window's comfortable reservation.
         XCTAssertLessThan(WindowFloors.readerFloor, WindowFloors.readerRoom)
     }
+
+    func testWindowMinHeightFitsTheStackedFloors() {
+        // Bottom reading-pane layout: at the window's height floor, the list
+        // row's minimum + the reader row's room + the 1pt pane divider must
+        // fit under the titlebar (~52pt) — otherwise the list-height clamp
+        // (windowHeight - readerRoomHeight) drops below listPaneMin and the
+        // drag bounds invert.
+        XCTAssertGreaterThanOrEqual(WindowFloors.windowMinHeight,
+                                    WindowFloors.listPaneMin + WindowFloors.readerRoomHeight + 1 + 52)
+    }
+
+    func testListPaneMinFitsTheListChrome() {
+        // The stacked list row's fixed chrome: search bar (toolbarHeight) +
+        // filter bar (~30) + footer (~40) + dividers, plus at least one row of
+        // mail — below that the row is all chrome and no list.
+        XCTAssertGreaterThanOrEqual(WindowFloors.listPaneMin, Theme.toolbarHeight + 30 + 40 + 3)
+    }
 }

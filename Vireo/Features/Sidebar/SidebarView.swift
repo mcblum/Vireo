@@ -19,8 +19,16 @@ struct SidebarView: View {
     @AppStorage("sidebarSectionOrder") private var sectionOrderCSV = ""
     /// Smart-mailbox row order (drag to rearrange), persisted.
     @AppStorage("smartMailboxOrder") private var smartOrderCSV = ""
+    /// Hidden Flock slugs (comma-joined), persisted. View-level UI state: hiding a
+    /// flock only hides its sidebar row — the `kind/*` tags and counts are untouched.
+    @AppStorage("hiddenFlocks") private var hiddenFlocksCSV = ""
+    /// Reveal the hidden flocks in place (the Folders "Show hidden" pattern).
+    @State private var showHiddenFlocks = false
+    /// Settings ▸ Appearance master toggle: off hides the whole FLOCKS section
+    /// (and, with it, the summary-line glyph). Default on.
+    @AppStorage(MailKind.showFlocksKey) private var showFlocks = true
 
-    private static let canonicalSections = ["accounts", "folders", "nests"]
+    private static let canonicalSections = ["accounts", "folders", "nests", "flocks"]
 
     /// Stored order, tolerant of junk: unknown ids drop, missing ones append
     /// in canonical order (so a future section slots in without migration).
@@ -61,6 +69,7 @@ struct SidebarView: View {
     @State private var pendingNewGroupAccount: String?   // account awaiting a new group name
     @State private var newGroupName = ""
     @State private var showNewGroupPrompt = false        // standalone (context menu)
+    @State private var showNewNestGroupPrompt = false    // standalone (context menu)
     @State private var renamingAccount: String?          // account being renamed
     @State private var renameText = ""
     @State private var renamingGroup: String?            // group being renamed
@@ -68,6 +77,16 @@ struct SidebarView: View {
     @State private var renamingSearch: String?
     @State private var searchRenameText = ""
     @State private var deletingSearch: String?
+    /// Nest-group state (the account-group pattern, name-keyed). `nestExpanded`
+    /// is its own set so a nest group and an account group sharing a name
+    /// never toggle together.
+    @State private var nestExpanded: Set<String> = []
+    @State private var renamingNestGroup: String?
+    @State private var nestGroupRenameText = ""
+    @State private var deletingNestGroup: String?
+    @State private var iconPickingNestGroup: String?
+    @State private var pendingNewNestGroupNest: String?   // nest awaiting a new group name
+    @State private var newNestGroupName = ""
     @State private var iconPickingSearch: String?   // nest whose icon popover is up
     @State private var iconPickingAccount: String?  // account id, same pattern
     @State private var iconPickingGroup: String?    // group name, same pattern
@@ -83,6 +102,10 @@ struct SidebarView: View {
     @State private var emptyTarget: FolderConfirm?       // folder awaiting empty confirm (+count)
     @State private var deleteTarget: FolderConfirm?      // folder awaiting delete confirm (+count)
     @State private var clearingFallen = false         // "Clear Fallen…" pending confirm
+    /// Appearance ▸ "Show icons for accounts in groups" — grouped rows can drop
+    /// their icon so the member list reads tighter (the group header carries
+    /// the visual identity). Loose top-level accounts always keep theirs.
+    @AppStorage("pmShowGroupedAccountIcons") private var showGroupedAccountIcons = true
 
     var body: some View {
         core
@@ -95,6 +118,10 @@ struct SidebarView: View {
     // chain type-checks as its own expression.
     private var core: some View {
         VStack(spacing: 0) {
+        // The scroll content claims AT LEAST the viewport height, so the
+        // empty-space context menu works anywhere below the last row — no
+        // invisible 400pt line to know about (owner request 2026-08-02).
+        GeometryReader { viewport in
         ScrollView {
             VStack(alignment: .leading, spacing: 1) {
                 // Sections render in the user's order — drag a header to
@@ -103,6 +130,7 @@ struct SidebarView: View {
                     switch section {
                     case "accounts": accountsSection(index: si)
                     case "folders":  foldersSection(index: si)
+                    case "flocks":   flocksSection(index: si)
                     default:         searchesSection(index: si)
                     }
                 }
@@ -113,14 +141,19 @@ struct SidebarView: View {
                             })
             }
             .padding(.vertical, 6)
-            .frame(maxWidth: .infinity, minHeight: 400, alignment: .top)
+            .frame(maxWidth: .infinity, minHeight: max(400, viewport.size.height), alignment: .top)
             .contentShape(Rectangle())
             .contextMenu {
-                Button("New Group") { newGroupName = ""; showNewGroupPrompt = true }
+                // Nest things, then account things (labels say which "group" kind).
+                Button("New Nest") { state.newNest() }
+                Button("New Nest Group") { newNestGroupName = ""; showNewNestGroupPrompt = true }
+                Divider()
                 Button("New Account") { state.presentAddAccount = true }
+                Button("New Account Group") { newGroupName = ""; showNewGroupPrompt = true }
                 Divider()
                 Button("Settings…") { openWindow(id: "settings") }
             }
+        }
         }
             // Pinned to the bottom of the sidebar — always reachable. Fixed height
             // so its top divider lines up with the message list's footer.
@@ -287,7 +320,7 @@ struct SidebarView: View {
                     if expanded.contains(group.name) {
                         let members = state.accounts(in: group)
                         ForEach(Array(members.enumerated()), id: \.element.id) { i, account in
-                            accountRow(account, indent: 18, container: .group(group.name), index: i)
+                            accountRow(account, indent: Theme.sidebarMemberIndent, container: .group(group.name), index: i)
                         }
                         tailZone(.group(group.name), index: members.count)
                     }
@@ -309,7 +342,8 @@ struct SidebarView: View {
     private func accountRow(_ account: Account, indent: CGFloat,
                             container: DropContainer, index: Int) -> some View {
         SidebarRow(title: account.displayName,
-                   icon: account.icon ?? "person.crop.circle",
+                   icon: (indent > 0 && !showGroupedAccountIcons)
+                       ? nil : (account.icon ?? "person.crop.circle"),
                    iconColor: NestStyle.color(forKey: account.color),
                    selected: state.sidebarSelection == account.id,
                    badge: unreadCounter.accountUnread[account.id], indent: indent,
@@ -403,7 +437,7 @@ struct SidebarView: View {
             selected: false,
             softSelected: isGroupSelected(group),
             badge: unreadCounter.groupUnread[group.name],
-            chevron: isOpen ? "chevron.down" : "chevron.right",
+            chevron: "chevron.right", chevronRotated: isOpen,
             menu: AnyView(groupMenu(group))
         ) {
             // Default a group to its INBOX (not all of its mail), and highlight that
@@ -413,6 +447,18 @@ struct SidebarView: View {
             toggle(group.name)                  // expand/collapse the member list
             // Load members' folders so the Folders section can show common ones.
             for account in state.accounts(in: group) { state.loadFolders(for: account) }
+        }
+        // Icon-picker popover DIRECTLY on the row, below the drag/drop
+        // modifiers (the accountRow arrangement — above them, presentation
+        // deferred to the next click; same fix as nestGroupRow).
+        .popover(isPresented: Binding(
+            get: { iconPickingGroup == group.name },
+            set: { if !$0 { iconPickingGroup = nil } }
+        ), arrowEdge: .trailing) {
+            NestIconPicker(icon: group.icon, color: group.color,
+                           defaultIcon: "rectangle.3.group") { icon, color in
+                state.setGroupStyle(group.name, icon: icon, color: color)
+            }
         }
         .overlay { containerRing(.group(group.name)) }
         // Two drag roles on one row (one routing delegate — stacked onDrops
@@ -428,15 +474,6 @@ struct SidebarView: View {
                 state.moveGroup(named: String(id.dropFirst("group:".count)), toIndex: idx)
             }))
         .contextMenu { groupMenuItems(group) }   // most-specific menu wins
-        .popover(isPresented: Binding(
-            get: { iconPickingGroup == group.name },
-            set: { if !$0 { iconPickingGroup = nil } }
-        ), arrowEdge: .trailing) {
-            NestIconPicker(icon: group.icon, color: group.color,
-                           defaultIcon: "rectangle.3.group") { icon, color in
-                state.setGroupStyle(group.name, icon: icon, color: color)
-            }
-        }
     }
 
     @ViewBuilder private func groupMenuItems(_ group: MailGroup) -> some View {
@@ -462,7 +499,8 @@ struct SidebarView: View {
     /// is ALWAYS visible, unlike the smart-mailbox list (which is the contextual
     /// bottom area and vanishes whenever an account/group is selected).
     @ViewBuilder private func searchesSection(index: Int) -> some View {
-        if !state.savedSearches.isEmpty || unreadCounter.snoozedCount > 0 || state.reminderCount > 0
+        if !state.savedSearches.isEmpty || !state.nestGroups.isEmpty
+            || unreadCounter.snoozedCount > 0 || state.reminderCount > 0
             || state.scheduledSendCount > 0 || state.sidebarSelection == "scheduled"
             || unreadCounter.fallenCount > 0 || state.sidebarSelection == "fallen" {
             collapsibleHeader("NESTS", section: "nests")
@@ -537,39 +575,222 @@ struct SidebarView: View {
                         Button("Clear Fallen…", role: .destructive) { clearingFallen = true }
                     }
                 }
-                ForEach(Array(state.savedSearches.enumerated()), id: \.element.id) { i, saved in
-                    nestRow(saved)
-                        .reorderable(id: "nest:\(saved.name)", container: .nests, index: i,
-                                     drag: dragState,
-                                     accepts: { $0.hasPrefix("nest:") },
-                                     onMove: { id, _, idx in
-                                         state.moveSavedSearch(named: String(id.dropFirst("nest:".count)), toIndex: idx)
-                                     })
+                // ONE unified top-level sequence: loose nests and group
+                // headers interleave (nestSidebarOrder) — a group can sit
+                // anywhere among the nests. Gap indexes are merged-list
+                // positions; both drag kinds target the `.nests` container.
+                let order = state.nestSidebarDisplayOrder
+                ForEach(Array(order.enumerated()), id: \.element) { i, id in
+                    nestOrderEntry(id, index: i)
                 }
-                ReorderTail(container: .nests, count: state.savedSearches.count, drag: dragState,
-                            accepts: { $0.hasPrefix("nest:") },
-                            onMove: { id, _, idx in
-                                state.moveSavedSearch(named: String(id.dropFirst("nest:".count)), toIndex: idx)
-                            })
+                ReorderTail(container: .nests, count: order.count, drag: dragState,
+                            accepts: isTopLevelNestDragID,
+                            onMove: handleNestReorder)
             }
             .opacity(dragState.draggedID == "section:nests" ? 0.35 : 1)
+            // Its own view node for the group alerts — the header above
+            // already hosts the nest rename/delete pair (one presenter per
+            // node, CLAUDE.md #8).
+            .modifier(NestGroupAlerts(
+                state: state,
+                renamingGroup: $renamingNestGroup, renameText: $nestGroupRenameText,
+                deletingGroup: $deletingNestGroup,
+                pendingNewGroupNest: $pendingNewNestGroupNest,
+                showStandalonePrompt: $showNewNestGroupPrompt, newGroupName: $newNestGroupName,
+                expand: { nestExpanded.insert($0) }))
             }
         }
     }
 
+    /// One entry of the unified NESTS order: a "nestgroup:" id renders the
+    /// group header (+ expanded members and their tail); anything else is a
+    /// loose nest's row. `index` is the entry's merged-list position — the
+    /// gap/drop slot for BOTH drag kinds.
+    @ViewBuilder private func nestOrderEntry(_ id: String, index i: Int) -> some View {
+        if id.hasPrefix("nestgroup:") {
+            if let group = state.nestGroups.first(where: { $0.id == id }) {
+                nestGroupRow(group, index: i)
+                if nestExpanded.contains(group.name) {
+                    let members = state.savedSearches(inNestGroup: group.name)
+                    ForEach(Array(members.enumerated()), id: \.element.id) { j, saved in
+                        nestRow(saved, indent: Theme.sidebarMemberIndent,
+                                container: .nestGroup(group.name), index: j)
+                    }
+                    ReorderTail(container: .nestGroup(group.name), count: members.count,
+                                drag: dragState,
+                                accepts: isNestDragID,
+                                onMove: handleNestReorder)
+                }
+            }
+        } else if let saved = state.savedSearches.first(where: { $0.id == id }) {
+            nestRow(saved, container: .nests, index: i)
+        }
+    }
+
+    /// A NEST drag id ("nest:<name>") — and never a Nest-GROUP header drag
+    /// ("nestgroup:<name>", which does NOT share the "nest:" prefix but is
+    /// excluded defensively anyway).
+    private func isNestDragID(_ id: String) -> Bool {
+        id.hasPrefix("nest:") && !id.hasPrefix("nestgroup:")
+    }
+
+    /// What the unified top-level container accepts: nests AND group headers —
+    /// they interleave in one sequence.
+    private func isTopLevelNestDragID(_ id: String) -> Bool {
+        isNestDragID(id) || id.hasPrefix("nestgroup:")
+    }
+
+    /// Slot-aware move within the NESTS section. `.nests` slots are positions
+    /// in the UNIFIED sequence and take both drag kinds; `.nestGroup` slots
+    /// are member positions and take nests only (the accepts filters).
+    private func handleNestReorder(_ id: String, _ container: DropContainer, _ index: Int) {
+        switch container {
+        case .nests:
+            if id.hasPrefix("nestgroup:") {
+                state.moveNestGroup(named: String(id.dropFirst("nestgroup:".count)), toIndex: index)
+            } else {
+                state.moveSavedSearch(named: String(id.dropFirst("nest:".count)),
+                                      toGroup: nil, atIndex: index)
+            }
+        case .nestGroup(let group):
+            state.moveSavedSearch(named: String(id.dropFirst("nest:".count)),
+                                  toGroup: group, atIndex: index)
+            nestExpanded.insert(group)
+        case .topLevel, .group, .groups, .folders, .sections, .smart,
+             .tokenOptions, .templates, .templateFolders:
+            break   // nest drops never target these (accepts filter)
+        }
+    }
+
+    /// One Nest-group row: chevron + name + summed unread badge; a row click
+    /// toggles expansion AND selects the group's union view — exactly the
+    /// account-group row behavior (adjacent sections must behave identically).
+    private func nestGroupRow(_ group: NestGroup, index: Int) -> some View {
+        let isOpen = nestExpanded.contains(group.name)
+        // Summed in the view from the members' existing per-nest counts — the
+        // counter itself is untouched by grouping.
+        let unread = state.savedSearches(inNestGroup: group.name)
+            .compactMap { unreadCounter.savedSearchUnread[$0.name] }
+            .reduce(0, +)
+        return SidebarRow(
+            title: group.name, icon: group.icon ?? "rectangle.3.group",
+            iconColor: NestStyle.color(forKey: group.color),
+            selected: state.sidebarSelection == group.id,
+            badge: unread,
+            chevron: "chevron.right", chevronRotated: isOpen,
+            menu: AnyView(nestGroupMenu(group))
+        ) {
+            state.sidebarSelection = group.id   // the members' union view
+            toggleNestGroup(group.name)         // expand/collapse the member list
+        }
+        // The icon-picker popover anchors DIRECTLY on the row, below the
+        // drag/drop modifiers — the accountRow arrangement. Attached above
+        // ReorderGapVisuals/.onDrop it presented one runloop late (the picker
+        // appeared only after the next click somewhere else).
+        .popover(isPresented: Binding(
+            get: { iconPickingNestGroup == group.name },
+            set: { if !$0 { iconPickingNestGroup = nil } }
+        ), arrowEdge: .trailing) {
+            NestIconPicker(icon: group.icon, color: group.color,
+                           defaultIcon: "rectangle.3.group") { icon, color in
+                state.setNestGroupStyle(group.name, icon: icon, color: color)
+            }
+        }
+        .overlay { containerRing(.nestGroup(group.name)) }
+        // Two drag roles on one row (one routing delegate — stacked onDrops
+        // shadow each other): drag the GROUP to any UNIFIED top-level slot
+        // (interleaved among loose nests), or drop a NEST into it (ring +
+        // append) — the account-group row pattern.
+        .modifier(ReorderGapVisuals(id: "nestgroup:\(group.name)", container: .nests,
+                                    index: index, drag: dragState))
+        .onDrop(of: [.text], delegate: NestGroupRowDropDelegate(
+            groupName: group.name, index: index, drag: dragState,
+            containerActive: $dropContainerActive,
+            onMoveNestIn: { id, groupName in
+                state.moveSavedSearch(named: String(id.dropFirst("nest:".count)),
+                                      toGroup: groupName)
+                nestExpanded.insert(groupName)   // show the landing
+            },
+            onMoveGroup: { id, _, idx in
+                state.moveNestGroup(named: String(id.dropFirst("nestgroup:".count)), toIndex: idx)
+            }))
+        .contextMenu { nestGroupMenuItems(group) }   // most-specific menu wins
+    }
+
+    @ViewBuilder private func nestGroupMenuItems(_ group: NestGroup) -> some View {
+        Button("Mark All as Read") { state.markAllRead(sidebarID: group.id) }
+        Divider()
+        Button("Rename…") { nestGroupRenameText = group.name; renamingNestGroup = group.name }
+        Button("Change Icon…") { iconPickingNestGroup = group.name }
+        Button(nestExpanded.contains(group.name) ? "Collapse" : "Expand") { toggleNestGroup(group.name) }
+        Divider()
+        Button("Delete Group", role: .destructive) { deletingNestGroup = group.name }
+    }
+
+    private func nestGroupMenu(_ group: NestGroup) -> some View {
+        Menu { nestGroupMenuItems(group) } label: {
+            Image(systemName: "ellipsis")
+        }
+        .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
+    }
+
+    private func toggleNestGroup(_ name: String) {
+        if nestExpanded.contains(name) { nestExpanded.remove(name) } else { nestExpanded.insert(name) }
+    }
+
     /// One Nest row: custom icon/color (Notion-style), context menu, and the
     /// icon-picker popover (anchored here so "Change Icon…" opens beside the row).
-    private func nestRow(_ saved: SavedSearch) -> some View {
+    /// Modifier ORDER is the accountRow order — row, popover, `reorderable`,
+    /// contextMenu LAST. With the (eager-built) context menu inside the drag
+    /// source instead, the drag preview snapshots the menu-hosting wrapper:
+    /// the hang, jerky tracking, and drop "double view" of 2026-08-02.
+    private func nestRow(_ saved: SavedSearch, indent: CGFloat = 0,
+                         container: DropContainer, index: Int) -> some View {
         SidebarRow(title: saved.name, icon: saved.icon ?? NestStyle.defaultIcon,
                    iconColor: NestStyle.color(forKey: saved.color),
                    selected: state.sidebarSelection == saved.id,
-                   badge: unreadCounter.savedSearchUnread[saved.name]) {
+                   badge: unreadCounter.savedSearchUnread[saved.name],
+                   indent: indent) {
             state.sidebarSelection = saved.id
         }
-        .contextMenu {
+        .popover(isPresented: Binding(
+            get: { iconPickingSearch == saved.name },
+            set: { if !$0 { iconPickingSearch = nil } }
+        ), arrowEdge: .trailing) {
+            NestIconPicker(icon: saved.icon, color: saved.color) { icon, color in
+                state.setSavedSearchStyle(saved.name, icon: icon, color: color)
+            }
+        }
+        // Placeholder-gap reorder: rows part to show where the drag lands. A
+        // TOP-LEVEL row also opens gaps for GROUP drags (one unified
+        // sequence); member rows take nests only.
+        .reorderable(id: "nest:\(saved.name)", container: container, index: index,
+                     drag: dragState,
+                     accepts: container == .nests ? isTopLevelNestDragID : isNestDragID,
+                     onMove: handleNestReorder)
+        .contextMenu { nestMenuItems(saved) }
+    }
+
+    /// The nest actions (the right-click menu).
+    @ViewBuilder private func nestMenuItems(_ saved: SavedSearch) -> some View {
             Button("Rename\u{2026}") { searchRenameText = saved.name; renamingSearch = saved.name }
             Button("Change Icon\u{2026}") { iconPickingSearch = saved.name }
             Button("Mark All as Read") { state.markAllRead(sidebarID: saved.id) }
+            // Visual grouping only — the nest's query, identity, badge, and
+            // settings ride along untouched (the account-row Move to Group shape).
+            Menu("Move to Group") {
+                ForEach(state.nestGroups) { group in
+                    Button(group.name) {
+                        state.moveSavedSearch(named: saved.name, toGroup: group.name)
+                        nestExpanded.insert(group.name)
+                    }
+                }
+                if !state.nestGroups.isEmpty { Divider() }
+                Button("New Group\u{2026}") { newNestGroupName = ""; pendingNewNestGroupNest = saved.name }
+            }
+            if saved.group != nil {
+                Button("Move to Top Level") { state.moveSavedSearch(named: saved.name, toGroup: nil) }
+            }
             Divider()
             // Nests search all mail by default; Inbox Only narrows the list, the
             // unread badge, and Mark All as Read to the inbox — so a nest badge
@@ -595,15 +816,6 @@ struct SidebarView: View {
             }
             Divider()
             Button("Delete", role: .destructive) { deletingSearch = saved.name }
-        }
-        .popover(isPresented: Binding(
-            get: { iconPickingSearch == saved.name },
-            set: { if !$0 { iconPickingSearch = nil } }
-        ), arrowEdge: .trailing) {
-            NestIconPicker(icon: saved.icon, color: saved.color) { icon, color in
-                state.setSavedSearchStyle(saved.name, icon: icon, color: color)
-            }
-        }
     }
 
     private func sectionHeader(_ text: String) -> some View {
@@ -628,10 +840,79 @@ struct SidebarView: View {
         collapsedSectionsCSV = set.sorted().joined(separator: ",")
     }
 
+    private func isFlockHidden(_ kind: MailKind) -> Bool {
+        hiddenFlocksCSV.split(separator: ",").map(String.init).contains(kind.rawValue)
+    }
+    private func setFlockHidden(_ kind: MailKind, _ hidden: Bool) {
+        var set = Set(hiddenFlocksCSV.split(separator: ",").map(String.init))
+        if hidden { set.insert(kind.rawValue) } else { set.remove(kind.rawValue) }
+        hiddenFlocksCSV = set.sorted().joined(separator: ",")
+    }
+
     /// Header text + rotating chevron, one full-width hit target.
     private func collapsibleHeader(_ title: String, section id: String) -> some View {
         CollapsibleSectionHeader(title: title, collapsed: sectionCollapsed(id)) {
             toggleSection(id)
+        }
+    }
+
+    // MARK: - Flocks section (AI mail-kind nests)
+
+    /// The AI "Flocks": the built-in mail-kind nests (Personal, Receipt, …), present
+    /// only when the assistant is configured (no kinds exist otherwise). Each row is a
+    /// `kind:<slug>` selection backed by a `kind/<slug>` notmuch tag; individually
+    /// hideable, with a Folders-style "Show N hidden" reveal to bring them back.
+    @ViewBuilder private func flocksSection(index: Int) -> some View {
+        if state.llm.isConfigured && showFlocks {
+            collapsibleHeader("FLOCKS", section: "flocks")
+                .modifier(ReorderGapVisuals(id: "section:flocks", container: .sections,
+                                            index: index, drag: dragState))
+                .onDrop(of: [.text], delegate: SectionHeaderDropDelegate(
+                    index: index, drag: dragState, accountDropContainer: nil,
+                    containerActive: $dropContainerActive,
+                    onMoveAccountIn: handleMoveInto,
+                    onMoveSection: { id, _, idx in
+                        moveSection(id: String(id.dropFirst("section:".count)), toIndex: idx)
+                    }))
+            if !sectionCollapsed("flocks") {
+                Group {
+                    ForEach(MailKind.flocks, id: \.self) { kind in
+                        if showHiddenFlocks || !isFlockHidden(kind)
+                            || state.sidebarSelection == "kind:\(kind.rawValue)" {
+                            flockRow(kind)
+                        }
+                    }
+                    // Reveal / re-hide the hidden flocks in place (the Folders pattern).
+                    let hiddenCount = MailKind.flocks.filter(isFlockHidden).count
+                    if hiddenCount > 0 {
+                        SidebarRow(title: showHiddenFlocks ? "Hide hidden flocks" : "Show \(hiddenCount) hidden",
+                                   icon: showHiddenFlocks ? "eye.slash" : "eye", selected: false) {
+                            showHiddenFlocks.toggle()
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// One Flock row: the kind's colored glyph (its per-kind sidebar tint — the
+    /// nests are identity anchors, so they carry color here even though the
+    /// message-list summary glyph stays neutral), its unread badge, and a
+    /// Mark-all / Hide context menu. A hidden flock reads dimmed while revealed.
+    private func flockRow(_ kind: MailKind) -> some View {
+        let id = "kind:\(kind.rawValue)"
+        let hidden = isFlockHidden(kind)
+        return SidebarRow(title: kind.title, icon: kind.icon,
+                          iconColor: kind.nestColor,
+                          selected: state.sidebarSelection == id,
+                          badge: unreadCounter.kindUnread[kind.rawValue]) {
+            state.sidebarSelection = id
+        }
+        .opacity(hidden ? 0.45 : 1)
+        .contextMenu {
+            Button("Mark All as Read") { state.markAllRead(sidebarID: id) }
+            Divider()
+            Button(hidden ? "Show Flock" : "Hide Flock") { setFlockHidden(kind, !hidden) }
         }
     }
 
@@ -823,7 +1104,7 @@ struct SidebarView: View {
         case .group(let name):
             state.moveAccount(address, toGroup: name, at: index)
             expanded.insert(name)
-        case .folders, .nests, .groups, .sections, .smart, .tokenOptions, .templates, .templateFolders:
+        case .folders, .nests, .nestGroup, .groups, .sections, .smart, .tokenOptions, .templates, .templateFolders:
             break   // account drops never target these (accepts filter)
         }
     }
@@ -833,7 +1114,7 @@ struct SidebarView: View {
         switch container {
         case .topLevel: state.moveAccount(address, toGroup: nil)
         case .group(let name): state.moveAccount(address, toGroup: name); expanded.insert(name)
-        case .folders, .nests, .groups, .sections, .smart, .tokenOptions, .templates, .templateFolders:
+        case .folders, .nests, .nestGroup, .groups, .sections, .smart, .tokenOptions, .templates, .templateFolders:
             break   // never a move-into target
         }
     }
@@ -1066,13 +1347,17 @@ private struct UpdatePill: View {
 
 private struct SidebarRow: View {
     let title: String
-    let icon: String
+    let icon: String?                // nil = no icon (grouped accounts w/ icons off)
     var iconColor: Color? = nil      // custom tint (Nest icons); nil = the default grey
     let selected: Bool
     var softSelected: Bool = false   // active context (e.g. the group you're viewing) — subtle, not the full accent
     var badge: Int? = nil            // unread count → trailing pill
     var indent: CGFloat = 0
     var chevron: String? = nil
+    /// Rotates the chevron 90° (expanded) with a quick spring — one glyph,
+    /// animated, instead of a down/right swap (the 0.57 sweetness pass's
+    /// first item, folded into the nest-groups branch).
+    var chevronRotated: Bool = false
     var menu: AnyView? = nil
     let onTap: () -> Void
 
@@ -1081,16 +1366,24 @@ private struct SidebarRow: View {
 
     var body: some View {
         HStack(spacing: 6) {
-            if let chevron {
-                Image(systemName: chevron).font(.caption2).frame(width: 12)
-                    .foregroundStyle(.secondary)
+            // No leading chevron slot at all: every row's icon starts at the
+            // same left edge, and expandable rows read "Personal ›" — the
+            // chevron TRAILS the label (owner ruling 2026-08-02; member rows
+            // still read deeper via their `indent` alone).
+            if let icon {
+                Image(systemName: icon)
+                    .frame(width: 18)
+                    .foregroundStyle(iconColor ?? .secondary)
             }
-            Image(systemName: icon)
-                .frame(width: 18)
-                .foregroundStyle(iconColor ?? .secondary)
             Text(title).lineLimit(1)
                 .fontWeight(selected ? .semibold : .regular)
                 .foregroundStyle(.primary)
+            if let chevron {
+                Image(systemName: chevron).font(.caption2)
+                    .foregroundStyle(.tertiary)
+                    .rotationEffect(.degrees(chevronRotated ? 90 : 0))
+                    .animation(SidebarDnD.spring, value: chevronRotated)
+            }
             Spacer(minLength: 4)
             // ⋯ sits to the LEFT of the count so hovering never shifts the pill.
             if hovering, let menu {
@@ -1101,7 +1394,8 @@ private struct SidebarRow: View {
         .padding(.leading, 16 + indent).padding(.trailing, 10).padding(.vertical, 5)
         .frame(maxWidth: .infinity, alignment: .leading)
         // Full-bleed selection/hover fill — no margin to the window edge (matches
-        // the list/reader). Content leads at 16 to line up with the headers.
+        // the list/reader). Content leads at 16 (the chevron slot) to line up
+        // with the headers.
         .background(rowBackground)
         .contentShape(Rectangle())
         .onTapGesture(perform: onTap)
@@ -1179,4 +1473,32 @@ private struct SectionHeaderToggle: View {
         }
         .onDisappear { if pushedCursor { NSCursor.pop(); pushedCursor = false } }
     }
+}
+
+extension MailKind {
+    /// The per-kind sidebar tint for a Flock nest row (owner ruling 2026-08-06:
+    /// color the Flocks in the sidebar as identity anchors while the
+    /// message-list summary glyph stays neutral). Keys into `NestStyle.palette`
+    /// — the SAME curated, light/dark-aware vocabulary users pick for their own
+    /// nests, so flocks and hand-styled nests can never disagree on what
+    /// "blue" is (0.0.59 shipped raw system tints that matched nothing in the
+    /// app; owner correction 2026-08-06). Notification stays neutral on
+    /// purpose: automated noise shouldn't carry a badge of identity — and it
+    /// keeps the eight kinds inside the seven-color palette.
+    var nestColorKey: String? {
+        switch self {
+        case .personal:     return "blue"        // a human writing to you
+        case .calendar:     return "amber"       // time & events
+        case .security:     return "raspberry"   // the alarm-adjacent hue
+        case .receipt:      return "green"       // money & orders
+        case .travel:       return "violet"      // trips & reservations
+        case .newsletter:   return "teal"        // things you read
+        case .promotion:    return "orange"      // sales & offers
+        case .notification: return nil           // automated noise — neutral, like an unstyled nest
+        case .other:        return nil           // not a Flock; never rendered as a row
+        }
+    }
+
+    /// Resolved palette color; nil renders SidebarRow's default grey.
+    var nestColor: Color? { NestStyle.color(forKey: nestColorKey) }
 }

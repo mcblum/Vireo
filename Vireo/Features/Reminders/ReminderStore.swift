@@ -207,23 +207,32 @@ final class ReminderStore: ObservableObject {
 /// Notification category / action identifiers, shared with the delegate.
 enum NotificationCategory {
     static let mailReminder = "vireo.mail-reminder"
+    /// A REMINDER's ping — its own category so the defer button can say what
+    /// it does ("Remind Me in 1 Hour", never "Snooze": the owner read Snooze
+    /// as "push the ping" while the app read it as "snooze the mail" — ruling
+    /// 2026-08-07, the Breck reminder that vanished from the inbox).
+    static let mailReminderPing = "vireo.mail-reminder-ping"
     static let nestAlert = "vireo.nest-alert"
     static let openAction = "vireo.open"
     static let snoozeHourAction = "vireo.snooze-1h"
+    static let remindHourAction = "vireo.remind-1h"
     static let archiveAction = "vireo.archive"
     static let markReadAction = "vireo.mark-read"
 
     /// The categories WITH their banner actions — registered once at launch.
-    /// A wake/reminder banner offers Snooze 1 Hour / Archive; a nest or
-    /// pipeline alert offers Mark as Read. (Identifiers alone do nothing:
-    /// macOS only shows buttons for categories registered via
-    /// `setNotificationCategories`.)
+    /// A snooze WAKE offers Snooze 1 Hour / Archive; a reminder PING offers
+    /// Remind Me in 1 Hour / Archive; a nest or pipeline alert offers Mark as
+    /// Read. (Identifiers alone do nothing: macOS only shows buttons for
+    /// categories registered via `setNotificationCategories`.)
     static func registerAll() {
         let snooze = UNNotificationAction(identifier: snoozeHourAction, title: "Snooze 1 Hour")
+        let remind = UNNotificationAction(identifier: remindHourAction, title: "Remind Me in 1 Hour")
         let archive = UNNotificationAction(identifier: archiveAction, title: "Archive")
         let markRead = UNNotificationAction(identifier: markReadAction, title: "Mark as Read")
         UNUserNotificationCenter.current().setNotificationCategories([
             UNNotificationCategory(identifier: mailReminder, actions: [snooze, archive],
+                                   intentIdentifiers: []),
+            UNNotificationCategory(identifier: mailReminderPing, actions: [remind, archive],
                                    intentIdentifiers: []),
             UNNotificationCategory(identifier: nestAlert, actions: [markRead],
                                    intentIdentifiers: []),

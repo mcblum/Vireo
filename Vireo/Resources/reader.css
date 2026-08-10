@@ -69,3 +69,14 @@ img { max-width: 100%; height: auto; border-radius: 6px; }
 pre, code { font-family: "SF Mono", ui-monospace, Menlo, monospace; font-size: 0.9em; }
 pre  { background: var(--surface2, #f4f4f5) !important; padding: 12px; border-radius: 8px; overflow-x: auto; }
 code { background: var(--surface2, #f4f4f5) !important; padding: 0.1em 0.3em; border-radius: 4px; }
+
+/* Blocked remote image placeholder (HTMLSanitizer substitutes these when
+   Load Images is off) — a zero-size blocked img told the user nothing. */
+.vireo-blocked-img {
+  padding: 14px 16px;
+  margin: 8px 0;
+  border: 1px dashed var(--line, #d4d4da);
+  border-radius: 6px;
+  color: var(--muted, #6b6b70);
+  font-size: 0.9em;
+}

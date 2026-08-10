@@ -188,10 +188,9 @@ struct AssistantPanel: View {
 
     /// The review tab's scope switch — per-message detail vs. the decisions feed.
     private var scopeBar: some View {
-        Picker("", selection: $scope) {
-            ForEach(ActivityScope.allCases) { Text($0.title).tag($0) }
+        CapsulePicker(selection: $scope, options: Array(ActivityScope.allCases)) {
+            Text($0.title)
         }
-        .pickerStyle(.segmented).labelsHidden()
         .padding(.horizontal, 12).padding(.vertical, 8)
     }
 
@@ -254,12 +253,9 @@ struct AssistantPanel: View {
     private var header: some View {
         HStack(spacing: 8) {
             // The drawer's primary nav: just tabs (Activity / Subscriptions / Chat).
-            Picker("", selection: $tab) {
-                ForEach(visibleTabs) { t in
-                    Image(systemName: t.icon).help(t.title).tag(t)
-                }
+            CapsulePicker(selection: $tab, options: visibleTabs) { t in
+                Image(systemName: t.icon).help(t.title)
             }
-            .pickerStyle(.segmented).labelsHidden().fixedSize()
             Spacer()
             if tab == .activity && state.llm.isConfigured {
                 if assistant.llmBusy { ProgressView().controlSize(.small) }
@@ -884,10 +880,10 @@ private struct SubscriptionsList: View {
         VStack(spacing: 0) {
             if !store.all.isEmpty {
                 AssistantSearchBar(text: $search, prompt: "Search subscriptions")
-                Picker("", selection: $filter) {
-                    ForEach(SubscriptionFilter.allCases) { Text($0.rawValue).tag($0) }
+                CapsulePicker(selection: $filter, options: Array(SubscriptionFilter.allCases)) {
+                    Text($0.rawValue)
                 }
-                .pickerStyle(.segmented).labelsHidden().controlSize(.small)
+                .controlSize(.small)
                 .padding(.horizontal, 10).padding(.bottom, 8)
             }
             listContent.frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -1219,10 +1215,10 @@ private struct AssistantLogView: View {
             AssistantSearchBar(text: $search, prompt: source == .system ? "Search logs" : "Search LLM calls")
             HStack(spacing: 8) {
                 if source == .system {
-                    Picker("", selection: $levelFilter) {
-                        ForEach(LevelFilter.allCases) { Text($0.rawValue).tag($0) }
+                    CapsulePicker(selection: $levelFilter, options: Array(LevelFilter.allCases)) {
+                        Text($0.rawValue)
                     }
-                    .pickerStyle(.segmented).labelsHidden().controlSize(.small).fixedSize()
+                    .controlSize(.small)
                 }
                 Spacer()
                 if let note { Text(note).font(.caption2).foregroundStyle(.secondary) }

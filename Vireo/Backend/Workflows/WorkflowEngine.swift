@@ -205,31 +205,120 @@ extension AppState {
         defer { workflowRunInFlight = false }
         repeat {
             workflowRerunRequested = false
-            await runWorkflowsPass()
+            await runWorkflowsPass(mode: .full)
         } while workflowRerunRequested
     }
 
-    private func runWorkflowsPass() async {
+    /// The pre-render visibility sweep (ROADMAP §0.0.57 "no-flash workflow
+    /// filing"): the SAME arrival pass, run inline from `indexNewMail` BEFORE
+    /// the `inboxVersion` bump so a workflow-filed arrival never appears in
+    /// the inbox. Whole firings, not split halves (owner-ruled 2026-08-03):
+    /// inside a firing the only non-detached work is tag writes and an
+    /// op-queue append — notify posting, webhook transport, and `{{summary}}`
+    /// waits are already deferred. Workflows with llm actions never sweep (a
+    /// model gate deciding visibility can't be pre-render); the detached pass
+    /// picks them up unchanged. Never waits on a running pass — a skipped
+    /// sweep means that one tick flashes, which the burst cap deems
+    /// acceptable and a stall never is.
+    func sweepWorkflows() async {
+        guard !workflowRunInFlight else {
+            DebugLog.log("workflow sweep: skipped — a pass is in flight (this tick may flash)")
+            return
+        }
+        workflowRunInFlight = true
+        defer { workflowRunInFlight = false }
+        await runWorkflowsPass(mode: .sweep)
+    }
+
+    /// `.full` is the detached arrival pass, byte-for-byte the pre-sweep
+    /// behavior. `.sweep` is the pre-render subset: no priming, no watermark
+    /// advance (the pass stays the sole watermark owner — everything the
+    /// sweep skips or breaks on is rediscovered there, and the seen-ring
+    /// dedupes what already ran), llm workflows deferred, verbs awaited,
+    /// webhook transport detached, and a backfill-sized tick aborts wholesale.
+    enum WorkflowPassMode { case full, sweep }
+
+    private func runWorkflowsPass(mode: WorkflowPassMode) async {
         workflowState.retain(ids: workflows.map(\.id))
         let active = workflows.filter { $0.enabled && !$0.needsNewerVireo && $0.trigger.isIndexDriven }
-        guard !active.isEmpty else { return }
+        // Sweep: workflows that ask the model are never executed pre-render —
+        // discovered only so stopProcessing bookkeeping stays in array order.
+        let deferredIDs: Set<UUID> = mode == .sweep
+            ? Set(active.filter(\.hasLLMActions).map(\.id)) : []
+        if mode == .sweep, deferredIDs.isEmpty == false, deferredIDs.count == active.count { return }
         guard let rev = (try? await notmuch.databaseRevision()) ?? nil else { return }
+        // Recorded even when no workflow is active: the fresh-marker strip is
+        // gated on this, and markers must never accumulate store-wide just
+        // because the user has no workflows (the nest notifier reads them too).
+        if mode == .full { workflowLastArrivalRev = rev.revision }
+        guard !active.isEmpty else { return }
 
-        // Which messages are NEW to each workflow since its watermark.
+        // Which messages are NEW to each workflow since its watermark. The
+        // suppression gate (0.0.64, replacing the session fire-floor): an
+        // UNSETTLED store (initial download, pre-0.0.64 upgrade, rebuilt
+        // index) or an open account-add backfill window adopts every window
+        // silently — the end-of-pass advance still carries the marks. A
+        // settled store fires from each PERSISTED mark alone, which is what
+        // lets mail that arrived while Vireo was closed still fire on the
+        // next launch's catch-up sync (the 2026-08-08 Medium-digest field
+        // find). Read ONCE at pass start — a settle landing mid-pass can't
+        // flip a running pass (the old floor's "a value, not a flip" rule).
+        let suppressed = workflowState.isBackfillSettling
+            || !workflowState.hasSettled(dbUUID: rev.uuid)
         var freshByWorkflow: [UUID: [String]] = [:]
         for wf in active {
             guard let mark = workflowState.watermark(for: wf.id), mark.dbUUID == rev.uuid else {
                 // First pass after enabling (or a rebuilt index) primes silently —
                 // no retroactive storm; that path is explicit and user-confirmed.
-                workflowState.prime(wf.id, revision: rev.revision, dbUUID: rev.uuid)
-                DebugLog.log("workflow: primed “\(wf.name)” at lastmod \(rev.revision)")
+                // The sweep never primes: a primed workflow fires on nothing in
+                // this window anyway, and priming is the pass's job.
+                if mode == .full {
+                    workflowState.prime(wf.id, revision: rev.revision, dbUUID: rev.uuid)
+                    DebugLog.log("workflow: primed “\(wf.name)” at lastmod \(rev.revision)")
+                }
                 continue
             }
-            guard rev.revision > mark.lastmod else { continue }
-            let selector = "(\(workflowMatchSelector(wf))) and lastmod:\(mark.lastmod + 1)..\(rev.revision)"
+            // Suppressed (see above) → adopt this window silently. The
+            // end-of-pass advance carries the mark past everything indexed,
+            // and `recordSettle` fast-forwards marks BEFORE stamping, so
+            // nothing adopted can re-fire once suppression lifts.
+            guard !suppressed else { continue }
+            // "New" starts at this workflow's persisted watermark — across
+            // relaunches, not clamped to the session: the offline gap is
+            // exactly the mark-to-now window. `vireo::fresh` below keeps
+            // retag storms out of it; the cap keeps mass imports out.
+            let windowFloor = mark.lastmod
+            guard rev.revision > windowFloor else { continue }
+            // `tag:vireo::fresh` is load-bearing: the lastmod window alone
+            // fires on RETAGS (the v4 re-screen heal bumped 90k old messages
+            // into every workflow's window — notify pipelines announced
+            // weeks-old mail, 2026-08-04). Fresh = genuinely new to the
+            // store, stamped by new.tags, stripped after the tick's
+            // consumers run (see clearFreshArrivalMarkers).
+            let selector = "(\(workflowMatchSelector(wf))) and tag:\(NotmuchClient.freshTag)"
+                + " and lastmod:\(windowFloor + 1)..\(rev.revision)"
             let ids = (try? await notmuch.messageIDs(matching: selector,
                                                      limit: Self.workflowArrivalCap,
                                                      lane: .background)) ?? []
+            // Backfill / mass-retag window — the intent `workflowArrivalCap`
+            // was named for ("anything bigger means a rebuilt index or a mass
+            // retag, where firing thousands of actions is never what anyone
+            // meant"), now actually enforced on the arrival pass and not just as
+            // a query ceiling. A window this size is a new account's years of
+            // history streaming in over many sync ticks, a rebuilt index, or a
+            // mass re-tag — never organic arrival. Priming silences only the
+            // FIRST tick, so every later batch of the same initial download
+            // would otherwise fire: the "thousands of 'new message' banners for
+            // 2021 mail" field report (2026-08-06). Adopt the whole window
+            // silently — the end-of-pass watermark advance carries the mark past
+            // it (so it never re-fires) and NOTHING runs for backfilled mail
+            // (no banner, tag, move, or webhook). Organic arrivals (< cap) are
+            // unaffected; this is the same threshold the sweep already treats as
+            // backfill.
+            if ids.count >= Self.workflowArrivalCap {
+                DebugLog.log("workflow: “\(wf.name)” arrival window hit the \(Self.workflowArrivalCap) cap (backfill) — adopting silently, no actions fire")
+                continue
+            }
             let fresh = ids.filter { !workflowState.hasSeen($0, workflow: wf.id) }
             if !fresh.isEmpty { freshByWorkflow[wf.id] = fresh }
         }
@@ -238,8 +327,16 @@ extension AppState {
         // short-circuiting (Mail.app rules semantics). A message skipped by a
         // stop is still marked seen — it was considered; it must not fire late.
         let matched = orderedUnion(active.compactMap { freshByWorkflow[$0.id] })
+        // Burst cap: a backfill-sized window means a rebuilt index or mass
+        // retag — the sweep aborts BEFORE any markSeen (a pure no-op; the
+        // detached pass re-derives the identical window and fires normally).
+        // A flash on a backfill is acceptable; delaying the render is not.
+        if mode == .sweep, matched.count >= Self.workflowArrivalCap {
+            DebugLog.log("workflow sweep: \(matched.count) fresh ids — backfill-sized, deferring whole tick to the async pass")
+            return
+        }
         if !matched.isEmpty {
-            DebugLog.log("workflow: \(matched.count) fresh message(s) to process")
+            DebugLog.log("workflow\(mode == .sweep ? " sweep" : ""): \(matched.count) fresh message(s) to process")
             let budget = WorkflowRunBudget(webhooks: Self.workflowTickWebhookCap,
                                            llm: Self.workflowTickLLMCap)
             // Run-level template overlay per workflow ({{count}}/{{matches}}
@@ -247,6 +344,7 @@ extension AppState {
             // workflows whose templates ask pay for it.
             for wf in active {
                 guard let fresh = freshByWorkflow[wf.id] else { continue }
+                if deferredIDs.contains(wf.id) { continue }   // sweep never runs these
                 var matches = ""
                 if WorkflowTemplate.uses(wf, anyOf: ["matches"]) {
                     let selector = "(" + fresh.map { NotmuchClient.idTerm($0) }.joined(separator: " or ") + ")"
@@ -259,11 +357,18 @@ extension AppState {
             for wf in active { runIDs[wf.id] = UUID() }
             for mid in matched {
                 var stopped = false
-                for wf in active where freshByWorkflow[wf.id]?.contains(mid) == true {
+                messageWalk: for wf in active where freshByWorkflow[wf.id]?.contains(mid) == true {
+                    // Sweep boundary: an unstopped deferred (llm) workflow gets
+                    // the message NEXT — its gate may stop everything after it,
+                    // so nothing from here on runs or marks seen pre-render.
+                    // The pass re-walks this message from the same point in
+                    // array order (watermarks untouched, these ids unseen).
+                    if mode == .sweep, !stopped, deferredIDs.contains(wf.id) { break messageWalk }
                     workflowState.markSeen([mid], workflow: wf.id)
                     if stopped { continue }
                     await executeWorkflow(wf, on: mid, runID: runIDs[wf.id] ?? UUID(),
-                                          origin: .arrival, budget: budget, notify: notify)
+                                          origin: .arrival, budget: budget, notify: notify,
+                                          preRender: mode == .sweep)
                     if wf.stopProcessing { stopped = true }
                 }
             }
@@ -271,9 +376,25 @@ extension AppState {
             await flushNotifyBatch(notify, runOutputs: runOutputs)
         }
 
+        // The sweep never advances: the pass re-derives the same window and
+        // owns the watermark, so a sweep interrupted anywhere loses nothing.
+        guard mode == .full else { return }
         for wf in active where workflowState.watermark(for: wf.id)?.dbUUID == rev.uuid {
             workflowState.advance(wf.id, to: rev.revision)
         }
+    }
+
+    /// Strip `vireo::fresh` from everything the arrival tick's consumers have
+    /// now seen (the workflow pass and the nest notifier — the caller
+    /// sequences this AFTER both). Bounded by the pass's processed revision:
+    /// a message arriving mid-tick keeps its marker for the next window.
+    /// Without the strip the marker would eventually cover the whole store
+    /// and mean nothing.
+    func clearFreshArrivalMarkers() async {
+        guard let rev = workflowLastArrivalRev else { return }
+        try? await notmuch.tag(remove: [NotmuchClient.freshTag],
+                               matching: "tag:\(NotmuchClient.freshTag) and lastmod:..\(rev)",
+                               lane: .background)
     }
 
     /// The workflow's condition compiled to notmuch with the SEARCH BAR's
@@ -284,11 +405,55 @@ extension AppState {
     /// test_workflow, and retroactive apply all see the same slice.
     func workflowMatchSelector(_ workflow: Workflow) -> String {
         let compiled = SearchQueryTranslator.translate(workflow.condition,
-                                                       newsletterSenders: newsletterSenders)
-        let scoped = Self.workflowScopedSelector(compiledCondition: compiled,
+                                                       newsletterSenders: newsletterSenders,
+                                                       trashFolderPaths: trashFolderPaths(),
+                                                       junkFolderPaths: junkFolderPaths())
+        var scoped = Self.workflowScopedSelector(compiledCondition: compiled,
                                                  trigger: workflow.trigger,
                                                  sentClause: sentFolderClause())
+        // RULED 2026-08-01: workflows never touch mail that LIVES in a Trash or
+        // Spam/Junk folder unless the condition opts in (see trashSpamExclusion).
+        // Composed here — the one place every automatic trigger slice, the
+        // preview pane, MCP test_workflow, and retroactive apply share.
+        if scoped != Self.workflowMatchNothing,
+           let guardClause = Self.trashSpamExclusion(condition: workflow.condition,
+                                                     trashPaths: trashFolderPaths(),
+                                                     junkPaths: junkFolderPaths()) {
+            scoped += " and \(guardClause)"
+        }
         return NotmuchClient.excluding(.freeText(scoped))
+    }
+
+    /// The trash/spam guard's decision (pure, tested — the codebase's seam
+    /// habit): the `not (folder:…)` clause excluding every trash-/junk-role
+    /// folder, or nil when the guard must NOT apply. RULED 2026-08-01 after a
+    /// retroactive `from:*chewy*` apply resurrected never-read mail out of
+    /// Trash: mail deleted by OTHER clients or server rules carries no notmuch
+    /// `deleted` tag (the externally-deleted case), so the standard TAG
+    /// exclusions never catch it — only its physical folder identifies it.
+    /// Same shape as `QueryBuilder.allMailFolderExclusion` (the nest guard) and
+    /// TriageEngine's "must not resurrect" rule — but WITHOUT sentPaths: the
+    /// messageSent trigger needs sent-role mail.
+    ///
+    /// Opt-out: a condition that explicitly names a place — `folder:`/`path:`,
+    /// the scoping `in:trash`/`in:spam`/`in:junk`, or the reveal-only
+    /// `with:trash`/`with:spam`/`with:junk` — is the workflow "specifically
+    /// stating" it wants that mail (case-insensitive, on the RAW condition
+    /// text before translation). No trash/junk folders known yet → nil
+    /// (nothing to exclude) — including the cold-cache window right after
+    /// launch, before the async folder-cache warm lands: the guard is simply
+    /// not appended for that tick, the same deliberate fail-open posture as
+    /// `QueryBuilder.allMailFolderExclusion` (not a bug).
+    nonisolated static func trashSpamExclusion(condition: String,
+                                               trashPaths: [String],
+                                               junkPaths: [String]) -> String? {
+        let optIns = ["folder:", "path:", "in:trash", "in:spam", "in:junk",
+                      "with:trash", "with:spam", "with:junk"]
+        let lowered = condition.lowercased()
+        guard !optIns.contains(where: lowered.contains) else { return nil }
+        let paths = trashPaths + junkPaths
+        guard !paths.isEmpty else { return nil }
+        return "not (" + paths.map { "folder:\"\($0)\"" }.joined(separator: " or ") + ")"
     }
 
     /// A query term that matches no message — how a trigger whose scope can't
@@ -370,10 +535,17 @@ extension AppState {
     /// closed llm gate, where remaining actions skip (fail closed). Publishes
     /// with `source: .workflow` so the undo log groups the batch and
     /// classifiers still train, and appends the activity receipt.
+    ///
+    /// `preRender` = the visibility sweep's mode, running inside `indexNewMail`
+    /// before the `inboxVersion` bump: verb tag writes are AWAITED (they must
+    /// commit before the render edge), captures never retry via the sync chain
+    /// (we're inside it — awaiting it would deadlock), and webhook transport
+    /// detaches (the 10s first attempt is the one slow non-llm thing here).
     @discardableResult
     func executeWorkflow(_ workflow: Workflow, on messageID: String, runID: UUID,
                          origin: WorkflowRunOrigin, budget: WorkflowRunBudget,
-                         notify: WorkflowNotifyBatch) async -> (taken: [String], failures: [String]) {
+                         notify: WorkflowNotifyBatch,
+                         preRender: Bool = false) async -> (taken: [String], failures: [String]) {
         let meta = await workflowMessageMeta(messageID: messageID,
                                              wantSnippet: WorkflowTemplate.usesSnippet(workflow),
                                              wantRecipient: WorkflowTemplate.usesRecipient(workflow),
@@ -431,7 +603,8 @@ extension AppState {
                     }
                 }
                 if let folder {
-                    move(messageID: messageID, to: folder, source: source)
+                    let verb = move(messageID: messageID, to: folder, source: source)
+                    if preRender { await verb.value }
                     taken.append("move to \(folderName)")   // the RENDERED target, receipts tell the truth
                 } else {
                     failures.append(folderName.contains("/")
@@ -439,10 +612,12 @@ extension AppState {
                         : "move: couldn't find or create folder “\(folderName)” for this account")
                 }
             case .archive:
-                archive(messageID: messageID, source: source)
+                let verb = archive(messageID: messageID, source: source, captureRetry: !preRender)
+                if preRender { await verb.value }
                 taken.append(action.summary)
             case .trash:
-                trash(messageID: messageID, source: source)
+                let verb = trash(messageID: messageID, source: source, captureRetry: !preRender)
+                if preRender { await verb.value }
                 taken.append(action.summary)
             case .markSpam:
                 // RULED 2026-07-12: the user's explicit not-spam decision
@@ -454,14 +629,18 @@ extension AppState {
                 if await workflowMarkSpamBlocked(messageID: messageID) {
                     taken.append(Self.workflowMarkSpamSkippedReceipt)
                 } else {
-                    markSpam(messageID: messageID, reason: "workflow “\(workflow.name)”", source: source)
+                    let verb = markSpam(messageID: messageID, reason: "workflow “\(workflow.name)”",
+                                        source: source, captureRetry: !preRender)
+                    if preRender { await verb.value }
                     taken.append(action.summary)
                 }
             case .markRead:
-                setUnread(false, messageID: messageID)
+                let verb = setUnread(false, messageID: messageID)
+                if preRender { await verb.value }
                 taken.append(action.summary)
             case .flag:
-                setFlag(true, messageID: messageID)
+                let verb = setFlag(true, messageID: messageID)
+                if preRender { await verb.value }
                 taken.append(action.summary)
             case .tag(let addTemplates, let removeTemplates, _):
                 // Tag names render through the context (model-directed
@@ -486,7 +665,8 @@ extension AppState {
                 let remove = renderTags(removeTemplates)
                 if renderedEmpty { failures.append("tag: name rendered empty") }
                 if !add.isEmpty || !remove.isEmpty {
-                    setWorkflowTags(add: add, remove: remove, messageID: messageID)
+                    let verb = setWorkflowTags(add: add, remove: remove, messageID: messageID)
+                    if preRender { await verb.value }
                     let parts = add.map { "+\($0)" } + remove.map { "-\($0)" }
                     taken.append("tag \(parts.joined(separator: " "))")
                 }
@@ -526,11 +706,12 @@ extension AppState {
                                                 headers: headers, context: context, budget: budget,
                                                 awaitSummary: workflowSummaryPending(templates: templated,
                                                                                      meta: meta,
-                                                                                     origin: origin))
+                                                                                     origin: origin),
+                                                deferTransport: preRender)
                 switch outcome {
-                case .sent:                taken.append(action.summary)
-                case .deferred:            taken.append(action.summary + " (awaiting summary)")
-                case .failed(let why):     failures.append("\(action.summary): \(why)")
+                case .sent:                    taken.append(action.summary)
+                case .deferred(let note):      taken.append(action.summary + note)
+                case .failed(let why):         failures.append("\(action.summary): \(why)")
                 }
             case .llm(let prompt, let fields, let output, let gate, let model, let scope):
                 let result = await executeLLMAction(prompt: prompt, fields: fields, output: output,
@@ -567,6 +748,11 @@ extension AppState {
     /// maildir tag wipe nor a lost verdict store reopens the hole. The store
     /// check is free; the tag probe only runs when the store didn't decide.
     func workflowMarkSpamBlocked(messageID mid: String) async -> Bool {
+        // The store prewarms async since 0.0.64 — an empty-because-loading
+        // answer here would let a workflow spam-file user-rescued mail, so
+        // this guard is one of the few readers that WAITS (sub-second, and
+        // only ever near launch).
+        await llmActivity.ready()
         let entry = llmActivity.byMessage[mid]
         if Self.userMarkedNotSpam(entry: entry, hasUserHamTag: false) { return true }
         let selector = Self.userNotSpamTagSelector(messageID: mid)
@@ -645,7 +831,7 @@ extension AppState {
         }
     }
 
-    private enum WebhookOutcome { case sent, deferred, failed(String) }
+    private enum WebhookOutcome { case sent, deferred(note: String), failed(String) }
 
     /// The one egress. Consent is per-host, granted at enable time and stored
     /// in config (`authorizedWebhookHosts`) — an unauthorized host fails CLOSED
@@ -653,11 +839,15 @@ extension AppState {
     /// timeout); retries ride a detached task so a dead hook can't stall the
     /// engine. With `awaitSummary`, the guards and budget still run NOW (this
     /// receipt owns them) but transport defers until the assistant's summary
-    /// lands or times out. Every firing is logged (activity + DebugLog).
+    /// lands or times out. `deferTransport` (the pre-render sweep) detaches the
+    /// transport the same way WITHOUT the summary wait — the render edge must
+    /// never sit behind a 10s webhook attempt; late failures still reach the
+    /// activity log via the detached retry chain. Every firing is logged.
     private func fireWebhook(workflow: Workflow, messageID: String,
                              urlString: String, method: String, body: String?,
                              headers: [String: String]?, context: WorkflowTemplate.Context,
-                             budget: WorkflowRunBudget, awaitSummary: Bool = false) async -> WebhookOutcome {
+                             budget: WorkflowRunBudget, awaitSummary: Bool = false,
+                             deferTransport: Bool = false) async -> WebhookOutcome {
         guard let url = URL(string: urlString), let host = url.host,
               url.scheme?.lowercased() == "https" else {
             return .failed("invalid or non-HTTPS URL")
@@ -709,7 +899,7 @@ extension AppState {
             }
         }
 
-        DebugLog.log("workflow: webhook → \(host) (“\(workflowName)”)\(awaitSummary ? " — deferred for summary" : "")")
+        DebugLog.log("workflow: webhook → \(host) (“\(workflowName)”)\(awaitSummary ? " — deferred for summary" : deferTransport ? " — transport detached (pre-render)" : "")")
         if awaitSummary {
             Task { @MainActor [weak self] in
                 guard let self else { return }
@@ -717,7 +907,13 @@ extension AppState {
                 deferred.summary = await self.awaitWorkflowSummary(messageID: messageID)
                 _ = await send(deferred)   // late failures reach the log via retryDetached
             }
-            return .deferred
+            return .deferred(note: " (awaiting summary)")
+        }
+        if deferTransport {
+            Task { @MainActor in
+                _ = await send(context)   // late failures reach the log via retryDetached
+            }
+            return .deferred(note: " (sending)")
         }
         if let why = await send(context) { return .failed(why) }
         return .sent
@@ -758,8 +954,13 @@ extension AppState {
             meta.from = t.authors
             meta.date = t.date
         }
-        if let file = (try? await notmuch.files(matching: NotmuchClient.idTerm(messageID),
-                                                limit: 1, lane: .background))?.first {
+        // Several files, not one: a vaulted message's FIRST file can be its
+        // Vault hardlink, which locates nowhere — the move action then failed
+        // "couldn't find or create folder" for every retroactively-applied
+        // message (field find 2026-08-01, the Chewy/Medium apply).
+        if let files = try? await notmuch.files(matching: NotmuchClient.idTerm(messageID),
+                                                limit: 8, lane: .background),
+           let file = MaildirMessage.locatableFile(files) {
             meta.fromAddress = MailSender.address(file: file) ?? ""
             meta.accountMaildir = MaildirMessage.folderLocation(file)?.accountMaildir
         }

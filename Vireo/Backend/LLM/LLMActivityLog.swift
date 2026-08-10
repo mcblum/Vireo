@@ -2,11 +2,14 @@ import Foundation
 import Combine
 
 /// The assistant's decisions. The durable record is `byMessage` — the latest
-/// verdict per Message-ID — persisted to a JSON file in Application Support and
-/// kept forever (the verdict ALSO lives in the mail DB as notmuch `llm-*` tags;
-/// this store adds the model's reason/confidence). It is never auto-cleared; only
-/// `reset()` (an explicit user action) wipes it. `recent` is the session timeline
-/// shown in the Assistant panel (includes transient errors, newest first).
+/// verdict per Message-ID — persisted as SQLite rows in Application Support
+/// (`llm-verdicts.sqlite`, 0.0.64; a legacy `llm-verdicts.json` imports once)
+/// and kept forever (the verdict ALSO lives in the mail DB as notmuch `llm-*`
+/// tags; this store adds the model's reason/confidence). It is never
+/// auto-cleared; only `reset()` (an explicit user action) wipes it. `recent`
+/// is the session timeline shown in the Assistant panel (includes transient
+/// errors, newest first). Storage is fully private behind this API — the
+/// JSON→SQLite swap changed no caller, which is the facade doing its job.
 @MainActor
 final class LLMActivityLog: ObservableObject {
     @Published private(set) var recent: [LLMActivity] = []
@@ -69,16 +72,100 @@ final class LLMActivityLog: ObservableObject {
     }
 
     private static let recentCap = 1000
-    private var storeURL: URL { BundledTools.supportDirectory.appendingPathComponent("llm-verdicts.json") }
+    private let storeURL: URL
+    private let db: VerdictDB
+    /// Row writes in flight — awaited by `flushPendingWrites()`; entries
+    /// remove themselves (the SnippetStore pattern).
+    private var pendingWrites: [UUID: Task<Void, Never>] = [:]
+    /// Lands when the off-main prewarm (legacy import + full row read) has
+    /// merged into `byMessage`. Guard-bearing consumers (`ready()`) await it;
+    /// UI readers just re-render on the `revision` bump.
+    private(set) var prewarmTask: Task<Void, Never>?
 
-    init() { load() }
+    /// `url` is injectable so tests (and the model eval) use a throwaway store instead
+    /// of the maintainer's real `llm-verdicts.json`. The SQLite sidecar (0.0.64,
+    /// which replaced the whole-file JSON) lives beside it, same basename:
+    /// `llm-verdicts.sqlite`.
+    init(url: URL = BundledTools.supportDirectory.appendingPathComponent("llm-verdicts.json")) {
+        storeURL = url
+        let db = VerdictDB(url: url.deletingPathExtension().appendingPathExtension("sqlite"))
+        self.db = db
+        let legacyURL = url
+        prewarmTask = Task { [weak self] in
+            // One-time legacy import: decode + migrate + heal OFF-main (this
+            // ran on the main thread at every launch before 0.0.64), rows
+            // upserted, then the JSON renamed `.imported` — rollback insurance
+            // for one version, and the rename makes the import one-time.
+            if FileManager.default.fileExists(atPath: legacyURL.path) {
+                let imported = await Task.detached(priority: .utility) {
+                    Self.decodeAndHeal(try? Data(contentsOf: legacyURL)).entries
+                }.value
+                await db.upsert(imported)
+                let importedURL = legacyURL.appendingPathExtension("imported")
+                try? FileManager.default.removeItem(at: importedURL)
+                try? FileManager.default.moveItem(at: legacyURL, to: importedURL)
+            }
+            let rows = await db.all()
+            guard let self, !Task.isCancelled else { return }
+            // Session writes that landed during the prewarm beat are NEWER
+            // than their DB rows (their own upserts are already in flight) —
+            // they win the merge. Transient session rows (no message-id)
+            // survive the `recent` rebuild.
+            self.byMessage.merge(rows) { current, _ in current }
+            let transient = self.recent.filter { $0.messageID == nil }
+            self.recent = (transient + self.byMessage.values)
+                .sorted { $0.date > $1.date }
+            if self.recent.count > Self.recentCap { self.recent.removeLast(self.recent.count - Self.recentCap) }
+            if !rows.isEmpty { self.revision += 1 }   // pills/timeline fill in
+        }
+    }
+
+    /// Await the prewarm — the gate for consumers whose EMPTY-store answer is
+    /// dangerous, not just cosmetic (the workflow markSpam guard, the
+    /// assistant's tag-heal and catch-up dedupe). UI reads never wait.
+    func ready() async {
+        await prewarmTask?.value
+    }
+
+    /// Wait until every enqueued row write has committed (tests).
+    func flushPendingWrites() async {
+        await ready()
+        for task in pendingWrites.values { await task.value }
+    }
 
     func record(_ entry: LLMActivity) {
         // A USER decision is inviolable: once the user has said spam/not-spam, a
         // later automatic verdict must never replace it (a re-review after a tag
         // wipe, a duplicate-file pass, a retry — none of them outrank the user).
-        // Only a fresh summary is adopted, additively.
         if let mid = entry.messageID, let existing = byMessage[mid], existing.userDecided == true {
+            // …but a TRUSTED re-review AGREES with a user's not-spam call — it's
+            // the Not-Spam rescue earning its Flock. Discarding it wholesale left
+            // the row wearing the STALE SPAM REASON with no summary and no flock
+            // glyph forever (field find 2026-08-06: a rescued Airbnb mail kept
+            // "why it was flagged" while its kind/summary vanished into this
+            // guard). Merge instead: adopt the fresh summary, kind, and "trusted
+            // sender" reason; the verdict (and userDecided) stay the user's, and
+            // a user-chosen Flock is never overwritten. Anything that would flip
+            // the decision — or follow a user-SPAM call — is still discarded.
+            if entry.verdict == "trusted", existing.verdict != "spam" {
+                var merged = entry
+                merged.verdict = existing.verdict
+                merged.userDecided = true
+                merged.resolved = existing.resolved
+                merged.applied = existing.applied
+                merged.outcome = existing.outcome
+                merged.kindUserDecided = existing.kindUserDecided
+                if existing.kindUserDecided == true { merged.kind = existing.kind }
+                if merged.summary == nil { merged.summary = existing.summary }
+                recent.removeAll { $0.messageID == mid }
+                recent.insert(merged, at: 0)
+                if recent.count > Self.recentCap { recent.removeLast(recent.count - Self.recentCap) }
+                revision += 1
+                byMessage[mid] = merged
+                persistRows([mid])
+                return
+            }
+            // Only a fresh summary is adopted, additively.
             if existing.summary == nil, let summary = entry.summary {
                 setSummary(messageID: mid, summary: summary)
             }
@@ -95,8 +182,23 @@ final class LLMActivityLog: ObservableObject {
         // later successful re-scan overwrites it.
         if let mid = entry.messageID {
             byMessage[mid] = entry
-            persist()
+            persistRows([mid])
         }
+    }
+
+    /// Message-ids of user-rescued (Not Spam) mail whose trusted re-review never
+    /// completed: verdict is the user's ham, but no kind was ever recorded. A
+    /// COMPLETED re-review always records a kind (`.other` included), so
+    /// `kind == nil` here reliably means the re-review was dropped — the
+    /// 0.0.59/0.0.60 rescue races left exactly this state in the field. Newest
+    /// first, capped: the launch heal (AssistantEngine.healDroppedRescues)
+    /// re-runs them; anything beyond the cap heals on a later launch.
+    func rescuedWithoutKind(limit: Int = 25) -> [String] {
+        byMessage.values
+            .filter { $0.userDecided == true && $0.verdict == "ham" && $0.kind == nil }
+            .sorted { $0.date > $1.date }
+            .prefix(limit)
+            .compactMap(\.messageID)
     }
 
     /// Mark a flagged message as handled, so it drops out of the "awaiting review"
@@ -107,7 +209,7 @@ final class LLMActivityLog: ObservableObject {
             entry.resolved = true
             entry.applied = applied
             byMessage[mid] = entry
-            persist()
+            persistRows([mid])
         }
         for i in recent.indices where recent[i].messageID == mid {
             recent[i].resolved = true
@@ -147,7 +249,7 @@ final class LLMActivityLog: ObservableObject {
             recent[i].userDecided = true
         }
         revision += 1
-        persist()
+        persistRows([mid])
     }
 
     /// Attach (or replace) the one-line summary on an existing entry — used by the
@@ -170,7 +272,7 @@ final class LLMActivityLog: ObservableObject {
         }
         for i in recent.indices where recent[i].messageID == mid { recent[i].summary = summary }
         revision += 1
-        persist()
+        persistRows([mid])
     }
 
     /// Fill an entry's empty from/subject (the `setUserDecision` placeholder
@@ -188,10 +290,56 @@ final class LLMActivityLog: ObservableObject {
         filled.outcome = entry.outcome
         filled.raw = entry.raw
         filled.summary = entry.summary
+        filled.kind = entry.kind
+        filled.kindUserDecided = entry.kindUserDecided
         byMessage[mid] = filled
         for i in recent.indices where recent[i].messageID == mid { recent[i] = filled }
         revision += 1
-        persist()
+        persistRows([mid])
+    }
+
+    /// Stamp canonical kind slugs onto existing entries — the one-time Flock backfill
+    /// upgrading pre-taxonomy verdicts. Only fills entries whose `kind` is still empty
+    /// (never overwrites a fresh classification); persists once.
+    func stampKinds(_ slugByMessage: [String: String]) {
+        guard !slugByMessage.isEmpty else { return }
+        var changedMids: [String] = []
+        for (mid, slug) in slugByMessage {
+            if var entry = byMessage[mid], entry.kind == nil {
+                entry.kind = slug
+                byMessage[mid] = entry
+                changedMids.append(mid)
+            }
+        }
+        for i in recent.indices {
+            guard let mid = recent[i].messageID, recent[i].kind == nil, let slug = slugByMessage[mid] else { continue }
+            recent[i].kind = slug
+        }
+        if !changedMids.isEmpty { persistRows(changedMids) }
+    }
+
+    /// Record the user's explicit Flock choice — ground truth (the kind analog of
+    /// `setUserDecision`). Upserts: a Flock can be corrected even on mail the assistant
+    /// never reviewed. Marks `kindUserDecided` so no automatic pass overwrites it.
+    func setUserKind(messageID mid: String, slug: String) {
+        if var entry = byMessage[mid] {
+            entry.kind = slug
+            entry.kindUserDecided = true
+            byMessage[mid] = entry
+        } else {
+            var e = LLMActivity(date: Date(), from: "", subject: "", messageID: mid,
+                                model: "user", verdict: "summary", confidence: nil,
+                                category: nil, reason: nil, latencyMs: nil)
+            e.kind = slug
+            e.kindUserDecided = true
+            byMessage[mid] = e
+        }
+        for i in recent.indices where recent[i].messageID == mid {
+            recent[i].kind = slug
+            recent[i].kindUserDecided = true
+        }
+        revision += 1
+        persistRows([mid])
     }
 
     /// Record what happened to messages *outside* the assistant (trashed, archived,
@@ -199,18 +347,18 @@ final class LLMActivityLog: ObservableObject {
     /// as struck-through with the label. No-op for messages with no logged verdict.
     func note(messageIDs: Set<String>, outcome: String) {
         guard !messageIDs.isEmpty else { return }
-        var changed = false
+        var changedMids: [String] = []
         for mid in messageIDs {
             if var entry = byMessage[mid] {
                 entry.outcome = outcome
                 byMessage[mid] = entry
-                changed = true
+                changedMids.append(mid)
             }
         }
         for i in recent.indices where recent[i].messageID.map(messageIDs.contains) == true {
             recent[i].outcome = outcome
         }
-        if changed { persist() }
+        if !changedMids.isEmpty { persistRows(changedMids) }
         revision += 1
     }
 
@@ -219,22 +367,23 @@ final class LLMActivityLog: ObservableObject {
     func clearOutcome(_ ids: [String]) {
         guard !ids.isEmpty else { return }
         let set = Set(ids)
-        var changed = false
+        var changedMids: [String] = []
         for mid in set {
             if var entry = byMessage[mid], entry.outcome != nil {
                 entry.outcome = nil
                 byMessage[mid] = entry
-                changed = true
+                changedMids.append(mid)
             }
         }
         for i in recent.indices where recent[i].messageID.map(set.contains) == true {
             recent[i].outcome = nil
         }
-        if changed { persist() }
+        if !changedMids.isEmpty { persistRows(changedMids) }
         revision += 1
     }
 
-    /// Explicit reset only — forget every recorded decision.
+    /// Explicit reset only — forget every recorded decision: memory, DB rows,
+    /// and any legacy JSON (live or already-imported).
     func reset() {
         recent.removeAll()
         byMessage.removeAll()
@@ -242,17 +391,28 @@ final class LLMActivityLog: ObservableObject {
         processing.removeAll()
         revision += 1
         try? FileManager.default.removeItem(at: storeURL)
+        try? FileManager.default.removeItem(at: storeURL.appendingPathExtension("imported"))
+        let id = UUID()
+        let db = self.db
+        pendingWrites[id] = Task { [weak self] in
+            await db.deleteAll()
+            self?.pendingWrites[id] = nil
+        }
     }
 
-    // MARK: - Persistence (a single JSON dict, message-id → verdict; uncapped)
+    // MARK: - Persistence (SQLite rows since 0.0.64 — one row per message-id)
 
-    private func load() {
-        guard let data = try? Data(contentsOf: storeURL) else { return }
+    /// Decode a legacy `llm-verdicts.json` blob, applying the two standing
+    /// migrations — whitespace re-key (older builds kept internal whitespace
+    /// in message-ids; notmuch strips it; newest entry wins a collision) and
+    /// the 0.0.63 contaminated-summary heal (a spam verdict's stored summary
+    /// is the judging call's rationale in disguise; see
+    /// `LLMClassifier.storableSummary`). Pure so tests pin it; runs off-main
+    /// in the one-time import.
+    nonisolated static func decodeAndHeal(_ data: Data?) -> (entries: [String: LLMActivity], migrated: Bool) {
+        guard let data else { return ([:], false) }
         let decoder = JSONDecoder(); decoder.dateDecodingStrategy = .iso8601
-        guard let stored = try? decoder.decode([String: LLMActivity].self, from: data) else { return }
-        // Migrate entries keyed by un-normalized message-ids (older builds kept internal
-        // whitespace; notmuch strips it). Re-key + restamp so existing badges/tags line up
-        // with notmuch again. Keep the newest entry on a collision.
+        guard let stored = try? decoder.decode([String: LLMActivity].self, from: data) else { return ([:], false) }
         var migrated: [String: LLMActivity] = [:]
         var didMigrate = false
         for (key, entry) in stored {
@@ -260,17 +420,28 @@ final class LLMActivityLog: ObservableObject {
             if norm != key { didMigrate = true }
             var e = entry
             if let mid = e.messageID { e.messageID = mid.filter { !$0.isWhitespace } }
+            if e.verdict == "spam", e.summary != nil { e.summary = nil; didMigrate = true }
             if let existing = migrated[norm], existing.date >= e.date { continue }
             migrated[norm] = e
         }
-        byMessage = migrated
-        recent = migrated.values.sorted { $0.date > $1.date }   // newest first
-        if didMigrate { persist() }
+        return (migrated, didMigrate)
     }
 
-    private func persist() {
-        let encoder = JSONEncoder(); encoder.dateEncodingStrategy = .iso8601
-        guard let data = try? encoder.encode(byMessage) else { return }
-        try? data.write(to: storeURL, options: .atomic)
+    /// Row-level, off-main persistence — what replaced re-encoding the ENTIRE
+    /// uncapped store on the main actor for every single verdict (the
+    /// pre-0.0.64 `persist()`; during a catch-up burst that was an O(store)
+    /// JSON encode per message reviewed). Encoding happens inside the DB
+    /// actor, off-main.
+    private func persistRows(_ mids: [String]) {
+        let rows = mids.reduce(into: [String: LLMActivity]()) { out, mid in
+            if let entry = byMessage[mid] { out[mid] = entry }
+        }
+        guard !rows.isEmpty else { return }
+        let id = UUID()
+        let db = self.db
+        pendingWrites[id] = Task { [weak self] in
+            await db.upsert(rows)
+            self?.pendingWrites[id] = nil
+        }
     }
 }

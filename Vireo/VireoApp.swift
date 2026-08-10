@@ -59,6 +59,7 @@ struct VireoApp: App {
                 .environmentObject(state.undoModel)    // undo stack/toast churn, isolated the same way
                 .environmentObject(state.readerFind)   // ⌘F find-bar churn, isolated the same way
                 .environmentObject(state.unsubscribeEngine) // blocked-sheet request, isolated from AppState
+                .environmentObject(state.abuseReportEngine) // report sheet, same isolation
                 .environmentObject(appUpdater)          // drives the sidebar "Relaunch to update" pill
                 // Floor only; the real min (WindowFloors) is enforced
                 // authoritatively on the window in WindowStatePersistence.
@@ -102,6 +103,12 @@ struct VireoApp: App {
             // Edit ▸ Find — find-in-message for the reader's open conversation
             // (the main window's reader, like the Message menu's verbs). The
             // leaf view observes the models so enable/disable stays live.
+            // View ▸ the view settings (Reading Pane, Text Size, Theme, the
+            // Show/Hide toggles) — mirrors of Settings ▸ Appearance via the
+            // same @AppStorage keys, so the two stay in lockstep (ViewMenu.swift).
+            CommandGroup(after: .sidebar) {
+                ViewMenuItems(state: state)
+            }
             CommandGroup(after: .pasteboard) {
                 FindMenuCommands(state: state, selection: state.selection,
                                  find: state.readerFind)
@@ -117,13 +124,10 @@ struct VireoApp: App {
                 Divider()
                 InsertTemplateMenu(state: state)
             }
-            CommandGroup(replacing: .appSettings) { SettingsMenuCommand() }
-            // Custom About panel (app icon, version, developer credit) in place of the default.
-            CommandGroup(replacing: .appInfo) { AboutMenuCommand() }
-            // "Check for Updates…" in the app menu, just under "About Vireo".
-            CommandGroup(after: .appInfo) {
-                CheckForUpdatesCommand(updater: appUpdater.updater)
-            }
+            // Settings / About / Check for Updates, bundled into ONE Commands
+            // node: the .commands result builder tops out at 10 elements, and
+            // View ▸ Reading Pane made 11.
+            AppMenuCommands(updater: appUpdater.updater)
             // Replace the synthesized "Vireo Help" item (which opens a non-existent
             // help book → "No help is available") with real, working entries.
             CommandGroup(replacing: .help) { HelpMenuCommands(state: state) }
@@ -431,6 +435,22 @@ private struct SettingsMenuCommand: View {
 /// reserves those two floors plus breathing room for the reader, which keeps
 /// contracting FIRST per the holding priorities below. Kept coherent by
 /// `WindowFloorsTests`.
+/// The app-menu trio — Settings, the custom About panel, and "Check for
+/// Updates…" just under About — bundled into one `Commands` conformance so
+/// the App's `.commands` result builder (10-element cap) stays under budget.
+private struct AppMenuCommands: Commands {
+    let updater: SPUUpdater
+    var body: some Commands {
+        CommandGroup(replacing: .appSettings) { SettingsMenuCommand() }
+        // Custom About panel (app icon, version, developer credit) in place of the default.
+        CommandGroup(replacing: .appInfo) { AboutMenuCommand() }
+        // "Check for Updates…" in the app menu, just under "About Vireo".
+        CommandGroup(after: .appInfo) {
+            CheckForUpdatesCommand(updater: updater)
+        }
+    }
+}
+
 enum WindowFloors {
     static let sidebar: CGFloat = 180
     static let list: CGFloat = 320
@@ -449,6 +469,15 @@ enum WindowFloors {
 
     /// Two 1pt NSSplitView dividers ride between the columns.
     static let splitDividers: CGFloat = 2
+
+    /// Bottom reading-pane layout (the list stacked over the reader). The list
+    /// row's minimum height: search bar (toolbarHeight) + filter bar + footer
+    /// + at least one summary-height row.
+    static let listPaneMin: CGFloat = 180
+    /// The window-min reservation for a usable reader ROW below the list
+    /// (toolbar + a few lines of content) — the vertical sibling of
+    /// `readerRoom`. The list-height drag clamps against it.
+    static let readerRoomHeight: CGFloat = 220
     /// The window floor. NOT the sum of the three column minimums: macOS 26's
     /// split view cannot compress a live column (runtime ideal changes are
     /// ignored; external metric/frame writes get clobbered), so three-column
@@ -466,6 +495,11 @@ enum WindowFloors {
 /// `.frame(minWidth:)` is only a hint on the content).
 private struct WindowStatePersistence: NSViewRepresentable {
     let name: String
+    /// Namespaces the SPLIT autosave names (not the window frame's) by the
+    /// reading-pane layout: the split hierarchy differs per layout, and the
+    /// positional paths would otherwise restore one layout's divider positions
+    /// onto the other's splits.
+    let splitNamespace: String
     func makeNSView(context: Context) -> NSView { let v = NSView(); apply(from: v); return v }
     func updateNSView(_ nsView: NSView, context: Context) { apply(from: nsView) }
 
@@ -496,7 +530,7 @@ private struct WindowStatePersistence: NSViewRepresentable {
         guard let view else { return }
         if let split = view as? NSSplitView {
             if (split.autosaveName ?? "").isEmpty {
-                split.autosaveName = "\(name).\(path)"   // stable per hierarchy position
+                split.autosaveName = "\(name).\(splitNamespace).\(path)"   // stable per hierarchy position + layout
             }
             if let controller = split.delegate as? NSSplitViewController {
                 configureColumns(controller)
@@ -542,20 +576,21 @@ private struct WindowStatePersistence: NSViewRepresentable {
     }
 }
 
-/// Reports the window's content width via the NSWindow resize notification, so the
-/// inspector's max can scale with the window WITHOUT a GeometryReader in the layout
-/// tree (which mutated @State mid-layout and jolted the split view on every reader load).
-/// Fires only on real window resizes; the callback is dispatched async so it never
-/// mutates SwiftUI state inside a layout pass.
-private struct WindowWidthReader: NSViewRepresentable {
-    var onChange: (CGFloat) -> Void
+/// Reports the window's content size via the NSWindow resize notification, so the
+/// inspector's max (and the bottom layout's list-height clamp) can scale with the
+/// window WITHOUT a GeometryReader in the layout tree (which mutated @State
+/// mid-layout and jolted the split view on every reader load). Fires only on real
+/// window resizes; the callback is dispatched async so it never mutates SwiftUI
+/// state inside a layout pass.
+private struct WindowSizeReader: NSViewRepresentable {
+    var onChange: (CGSize) -> Void
     func makeNSView(context: Context) -> NSView {
         let v = Tracker(); v.onChange = onChange; return v
     }
     func updateNSView(_ nsView: NSView, context: Context) { (nsView as? Tracker)?.onChange = onChange }
 
     final class Tracker: NSView {
-        var onChange: ((CGFloat) -> Void)?
+        var onChange: ((CGSize) -> Void)?
         private var observer: NSObjectProtocol?
         override func viewDidMoveToWindow() {
             super.viewDidMoveToWindow()
@@ -567,49 +602,17 @@ private struct WindowWidthReader: NSViewRepresentable {
             ) { [weak self] _ in self?.report(window) }
         }
         private func report(_ window: NSWindow) {
-            let w = window.contentLayoutRect.width
-            guard w > 1 else { return }
-            DispatchQueue.main.async { [weak self] in self?.onChange?(w) }   // out of the layout pass
+            let s = window.contentLayoutRect.size
+            guard s.width > 1 else { return }
+            DispatchQueue.main.async { [weak self] in self?.onChange?(s) }   // out of the layout pass
         }
         deinit { if let observer { NotificationCenter.default.removeObserver(observer) } }
     }
 }
 
-/// The drag handle between the reader and the assistant panel. Dragging LEFT widens the
-/// panel (compressing the reader); RIGHT narrows it. Writes the persisted `pmInspectorWidth`
-/// directly, clamped to `bounds` (min .. the width that leaves the reader its floor). An
-/// AppKit view so the resize cursor is a real cursor RECT — SwiftUI's `.onHover` + NSCursor
-/// push/pop is unreliable next to the WKWebView reader (the cursor didn't change).
-/// Shared drag-to-resize handle for sibling panels (assistant inspector,
-/// template builder): an AppKit cursor-RECT view — SwiftUI onHover push/pop
-/// is unreliable beside a WKWebView (the 0.0.37 layout-saga lesson).
-struct InspectorResizeHandle: NSViewRepresentable {
-    @Binding var width: Double
-    let bounds: ClosedRange<CGFloat>
-
-    func makeNSView(context: Context) -> NSView { HandleView() }
-    func updateNSView(_ nsView: NSView, context: Context) {
-        guard let v = nsView as? HandleView else { return }
-        v.readWidth = { CGFloat(width) }
-        v.writeWidth = { width = Double(min(max($0, bounds.lowerBound), bounds.upperBound)) }
-    }
-
-    final class HandleView: NSView {
-        var readWidth: (() -> CGFloat)?
-        var writeWidth: ((CGFloat) -> Void)?
-        private var anchorX: CGFloat = 0
-        private var anchorW: CGFloat = 0
-
-        override func resetCursorRects() { addCursorRect(bounds, cursor: .resizeLeftRight) }
-        override func mouseDown(with e: NSEvent) {
-            anchorX = e.locationInWindow.x
-            anchorW = readWidth?() ?? 0
-        }
-        override func mouseDragged(with e: NSEvent) {
-            writeWidth?(anchorW - (e.locationInWindow.x - anchorX))   // drag left → wider
-        }
-    }
-}
+// The drag handle between sibling panes lives in UI/PaneResizeHandle.swift
+// (axis-generic: the assistant inspector + template builder use `.width`, the
+// bottom reading-pane layout uses `.height`).
 
 /// Three-pane root: Sidebar | MessageList | Reader. Compose is a sheet.
 struct RootView: View {
@@ -650,13 +653,36 @@ struct RootView: View {
     /// Persisted inspector width. Same mechanism: without it the inspector always reopened
     /// at the fixed default. Open/close is persisted separately (AppState.showAssistantDrawer).
     @AppStorage("pmInspectorWidth") private var inspectorWidth = 360.0
+    /// Where the reading pane sits (Settings ▸ Appearance): beside the list
+    /// (three columns) or below it (sidebar + a stacked list-over-reader pane).
+    @AppStorage(ReadingPaneLayout.storageKey) private var readingPaneRaw = ReadingPaneLayout.right.rawValue
+    /// Persisted list-row height for the BOTTOM layout. The vertical sibling of
+    /// `pmContentColWidth` — the two are separate on purpose: a width (320…560)
+    /// makes no sense as a height, and sharing a key would hand each layout the
+    /// other's geometry on every switch.
+    @AppStorage("pmListPaneHeight") private var listPaneHeight = 300.0
     /// Total window content width, tracked live so the inspector's max scales RELATIVE to
     /// the window. Measured on the outermost view (past the inspector) so it reflects the
     /// whole window, not the shrinking content.
     @State private var windowWidth: CGFloat = 1200
+    /// …and the height, so the bottom layout's list-height clamp scales with the
+    /// window (a height saved on a tall display must not crush the reader row on
+    /// a short one).
+    @State private var windowHeight: CGFloat = 800
+
+    private var paneLayout: ReadingPaneLayout { ReadingPaneLayout.from(readingPaneRaw) }
 
     private var clampedSidebarWidth: CGFloat { min(max(sidebarWidth, WindowFloors.sidebar), 380) }
     private var clampedListWidth: CGFloat { min(max(contentColWidth, WindowFloors.list), 560) }
+
+    /// Tallest the list row may go in the bottom layout: whatever leaves the
+    /// reader row its room. Window-relative, like the inspector's max.
+    private var listPaneMaxHeight: CGFloat {
+        max(WindowFloors.listPaneMin, windowHeight - WindowFloors.readerRoomHeight)
+    }
+    private var clampedListPaneHeight: CGFloat {
+        min(max(listPaneHeight, WindowFloors.listPaneMin), listPaneMaxHeight)
+    }
 
     /// The window width below which all three columns no longer fit (the user's
     /// sidebar + list widths plus the reader's room). macOS 26's split view will
@@ -686,6 +712,9 @@ struct RootView: View {
     /// values. A sidebar the user manually reopens below the threshold stays
     /// open until the next window resize.
     private func reconcileSidebarForWidth() {
+        // Bottom layout: two columns (sidebar ≤ 380 + the stacked pane's 380
+        // room) always fit the 1024 window floor — never auto-collapse.
+        guard paneLayout == .right else { return }
         guard windowWidth > 1 else { return }
         if columnVisibilityRaw == "all", windowWidth < sidebarFitThreshold {
             sidebarRestoreWidth = sidebarFitThreshold + 24   // +24: hysteresis
@@ -701,7 +730,11 @@ struct RootView: View {
     /// persisted widths, so they HOLD) plus the reader's floor. Reads the same values
     /// WindowStatePersistence reserves in AppKit, so SwiftUI's cap and the AppKit navContainer
     /// stop agree — the two mechanisms never fight.
-    private var reservedLeadingWidth: CGFloat { clampedSidebarWidth + clampedListWidth }
+    private var reservedLeadingWidth: CGFloat {
+        // Bottom layout: the list stacks over the reader, so only the sidebar
+        // consumes horizontal space to the inspector's left.
+        paneLayout == .bottom ? clampedSidebarWidth : clampedSidebarWidth + clampedListWidth
+    }
     /// Widest the inspector may go: whatever's left after the reserved leading width + reader
     /// floor. Window-relative, not an arbitrary cap — it grows with the window and shrinks the
     /// reader to its floor, never the columns.
@@ -774,7 +807,7 @@ struct RootView: View {
             // toggles) and any `.tint`-driven styling. Explicit `Theme.accent` reads
             // cover the rest; this catches what reads the environment tint.
             .tint(Theme.accent)
-            .background(WindowStatePersistence(name: "VireoMain"))
+            .background(WindowStatePersistence(name: "VireoMain", splitNamespace: paneLayout.rawValue))
             .task { state.startAutoSync() }   // sync on open, then on an interval
             // Scene window openers for the reader tree — it renders inside an
             // AppKit NSScrollView (HorizontalReaderScroller), where
@@ -884,11 +917,12 @@ struct RootView: View {
                 ), isNew: true)
                 .environmentObject(state)
             }
-            // Track the window's content width to cap `inspectorMaxWidth` relative to the
-            // window. Read from the NSWindow's resize notification (NOT a GeometryReader) —
-            // a GeometryReader here mutated @State mid-layout on every message-click/reader
-            // relayout, which shoved the whole split view up off the top.
-            .background(WindowWidthReader { windowWidth = $0 })
+            // Track the window's content size to cap `inspectorMaxWidth` and the bottom
+            // layout's list height relative to the window. Read from the NSWindow's resize
+            // notification (NOT a GeometryReader) — a GeometryReader here mutated @State
+            // mid-layout on every message-click/reader relayout, which shoved the whole
+            // split view up off the top.
+            .background(WindowSizeReader { windowWidth = $0.width; windowHeight = $0.height })
             // Sidebar auto-collapse: below the fit threshold the three columns
             // cannot coexist (see sidebarFitThreshold) — collapse instead of clip.
             .onChange(of: windowWidth) { reconcileSidebarForWidth() }
@@ -921,6 +955,20 @@ struct RootView: View {
                 // (see ComposeCoveredGate).
                 .modifier(ComposeCoveredGate())
             }
+        } else if paneLayout == .bottom {
+            // Bottom reading pane: sidebar column + ONE detail column holding the
+            // list stacked over the reader. The stack is a plain VStack with our
+            // own drag handle — NOT VSplitView, which shares HSplitView's
+            // re-measure loop around the self-sizing web view (see below).
+            NavigationSplitView(columnVisibility: columnVisibility) {
+                SidebarView()
+                    .navigationSplitViewColumnWidth(min: WindowFloors.sidebar, ideal: clampedSidebarWidth, max: 380)
+                    .toolbar(removing: state.showLaunchOverlay || state.showOnboarding ? .sidebarToggle : nil)
+            } detail: {
+                stackedDetail
+                    .navigationSplitViewColumnWidth(min: WindowFloors.readerRoom,
+                                                    ideal: WindowFloors.readerRoom)
+            }
         } else {
             NavigationSplitView(columnVisibility: columnVisibility) {
                 SidebarView()
@@ -952,6 +1000,56 @@ struct RootView: View {
                                                     ideal: WindowFloors.readerRoom)
             }
         }
+    }
+
+    /// The bottom layout's detail column: the message list (at its persisted,
+    /// drag-resizable height) stacked over the reader row. A plain VStack with
+    /// an explicit height + our own handle — the same shape `detailPaneContent`
+    /// uses for the assistant sibling, and for the same reason: SwiftUI's
+    /// split views re-measure around the self-sizing WKWebView and loop.
+    /// MessageListView carries its own ComposeCoveredGate; `detailPane` gates
+    /// the reader row.
+    /// The list's footer inputs, published up by MessageListView so the
+    /// SyncFooter can render at the WINDOW bottom in this layout (the
+    /// status-bar position every bottom-preview client uses).
+    @State private var listFooter: ListFooterPreference?
+
+    @ViewBuilder private var stackedDetail: some View {
+        VStack(spacing: 0) {
+            MessageListView()
+                .frame(height: clampedListPaneHeight)
+            // The pane divider, hand-drawn like every other hairline (the system
+            // split dividers are alpha-zeroed; the list's own trailing hairline
+            // is right-layout-only).
+            Rectangle()
+                .fill(Color(nsColor: .separatorColor))
+                .frame(height: 1)
+            detailPane
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                // Resize handle straddling the divider as an OVERLAY (zero layout
+                // height), so the reader row sits FLUSH against the hairline —
+                // same mounting as the assistant panel's handle.
+                .overlay(alignment: .top) {
+                    PaneResizeHandle(.height, value: $listPaneHeight,
+                                     bounds: WindowFloors.listPaneMin...listPaneMaxHeight)
+                        .frame(height: 12)
+                        .frame(maxWidth: .infinity)
+                        .offset(y: -6.5)
+                }
+            // The relocated list footer (sync status / count / Load all) as a
+            // window-bottom status bar. The binding proxies the "Load all"
+            // click back to the list's own state via the preference's closure.
+            if let f = listFooter {
+                Rectangle()
+                    .fill(Color(nsColor: .separatorColor))
+                    .frame(height: 1)
+                SyncFooter(messageCount: f.messageCount, isCapped: f.isCapped,
+                           isLoadingAll: f.isLoadingAll,
+                           loadAll: Binding(get: { f.isLoadingAll },
+                                            set: { if $0 { f.onLoadAll() } }))
+            }
+        }
+        .onPreferenceChange(ListFooterPreference.Key.self) { listFooter = $0 }
     }
 
     /// The detail column: the reader (or Query Workbench) as the flexible pane, with the
@@ -1012,8 +1110,8 @@ struct RootView: View {
                     // so the reader sits FLUSH against the separator — its toolbar rule and the
                     // empty-state divider reach it instead of stopping a handle-width short.
                     .overlay(alignment: .leading) {
-                        InspectorResizeHandle(width: $inspectorWidth,
-                                              bounds: WindowFloors.inspectorMin...inspectorMaxWidth)
+                        PaneResizeHandle(.width, value: $inspectorWidth,
+                                         bounds: WindowFloors.inspectorMin...inspectorMaxWidth)
                             .frame(width: 12)
                             .frame(maxHeight: .infinity)
                             .offset(x: -6.5)
@@ -1033,12 +1131,11 @@ struct RootView: View {
                     .transition(.opacity)
 
                 GeometryReader { geo in
-                    ComposeView(draft: draft)
+                    ComposePanelFrame(draft: draft, size: geo.size)
                         .environmentObject(state)
-                        .frame(width: min(max(geo.size.width * 0.62, 560), 880),
-                               height: geo.size.height)
-                        .frame(maxWidth: .infinity, alignment: .trailing)
-                        .shadow(color: .black.opacity(0.28), radius: 20, x: -6, y: 0)
+                        // New draft = new session: the sticky grown-width state
+                        // (ComposePanelFrame.everWide) resets with the identity.
+                        .id(draft.id)
                 }
                 .transition(.move(edge: .trailing))
                 // The compose subtree can't receive drops inside an overlay (an
@@ -1053,16 +1150,26 @@ struct RootView: View {
         }
     }
 
-    /// One "Sending — Undo" toast per held send, stacked oldest-on-top.
+    /// One "Sending — Undo" toast per held send, stacked oldest-on-top —
+    /// plus the Send Later booking ceremony, which shares the slot (both are
+    /// "your send is handled" capsules).
     @ViewBuilder private var sendToasts: some View {
-        if !state.pendingSends.isEmpty {
+        if !state.pendingSends.isEmpty || state.scheduledToast != nil {
             VStack(spacing: 8) {
                 ForEach(state.pendingSends) { pending in
                     SendToast(pending: pending, onUndo: { state.undoSend(pending) })
                 }
+                if let booked = state.scheduledToast {
+                    ScheduledSendToast(info: booked)
+                        .transition(.move(edge: .bottom).combined(with: .opacity))
+                }
             }
             .padding(.bottom, 24)
             .transition(.move(edge: .bottom).combined(with: .opacity))
+            // Animated HERE, not on the root chain — that chain is at the
+            // type-checker's limit (one more link failed to type-check).
+            .animation(.spring(response: 0.32, dampingFraction: 0.86),
+                       value: state.scheduledToast?.id)
         }
     }
 
@@ -1095,5 +1202,8 @@ private struct RootSheets: ViewModifier {
             // DNS-blocked unsubscribe hand-off (Pi-hole & friends). The host
             // observes the UnsubscribeEngine from the environment.
             .background { UnsubscribeBlockedSheetHost() }
+            // The abuse-report review sheet (0.0.57), on its own node for the
+            // same reason — one sheet-family modifier per node.
+            .background { AbuseReportSheetHost() }
     }
 }

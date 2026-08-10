@@ -41,3 +41,39 @@ struct SendToast: View {
         return "\(subject) sent!"
     }
 }
+
+/// The Send Later booking ceremony (STYLEGUIDE ▸ Toasts): the composer closes
+/// with no other confirmation, so this capsule lands in the bottom overlay
+/// with a stroke-drawn check — "Sending later — 5:00 PM". No action button;
+/// `AppState.scheduleSend` auto-dismisses it (~2.5s).
+struct ScheduledSendToast: View {
+    let info: AppState.ScheduledToast
+
+    var body: some View {
+        HStack(spacing: 10) {
+            // Delayed past the toast's own entry spring (~0.32s) so the
+            // stroke visibly draws AFTER the capsule lands.
+            CheckmarkDraw(drawn: true, tint: Theme.accent, delay: 0.35)
+                .frame(width: 13, height: 13)
+            Text(title)
+                .font(.callout)
+                .foregroundStyle(.primary)
+                .lineLimit(1)
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 9)
+        .background(
+            Capsule(style: .continuous)
+                .fill(.regularMaterial)
+                .overlay(Capsule(style: .continuous).strokeBorder(Color(nsColor: .separatorColor), lineWidth: 0.5))
+        )
+        .shadow(color: .black.opacity(0.18), radius: 12, x: 0, y: 4)
+    }
+
+    private var title: String {
+        let sameDay = Calendar.current.isDateInToday(info.fireDate)
+        let when = info.fireDate.formatted(date: sameDay ? .omitted : .abbreviated,
+                                           time: .shortened)
+        return "Sending later — \(when)"
+    }
+}

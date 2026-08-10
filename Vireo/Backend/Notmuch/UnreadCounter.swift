@@ -13,6 +13,7 @@ final class UnreadCounter: ObservableObject {
     @Published private(set) var groupUnread: [String: Int] = [:]
     @Published private(set) var accountUnread: [String: Int] = [:]
     @Published private(set) var savedSearchUnread: [String: Int] = [:]   // nest name → unread
+    @Published private(set) var kindUnread: [String: Int] = [:]          // Flock kind slug → unread
     /// Snoozed THREAD total (not unread — snoozed mail is usually read):
     /// shows the conditional sidebar row + its badge.
     @Published private(set) var snoozedCount = 0
@@ -26,6 +27,7 @@ final class UnreadCounter: ObservableObject {
         var groups: [MailGroup]
         var accounts: [Account]
         var nests: [SavedSearch]
+        var countKinds = false   // Flocks only count when the assistant is configured
     }
 
     struct Hooks {
@@ -81,6 +83,19 @@ final class UnreadCounter: ObservableObject {
             }
             guard !Task.isCancelled else { return }
             if savedSearchUnread != nestOut { savedSearchUnread = nestOut }
+            // Flocks badge like all-mail nests — unread per kind, Trash/Spam/Sent
+            // excluded. Skipped entirely when the assistant is off (no kind tags exist).
+            var kindOut: [String: Int] = [:]
+            if scope.countKinds {
+                for kind in MailKind.flocks {
+                    if Task.isCancelled { return }
+                    let base = "tag:\(kind.tag)"
+                    let scopeClause = hooks.allMailExclusion(base).map { " and \($0)" } ?? ""
+                    kindOut[kind.rawValue] = (try? await notmuch.count(.freeText("\(base)\(scopeClause) and tag:unread"), output: .threads, lane: .background)) ?? 0
+                }
+            }
+            guard !Task.isCancelled else { return }
+            if kindUnread != kindOut { kindUnread = kindOut }
             let snoozed = (try? await notmuch.count(.tag("snoozed"), output: .threads, lane: .background)) ?? 0
             guard !Task.isCancelled else { return }
             if snoozedCount != snoozed { snoozedCount = snoozed }
