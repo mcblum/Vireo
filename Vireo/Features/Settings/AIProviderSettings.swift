@@ -40,17 +40,33 @@ struct AIProvidersSection: View {
                         }
                     }
                 } trailing: {
+                    // ONE default, set from the row (owner correction: a
+                    // per-sheet checkbox read as many defaults being possible).
+                    if draft.defaultProviderID != provider.id, provider.isReady {
+                        Button { setDefault(provider.id) } label: {
+                            Text("Set as Default")
+                                .font(.caption2.weight(.semibold))
+                                .padding(.horizontal, 7).padding(.vertical, 2)
+                                .background(Capsule().fill(Theme.accent.opacity(0.15)))
+                                .foregroundStyle(Theme.accent)
+                        }
+                        .buttonStyle(.plain)
+                        .help("Make this the default engine for every AI task")
+                    }
                     Button { remove(provider.id) } label: {
                         Image(systemName: "minus.circle.fill").foregroundStyle(.secondary)
                     }
                     .buttonStyle(.borderless)
                     .help("Remove this provider")
                 }
+                .listRowInsets(EdgeInsets(top: 2, leading: 6, bottom: 2, trailing: 6))
             }
             if draft.providers.isEmpty {
                 Text("No providers yet.").font(.caption).foregroundStyle(.tertiary)
             }
 
+            // The house add button (Add Account / Add Signature chrome) — it
+            // opens the kind menu, but reads as a regular button.
             Menu {
                 ForEach(AIProviderKind.allCases) { kind in
                     Button(kind.title) { add(kind) }
@@ -62,7 +78,7 @@ struct AIProvidersSection: View {
             .disabled(!draft.enabled)
         } header: {
             HStack(spacing: 5) {
-                Text("AI Providers")
+                Text("AI providers")
                 Tip("The engines the AI assistant can use: on-device Apple Intelligence, an Ollama box, any OpenAI-compatible endpoint, or the Claude API. To judge, summarize, or draft, the AI reads each message's sender, subject, and an excerpt of its text — on-device that never leaves the Mac; a server provider receives exactly that and nothing else. API keys live in the macOS Keychain.",
                     icon: "cpu",
                     link: ("Privacy policy", URL(string: "https://dearvireo.com/privacy.html")!))
@@ -70,9 +86,8 @@ struct AIProvidersSection: View {
         }
         .sheet(item: $editing) { provider in
             AIProviderEditor(provider: provider,
-                             isDefault: draft.defaultProviderID == provider.id,
-                             onSave: { saved, makeDefault in
-                                 save(saved, makeDefault: makeDefault)
+                             onSave: { saved in
+                                 save(saved)
                                  editing = nil
                              },
                              onCancel: {
@@ -80,6 +95,11 @@ struct AIProvidersSection: View {
                                  editing = nil
                              })
         }
+    }
+
+    private func setDefault(_ id: UUID) {
+        draft.defaultProviderID = id
+        commit()
     }
 
     private func capsule(_ text: String, tint: Color) -> some View {
@@ -99,14 +119,9 @@ struct AIProvidersSection: View {
         editing = p
     }
 
-    private func save(_ provider: AIProvider, makeDefault: Bool) {
+    private func save(_ provider: AIProvider) {
         if let idx = draft.providers.firstIndex(where: { $0.id == provider.id }) {
             draft.providers[idx] = provider
-        }
-        if makeDefault {
-            draft.defaultProviderID = provider.id
-        } else if draft.defaultProviderID == provider.id {
-            draft.defaultProviderID = nil
         }
         newlyAdded = false
         commit()
@@ -139,11 +154,20 @@ struct AIAssignmentsSection: View {
                    noneLabel: "Default engine")
             picker("Summaries", selection: $draft.summaryProviderID,
                    noneLabel: "Default engine")
-            HStack(spacing: 6) {
-                picker("Compose assist", selection: $draft.composeProviderID,
-                       noneLabel: "Default engine")
-                Tip("Writing is harder than screening — the small on-device model that classifies spam acceptably measurably fumbles rewrites. Point Compose assist at a stronger engine without moving anything else.", icon: "sparkles")
+            // The ⓘ rides the LABEL, not the control (owner correction).
+            Picker(selection: Binding(get: { draft.composeProviderID },
+                                      set: { draft.composeProviderID = $0; commit() })) {
+                Text("Default engine").tag(UUID?.none)
+                ForEach(draft.providers) { p in
+                    Text(p.displayName).tag(UUID?.some(p.id))
+                }
+            } label: {
+                HStack(spacing: 5) {
+                    Text("Compose assist")
+                    Tip("Writing is harder than screening — the small on-device model that classifies spam acceptably measurably fumbles rewrites. Point Compose assist at a stronger engine without moving anything else.", icon: "sparkles")
+                }
             }
+            .disabled(!draft.enabled)
         } header: {
             HStack(spacing: 5) {
                 Text("Engine assignments")
@@ -171,12 +195,10 @@ struct AIAssignmentsSection: View {
 /// endpoint, with a free-text fallback while the list is unavailable.
 private struct AIProviderEditor: View {
     let provider: AIProvider
-    let isDefault: Bool
-    var onSave: (AIProvider, _ makeDefault: Bool) -> Void
+    var onSave: (AIProvider) -> Void
     var onCancel: () -> Void
 
     @State private var working: AIProvider
-    @State private var makeDefault: Bool
     @State private var apiKey = ""
     @State private var keyLoaded = false
     @State private var models: [String] = []
@@ -184,14 +206,12 @@ private struct AIProviderEditor: View {
     @State private var testing = false
     @State private var testResult: String?
 
-    init(provider: AIProvider, isDefault: Bool,
-         onSave: @escaping (AIProvider, Bool) -> Void, onCancel: @escaping () -> Void) {
+    init(provider: AIProvider,
+         onSave: @escaping (AIProvider) -> Void, onCancel: @escaping () -> Void) {
         self.provider = provider
-        self.isDefault = isDefault
         self.onSave = onSave
         self.onCancel = onCancel
         _working = State(initialValue: provider)
-        _makeDefault = State(initialValue: isDefault)
     }
 
     var body: some View {
@@ -252,7 +272,6 @@ private struct AIProviderEditor: View {
                         }
                     }
                 }
-                Toggle("Default engine for the assistant", isOn: $makeDefault)
             }
             .formStyle(.columns)
 
@@ -270,7 +289,7 @@ private struct AIProviderEditor: View {
                     if working.kind.usesAPIKey {
                         AIProviderKeyStore.write(apiKey, for: working.id)
                     }
-                    onSave(working, makeDefault)
+                    onSave(working)
                 }
                 .buttonStyle(.borderedProminent)
                 .keyboardShortcut(.defaultAction)
