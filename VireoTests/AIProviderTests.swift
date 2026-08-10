@@ -27,9 +27,60 @@ final class AIProviderTests: XCTestCase {
     // MARK: - Resolution
 
     func testNoProvidersFallsBackToBuiltInEngine() {
-        let c = baseConfig()
+        var c = baseConfig()
+        c.providers = []   // a cleared roster must not strand the assistant
         XCTAssertEqual((c.makeClient() as? LLMClient)?.model, "small")
         XCTAssertEqual((c.makeClient() as? LLMClient)?.baseURL, "http://ollama.local:11434")
+    }
+
+    // MARK: - Legacy-engine migration
+
+    func testFreshConfigAlwaysListsAppleIntelligence() {
+        let c = LLMConfig()
+        XCTAssertEqual(c.providers.map(\.kind), [.appleIntelligence])
+        // No engine was ever chosen — the default stays unset so a fresh
+        // config remains dormant even when the toggle is flipped on.
+        XCTAssertNil(c.defaultProviderID)
+    }
+
+    func testLegacyAPIEngineMigratesToServerDefault() throws {
+        let json = #"{"enabled":true,"baseURL":"http://x:11434","model":"m"}"#
+        let c = try JSONDecoder().decode(LLMConfig.self, from: Data(json.utf8))
+        XCTAssertEqual(c.providers.map(\.kind), [.appleIntelligence, .ollama])
+        XCTAssertEqual(c.defaultProviderID, LLMConfig.migratedServerProviderID)
+        XCTAssertEqual((c.makeClient() as? LLMClient)?.model, "m")
+        XCTAssertTrue(c.isConfigured)
+    }
+
+    func testLegacyAppleEngineMigratesToAppleDefault() throws {
+        let json = #"{"enabled":true,"backend":"appleIntelligence","baseURL":"http://x:11434","model":"m"}"#
+        let c = try JSONDecoder().decode(LLMConfig.self, from: Data(json.utf8))
+        XCTAssertEqual(c.defaultProviderID, LLMConfig.migratedAppleProviderID)
+        // The old server rides along as a listed (non-default) provider.
+        XCTAssertTrue(c.providers.contains { $0.kind == .ollama && $0.baseURL == "http://x:11434" })
+    }
+
+    func testLegacyDormantConfigStaysDormantAfterMigration() throws {
+        let json = #"{"enabled":true,"baseURL":"","model":"m"}"#
+        let c = try JSONDecoder().decode(LLMConfig.self, from: Data(json.utf8))
+        XCTAssertNil(c.defaultProviderID)
+        XCTAssertFalse(c.isConfigured)
+    }
+
+    func testLegacySummaryModelBecomesItsOwnProvider() throws {
+        let json = #"{"enabled":true,"baseURL":"http://x:11434","model":"m","summaries":true,"summaryModel":"tiny"}"#
+        let c = try JSONDecoder().decode(LLMConfig.self, from: Data(json.utf8))
+        XCTAssertEqual(c.summaryProviderID, LLMConfig.migratedSummaryProviderID)
+        XCTAssertEqual((c.makeSummaryClient() as? LLMClient)?.model, "tiny")
+    }
+
+    func testSavedRosterIsAuthoritativeOverMigration() throws {
+        var c = baseConfig()
+        let p = ollamaProvider()
+        c.providers = [p]
+        c.defaultProviderID = p.id
+        let back = try JSONDecoder().decode(LLMConfig.self, from: JSONEncoder().encode(c))
+        XCTAssertEqual(back.providers, [p])   // no synthesized entries appended
     }
 
     func testDefaultProviderCarriesEveryUnassignedTask() {
@@ -214,14 +265,6 @@ final class AIProviderTests: XCTestCase {
         XCTAssertEqual(back.providers, [p])
         XCTAssertEqual(back.defaultProviderID, p.id)
         XCTAssertEqual(back.composeProviderID, p.id)
-    }
-
-    func testLegacyConfigDecodesWithNoProviders() throws {
-        let json = #"{"enabled":true,"baseURL":"http://x","model":"m"}"#
-        let c = try JSONDecoder().decode(LLMConfig.self, from: Data(json.utf8))
-        XCTAssertTrue(c.providers.isEmpty)
-        XCTAssertNil(c.defaultProviderID)
-        XCTAssertNil(c.detectionProviderID)
     }
 
     func testConfigJSONNeverCarriesAPIKeys() throws {

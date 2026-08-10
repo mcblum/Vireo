@@ -8,7 +8,7 @@ struct SettingsView: View {
         case templates = "Templates"
         case appearance = "Appearance", updates = "Updates"
         case spam = "Spam", subscriptions = "Subscriptions"
-        case assistant = "Assistant", workflows = "Workflows"
+        case assistant = "AI Assistant", workflows = "Workflows"
         case notifications = "Notifications", mcp = "MCP"
         case backups = "Backups"
         case diagnostics = "Diagnostics", advanced = "Advanced"
@@ -150,7 +150,7 @@ private struct SpamSettings: View {
                         Spacer(minLength: 8)
                         Button(state.llm.enabled ? "Configure…" : "Set Up…") { openAssistant() }
                     }
-                    Tip("A local AI assistant can catch phishing and scams the Bayesian filter misses, on top of the filter above.", icon: "sparkles")
+                    Tip("The AI assistant can catch phishing and scams the Bayesian filter misses, on top of the filter above.", icon: "sparkles")
                 }
             }
         }
@@ -396,11 +396,6 @@ private struct AssistantSettings: View {
     var openSpam: () -> Void
     @State private var draft = LLMConfig.default
     @State private var loaded = false
-    @State private var testing = false
-    @State private var status: String?
-    /// Probed once per pane appearance — availability can change (the user
-    /// flips Apple Intelligence on in System Settings and comes back).
-    @State private var aiAvailability = AppleIntelligenceAvailability.probe()
 
     var body: some View {
         Form {
@@ -409,106 +404,19 @@ private struct AssistantSettings: View {
                 // .listRowSeparator, so a sibling-row tip always draws a
                 // hairline above itself. (Same pattern for every tip below.)
                 VStack(alignment: .leading, spacing: 6) {
-                    Toggle("Enable local AI assistant", isOn: $draft.enabled)
+                    Toggle("Enable AI Assistant", isOn: $draft.enabled)
                         .onChange(of: draft.enabled) { commit() }
-                    Tip("Optional. Reads message intent with a local model — on-device via Apple Intelligence, or a server you run (Ollama). Off by default; mail content never goes to any third party. Every decision is recorded in the Assistant view.", icon: "sparkles")
+                    Tip("Optional. Reads message intent with AI — on-device Apple Intelligence, or a provider you configure below. Off by default; mail content goes nowhere until you choose an engine. Every decision is recorded in the Assistant view.", icon: "sparkles")
                 }
-                if draft.enabled, draft.backend == .api,
-                   draft.baseURL.trimmingCharacters(in: .whitespaces).isEmpty {
-                    Text("The assistant stays dormant until you enter a server URL below.")
+                if draft.enabled, !draft.isConfigured {
+                    Text("The AI assistant stays dormant until the default provider below is ready.")
                         .font(.caption).foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true)
                 }
             }
-            Section("Engine") {
-                // The picker, its availability caveats, and the per-engine
-                // privacy tip are one logical cluster — one form row.
-                VStack(alignment: .leading, spacing: 6) {
-                    Picker("Engine", selection: $draft.backend) {
-                        Text("Apple Intelligence (on-device)").tag(AssistantBackend.appleIntelligence)
-                            // Ineligible hardware can never use it — the option is off the table.
-                            .selectionDisabled(aiAvailability == .deviceNotEligible
-                                               || aiAvailability == .osTooOld)
-                        Text("API endpoint (Ollama-compatible)").tag(AssistantBackend.api)
-                    }
-                    .pickerStyle(.radioGroup)
-                    .onChange(of: draft.backend) { commit(); status = nil }
-                    // Availability problems only — the happy path speaks through the tip below.
-                    if aiAvailability != .available {
-                        Text(aiAvailability.explanation)
-                            .font(.caption)
-                            .foregroundStyle(Color.orange)
-                            .fixedSize(horizontal: false, vertical: true)
-                    }
-                    // Eligible but switched off: hand the user the exact door.
-                    if aiAvailability == .notEnabled {
-                        Button("Enable Apple Intelligence in System Settings…") {
-                            let pane = URL(string: "x-apple.systempreferences:com.apple.Siri-Settings.extension")!
-                            NSWorkspace.shared.open(pane)
-                        }
-                    }
-                    // What actually gets shared, per engine — the privacy fact users
-                    // deserve to see exactly where they make the choice.
-                    if draft.backend == .appleIntelligence {
-                        Tip("To judge and summarize mail, the assistant reads each message's sender, subject, and an excerpt of its text — all processed on this Mac by Apple Intelligence. Mail content never leaves your machine.",
-                            icon: "lock.shield",
-                            link: ("Privacy policy", URL(string: "https://dearvireo.com/privacy.html")!))
-                    } else {
-                        Tip("To judge and summarize mail, the assistant sends each message's sender, subject, and an excerpt of its text (plus snippets of earlier messages in a thread) to the server you configure below — and nowhere else. Use a server you trust.",
-                            icon: "network",
-                            link: ("Privacy policy", URL(string: "https://dearvireo.com/privacy.html")!))
-                    }
-                }
-                VStack(alignment: .leading, spacing: 6) {
-                    HStack {
-                        Text("Message text per scan")
-                        Spacer()
-                        TextField("", value: $draft.scanCharLimit, format: .number)
-                            .frame(width: 80)
-                            .multilineTextAlignment(.trailing)
-                            .onSubmit { commitScanLimit() }
-                        Text("characters").foregroundStyle(.secondary)
-                    }
-                    Tip("How much of each message's text one scan may include. The default (\(LLMConfig.defaultScanCharLimit.formatted())) is sized for Apple Intelligence's on-device window; a server model with a larger context can go higher. Longer messages keep their beginning and ending (the middle is trimmed) — and if the model still reports its window overflowed, Vireo automatically retries with less.", icon: "scissors")
-                }
-                .disabled(!draft.enabled)
-            }
-            if draft.backend == .api {
-                Section("Server") {
-                    TextField("Base URL", text: $draft.baseURL, prompt: Text("https://ollama.example.com"))
-                        .onSubmit { commit() }
-                    if assistant.availableModels.isEmpty {
-                        TextField("Model", text: $draft.model, prompt: Text("qwen2.5:7b-instruct"))
-                            .onSubmit { commit() }
-                    } else {
-                        Picker("Model", selection: $draft.model) {
-                            ForEach(modelOptions, id: \.self) { Text($0).tag($0) }
-                        }
-                        .onChange(of: draft.model) { commit() }
-                    }
-                    HStack(spacing: 10) {
-                        Button("Test Connection") {
-                            commit(); Task { testing = true; status = await assistant.testLLM(); testing = false }
-                        }
-                        .disabled(testing || draft.baseURL.isEmpty)
-                        Button("Sync Models") {
-                            commit(); Task { testing = true; status = await assistant.syncLLMModels(); testing = false }
-                        }
-                        .disabled(testing || draft.baseURL.isEmpty)
-                        if testing { ProgressView().controlSize(.small) }
-                    }
-                    if let status {
-                        Text(status).font(.caption)
-                            .foregroundStyle(status.hasPrefix("Connected") || status.hasPrefix("Found") ? .green : .red)
-                            .fixedSize(horizontal: false, vertical: true)
-                    }
-                }
-            } else if let status {
-                Section {
-                    Text(status).font(.caption)
-                        .foregroundStyle(status.hasPrefix("Apple Intelligence is available") ? .green : .red)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-            }
+            // The engine roster + per-task assignments — directly under the
+            // enable toggle (owner ruling 2026-08-10: Apple Intelligence is a
+            // listed provider like any other; no separate Engine section).
+            AIProvidersSection(draft: $draft, commit: commit)
             // Cross-link to spam: the assistant's job today is backing spam
             // detection, which only runs when spam filtering is on.
             Section("Spam & phishing detection") {
@@ -530,6 +438,19 @@ private struct AssistantSettings: View {
                         .onChange(of: draft.spamGuidance) { commit() }
                     Tip("Added verbatim to the assistant\u{2019}s prompt on every spam judgment, alongside what it learns from your Spam / Not Spam corrections. It can steer decisions, never the app\u{2019}s output format.", icon: "text.badge.checkmark")
                 }
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack {
+                        Text("Message text per scan")
+                        Spacer()
+                        TextField("", value: $draft.scanCharLimit, format: .number)
+                            .frame(width: 80)
+                            .multilineTextAlignment(.trailing)
+                            .onSubmit { commitScanLimit() }
+                        Text("characters").foregroundStyle(.secondary)
+                        Tip("How much of each message's text one scan may include. The default (\(LLMConfig.defaultScanCharLimit.formatted())) is sized for Apple Intelligence's on-device window; a server model with a larger context can go higher. Longer messages keep their beginning and ending (the middle is trimmed) — and if the model still reports its window overflowed, Vireo automatically retries with less.", icon: "scissors")
+                    }
+                }
+                .disabled(!draft.enabled)
                 Button("Open Spam settings") { openSpam() }
             }
 
@@ -550,30 +471,15 @@ private struct AssistantSettings: View {
                         Tip("Added verbatim to the prompt behind every summary \u{2014} use it for phrasing, length, what to always include. Vireo\u{2019}s core rules (one line, no spam-analysis language, facts only) still apply on top. Takes effect on newly generated summaries; use Re-summarize in the reader to refresh an old one.", icon: "paintbrush.pointed")
                     }
                 }
-                if draft.summaries, draft.backend == .api {
-                    VStack(alignment: .leading, spacing: 6) {
-                        if assistant.availableModels.isEmpty {
-                            TextField("Summary model", text: $draft.summaryModel,
-                                      prompt: Text("(same as detection model)"))
-                                .onSubmit { commit() }
-                                .disabled(!draft.enabled)
-                        } else {
-                            Picker("Summary model", selection: $draft.summaryModel) {
-                                Text("Same as detection model").tag("")
-                                ForEach(summaryModelOptions, id: \.self) { Text($0).tag($0) }
-                            }
-                            .onChange(of: draft.summaryModel) { commit() }
-                            .disabled(!draft.enabled)
-                        }
-                        Tip("Optional — summarize with a cheaper/faster model while spam detection keeps using the model above. “Same as detection model” keeps summaries free (one combined call); a different model adds a second call per scanned message.", icon: "cpu")
-                    }
-
+                if draft.summaries {
+                    // Engine choice for summaries lives in AI Providers above
+                    // (the legacy per-model picker migrated into the roster).
                     VStack(alignment: .leading, spacing: 6) {
                         HStack(spacing: 10) {
                             Button("Summarize 20 most recent") {
                                 commit(); Task { await assistant.summarizeRecent(count: 20) }
                             }
-                            .disabled(assistant.llmBusy || !draft.enabled || draft.baseURL.isEmpty)
+                            .disabled(assistant.llmBusy || !draft.isConfigured)
                             if assistant.llmSummarizing {
                                 ProgressView().controlSize(.small)
                                 Text("Summarizing…").font(.caption).foregroundStyle(.secondary)
@@ -583,12 +489,6 @@ private struct AssistantSettings: View {
                     }
                 }
             }
-
-            // Named engines + per-task assignments (compose assist included).
-            // The compose engine is independently steerable because writing
-            // is harder than screening (2026-08-10 harness) — see the
-            // section's own tips.
-            AIProvidersSection(draft: $draft, commit: commit)
 
             // How the assistant acts on its verdicts.
             Section("Mode") {
@@ -609,7 +509,7 @@ private struct AssistantSettings: View {
                             state.requestedAssistantPane = .recentActivity
                             Task { await assistant.previewLLM(count: 20) }
                         }
-                        .disabled(assistant.llmBusy || !draft.enabled || draft.baseURL.isEmpty)
+                        .disabled(assistant.llmBusy || !draft.isConfigured)
                         if assistant.llmPreviewing {
                             ProgressView().controlSize(.small)
                             Text("Reviewing…").font(.caption).foregroundStyle(.secondary)
@@ -630,17 +530,7 @@ private struct AssistantSettings: View {
         }
         .formStyle(.grouped)
         .padding()
-        .onAppear { if !loaded { draft = state.llm; loaded = true }; aiAvailability = .probe() }
-        // Live availability: the user is typically flipping Apple Intelligence
-        // on in System Settings RIGHT NOW (or waiting out its model download) —
-        // reflect the change without making them leave and re-enter the pane.
-        .task {
-            while !Task.isCancelled {
-                try? await Task.sleep(for: .seconds(2))
-                let now = AppleIntelligenceAvailability.probe()
-                if now != aiAvailability { aiAvailability = now }
-            }
-        }
+        .onAppear { if !loaded { draft = state.llm; loaded = true } }
         .onDisappear { commit() }
     }
 
@@ -654,19 +544,6 @@ private struct AssistantSettings: View {
         commit()
     }
 
-    /// Synced models, always including the current selection so the picker can
-    /// display a model that isn't in the fetched list (e.g. before a sync).
-    private var modelOptions: [String] {
-        guard !draft.model.isEmpty, !assistant.availableModels.contains(draft.model) else { return assistant.availableModels }
-        return [draft.model] + assistant.availableModels
-    }
-
-    /// Summary-model choices — the synced models, plus the current summary model if it
-    /// isn't in that list (so a hand-set value still shows). "Same" is a separate "" tag.
-    private var summaryModelOptions: [String] {
-        guard !draft.summaryModel.isEmpty, !assistant.availableModels.contains(draft.summaryModel) else { return assistant.availableModels }
-        return [draft.summaryModel] + assistant.availableModels
-    }
 }
 
 // MARK: - Accounts (GUI)

@@ -1,6 +1,7 @@
 import SwiftUI
+import AppKit
 
-/// Settings ▸ Assistant ▸ AI Providers: the named-engine roster and the
+/// Settings ▸ AI Assistant ▸ AI Providers: the named-engine roster and the
 /// per-task assignments. The built-in assistant engine (the Engine section
 /// above this one) stays the zero-setup path; providers added here are
 /// ADDITIONAL engines — more Ollama boxes, OpenAI-compatible endpoints, the
@@ -15,10 +16,6 @@ struct AIProvidersSection: View {
 
     var body: some View {
         Section("AI Providers") {
-            VStack(alignment: .leading, spacing: 6) {
-                Tip("Extra engines beyond the assistant engine above — another Ollama box, any OpenAI-compatible endpoint, or the Claude API. Each task below can use the default engine or its own. Keys are stored in the macOS Keychain, and nothing is ever sent to a provider until you point a task at it.", icon: "cpu")
-            }
-
             ForEach($draft.providers) { $provider in
                 AIProviderRow(provider: $provider,
                               isDefault: draft.defaultProviderID == provider.id,
@@ -27,23 +24,30 @@ struct AIProvidersSection: View {
                               remove: { remove(provider.id) })
             }
 
-            Menu("Add Provider…") {
-                ForEach(AIProviderKind.allCases) { kind in
-                    Button(kind.title) { add(kind) }
+            HStack(spacing: 6) {
+                Menu("Add Provider…") {
+                    ForEach(AIProviderKind.allCases) { kind in
+                        Button(kind.title) { add(kind) }
+                    }
                 }
+                .fixedSize()
+                .disabled(!draft.enabled)
+                Tip("On-device Apple Intelligence, another Ollama box, any OpenAI-compatible endpoint, or the Claude API. To judge, summarize, or draft, the AI reads each message's sender, subject, and an excerpt of its text — on-device that never leaves the Mac; a server provider receives exactly that and nothing else. API keys live in the macOS Keychain.",
+                    icon: "cpu",
+                    link: ("Privacy policy", URL(string: "https://dearvireo.com/privacy.html")!))
             }
-            .fixedSize()
-            .disabled(!draft.enabled)
 
             taskPicker("Default engine", selection: $draft.defaultProviderID,
-                       noneLabel: "Built-in assistant engine")
+                       noneLabel: "None — assistant dormant")
             taskPicker("Spam & screening", selection: $draft.detectionProviderID,
                        noneLabel: "Default engine")
             taskPicker("Summaries", selection: $draft.summaryProviderID,
                        noneLabel: "Default engine")
-            taskPicker("Compose assist", selection: $draft.composeProviderID,
-                       noneLabel: "Default engine")
-            Tip("Writing is harder than screening — the small on-device model that classifies spam acceptably measurably fumbles rewrites. Point Compose assist at a stronger engine without moving anything else.", icon: "sparkles")
+            HStack(spacing: 6) {
+                taskPicker("Compose assist", selection: $draft.composeProviderID,
+                           noneLabel: "Default engine")
+                Tip("Writing is harder than screening — the small on-device model that classifies spam acceptably measurably fumbles rewrites. Point Compose assist at a stronger engine without moving anything else.", icon: "sparkles")
+            }
         }
     }
 
@@ -124,8 +128,17 @@ struct AIProviderRow: View {
                         }
                 }
                 if provider.kind == .appleIntelligence {
-                    Text(AppleIntelligenceAvailability.probe().explanation)
-                        .font(.caption).foregroundStyle(.secondary)
+                    let availability = AppleIntelligenceAvailability.probe()
+                    Text(availability.explanation)
+                        .font(.caption)
+                        .foregroundStyle(availability == .available ? Color.secondary : Color.orange)
+                    // Eligible but switched off: hand the user the exact door.
+                    if availability == .notEnabled {
+                        Button("Enable Apple Intelligence in System Settings…") {
+                            let pane = URL(string: "x-apple.systempreferences:com.apple.Siri-Settings.extension")!
+                            NSWorkspace.shared.open(pane)
+                        }
+                    }
                 }
                 HStack(spacing: 10) {
                     Button("Test") { runTest() }

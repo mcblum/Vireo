@@ -116,6 +116,68 @@ struct LLMConfig: Codable, Equatable {
     var summaryProviderID: UUID? = nil
     var composeProviderID: UUID? = nil
 
+    /// Deterministic ids for providers synthesized from the legacy engine
+    /// fields, so re-running the migration before the first save can't churn
+    /// identities (and task assignments stay stable across launches).
+    static let migratedAppleProviderID = UUID(uuidString: "A11E0000-0000-4000-8000-000000000001")!
+    static let migratedServerProviderID = UUID(uuidString: "A11E0000-0000-4000-8000-000000000002")!
+    static let migratedSummaryProviderID = UUID(uuidString: "A11E0000-0000-4000-8000-000000000003")!
+    static let migratedComposeProviderID = UUID(uuidString: "A11E0000-0000-4000-8000-000000000004")!
+
+    /// Express the legacy engine (`backend`/`baseURL`/`model` + the per-task
+    /// model overrides) as provider-list entries, so the Settings list always
+    /// shows Apple Intelligence plus whatever server the user had configured
+    /// (owner ruling 2026-08-10: one roster, no separate Engine section).
+    /// Runs only when `providers` is empty — a config that has saved a roster
+    /// is authoritative. Dormancy semantics are preserved exactly: the default
+    /// stays unset when the legacy engine was an API backend without a URL.
+    mutating func migrateLegacyEngineIntoProviders() {
+        guard providers.isEmpty else { return }
+        var apple = AIProvider(id: Self.migratedAppleProviderID)
+        apple.kind = .appleIntelligence
+        apple.name = "Apple Intelligence"
+        providers.append(apple)
+
+        var server: AIProvider?
+        if !baseURL.trimmingCharacters(in: .whitespaces).isEmpty {
+            var s = AIProvider(id: Self.migratedServerProviderID)
+            s.kind = .ollama
+            s.name = "Ollama"
+            s.baseURL = baseURL
+            s.model = model
+            providers.append(s)
+            server = s
+        }
+        defaultProviderID = backend == .appleIntelligence ? apple.id : server?.id
+
+        if summariesUseSeparateModel, server != nil {
+            var s = AIProvider(id: Self.migratedSummaryProviderID)
+            s.kind = .ollama
+            s.name = "Ollama — summaries"
+            s.baseURL = baseURL
+            s.model = summaryModel
+            providers.append(s)
+            summaryProviderID = s.id
+        }
+        if let legacyCompose = composeBackend {
+            if legacyCompose == .appleIntelligence {
+                composeProviderID = apple.id
+            } else if server != nil {
+                if !composeModel.isEmpty, composeModel != model {
+                    var s = AIProvider(id: Self.migratedComposeProviderID)
+                    s.kind = .ollama
+                    s.name = "Ollama — compose"
+                    s.baseURL = baseURL
+                    s.model = composeModel
+                    providers.append(s)
+                    composeProviderID = s.id
+                } else {
+                    composeProviderID = server?.id
+                }
+            }
+        }
+    }
+
     func provider(withID id: UUID?) -> AIProvider? {
         id.flatMap { pid in providers.first { $0.id == pid } }
     }
@@ -241,7 +303,7 @@ struct LLMConfig: Codable, Equatable {
         case enabled, backend, baseURL, model, spamDetection, mode, corrections, structuredCorrections, summaries, summaryModel, summaryStyle, spamGuidance, scanCharLimit, composeBackend, composeModel, providers, defaultProviderID, detectionProviderID, summaryProviderID, composeProviderID
     }
     private enum LegacyKeys: String, CodingKey { case observeOnly }   // migrate the old bool
-    init() {}
+    init() { migrateLegacyEngineIntoProviders() }   // Apple Intelligence is always listed
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         enabled = try c.decodeIfPresent(Bool.self, forKey: .enabled) ?? false
@@ -272,6 +334,7 @@ struct LLMConfig: Codable, Equatable {
         } else {
             mode = .confirmFirst
         }
+        migrateLegacyEngineIntoProviders()   // no-op once a roster has been saved
     }
 }
 
