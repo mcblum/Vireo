@@ -20,6 +20,19 @@ struct ReleaseNote: Identifiable {
 enum ReleaseNotes {
     static let all: [ReleaseNote] = [
         ReleaseNote(
+            version: "0.0.65",
+            date: "August 2026",
+            headline: "Writing help in your voice \u{2014} from an AI you choose",
+            changes: [
+                "The composer grew a writing assistant. The sparkles menu next to the paperclip drafts an email from a plain instruction, proofreads, translates, or rewrites your text \u{2014} friendlier, firmer, shorter, or however you ask. Everything arrives as a proposal you apply or discard: nothing ever changes your draft until you say so. And it reads the message you\u{2019}re answering, so \u{201C}reply saying I can\u{2019}t make Thursday\u{201D} actually knows what Thursday is.",
+                "Bring your own AI. Settings \u{25B8} AI Assistant now has a providers list \u{2014} Apple Intelligence on this Mac, your own Ollama server, the Claude API, or any OpenAI-compatible endpoint \u{2014} and every AI task (screening, summaries, compose, translation) can point at a different one. API keys live in the macOS Keychain, never in a config file.",
+                "Drafts can sound like you. Vireo studies your own sent mail \u{2014} on this Mac, per account, no AI call \u{2014} and distills how you write: your greeting, your sign-off, your rhythm. Writing help then matches it. You can see exactly what it learned in Settings, relearn it, route the analysis to a provider you trust instead, or switch the whole thing off.",
+                "Translate any message where it sits. Pick a language from the reader\u{2019}s translate menu and the message re-renders in place \u{2014} in a thread, just that message \u{2014} with one line above it offering the original back. Each translation is saved with the message, so it\u{2019}s never paid for twice and it\u{2019}s still there tomorrow.",
+                "The keyboard works wherever you are. R replies, E archives, # trashes, S flags, U toggles read, ! marks spam \u{2014} now from the reader, the list, anywhere in the window, not only with the list focused. The right-click menu shows each key so you can learn them as you go.",
+                "Mail Gmail cleans out of Trash and Spam after 30 days no longer shows up in Fallen \u{2014} that\u{2019}s intentional housekeeping, not a lost message.",
+                "Some formatted mail (sign-in links, receipts) rendered completely blank \u{2014} a hidden-text trick those emails use for layout was being over-cleaned. They read normally now.",
+            ]),
+        ReleaseNote(
             version: "0.0.64",
             date: "August 2026",
             headline: "Fast where you feel it \u{2014} and every link shows its hand",
