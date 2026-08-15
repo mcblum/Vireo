@@ -50,6 +50,9 @@ enum ShortcutCatalog {
                 // (codes 51/117) and the reader's delete monitor
                 // (ReaderView.handleDeleteKey — trashes the focused message).
                 ShortcutEntry(action: "Trash", keys: "# / ⌫"),
+                // handleTriageChar "!" — context-aware via the MessageActions
+                // oracle: rescues in spam views, marks everywhere else.
+                ShortcutEntry(action: "Mark as spam / rescue from spam", keys: "!"),
                 ShortcutEntry(action: "Flag / unflag", keys: "S"),
                 ShortcutEntry(action: "Mark read / unread", keys: "U"),
                 ShortcutEntry(action: "Reply", keys: "R"),

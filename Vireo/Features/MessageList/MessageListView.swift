@@ -1294,6 +1294,7 @@ struct MessageListView: View {
         Button { perform(.toggleFlag, on: targets) } label: {
             Label(actions.flagToggle.label, systemImage: actions.flagToggle.systemImage)
         }
+        .keyboardShortcut("s", modifiers: [])
         // Read state: a single row gets the live toggle; a multi-select gets
         // BOTH explicit verbs — the old single toggle labeled itself from the
         // clicked row while the batched action took its own any-unread vote,
@@ -1310,6 +1311,7 @@ struct MessageListView: View {
             Button { perform(.toggleUnread, on: targets) } label: {
                 Label(actions.readToggle.label, systemImage: actions.readToggle.systemImage)
             }
+            .keyboardShortcut("u", modifiers: [])
         }
         if n == 1 {
             Divider()
@@ -1398,8 +1400,11 @@ struct MessageListView: View {
                 }
             } else {
                 Button { perform(.reply, on: targets) } label: { Label("Reply", systemImage: "arrowshape.turn.up.left") }
+                    .keyboardShortcut("r", modifiers: [])
                 Button { perform(.replyAll, on: targets) } label: { Label("Reply All", systemImage: "arrowshape.turn.up.left.2") }
+                    .keyboardShortcut("a", modifiers: [])
                 Button { perform(.forward, on: targets) } label: { Label("Forward", systemImage: "arrowshape.turn.up.right") }
+                    .keyboardShortcut("f", modifiers: [])
             }
         }
         Divider()
@@ -1454,6 +1459,7 @@ struct MessageListView: View {
         }
         Divider()
         Button { perform(.archive, on: targets) } label: { Label(actions.archiveLabel, systemImage: "archivebox") }
+            .keyboardShortcut("e", modifiers: [])
         Menu {
             MoveToFolderItems(state: state) { folder in perform(.move(folder), on: targets) }
         } label: {
@@ -1466,10 +1472,12 @@ struct MessageListView: View {
             Button { perform(.notSpam, on: targets) } label: {
                 Label(spam.label, systemImage: spam.systemImage)
             }
+            .keyboardShortcut("!", modifiers: [])
         } else {
             Button { perform(.markSpam, on: targets) } label: {
                 Label(spam.label, systemImage: spam.systemImage)
             }
+            .keyboardShortcut("!", modifiers: [])
             // The assistant flagged one of these (Flag?) or a heuristic layer
             // suspects one (Spam?) but it's still in the inbox — it's unsure,
             // so also offer to dismiss the suspicion as not spam.
@@ -1489,6 +1497,7 @@ struct MessageListView: View {
             }
         } else {
             Button(role: .destructive) { perform(.trash, on: targets) } label: { Label(actions.trashLabel, systemImage: "trash") }
+                .keyboardShortcut("#", modifiers: [])
         }
         // Manual "run on selection" (WORKFLOWS.md §3 "manual"): every eligible
         // workflow — including disabled ones, the "macro that never
@@ -1725,6 +1734,13 @@ struct MessageListView: View {
         case "r": perform(.reply, on: targets);        return true
         case "a": perform(.replyAll, on: targets);     return true
         case "f": perform(.forward, on: targets);      return true
+        case "!":
+            // Gmail's spam key, context-aware like the menu's spam slot: in a
+            // spam view the meaningful verb is the rescue (the oracle
+            // decides, so key and menu can never disagree).
+            let spam = state.messageActions(for: targets[0], count: targets.count).spamAction
+            perform(spam.isRescue ? .notSpam : .markSpam, on: targets)
+            return true
         default:  return false
         }
     }
