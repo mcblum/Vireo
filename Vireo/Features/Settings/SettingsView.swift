@@ -506,6 +506,8 @@ private struct AssistantSettings: View {
             AIProvidersSection(draft: $draft, commit: commit)
             AIAssignmentsSection(draft: $draft, commit: commit)
 
+            WritingStyleSection(draft: $draft, commit: commit)
+
             // Score the configured model on the labeled Flock corpus, live —
             // the same ground truth the FlockClassificationEval test uses, so a
             // user can see whether their backend is up to the 9-way sort.

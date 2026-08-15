@@ -115,6 +115,25 @@ struct LLMConfig: Codable, Equatable {
     var detectionProviderID: UUID? = nil   // spam screening, flocks, metadata
     var summaryProviderID: UUID? = nil
     var composeProviderID: UUID? = nil
+    var translateProviderID: UUID? = nil   // reader + compose Translate verbs
+
+    // MARK: - Writing style (learned from sent mail)
+
+    /// Master switch for writing-style learning. On = a per-account sketch is
+    /// built from sent mail and colors compose prompts; off = no analysis
+    /// runs and no sketch reaches any prompt.
+    var styleLearning: Bool = true
+    /// HOW the sketch is built. nil = on this Mac — the deterministic local
+    /// analyzer, zero egress (the default and the selling point). A provider
+    /// id = that model reads sent-mail excerpts and writes a richer profile —
+    /// an explicit opt-in to sending sent mail to that provider. Unlike the
+    /// task overrides above, nil does NOT fall through to the default
+    /// provider: "no choice" must stay "nothing leaves".
+    var styleProviderID: UUID? = nil
+
+    /// The style-analysis provider — deliberately no default-provider
+    /// fallback (see `styleProviderID`).
+    var styleProvider: AIProvider? { provider(withID: styleProviderID) }
 
     /// Deterministic ids for providers synthesized from the legacy engine
     /// fields, so re-running the migration before the first save can't churn
@@ -283,6 +302,23 @@ struct LLMConfig: Codable, Equatable {
         return !baseURL.trimmingCharacters(in: .whitespaces).isEmpty
     }
 
+    // MARK: - Translation (reader + compose Translate verbs)
+
+    /// The engine for translation calls: task override → default → built-in.
+    func makeTranslateClient() -> any LLMChatting {
+        if let p = resolvedProvider(for: translateProviderID) { return makeClient(for: p) }
+        return makeBuiltInClient(model: model)
+    }
+
+    /// Same dormancy shape as compose: the translate surfaces render only
+    /// when their engine is actually reachable.
+    var isTranslateConfigured: Bool {
+        guard isConfigured else { return false }
+        if let p = resolvedProvider(for: translateProviderID) { return p.isReady }
+        if backend == .appleIntelligence { return true }
+        return !baseURL.trimmingCharacters(in: .whitespaces).isEmpty
+    }
+
     /// Free-text STYLE guidance for summaries ("max 10 words; always include
     /// dollar amounts"). Appended to the summary prompts as marked user
     /// preference — the app-owned contract (JSON format, length ceiling, the
@@ -300,7 +336,7 @@ struct LLMConfig: Codable, Equatable {
     var summariesUseSeparateModel: Bool { !summaryModel.isEmpty && summaryModel != model }
 
     enum CodingKeys: String, CodingKey {
-        case enabled, backend, baseURL, model, spamDetection, mode, corrections, structuredCorrections, summaries, summaryModel, summaryStyle, spamGuidance, scanCharLimit, composeBackend, composeModel, providers, defaultProviderID, detectionProviderID, summaryProviderID, composeProviderID
+        case enabled, backend, baseURL, model, spamDetection, mode, corrections, structuredCorrections, summaries, summaryModel, summaryStyle, spamGuidance, scanCharLimit, composeBackend, composeModel, providers, defaultProviderID, detectionProviderID, summaryProviderID, composeProviderID, translateProviderID, styleLearning, styleProviderID
     }
     private enum LegacyKeys: String, CodingKey { case observeOnly }   // migrate the old bool
     init() { migrateLegacyEngineIntoProviders() }   // Apple Intelligence is always listed
@@ -326,6 +362,9 @@ struct LLMConfig: Codable, Equatable {
         detectionProviderID = try c.decodeIfPresent(UUID.self, forKey: .detectionProviderID)
         summaryProviderID = try c.decodeIfPresent(UUID.self, forKey: .summaryProviderID)
         composeProviderID = try c.decodeIfPresent(UUID.self, forKey: .composeProviderID)
+        translateProviderID = try c.decodeIfPresent(UUID.self, forKey: .translateProviderID)
+        styleLearning = try c.decodeIfPresent(Bool.self, forKey: .styleLearning) ?? true
+        styleProviderID = try c.decodeIfPresent(UUID.self, forKey: .styleProviderID)
         if let m = try c.decodeIfPresent(AssistantMode.self, forKey: .mode) {
             mode = m
         } else if let observe = try? decoder.container(keyedBy: LegacyKeys.self)

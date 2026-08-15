@@ -11,16 +11,25 @@ import Foundation
 /// voice on a personal one. Built lazily when a composer opens, cached in the
 /// support directory, refreshed when a month old.
 
-/// The distilled style for one sending address. Codable for the disk cache.
+/// The distilled style for one sending address. Codable for the SQLite store
+/// (AssistStore.style_sketches).
 struct WritingStyleSketch: Codable, Equatable {
     var greeting: String?        // "Hey <name>," — most common opener form
     var signoff: String?         // "Thanks," — most common closer
     var traits: [String]         // rendered observations, already prose
     var sampleCount: Int
     var builtAt: Date
+    /// A model-written profile (the opt-in provider path). When set it IS the
+    /// sketch; the deterministic fields above stay empty.
+    var modelLine: String?
+    /// What built this sketch: "local" (deterministic analyzer) or the
+    /// provider's UUID string — so changing the Settings choice retriggers a
+    /// build instead of serving a sketch of the other kind.
+    var source: String = "local"
 
     /// The one line prompts consume. Empty when nothing was learned.
     var line: String {
+        if let modelLine, !modelLine.isEmpty { return modelLine }
         var parts: [String] = []
         if let greeting { parts.append("They usually open with \"\(greeting)\"") }
         if let signoff { parts.append("close with \"\(signoff)\"") }
@@ -28,6 +37,30 @@ struct WritingStyleSketch: Codable, Equatable {
         if !sentence.isEmpty { sentence += ". " }
         sentence += traits.joined(separator: "; ")
         return sentence.trimmingCharacters(in: .whitespaces)
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case greeting, signoff, traits, sampleCount, builtAt, modelLine, source
+    }
+    init(greeting: String?, signoff: String?, traits: [String], sampleCount: Int,
+         builtAt: Date, modelLine: String? = nil, source: String = "local") {
+        self.greeting = greeting
+        self.signoff = signoff
+        self.traits = traits
+        self.sampleCount = sampleCount
+        self.builtAt = builtAt
+        self.modelLine = modelLine
+        self.source = source
+    }
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        greeting = try c.decodeIfPresent(String.self, forKey: .greeting)
+        signoff = try c.decodeIfPresent(String.self, forKey: .signoff)
+        traits = try c.decodeIfPresent([String].self, forKey: .traits) ?? []
+        sampleCount = try c.decodeIfPresent(Int.self, forKey: .sampleCount) ?? 0
+        builtAt = try c.decodeIfPresent(Date.self, forKey: .builtAt) ?? .distantPast
+        modelLine = try c.decodeIfPresent(String.self, forKey: .modelLine)
+        source = try c.decodeIfPresent(String.self, forKey: .source) ?? "local"
     }
 }
 
@@ -161,29 +194,47 @@ enum WritingStyleAnalyzer {
     }
 }
 
-/// Builds and caches sketches. One JSON file in the support directory keyed by
-/// lowercased sending address; a sketch refreshes when it turns a month old.
-/// All notmuch work rides `lane: .background` — building style is never a
-/// user gesture.
+/// Builds and stores sketches — in `assist.sqlite` (AssistStore), keyed by
+/// lowercased sending address; a sketch refreshes when it turns a month old,
+/// or when the Settings choice of HOW to build it changed. All notmuch work
+/// rides `lane: .background` — building style is never a user gesture.
+///
+/// Two build paths, chosen in Settings (`LLMConfig.styleProviderID`):
+/// - nil (default): the deterministic local analyzer above — zero egress.
+/// - a provider: sent-mail excerpts go to THAT model, which writes a richer
+///   profile. Explicit opt-in; nil never falls through to the default
+///   provider. `LLMConfig.styleLearning` is the master off-switch: off means
+///   no analysis runs and `sketchLine` returns nothing.
 @MainActor
 final class WritingStyleEngine: ObservableObject {
 
     private let notmuch: NotmuchClient
-    private let directory: URL?
+    private let store: AssistStore
+    private let config: () -> LLMConfig
     @Published private(set) var sketches: [String: WritingStyleSketch] = [:]
     private var inFlight: Set<String> = []
     private var loaded = false
 
+    /// Test seam for the provider path — swapped for a fake chat client.
+    var makeStyleClient: (LLMConfig, AIProvider) -> any LLMChatting = { cfg, p in cfg.makeClient(for: p) }
+
     nonisolated static let sampleLimit = 60
     nonisolated static let refreshAfter: TimeInterval = 30 * 24 * 3600
+    /// The provider path sends at most this many excerpts, each capped.
+    nonisolated static let modelSampleCount = 8
+    nonisolated static let modelSampleChars = 600
 
-    init(notmuch: NotmuchClient, directory: URL? = nil) {
+    init(notmuch: NotmuchClient, store: AssistStore = AssistStore(),
+         config: @escaping () -> LLMConfig = { .default }) {
         self.notmuch = notmuch
-        self.directory = directory
+        self.store = store
+        self.config = config
     }
 
-    /// The prompt line for this address, if a sketch exists. Never builds.
+    /// The prompt line for this address, if a sketch exists AND style
+    /// learning is on. Never builds.
     func sketchLine(for address: String?) -> String? {
+        guard config().styleLearning else { return nil }
         loadIfNeeded()
         guard let key = address?.lowercased(),
               let sketch = sketches[key] else { return nil }
@@ -191,19 +242,42 @@ final class WritingStyleEngine: ObservableObject {
         return line.isEmpty ? nil : line
     }
 
+    /// What "how it's built" is currently selected, as a sketch `source` tag.
+    private var desiredSource: String {
+        config().styleProvider.map(\.id.uuidString) ?? "local"
+    }
+
+    /// Pure staleness rule, pinned by tests: rebuild when there is no sketch,
+    /// the sketch is a month old, or it was built by the OTHER path.
+    nonisolated static func needsRebuild(_ sketch: WritingStyleSketch?,
+                                         desiredSource: String, now: Date) -> Bool {
+        guard let sketch else { return true }
+        if sketch.source != desiredSource { return true }
+        return now.timeIntervalSince(sketch.builtAt) >= refreshAfter
+    }
+
     /// Kick a background build when this address has no fresh sketch — called
     /// when a composer opens, so the sketch is ready by the first sparkle.
     func ensureSketch(for address: String?) {
+        guard config().styleLearning else { return }
         loadIfNeeded()
         guard let key = address?.lowercased(), !key.isEmpty,
               !inFlight.contains(key) else { return }
-        if let existing = sketches[key],
-           Date().timeIntervalSince(existing.builtAt) < Self.refreshAfter { return }
+        guard Self.needsRebuild(sketches[key], desiredSource: desiredSource, now: Date()) else { return }
         inFlight.insert(key)
         Task { [weak self] in
             await self?.build(for: key)
             self?.inFlight.remove(key)
         }
+    }
+
+    /// Settings' "Relearn" button: drop what's stored and build fresh.
+    func rebuild(for address: String?) {
+        guard let key = address?.lowercased(), !key.isEmpty else { return }
+        loadIfNeeded()
+        sketches[key] = nil
+        store.deleteSketch(for: key)
+        ensureSketch(for: key)
     }
 
     private func build(for address: String) async {
@@ -219,13 +293,42 @@ final class WritingStyleEngine: ObservableObject {
             // by dropping tags; the analyzer's own-words pass does the rest.
             bodies.append(m.isHTML ? Self.flattenHTML(m.body) : m.body)
         }
-        guard let sketch = WritingStyleAnalyzer.sketch(fromBodies: bodies) else {
+        let cfg = config()
+        let sketch: WritingStyleSketch?
+        if let provider = cfg.styleProvider {
+            sketch = await modelSketch(fromBodies: bodies, provider: provider, config: cfg)
+        } else {
+            sketch = WritingStyleAnalyzer.sketch(fromBodies: bodies)
+        }
+        guard let sketch else {
             NSLog("style: %@ — %d sent samples, not enough signal", address, bodies.count)
             return
         }
         sketches[address] = sketch
-        save()
-        NSLog("style: %@ — sketch from %d mails: %@", address, sketch.sampleCount, sketch.line)
+        store.saveSketch(sketch, for: address)
+        NSLog("style: %@ — sketch (%@) from %d mails: %@",
+              address, sketch.source == "local" ? "local" : "model", sketch.sampleCount, sketch.line)
+    }
+
+    /// The opt-in provider path: a few own-words excerpts go to the assigned
+    /// model, which writes ONE compact profile sentence.
+    private func modelSketch(fromBodies bodies: [String], provider: AIProvider,
+                             config cfg: LLMConfig) async -> WritingStyleSketch? {
+        let samples = bodies.map(WritingStyleAnalyzer.ownWords)
+            .filter { $0.count >= 20 }
+            .prefix(Self.modelSampleCount)
+            .map { String($0.prefix(Self.modelSampleChars)) }
+        guard samples.count >= WritingStyleAnalyzer.minimumSamples else { return nil }
+        let system = "You analyze how one person writes email. From the samples, describe their style in ONE compact sentence (under 60 words): typical greeting, sign-off, sentence rhythm, formality, and quirks worth imitating. Return only that sentence — no preamble, no list."
+        let user = samples.joined(separator: "\n---\n")
+        let client = makeStyleClient(cfg, provider)
+        guard let raw = try? await client.chat(system: system, user: user,
+                                               jsonFormat: false, schema: nil, timeout: 60) else { return nil }
+        let line = ComposeAssistEngine.sanitize(raw)
+        guard !line.isEmpty else { return nil }
+        return WritingStyleSketch(greeting: nil, signoff: nil, traits: [],
+                                  sampleCount: samples.count, builtAt: Date(),
+                                  modelLine: line, source: provider.id.uuidString)
     }
 
     /// Tag stripper for sent HTML — good enough for statistics, never shown.
@@ -244,23 +347,24 @@ final class WritingStyleEngine: ObservableObject {
         return text
     }
 
-    // MARK: - Disk cache
-
-    private var cacheURL: URL {
-        (directory ?? BundledTools.supportDirectory).appendingPathComponent("writing-style.json")
-    }
+    // MARK: - Persistence (AssistStore / assist.sqlite)
 
     private func loadIfNeeded() {
         guard !loaded else { return }
         loaded = true
-        guard let data = try? Data(contentsOf: cacheURL),
-              let decoded = try? JSONDecoder().decode([String: WritingStyleSketch].self, from: data)
-        else { return }
-        sketches = decoded
+        importLegacyJSONIfPresent()
+        sketches = store.allSketches()
     }
 
-    private func save() {
-        guard let data = try? JSONEncoder().encode(sketches) else { return }
-        try? data.write(to: cacheURL, options: .atomic)
+    /// One-shot import from the short-lived `writing-style.json` cache (the
+    /// pre-SQLite home, 2026-08-15 morning builds only) — read, migrate,
+    /// remove.
+    private func importLegacyJSONIfPresent() {
+        let url = BundledTools.supportDirectory.appendingPathComponent("writing-style.json")
+        guard let data = try? Data(contentsOf: url),
+              let decoded = try? JSONDecoder().decode([String: WritingStyleSketch].self, from: data)
+        else { return }
+        for (address, sketch) in decoded { store.saveSketch(sketch, for: address) }
+        try? FileManager.default.removeItem(at: url)
     }
 }

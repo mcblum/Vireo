@@ -80,6 +80,8 @@ struct ReaderView: View {
     // This reader's window + Delete-key monitor (see installDeleteMonitor).
     @State private var hostWindow: NSWindow?
     @State private var deleteMonitor: Any?
+    // Reader-side translation (band above the conversation; MessageTranslation.swift).
+    @StateObject private var translator = MessageTranslationEngine()
 
     enum Mode: String, CaseIterable { case reader = "Reader", original = "Original" }
 
@@ -250,14 +252,18 @@ struct ReaderView: View {
                     .padding(10)
             }
         }
-        .onChange(of: loadedID) { hoveredLink = nil }
-        .onChange(of: selectedInThread) { hoveredLink = nil }
+        // A translation belongs to ONE displayed message — any display change
+        // drops the band (the stored translation itself survives in SQLite),
+        // riding the same closures as the link capsule to spare the reader
+        // body another modifier (its type-check budget is already tight).
+        .onChange(of: loadedID) { hoveredLink = nil; translator.clear() }
+        .onChange(of: selectedInThread) { hoveredLink = nil; translator.clear() }
         .onChange(of: mode) { dismissFindOnDisplayChange(); rememberViewChoice() }
         // Changing the default in Settings retargets the OPEN message too — when
         // the choice isn't sticky, nothing else would show the new default until
         // the next message, which reads as the setting doing nothing.
         .onChange(of: defaultModeRaw) { if !keepModeAcrossMessages { mode = defaultMode } }
-        .onChange(of: selection.focusedMessageID) { dismissFindOnDisplayChange() }
+        .onChange(of: selection.focusedMessageID) { dismissFindOnDisplayChange(); translator.clear() }
         .onChange(of: state.composeDraft != nil) { _, composeOpen in
             if composeOpen { dismissFindOnDisplayChange() }
         }
@@ -290,6 +296,7 @@ struct ReaderView: View {
                 summaryStrip()
                 reminderStrip()
                 calendarInviteStrip()
+                TranslationBand(engine: translator)
                 assistantBanner(active)
                 suspectedSpamBanner(active)
                 if !displayedAttachments.isEmpty { attachmentBar }
@@ -1099,6 +1106,17 @@ struct ReaderView: View {
 
     private func triageBarStandard(_ m: ParsedMessage, focused: Bool) -> some View {
         HStack(spacing: 2) {
+            // Translate the open message through the translate-assigned
+            // engine; results are stored per (message, language) in
+            // assist.sqlite, so a revisit shows the same translation with no
+            // new call. The band above the conversation displays it.
+            if state.llm.isTranslateConfigured {
+                TriageMenu(systemName: "translate", help: "Translate message") {
+                    ForEach(ComposeAssistEngine.translationLanguages, id: \.self) { language in
+                        Button(language) { translator.translate(m, into: language, config: state.llm) }
+                    }
+                }
+            }
             // `pop` increments only in the gesture closures (here + the … menu)
             // and only when flagging ON — the selection-change reseeds of
             // `flagged` can never replay it (STYLEGUIDE ▸ Motion).

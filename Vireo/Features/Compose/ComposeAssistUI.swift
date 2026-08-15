@@ -118,7 +118,8 @@ struct ComposeAssistBand: View {
                                              : "Draft — proposed text")
                             .font(.callout)
                         Spacer(minLength: 0)
-                        Text("\(p.engine) · \(p.latencyMs)ms")
+                        Text(p.latencyMs == 0 ? "\(p.engine) · cached"
+                                              : "\(p.engine) · \(p.latencyMs)ms")
                             .font(.caption).foregroundStyle(.tertiary)
                     }
                     ScrollView {

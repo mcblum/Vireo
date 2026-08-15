@@ -641,7 +641,8 @@ final class AppState: ObservableObject {
         notmuch: notmuch,
         hooks: .init(inboxFolderClause: { [weak self] in self?.folderStore.inboxFolderClause() ?? "" }))
 
-    private(set) lazy var writingStyle = WritingStyleEngine(notmuch: notmuch)
+    private(set) lazy var writingStyle = WritingStyleEngine(
+        notmuch: notmuch, config: { [weak self] in self?.llm ?? .default })
 
     private(set) lazy var fallenEngine = FallenEngine(
         notmuch: notmuch, vaultStore: vaultStore,

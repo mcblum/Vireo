@@ -197,6 +197,23 @@ final class ComposeAssistTests: XCTestCase {
         return c
     }
 
+    /// Engines in tests get a sandboxed AssistStore — the default store would
+    /// open (and cache into) the real support directory.
+    private var tempStoreDirs: [URL] = []
+    @MainActor
+    private func makeEngine() -> ComposeAssistEngine {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("assist-test-\(UUID().uuidString)")
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        tempStoreDirs.append(dir)
+        return ComposeAssistEngine(store: AssistStore(directory: dir))
+    }
+    override func tearDown() {
+        for dir in tempStoreDirs { try? FileManager.default.removeItem(at: dir) }
+        tempStoreDirs = []
+        super.tearDown()
+    }
+
     @MainActor
     private func settle(_ engine: ComposeAssistEngine,
                         until done: @escaping (ComposeAssistEngine.Phase) -> Bool) async throws {
@@ -211,7 +228,7 @@ final class ComposeAssistTests: XCTestCase {
 
     @MainActor
     func testRunPublishesSanitizedProposal() async throws {
-        let engine = ComposeAssistEngine()
+        let engine = makeEngine()
         engine.makeClient = { _ in FakeChat(reply: .success("```\nBetter text.\n```")) }
         engine.run(.firmer, on: "meh text", context: .init(), config: configuredLLM())
         try await settle(engine) { if case .proposal = $0 { return true }; return false }
@@ -222,9 +239,58 @@ final class ComposeAssistTests: XCTestCase {
         XCTAssertEqual(p.engine, "fake-service")
     }
 
+    /// A chat client that counts its calls — the cache test's witness.
+    private final class CallCounter: @unchecked Sendable { var calls = 0 }
+    private struct CountingChat: LLMChatting {
+        let counter: CallCounter
+        var model: String { "fake-model" }
+        var service: String { "fake-service" }
+        func chat(system: String, user: String, jsonFormat: Bool,
+                  schema: [String: Any]?, timeout: TimeInterval) async throws -> String {
+            counter.calls += 1
+            return "Polished text."
+        }
+        func test() async throws -> Int { 1 }
+    }
+
+    @MainActor
+    func testIdenticalRunIsServedFromCacheWithoutASecondCall() async throws {
+        let engine = makeEngine()
+        let counter = CallCounter()
+        engine.makeClient = { _ in CountingChat(counter: counter) }
+        engine.run(.friendlier, on: "same input", context: .init(), config: configuredLLM())
+        try await settle(engine) { if case .proposal = $0 { return true }; return false }
+        engine.clear()
+        // The identical request again: the cache answers synchronously —
+        // no settling, no second model call, latency 0 (the band's "cached").
+        engine.run(.friendlier, on: "same input", context: .init(), config: configuredLLM())
+        guard case .proposal(let p) = engine.phase else {
+            return XCTFail("cache hit should propose instantly; phase = \(engine.phase)")
+        }
+        XCTAssertEqual(p.text, "Polished text.")
+        XCTAssertEqual(p.latencyMs, 0)
+        XCTAssertEqual(counter.calls, 1)
+        // A different input misses (and would call again).
+        engine.clear()
+        engine.run(.friendlier, on: "different input", context: .init(), config: configuredLLM())
+        try await settle(engine) { if case .proposal = $0 { return true }; return false }
+        XCTAssertEqual(counter.calls, 2)
+    }
+
+    @MainActor
+    func testTranslateVerbRidesItsOwnClientSeam() async throws {
+        let engine = makeEngine()
+        engine.makeClient = { _ in FakeChat(reply: .failure(LLMAbstainError(why: "wrong seam", detail: ""))) }
+        engine.makeTranslateClient = { _ in FakeChat(reply: .success("Texte traduit.")) }
+        engine.run(.translate("French"), on: "The text.", context: .init(), config: configuredLLM())
+        try await settle(engine) { if case .proposal = $0 { return true }; return false }
+        guard case .proposal(let p) = engine.phase else { return XCTFail() }
+        XCTAssertEqual(p.text, "Texte traduit.")
+    }
+
     @MainActor
     func testAbstainBecomesFailedWithWhy() async throws {
-        let engine = ComposeAssistEngine()
+        let engine = makeEngine()
         engine.makeClient = { _ in
             FakeChat(reply: .failure(LLMAbstainError(why: "content guardrail", detail: "nope")))
         }
@@ -236,7 +302,7 @@ final class ComposeAssistTests: XCTestCase {
 
     @MainActor
     func testEmptyModelOutputFails() async throws {
-        let engine = ComposeAssistEngine()
+        let engine = makeEngine()
         engine.makeClient = { _ in FakeChat(reply: .success("   \n```\n```\n")) }
         engine.run(.shorter, on: "text", context: .init(), config: configuredLLM())
         try await settle(engine) { if case .failed = $0 { return true }; return false }
@@ -244,7 +310,7 @@ final class ComposeAssistTests: XCTestCase {
 
     @MainActor
     func testUnconfiguredRunFailsWithoutCallingClient() async throws {
-        let engine = ComposeAssistEngine()
+        let engine = makeEngine()
         engine.makeClient = { _ in
             XCTFail("client must not be built when unconfigured")
             return FakeChat(reply: .success("x"))
@@ -255,7 +321,7 @@ final class ComposeAssistTests: XCTestCase {
 
     @MainActor
     func testClearReturnsToIdle() async throws {
-        let engine = ComposeAssistEngine()
+        let engine = makeEngine()
         engine.makeClient = { _ in FakeChat(reply: .success("fine")) }
         engine.run(.firmer, on: "x", context: .init(), config: configuredLLM())
         try await settle(engine) { if case .proposal = $0 { return true }; return false }

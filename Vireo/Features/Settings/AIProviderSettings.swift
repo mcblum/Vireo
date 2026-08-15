@@ -191,6 +191,19 @@ struct AIAssignmentsSection: View {
                 }
             }
             .disabled(!draft.enabled)
+            Picker(selection: Binding(get: { draft.translateProviderID },
+                                      set: { draft.translateProviderID = $0; commit() })) {
+                Text("Default engine").tag(UUID?.none)
+                ForEach(draft.providers) { p in
+                    Text(p.displayName).tag(UUID?.some(p.id))
+                }
+            } label: {
+                HStack(spacing: 5) {
+                    Text("Translate")
+                    Tip("Which engine translates — the reader's translate menu and the composer's Translate verb both use it. Each finished translation is saved per message and language, so nothing is ever translated twice.", icon: "translate")
+                }
+            }
+            .disabled(!draft.enabled)
         } header: {
             HStack(spacing: 5) {
                 Text("Engine assignments")
@@ -209,6 +222,70 @@ struct AIAssignmentsSection: View {
         }
         .onChange(of: selection.wrappedValue) { commit() }
         .disabled(!draft.enabled)
+    }
+}
+
+/// Writing style — its own section because it is a different KIND of choice
+/// from the engine assignments: a master switch over whether Vireo learns the
+/// user's voice at all, and an explicit opt-in before any sent mail reaches a
+/// provider ("On this Mac" is the default and sends nothing anywhere).
+struct WritingStyleSection: View {
+    @Binding var draft: LLMConfig
+    var commit: () -> Void
+    @EnvironmentObject var state: AppState
+
+    var body: some View {
+        Section {
+            Toggle(isOn: Binding(get: { draft.styleLearning },
+                                 set: { draft.styleLearning = $0; commit() })) {
+                HStack(spacing: 5) {
+                    Text("Learn my writing style")
+                    Tip("Vireo studies your own sent mail — per account — and distills one sentence about how you write (greeting, sign-off, rhythm, tone). Compose assist uses it so drafts sound like you. Off = no analysis runs and the sketch is left out of every prompt.", icon: "pencil.and.scribble")
+                }
+            }
+            .disabled(!draft.enabled)
+
+            if draft.styleLearning {
+                Picker(selection: Binding(get: { draft.styleProviderID },
+                                          set: { draft.styleProviderID = $0; commit()
+                                                 state.writingStyle.rebuild(for: state.sendingAccount?.address) })) {
+                    Text("On this Mac — no AI call").tag(UUID?.none)
+                    ForEach(draft.providers.filter { $0.kind != .appleIntelligence }) { p in
+                        Text(p.displayName).tag(UUID?.some(p.id))
+                    }
+                } label: {
+                    HStack(spacing: 5) {
+                        Text("Analyzed by")
+                        Tip("On this Mac (the default) measures your habits locally — nothing leaves the machine. Choosing a provider sends short excerpts of your sent mail to that model for a richer profile — an explicit trade you make here, never silently.", icon: "lock.shield")
+                    }
+                }
+                .disabled(!draft.enabled)
+
+                HStack(spacing: 8) {
+                    if let line = state.writingStyle.sketchLine(for: state.sendingAccount?.address) {
+                        Text(line).font(.caption).foregroundStyle(.secondary)
+                            .lineLimit(3).fixedSize(horizontal: false, vertical: true)
+                    } else {
+                        Text("Nothing learned yet — a sketch builds when you open a composer.")
+                            .font(.caption).foregroundStyle(.tertiary)
+                    }
+                    Spacer(minLength: 0)
+                    Button("Relearn") {
+                        state.writingStyle.rebuild(for: state.sendingAccount?.address)
+                    }
+                    .buttonStyle(.bordered)
+                    .disabled(!draft.enabled)
+                    .onContinuousHover { phase in
+                        if case .active = phase { NSCursor.pointingHand.set() } else { NSCursor.arrow.set() }
+                    }
+                }
+            }
+        } header: {
+            HStack(spacing: 5) {
+                Text("Writing style")
+                Tip("What's been learned about how you write, and where that analysis runs.", icon: "pencil.and.scribble")
+            }
+        }
     }
 }
 

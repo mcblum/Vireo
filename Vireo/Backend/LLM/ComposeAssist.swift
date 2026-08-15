@@ -103,18 +103,36 @@ final class ComposeAssistEngine: ObservableObject {
 
     /// Test seam: swapped for a fake so engine tests never build a client.
     var makeClient: (LLMConfig) -> any LLMChatting = { $0.makeComposeClient() }
+    /// Translate rides its own task assignment (Settings ▸ AI assignments).
+    var makeTranslateClient: (LLMConfig) -> any LLMChatting = { $0.makeTranslateClient() }
 
+    private let store: AssistStore
     private var task: Task<Void, Never>?
 
-    /// Run `verb` over `text` (empty for draft). Publishes phases; never throws.
+    init(store: AssistStore = AssistStore()) {
+        self.store = store
+    }
+
+    /// Run `verb` over `text` (empty for draft). Publishes phases; never
+    /// throws. Identical work is never bought twice: results land in
+    /// `assist.sqlite` keyed by (prompt, input, engine), and a hit becomes a
+    /// proposal instantly (`latencyMs == 0` — the band renders it "cached").
     func run(_ verb: Verb, on text: String, context: Context, config: LLMConfig) {
         guard config.isComposeConfigured else {
             phase = .failed("Compose assist isn't configured — see Settings ▸ Assistant.")
             return
         }
         cancel()
-        let client = makeClient(config)
+        let isTranslate = { if case .translate = verb { return true }; return false }()
+        let client = isTranslate ? makeTranslateClient(config) : makeClient(config)
         let (system, user) = Self.prompts(for: verb, text: text, context: context)
+        let cacheKey = AssistStore.cacheKey(system: system, user: user, engine: client.service)
+        if let hit = store.cachedResult(key: cacheKey) {
+            phase = .proposal(Proposal(verbLabel: verb.label, text: hit.output,
+                                       replacesInput: verb.replacesInput,
+                                       engine: hit.engine, latencyMs: 0))
+            return
+        }
         phase = .running(verb.label)
         let started = Date()
         task = Task { [weak self] in
@@ -128,9 +146,11 @@ final class ComposeAssistEngine: ObservableObject {
                     self?.phase = .failed("The model returned nothing usable.")
                     return
                 }
+                self?.store.saveResult(key: cacheKey, verb: verb.label,
+                                       output: cleaned, engine: client.service)
                 self?.phase = .proposal(Proposal(verbLabel: verb.label, text: cleaned,
                                                  replacesInput: verb.replacesInput,
-                                                 engine: client.service, latencyMs: ms))
+                                                 engine: client.service, latencyMs: max(ms, 1)))
             } catch let abstain as LLMAbstainError {
                 guard !Task.isCancelled else { return }
                 self?.phase = .failed("The model declined: \(abstain.why).")
