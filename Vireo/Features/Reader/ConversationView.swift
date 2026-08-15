@@ -19,10 +19,14 @@ struct ConversationView: View {
     /// False in standalone message windows (⌘F drives the main window's
     /// reader; a window registering would clobber the main reader's search).
     let findHost: Bool
-    /// Body HTML for one message (ReaderView owns quote-stripping / mode).
+    /// Body HTML for one message (ReaderView owns quote-stripping / mode —
+    /// and the translation text swap, which happens inside this closure).
     let htmlFor: (ParsedMessage) -> String
     /// Right-click reply/triage actions for one message.
     let actionsFor: (ParsedMessage) -> MailContextActions
+    /// The block's translation strip ("Translated to X — Show original"),
+    /// nil for untouched messages. See MessageTranslation.swift.
+    let translationFor: (ParsedMessage) -> TranslationStrip.Model?
 
     private var ordered: [ParsedMessage] { messages.reversed() }   // newest first
 
@@ -42,6 +46,7 @@ struct ConversationView: View {
                             html: htmlFor(m),
                             recipients: recipientLine(for: m),
                             contextActions: actionsFor(m),
+                            translation: translationFor(m),
                             // ⌘P prints the active message: the in-thread selection,
                             // else the newest (the same message the toolbar acts on).
                             isPrintTarget: m.id == (selected ?? ordered.first?.id),
@@ -127,6 +132,8 @@ private struct MessageBlock: View {
     let html: String
     let recipients: String
     let contextActions: MailContextActions
+    /// "Translated to X — Show original" strip, nil for untouched messages.
+    let translation: TranslationStrip.Model?
     let isPrintTarget: Bool
     /// This block's ⌘F registration position (0 = top); nil in windows that
     /// never host find. See ConversationView.findHost / ReaderFindModel.
@@ -177,6 +184,7 @@ private struct MessageBlock: View {
     private var content: some View {
         VStack(alignment: .leading, spacing: 8) {
             header
+            if let translation { TranslationStrip(model: translation) }
             MailWebView(html: html,
                         readerCSS: mode == .reader ? readerCSS : nil,
                         themeVars: mode == .reader

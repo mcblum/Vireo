@@ -110,57 +110,55 @@ final class WritingStyleTests: XCTestCase {
                        "plain words")
     }
 
-    // MARK: - Returning to a translated message
+    // MARK: - Inline anchoring (the text swap)
 
     @MainActor
-    func testRefreshReshowsTheStoredTranslation() throws {
+    private func translationEngineWithStored() throws -> (dir: URL, engine: MessageTranslationEngine) {
         let dir = FileManager.default.temporaryDirectory
             .appendingPathComponent("translate-test-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        defer { try? FileManager.default.removeItem(at: dir) }
-        let store = AssistStore(directory: dir)
-        store.saveTranslation(messageID: "m1", language: "Spanish",
-                              text: "Estimada familia:", engine: "ollama")
+        AssistStore(directory: dir).saveTranslation(messageID: "m3", language: "Spanish",
+                                                    text: "Estimada familia:", engine: "ollama")
+        return (dir, MessageTranslationEngine(store: AssistStore(directory: dir)))
+    }
 
-        let engine = MessageTranslationEngine(store: AssistStore(directory: dir))
-        engine.refresh(for: "m1")
-        guard case .shown(let t) = engine.phase else {
-            return XCTFail("stored translation should reappear; phase = \(engine.phase)")
-        }
+    /// The thread scenario from the owner's question: message #3 was
+    /// translated earlier; showing the whole thread must render #3 swapped —
+    /// no re-translation, no manual step — and untouched messages untouched.
+    @MainActor
+    func testStoredTranslationAutoShowsInline() throws {
+        let (dir, engine) = try translationEngineWithStored()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let t = try XCTUnwrap(engine.displayTranslation(for: "m3"))
         XCTAssertEqual(t.text, "Estimada familia:")
-        XCTAssertEqual(t.language, "Spanish")
         XCTAssertTrue(t.cached)
-        // An untranslated message goes quiet, not stale.
-        engine.refresh(for: "other")
-        XCTAssertEqual(engine.phase, .idle)
-        engine.refresh(for: nil)
-        XCTAssertEqual(engine.phase, .idle)
+        XCTAssertNil(engine.displayTranslation(for: "m1"), "untouched messages keep their body")
+        guard case .shown(let language, _, _)? = engine.stripModel(for: "m3") else {
+            return XCTFail("swapped block should carry the Show-original strip")
+        }
+        XCTAssertEqual(language, "Spanish")
+        XCTAssertNil(engine.stripModel(for: "m1"))
     }
 
     @MainActor
-    func testHideCollapsesToShowRowAndBack() throws {
-        let dir = FileManager.default.temporaryDirectory
-            .appendingPathComponent("translate-test-\(UUID().uuidString)")
-        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+    func testRevertRestoresOriginalButKeepsTheWayBack() throws {
+        let (dir, engine) = try translationEngineWithStored()
         defer { try? FileManager.default.removeItem(at: dir) }
-        let store = AssistStore(directory: dir)
-        store.saveTranslation(messageID: "m1", language: "Spanish",
-                              text: "Hola.", engine: "e")
-        let engine = MessageTranslationEngine(store: store)
-        engine.refresh(for: "m1")
-        engine.hide()
-        guard case .hidden(let t) = engine.phase else {
-            return XCTFail("Hide should collapse, not discard; phase = \(engine.phase)")
+        engine.revert("m3")
+        XCTAssertNil(engine.displayTranslation(for: "m3"), "revert shows the original body")
+        guard case .available(let language, let show)? = engine.stripModel(for: "m3") else {
+            return XCTFail("a reverted translation must keep its Show-translation strip")
         }
-        XCTAssertEqual(t.language, "Spanish")
-        engine.show()
-        guard case .shown = engine.phase else {
-            return XCTFail("Show should bring the full band back")
-        }
-        // hide()/show() outside their phases are no-ops, never corruption.
-        engine.clear()
-        engine.hide()
-        XCTAssertEqual(engine.phase, .idle)
+        XCTAssertEqual(language, "Spanish")
+        show()
+        XCTAssertNotNil(engine.displayTranslation(for: "m3"), "Show swaps the translation back in")
+    }
+
+    func testSwappedHTMLEscapesAndPreservesBreaks() {
+        let html = MessageTranslationEngine.swappedHTML("Hola <familia> & amigos.\n\nSaludos.")
+        XCTAssertTrue(html.contains("&lt;familia&gt; &amp; amigos."))
+        XCTAssertTrue(html.contains("white-space:pre-wrap"))
+        XCTAssertFalse(html.contains("<familia>"))
     }
 
     // MARK: - Sketch line + rebuild policy

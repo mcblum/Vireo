@@ -1,14 +1,15 @@
 import SwiftUI
 
-/// Reader-side translation — Spark's AI Translate, Vireo-shaped. The reader
-/// toolbar's translate menu runs the open message through the
-/// translate-assigned engine and shows the result in a band above the
-/// conversation; the translated text is stored in `assist.sqlite` keyed by
-/// (message, language), so clicking the same message later shows the same
-/// translation instantly — one model call per message per language, ever
-/// (owner ruling 2026-08-15). The band never rewrites the message view
-/// itself: the original stays exactly as received, the translation rides
-/// above it and says which engine produced it.
+/// Reader-side translation — Spark's AI Translate, Vireo-shaped, ANCHORED:
+/// a translated message's block renders the translation in place of its body
+/// (a text swap at the `htmlFor` seam — the render pipeline never changes),
+/// with a slim strip on the block naming the language and offering "Show
+/// original". Results are stored in `assist.sqlite` per (message, language),
+/// so a translated message reads as translated on every revisit — including
+/// message #3 of a thread while the whole thread is showing (owner ruling
+/// 2026-08-15: anchor inline, "not such a huge lift" — hence the swap, not a
+/// per-message overlay). The band above the conversation now handles ONLY
+/// in-flight progress and errors.
 @MainActor
 final class MessageTranslationEngine: ObservableObject {
 
@@ -22,19 +23,28 @@ final class MessageTranslationEngine: ObservableObject {
 
     enum Phase: Equatable {
         case idle
-        case running(String)         // language, for the spinner line
-        case shown(Translation)
-        case hidden(Translation)     // Hide collapses to a slim Show row — never a dead end
+        case running(String)         // language, for the band's spinner line
         case failed(String)
     }
 
     @Published private(set) var phase: Phase = .idle
+    /// Bumped on every display mutation (swap in, revert, re-show) — the
+    /// reader observes it and re-evaluates `htmlFor`.
+    @Published private(set) var displayVersion = 0
 
     /// Test seam — swapped for a fake so tests never build a client.
     var makeClient: (LLMConfig) -> any LLMChatting = { $0.makeTranslateClient() }
 
     private let store: AssistStore
     private var task: Task<Void, Never>?
+    /// Blocks currently rendering their translation.
+    private var shown: [String: Translation] = [:]
+    /// Blocks the user flipped back to the original this session — auto-show
+    /// must respect that until they ask again.
+    private var reverted: Set<String> = []
+    /// Store-lookup memo, fillable during view evaluation (deliberately NOT
+    /// published — reads never re-render).
+    private var probed: [String: Translation?] = [:]
 
     /// Whole emails, not scan snippets — but still bounded: past this the
     /// input is cut with an honest marker (`ComposeAssistEngine.truncate`).
@@ -59,11 +69,77 @@ final class MessageTranslationEngine: ObservableObject {
         isHTML ? HTMLSanitizer.plainText(from: body) : body
     }
 
+    // MARK: - Display (the text swap)
+
+    /// The translation this message's block should render instead of its
+    /// body, or nil for the original. Consults the store lazily (memoized),
+    /// so a translated message auto-shows on any visit — unless the user
+    /// flipped it back this session. Safe to call during view evaluation.
+    func displayTranslation(for messageID: String) -> Translation? {
+        guard !reverted.contains(messageID) else { return nil }
+        if let t = shown[messageID] { return t }
+        return probeStore(messageID)
+    }
+
+    /// A stored translation the user flipped away from — what the strip's
+    /// "Show translation" state offers (never a dead end).
+    func storedButReverted(for messageID: String) -> Translation? {
+        guard reverted.contains(messageID) else { return nil }
+        return probeStore(messageID)
+    }
+
+    /// The block's strip: "Show original" while swapped, "Show translation"
+    /// after a revert, nothing for untouched messages.
+    func stripModel(for messageID: String) -> TranslationStrip.Model? {
+        if let t = displayTranslation(for: messageID) {
+            return .shown(language: t.language, engine: t.engine,
+                          revert: { [weak self] in self?.revert(messageID) })
+        }
+        if let t = storedButReverted(for: messageID) {
+            return .available(language: t.language,
+                              show: { [weak self] in self?.reshow(messageID) })
+        }
+        return nil
+    }
+
+    /// The swapped body: the translated plain text as minimal HTML, riding
+    /// the same reader pipeline (theme vars, text size) as any message.
+    nonisolated static func swappedHTML(_ text: String) -> String {
+        let escaped = text
+            .replacingOccurrences(of: "&", with: "&amp;")
+            .replacingOccurrences(of: "<", with: "&lt;")
+            .replacingOccurrences(of: ">", with: "&gt;")
+        return "<div style=\"white-space:pre-wrap\">\(escaped)</div>"
+    }
+
+    func revert(_ messageID: String) {
+        shown.removeValue(forKey: messageID)
+        reverted.insert(messageID)
+        displayVersion += 1
+    }
+
+    private func reshow(_ messageID: String) {
+        reverted.remove(messageID)
+        displayVersion += 1
+    }
+
+    private func probeStore(_ messageID: String) -> Translation? {
+        if let memo = probed[messageID] { return memo }
+        let hit = store.latestTranslation(messageID: messageID).map {
+            Translation(messageID: messageID, language: $0.language,
+                        text: $0.text, engine: $0.engine, cached: true)
+        }
+        probed[messageID] = hit
+        return hit
+    }
+
+    // MARK: - Translating
+
     func translate(_ m: ParsedMessage, into language: String, config: LLMConfig) {
         cancel()
         if let hit = store.translation(messageID: m.id, language: language) {
-            phase = .shown(Translation(messageID: m.id, language: language,
-                                       text: hit.text, engine: hit.engine, cached: true))
+            apply(Translation(messageID: m.id, language: language,
+                              text: hit.text, engine: hit.engine, cached: true))
             return
         }
         let plain = Self.plainInput(body: m.body, isHTML: m.isHTML)
@@ -87,9 +163,9 @@ final class MessageTranslationEngine: ObservableObject {
                 }
                 self?.store.saveTranslation(messageID: messageID, language: language,
                                             text: cleaned, engine: client.service)
-                self?.phase = .shown(Translation(messageID: messageID, language: language,
-                                                 text: cleaned, engine: client.service,
-                                                 cached: false))
+                self?.phase = .idle
+                self?.apply(Translation(messageID: messageID, language: language,
+                                        text: cleaned, engine: client.service, cached: false))
             } catch let abstain as LLMAbstainError {
                 guard !Task.isCancelled else { return }
                 self?.phase = .failed("The model declined: \(abstain.why).")
@@ -102,53 +178,69 @@ final class MessageTranslationEngine: ObservableObject {
         }
     }
 
+    private func apply(_ t: Translation) {
+        shown[t.messageID] = t
+        probed[t.messageID] = t
+        reverted.remove(t.messageID)
+        displayVersion += 1
+    }
+
     func cancel() {
         task?.cancel()
         task = nil
         if case .running = phase { phase = .idle }
     }
 
-    /// Dismiss the band entirely (error dismissal; display changes go
-    /// through `refresh`).
+    /// Reset transient chrome (in-flight call, error) — display state and the
+    /// stored translations are untouched.
     func clear() {
         task?.cancel()
         task = nil
         phase = .idle
     }
+}
 
-    /// Collapse the shown translation to the slim "Show" row — the reader
-    /// gets its space back, the way back stays visible (owner ask
-    /// 2026-08-15: "is there a show translation button after I've hidden
-    /// it?").
-    func hide() {
-        if case .shown(let t) = phase { phase = .hidden(t) }
+/// The slim per-message strip between a block's header and its body: names
+/// the language, credits the engine, and always offers the way back —
+/// "Show original" while the translation is displayed, "Show translation"
+/// after a revert. Never a dead end.
+struct TranslationStrip: View {
+    enum Model {
+        case shown(language: String, engine: String, revert: () -> Void)
+        case available(language: String, show: () -> Void)
     }
+    let model: Model
 
-    /// Expand the collapsed row back to the full band.
-    func show() {
-        if case .hidden(let t) = phase { phase = .shown(t) }
-    }
-
-    /// The display changed to `messageID` — show its stored translation if
-    /// one exists (the most recent language), else go quiet. This is why a
-    /// translated message still reads as translated when you come BACK to it
-    /// (owner report 2026-08-15: "when I returned to the message, there was
-    /// no visible translation").
-    func refresh(for messageID: String?) {
-        task?.cancel()
-        task = nil
-        guard let messageID,
-              let hit = store.latestTranslation(messageID: messageID) else {
-            phase = .idle
-            return
+    var body: some View {
+        HStack(spacing: 6) {
+            Image(systemName: "translate").font(.caption).foregroundStyle(.secondary)
+            switch model {
+            case .shown(let language, let engine, let revert):
+                Text("Translated to \(language)").font(.caption).foregroundStyle(.secondary)
+                Text(engine).font(.caption2).foregroundStyle(.tertiary)
+                stripButton("Show original", action: revert)
+            case .available(let language, let show):
+                Text("\(language) translation saved").font(.caption).foregroundStyle(.secondary)
+                stripButton("Show translation", action: show)
+            }
+            Spacer(minLength: 0)
         }
-        phase = .shown(Translation(messageID: messageID, language: hit.language,
-                                   text: hit.text, engine: hit.engine, cached: true))
+    }
+
+    private func stripButton(_ title: String, action: @escaping () -> Void) -> some View {
+        Button(title, action: action)
+            .buttonStyle(.borderless)
+            .font(.caption)
+            .foregroundStyle(Theme.accent)
+            .onContinuousHover { phase in
+                if case .active = phase { NSCursor.pointingHand.set() } else { NSCursor.arrow.set() }
+            }
     }
 }
 
-/// The translation band above the conversation — the compose proposal band's
-/// idiom: icon + status left, actions right, scrollable text under.
+/// The band above the conversation — since translations anchor inline, this
+/// only surfaces the transient states: an in-flight call (with Cancel) and
+/// failures (with Dismiss).
 struct TranslationBand: View {
     @ObservedObject var engine: MessageTranslationEngine
 
@@ -164,33 +256,6 @@ struct TranslationBand: View {
                     Spacer(minLength: 0)
                     bandButton("Cancel") { engine.cancel() }
                 }
-            case .shown(let t):
-                VStack(alignment: .leading, spacing: 8) {
-                    HStack(spacing: 10) {
-                        Image(systemName: "translate").font(.body).foregroundStyle(.secondary)
-                        Text("Translated to \(t.language)").font(.callout)
-                        Text(t.cached ? "\(t.engine) · saved" : t.engine)
-                            .font(.caption).foregroundStyle(.tertiary)
-                        Spacer(minLength: 0)
-                        bandButton("Hide") { engine.hide() }
-                    }
-                    ScrollView {
-                        Text(t.text)
-                            .font(.callout)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            .textSelection(.enabled)
-                    }
-                    .frame(maxHeight: 220)
-                }
-            case .hidden(let t):
-                // The slim way back — one line, same slot.
-                HStack(spacing: 10) {
-                    Image(systemName: "translate").font(.body).foregroundStyle(.secondary)
-                    Text("Translation to \(t.language) hidden")
-                        .font(.callout).foregroundStyle(.secondary)
-                    Spacer(minLength: 0)
-                    bandButton("Show") { engine.show() }
-                }
             case .failed(let why):
                 HStack(spacing: 10) {
                     Image(systemName: "exclamationmark.triangle").font(.body).foregroundStyle(.secondary)
@@ -200,9 +265,10 @@ struct TranslationBand: View {
                 }
             }
         }
-        .padding(.horizontal, 24).padding(.vertical, 10)
+        .padding(.horizontal, 24)
+        .padding(.vertical, engine.phase == .idle ? 0 : 10)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(Color.secondary.opacity(0.05))
+        .background(Color.secondary.opacity(engine.phase == .idle ? 0 : 0.05))
     }
 
     private func bandButton(_ title: String, action: @escaping () -> Void) -> some View {

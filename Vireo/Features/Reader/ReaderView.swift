@@ -252,20 +252,19 @@ struct ReaderView: View {
                     .padding(10)
             }
         }
-        // A translation belongs to ONE displayed message — any display change
-        // re-aims the band at the newly shown message: its stored translation
-        // reappears (translated stays translated on a revisit), an
-        // untranslated message goes quiet. Rides the link capsule's closures
-        // to spare the reader body another modifier (its type-check budget is
-        // already tight).
-        .onChange(of: loadedID) { hoveredLink = nil; translator.refresh(for: activeMessage?.id) }
-        .onChange(of: selectedInThread) { hoveredLink = nil; translator.refresh(for: activeMessage?.id) }
+        // Translations anchor inline (pull-based via displayTranslation), so a
+        // display change only resets the band's TRANSIENT chrome — an
+        // in-flight call or an error for a message no longer on screen. Rides
+        // the link capsule's closures to spare the reader body another
+        // modifier (its type-check budget is already tight).
+        .onChange(of: loadedID) { hoveredLink = nil; translator.clear() }
+        .onChange(of: selectedInThread) { hoveredLink = nil; translator.clear() }
         .onChange(of: mode) { dismissFindOnDisplayChange(); rememberViewChoice() }
         // Changing the default in Settings retargets the OPEN message too — when
         // the choice isn't sticky, nothing else would show the new default until
         // the next message, which reads as the setting doing nothing.
         .onChange(of: defaultModeRaw) { if !keepModeAcrossMessages { mode = defaultMode } }
-        .onChange(of: selection.focusedMessageID) { dismissFindOnDisplayChange(); translator.refresh(for: activeMessage?.id) }
+        .onChange(of: selection.focusedMessageID) { dismissFindOnDisplayChange(); translator.clear() }
         .onChange(of: state.composeDraft != nil) { _, composeOpen in
             if composeOpen { dismissFindOnDisplayChange() }
         }
@@ -507,7 +506,11 @@ struct ReaderView: View {
             // One message (a 1-message thread, or a sub-message singled out from the
             // index): the full-page render. Reader mode follows the app appearance
             // (dark-capable, since reader.css restyles everything); Original stays white.
-            let doc = body(of: single, stripQuotes: mode == .reader)
+            let doc = displayHTML(for: single, stripQuotes: mode == .reader)
+            if let strip = translator.stripModel(for: single.id) {
+                TranslationStrip(model: strip)
+                    .padding(.horizontal, 24).padding(.top, 8)
+            }
             switch mode {
             case .reader:
                 MailWebView(html: doc, readerCSS: Self.readerCSS,
@@ -532,11 +535,22 @@ struct ReaderView: View {
             ConversationView(messages: messages, selected: $selectedInThread,
                              mode: mode, loadRemote: loadRemote, readerCSS: Self.readerCSS,
                              findHost: !isWindow,
-                             htmlFor: { body(of: $0, stripQuotes: true) },
-                             actionsFor: { contextActions(for: $0) })
+                             htmlFor: { displayHTML(for: $0, stripQuotes: true) },
+                             actionsFor: { contextActions(for: $0) },
+                             translationFor: { translator.stripModel(for: $0.id) })
                 .environmentObject(state)
         }
         #endif
+    }
+
+    /// One message's displayed body: the TRANSLATION when one is active for
+    /// this message (the anchored text swap — same pipeline, different text),
+    /// else the normal built body.
+    private func displayHTML(for m: ParsedMessage, stripQuotes: Bool) -> String {
+        if let t = translator.displayTranslation(for: m.id) {
+            return MessageTranslationEngine.swappedHTML(t.text)
+        }
+        return body(of: m, stripQuotes: stripQuotes)
     }
 
     /// The single message to render full-page (a collapsed sub-message focus, or a
