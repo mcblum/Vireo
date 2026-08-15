@@ -778,9 +778,15 @@ struct ComposeView: View {
     }
 
     private var assistContext: ComposeAssistEngine.Context {
-        .init(senderName: nil,
-              recipientName: draft.to.first.map { $0.name ?? String($0.address.prefix(while: { $0 != "@" })) },
-              subject: draft.subject.isEmpty ? nil : draft.subject)
+        // The sender is whoever this draft's From line says — the sending
+        // account (or identity) resolved exactly as the Outbox resolves it,
+        // so the model refers to the user by the name recipients will see.
+        let account = state.accounts.first { $0.id == draft.fromAddress } ?? state.sendingAccount
+        let sender = account?.outgoingFrom(as: draft.fromIdentity).name?
+            .trimmingCharacters(in: .whitespaces)
+        return .init(senderName: (sender?.isEmpty == false) ? sender : nil,
+                     recipientName: draft.to.first.map { $0.name ?? String($0.address.prefix(while: { $0 != "@" })) },
+                     subject: draft.subject.isEmpty ? nil : draft.subject)
     }
 
     /// Announces the default metadata strip whenever a body image carries

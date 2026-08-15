@@ -32,6 +32,14 @@ final class ComposeAssistTests: XCTestCase {
         XCTAssertTrue(system.contains("no more than half the input's word count"))
     }
 
+    func testPromptNamesSenderWhenKnown() {
+        let (system, _) = ComposeAssistEngine.prompts(for: .friendlier, text: "x", context: context)
+        XCTAssertTrue(system.contains("they are Matt"))
+        // And stays silent when the composer can't resolve one.
+        let (bare, _) = ComposeAssistEngine.prompts(for: .friendlier, text: "x", context: .init())
+        XCTAssertFalse(bare.contains("they are"))
+    }
+
     func testProofreadPromptCallsOutHomophones() {
         let (system, _) = ComposeAssistEngine.prompts(for: .proofread, text: "x", context: context)
         XCTAssertTrue(system.contains("their/they're/there"))
