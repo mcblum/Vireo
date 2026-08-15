@@ -746,17 +746,17 @@ struct ComposeView: View {
     // MARK: - Compose assist
 
     /// Kick off a writing verb. Rewrites capture their target range NOW —
-    /// the selection, or the caret's paragraph (the Writing-Tools
-    /// convention) — so the proposal knows what Apply replaces even if the
-    /// caret moves while the model runs. Draft targets the caret.
+    /// the selection, or the whole draft body when nothing is selected — so
+    /// the proposal knows what Apply replaces even if the caret moves while
+    /// the model runs. Draft targets the caret.
     private func runAssist(_ verb: ComposeAssistEngine.Verb) {
         if verb.replacesInput {
             let ns = (editor.textView?.string ?? "") as NSString
-            let range = RichTextController.clamped(editor.caretParagraphRange(),
+            let range = RichTextController.clamped(editor.rewriteTargetRange(),
                                                    toLength: ns.length)
             let text = ns.substring(with: range)
             guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
-                status = "Select text to rewrite — or use Draft… to write from scratch."
+                status = "Nothing to work on yet — use Draft… to write from scratch."
                 return
             }
             assistRange = range

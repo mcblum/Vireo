@@ -27,9 +27,11 @@ enum ComposeAssistPromptKind: String, Identifiable {
 
 /// The sparkles menu, on the house `TriageMenu` chrome (hover chip + pointer
 /// cursor + the borderless-menu tint gotchas already solved there), sitting
-/// beside the paperclip. Rewrite verbs act on the selection, or on the
-/// caret's paragraph when nothing is selected (resolved at click time, so
-/// the menu never goes stale).
+/// beside the paperclip. Proofread and the rewrite verbs act on the
+/// selection, or on the whole draft when nothing is selected (resolved at
+/// click time, so the menu never goes stale). Proofread stands apart from
+/// the Rewrite section on purpose — it corrects errors without changing
+/// tone, so listing it among the tones misread as one (owner, 2026-08-15).
 struct ComposeAssistMenu: View {
     var onVerb: (ComposeAssistEngine.Verb) -> Void
     var onPrompted: (ComposeAssistPromptKind) -> Void
@@ -39,11 +41,11 @@ struct ComposeAssistMenu: View {
                    help: "Writing help — proposals appear below the editor; nothing changes until you apply.") {
             Button("Draft…") { onPrompted(.draft) }
             Divider()
-            Section("Rewrite selection") {
+            Button("Proofread") { onVerb(.proofread) }
+            Section("Rewrite") {
                 Button("Friendlier") { onVerb(.friendlier) }
                 Button("Firmer") { onVerb(.firmer) }
                 Button("Shorter") { onVerb(.shorter) }
-                Button("Proofread") { onVerb(.proofread) }
                 Button("Custom…") { onPrompted(.custom) }
             }
         }

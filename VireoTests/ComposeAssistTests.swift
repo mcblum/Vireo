@@ -1,3 +1,4 @@
+import SwiftUI
 import XCTest
 @testable import Vireo
 
@@ -263,5 +264,42 @@ final class ComposeAssistTests: XCTestCase {
     func testClampOnEmptyStorage() {
         XCTAssertEqual(RichTextController.clamped(NSRange(location: 5, length: 5), toLength: 0),
                        NSRange(location: 0, length: 0))
+    }
+
+    // MARK: - Rewrite target (selection, else the WHOLE draft — owner ruling 2026-08-15)
+
+    /// A live editor via the hosting-view pattern (RichTextViewSizingTests'
+    /// precedent) — `rewriteTargetRange` reads the real selection.
+    @MainActor
+    private func makeEditor(text: String) throws -> (host: NSHostingView<RichTextView>,
+                                                     controller: RichTextController,
+                                                     tv: NSTextView) {
+        let controller = RichTextController()
+        let host = NSHostingView(rootView: RichTextView(controller: controller))
+        host.frame = NSRect(x: 0, y: 0, width: 480, height: 320)
+        host.layoutSubtreeIfNeeded()
+        let tv = try XCTUnwrap(controller.textView, "makeNSView should wire controller.textView")
+        tv.string = text
+        return (host, controller, tv)
+    }
+
+    @MainActor
+    func testRewriteTargetUsesSelectionWhenPresent() throws {
+        let (host, controller, tv) = try makeEditor(text: "one two three")
+        _ = host
+        tv.setSelectedRange(NSRange(location: 4, length: 3))   // "two"
+        XCTAssertEqual(controller.rewriteTargetRange(), NSRange(location: 4, length: 3))
+    }
+
+    @MainActor
+    func testRewriteTargetIsWholeDraftWithoutSelection() throws {
+        let text = "first paragraph\n\nsecond paragraph"
+        let (host, controller, tv) = try makeEditor(text: text)
+        _ = host
+        // Caret parked mid-first-paragraph — the old convention returned just
+        // that paragraph; the target is now the entire draft.
+        tv.setSelectedRange(NSRange(location: 3, length: 0))
+        XCTAssertEqual(controller.rewriteTargetRange(),
+                       NSRange(location: 0, length: (text as NSString).length))
     }
 }

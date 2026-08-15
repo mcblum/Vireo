@@ -18,8 +18,8 @@ import Foundation
 @MainActor
 final class ComposeAssistEngine: ObservableObject {
 
-    /// One writing verb. Rewrites operate on the text the composer hands us
-    /// (selection, or the caret's paragraph); draft writes new text.
+    /// One writing verb. Proofread and the rewrites operate on the text the
+    /// composer hands us (selection, or the whole draft); draft writes new text.
     enum Verb: Equatable {
         case draft(String)      // instruction → new text at the caret
         case friendlier

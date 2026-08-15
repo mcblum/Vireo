@@ -127,13 +127,15 @@ final class RichTextController: ObservableObject {
         syncToDraft()
     }
 
-    /// The caret's paragraph range — what rewrite verbs operate on when
-    /// nothing is selected (the Writing-Tools convention).
-    func caretParagraphRange() -> NSRange {
+    /// What rewrite verbs operate on: the selection, or the WHOLE draft body
+    /// when nothing is selected. (Owner ruling 2026-08-15 — replaced the
+    /// caret-paragraph Writing-Tools convention: "if no text is selected, the
+    /// model should look at the whole draft text.")
+    func rewriteTargetRange() -> NSRange {
         guard let tv = textView, let ts = tv.textStorage else { return NSRange(location: 0, length: 0) }
         let sel = tv.selectedRange()
         guard sel.length == 0 else { return sel }
-        return (ts.string as NSString).paragraphRange(for: sel)
+        return NSRange(location: 0, length: (ts.string as NSString).length)
     }
 
     /// `range` pinned inside a storage of `length` — pure, test-pinned.
