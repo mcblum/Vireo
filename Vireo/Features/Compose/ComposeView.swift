@@ -434,6 +434,12 @@ struct ComposeView: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(Color(nsColor: .windowBackgroundColor))
         .onAppear {
+            // Start (or refresh) the sending account's writing-style sketch so
+            // it's ready by the first sparkle — background lane, local only.
+            if state.llm.isComposeConfigured {
+                let account = state.accounts.first { $0.id == draft.fromAddress } ?? state.sendingAccount
+                state.writingStyle.ensureSketch(for: account?.address)
+            }
             // New message → cursor in To. Reply/Forward (To prefilled) → body.
             DispatchQueue.main.async {
                 if draft.to.isEmpty { focusedField = .to } else { editor.focus() }
@@ -784,9 +790,19 @@ struct ComposeView: View {
         let account = state.accounts.first { $0.id == draft.fromAddress } ?? state.sendingAccount
         let sender = account?.outgoingFrom(as: draft.fromIdentity).name?
             .trimmingCharacters(in: .whitespaces)
+        // The message being answered: the carried original's readable
+        // flattening (replies AND forwards). Plain-text replies carry their
+        // quote in the editor body instead — draftSoFar covers those.
+        let original = draft.forwardedOriginal.map {
+            "From: \($0.fromDisplay)\nSubject: \($0.subject)\n\n\($0.plain)"
+        }
+        let bodyText = editor.textView?.string.trimmingCharacters(in: .whitespacesAndNewlines)
         return .init(senderName: (sender?.isEmpty == false) ? sender : nil,
                      recipientName: draft.to.first.map { $0.name ?? String($0.address.prefix(while: { $0 != "@" })) },
-                     subject: draft.subject.isEmpty ? nil : draft.subject)
+                     subject: draft.subject.isEmpty ? nil : draft.subject,
+                     original: original,
+                     draftSoFar: (bodyText?.isEmpty == false) ? bodyText : nil,
+                     styleSketch: state.writingStyle.sketchLine(for: account?.address))
     }
 
     /// Announces the default metadata strip whenever a body image carries

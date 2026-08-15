@@ -42,6 +42,11 @@ struct ComposeAssistMenu: View {
             Button("Draft…") { onPrompted(.draft) }
             Divider()
             Button("Proofread") { onVerb(.proofread) }
+            Menu("Translate") {
+                ForEach(ComposeAssistEngine.translationLanguages, id: \.self) { language in
+                    Button(language) { onVerb(.translate(language)) }
+                }
+            }
             Section("Rewrite") {
                 Button("Friendlier") { onVerb(.friendlier) }
                 Button("Firmer") { onVerb(.firmer) }

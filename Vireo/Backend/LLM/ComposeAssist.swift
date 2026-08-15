@@ -18,14 +18,16 @@ import Foundation
 @MainActor
 final class ComposeAssistEngine: ObservableObject {
 
-    /// One writing verb. Proofread and the rewrites operate on the text the
-    /// composer hands us (selection, or the whole draft); draft writes new text.
+    /// One writing verb. Proofread, Translate, and the rewrites operate on the
+    /// text the composer hands us (selection, or the whole draft); draft writes
+    /// new text.
     enum Verb: Equatable {
         case draft(String)      // instruction → new text at the caret
         case friendlier
         case firmer
         case shorter
         case proofread
+        case translate(String)  // target language (display name)
         case custom(String)     // rewrite per free-form instruction
 
         var label: String {
@@ -35,12 +37,31 @@ final class ComposeAssistEngine: ObservableObject {
             case .firmer: return "Firmer"
             case .shorter: return "Shorter"
             case .proofread: return "Proofread"
+            case .translate: return "Translate"
             case .custom: return "Rewrite"
             }
         }
         /// Draft inserts; every other verb replaces its input text.
         var replacesInput: Bool { if case .draft = self { return false }; return true }
+        /// Whether the user's learned writing style should color the output.
+        /// Proofread must not restyle ("change nothing else") and a translation
+        /// carries the input's own voice — styling either would fight the verb.
+        var wantsStyle: Bool {
+            switch self {
+            case .proofread, .translate: return false
+            default: return true
+            }
+        }
     }
+
+    /// The languages offered by the Translate submenu — Apple Translate's set,
+    /// alphabetical, so the list feels like the system's own dropdown.
+    nonisolated static let translationLanguages = [
+        "Arabic", "Chinese (Simplified)", "Chinese (Traditional)", "Dutch",
+        "English", "French", "German", "Hindi", "Indonesian", "Italian",
+        "Japanese", "Korean", "Polish", "Portuguese", "Russian", "Spanish",
+        "Thai", "Turkish", "Ukrainian", "Vietnamese",
+    ]
 
     /// What the prompt may know about the mail being written. All optional —
     /// prompts degrade gracefully.
@@ -48,6 +69,16 @@ final class ComposeAssistEngine: ObservableObject {
         var senderName: String?      // how the user signs, kills "[Your Name]"
         var recipientName: String?   // first To: chip's display name
         var subject: String?
+        /// The message being replied to or forwarded (headers + plain body) —
+        /// THE context for "reply saying I can't make Thursday".
+        var original: String?
+        /// The editor's existing text when Draft… runs mid-draft (also carries
+        /// the quoted original of a plain-text reply, which never gets an
+        /// `original` block).
+        var draftSoFar: String?
+        /// The user's learned writing style (WritingStyleEngine) — one compact
+        /// sentence, built locally from sent mail.
+        var styleSketch: String?
     }
 
     /// A finished proposal, held until the user applies or discards it.
@@ -167,10 +198,28 @@ final class ComposeAssistEngine: ObservableObject {
             task = "Tighten the user's text. Keep every commitment and fact; cut filler and pleasantries. The result MUST be no more than half the input's word count."
         case .proofread:
             task = "Correct ALL spelling, grammar, punctuation, and word-usage errors in the user's text — including homophones such as their/they're/there and its/it's — and change nothing else: keep the tone, meaning, and structure exactly."
+        case .translate(let language):
+            task = "Translate the user's text into \(language). Keep the meaning, tone, and paragraph breaks exactly; return only the translation."
         case .custom(let instruction):
             task = "Rewrite the user's text as instructed. Preserve facts unless the instruction says otherwise. Instruction: \(instruction)"
         }
         rules.append(task)
+        if verb.wantsStyle, let style = context.styleSketch, !style.isEmpty {
+            rules.append("Match the user's personal writing style: \(style)")
+        }
+
+        var system = rules.joined(separator: " ")
+        // The message being answered rides below the rules, fenced so the
+        // model can't mistake it for instructions. Capped hard — small local
+        // models degrade fast past a few thousand characters of context.
+        if let original = context.original,
+           !original.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            system += "\n\nThe user's message responds to the email below. Use it for context and references; do not repeat or quote it unless asked.\n<<<\n\(truncate(original, to: originalContextCap))\n>>>"
+        }
+        if case .draft = verb, let sofar = context.draftSoFar,
+           !sofar.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            system += "\n\nThe draft so far — write text that fits with it:\n<<<\n\(truncate(sofar, to: draftContextCap))\n>>>"
+        }
 
         let user: String
         if case .draft(let instruction) = verb {
@@ -178,7 +227,24 @@ final class ComposeAssistEngine: ObservableObject {
         } else {
             user = text
         }
-        return (rules.joined(separator: " "), user)
+        return (system, user)
+    }
+
+    nonisolated static let originalContextCap = 2500
+    nonisolated static let draftContextCap = 1200
+
+    /// Hard character cap with an honest marker — cut at a line boundary when
+    /// one falls in the last fifth, so the fence never ends mid-sentence
+    /// without saying so.
+    nonisolated static func truncate(_ text: String, to cap: Int) -> String {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed.count > cap else { return trimmed }
+        var head = String(trimmed.prefix(cap))
+        if let lastBreak = head.lastIndex(of: "\n"),
+           head.distance(from: lastBreak, to: head.endIndex) < cap / 5 {
+            head = String(head[..<lastBreak])
+        }
+        return head.trimmingCharacters(in: .whitespacesAndNewlines) + "\n[… truncated]"
     }
 
     // MARK: - Output hygiene (pure; tests pin these)

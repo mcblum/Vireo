@@ -32,6 +32,69 @@ final class ComposeAssistTests: XCTestCase {
         XCTAssertTrue(system.contains("no more than half the input's word count"))
     }
 
+    func testDraftPromptCarriesOriginalMessage() {
+        var ctx = context
+        ctx.original = "From: Priya\nSubject: Review\n\nCan you make Thursday at 3?"
+        let (system, _) = ComposeAssistEngine.prompts(for: .draft("say I can't"), text: "", context: ctx)
+        XCTAssertTrue(system.contains("responds to the email below"))
+        XCTAssertTrue(system.contains("Can you make Thursday at 3?"))
+        XCTAssertTrue(system.contains("do not repeat or quote it"))
+    }
+
+    func testRewriteAlsoSeesOriginal() {
+        var ctx = context
+        ctx.original = "From: Priya\n\nthe original"
+        let (system, _) = ComposeAssistEngine.prompts(for: .friendlier, text: "x", context: ctx)
+        XCTAssertTrue(system.contains("the original"))
+    }
+
+    func testOriginalIsTruncatedAtCap() {
+        var ctx = context
+        ctx.original = String(repeating: "a", count: ComposeAssistEngine.originalContextCap + 500)
+        let (system, _) = ComposeAssistEngine.prompts(for: .draft("x"), text: "", context: ctx)
+        XCTAssertTrue(system.contains("[… truncated]"))
+        XCTAssertFalse(system.contains(String(repeating: "a", count: ComposeAssistEngine.originalContextCap + 1)))
+    }
+
+    func testDraftSoFarOnlyRidesTheDraftVerb() {
+        var ctx = context
+        ctx.draftSoFar = "Already wrote this opener."
+        let (draftSystem, _) = ComposeAssistEngine.prompts(for: .draft("finish it"), text: "", context: ctx)
+        XCTAssertTrue(draftSystem.contains("Already wrote this opener."))
+        let (rewriteSystem, _) = ComposeAssistEngine.prompts(for: .shorter, text: "x", context: ctx)
+        XCTAssertFalse(rewriteSystem.contains("Already wrote this opener."))
+    }
+
+    func testTranslatePromptNamesLanguage() {
+        let (system, user) = ComposeAssistEngine.prompts(
+            for: .translate("Japanese"), text: "See you Thursday.", context: context)
+        XCTAssertTrue(system.contains("Translate the user's text into Japanese"))
+        XCTAssertEqual(user, "See you Thursday.")
+        XCTAssertTrue(ComposeAssistEngine.Verb.translate("Japanese").replacesInput)
+    }
+
+    func testStyleSketchColorsWritingVerbsButNeverProofreadOrTranslate() {
+        var ctx = context
+        ctx.styleSketch = "They keep emails brief; sentences are short and direct"
+        for verb: ComposeAssistEngine.Verb in [.draft("x"), .friendlier, .firmer, .shorter, .custom("x")] {
+            let (system, _) = ComposeAssistEngine.prompts(for: verb, text: "x", context: ctx)
+            XCTAssertTrue(system.contains("personal writing style"), "\(verb.label) should style")
+        }
+        for verb: ComposeAssistEngine.Verb in [.proofread, .translate("French")] {
+            let (system, _) = ComposeAssistEngine.prompts(for: verb, text: "x", context: ctx)
+            XCTAssertFalse(system.contains("personal writing style"), "\(verb.label) must not style")
+        }
+    }
+
+    func testTruncatePrefersLineBoundary() {
+        let text = String(repeating: "line one\n", count: 400)   // 3,600 chars
+        let cut = ComposeAssistEngine.truncate(text, to: 1000)
+        XCTAssertTrue(cut.hasSuffix("[… truncated]"))
+        XCTAssertTrue(cut.count <= 1000 + 20)
+        // Short input passes through untouched.
+        XCTAssertEqual(ComposeAssistEngine.truncate("short", to: 1000), "short")
+    }
+
     func testPromptNamesSenderWhenKnown() {
         let (system, _) = ComposeAssistEngine.prompts(for: .friendlier, text: "x", context: context)
         XCTAssertTrue(system.contains("they are Matt"))
