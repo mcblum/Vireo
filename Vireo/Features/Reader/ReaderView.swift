@@ -253,17 +253,19 @@ struct ReaderView: View {
             }
         }
         // A translation belongs to ONE displayed message — any display change
-        // drops the band (the stored translation itself survives in SQLite),
-        // riding the same closures as the link capsule to spare the reader
-        // body another modifier (its type-check budget is already tight).
-        .onChange(of: loadedID) { hoveredLink = nil; translator.clear() }
-        .onChange(of: selectedInThread) { hoveredLink = nil; translator.clear() }
+        // re-aims the band at the newly shown message: its stored translation
+        // reappears (translated stays translated on a revisit), an
+        // untranslated message goes quiet. Rides the link capsule's closures
+        // to spare the reader body another modifier (its type-check budget is
+        // already tight).
+        .onChange(of: loadedID) { hoveredLink = nil; translator.refresh(for: activeMessage?.id) }
+        .onChange(of: selectedInThread) { hoveredLink = nil; translator.refresh(for: activeMessage?.id) }
         .onChange(of: mode) { dismissFindOnDisplayChange(); rememberViewChoice() }
         // Changing the default in Settings retargets the OPEN message too — when
         // the choice isn't sticky, nothing else would show the new default until
         // the next message, which reads as the setting doing nothing.
         .onChange(of: defaultModeRaw) { if !keepModeAcrossMessages { mode = defaultMode } }
-        .onChange(of: selection.focusedMessageID) { dismissFindOnDisplayChange(); translator.clear() }
+        .onChange(of: selection.focusedMessageID) { dismissFindOnDisplayChange(); translator.refresh(for: activeMessage?.id) }
         .onChange(of: state.composeDraft != nil) { _, composeOpen in
             if composeOpen { dismissFindOnDisplayChange() }
         }

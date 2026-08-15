@@ -33,6 +33,17 @@ final class AssistStoreTests: XCTestCase {
         XCTAssertEqual(store.translation(messageID: "m1", language: "French")?.text, "Salut.")
     }
 
+    func testLatestTranslationPrefersTheNewestLanguage() {
+        let store = AssistStore(directory: dir)
+        store.saveTranslation(messageID: "m1", language: "French", text: "Bonjour.", engine: "e")
+        usleep(20_000)   // distinct `created` stamps
+        store.saveTranslation(messageID: "m1", language: "Spanish", text: "Hola.", engine: "e")
+        let latest = store.latestTranslation(messageID: "m1")
+        XCTAssertEqual(latest?.language, "Spanish")
+        XCTAssertEqual(latest?.text, "Hola.")
+        XCTAssertNil(store.latestTranslation(messageID: "unknown"))
+    }
+
     func testTranslationSurvivesReopen() {
         AssistStore(directory: dir)
             .saveTranslation(messageID: "m2", language: "Spanish", text: "Hola.", engine: "e")

@@ -46,6 +46,18 @@ final class AssistStore {
                     .double(Date().timeIntervalSince1970)])
     }
 
+    /// The message's most recent translation in ANY language — what the
+    /// reader re-shows when the user returns to a translated message.
+    func latestTranslation(messageID: String) -> (language: String, text: String, engine: String)? {
+        guard let db = open() else { return nil }
+        var stmt: OpaquePointer?
+        guard sqlite3_prepare_v2(db, "SELECT language, output, engine FROM translations WHERE message_id = ?1 ORDER BY created DESC LIMIT 1", -1, &stmt, nil) == SQLITE_OK else { return nil }
+        defer { sqlite3_finalize(stmt) }
+        bindTexts(stmt, [messageID])
+        guard sqlite3_step(stmt) == SQLITE_ROW else { return nil }
+        return (text(stmt, 0), text(stmt, 1), text(stmt, 2))
+    }
+
     // MARK: - Compose-verb result cache (keyed by input hash)
 
     /// The cache key: everything that determines the output — the full system
@@ -175,6 +187,26 @@ final class AssistStore {
                 sqlite3_free(err)
             }
         }
+        migrate(handle)
         return db
+    }
+
+    /// user_version migrations. v1 (2026-08-15): the first builds fed HTML
+    /// through a crude tag-stripper that kept `<style>` contents, poisoning
+    /// stored translations (and possibly sketches) with raw CSS — discard
+    /// them; they rebuild cleanly on demand.
+    private func migrate(_ handle: OpaquePointer) {
+        var stmt: OpaquePointer?
+        var version: Int32 = 0
+        if sqlite3_prepare_v2(handle, "PRAGMA user_version", -1, &stmt, nil) == SQLITE_OK,
+           sqlite3_step(stmt) == SQLITE_ROW {
+            version = sqlite3_column_int(stmt, 0)
+        }
+        sqlite3_finalize(stmt)
+        guard version < 1 else { return }
+        for sql in ["DELETE FROM translations", "DELETE FROM style_sketches",
+                    "DELETE FROM result_cache", "PRAGMA user_version = 1"] {
+            sqlite3_exec(handle, sql, nil, nil, nil)
+        }
     }
 }

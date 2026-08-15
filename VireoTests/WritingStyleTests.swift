@@ -88,14 +88,53 @@ final class WritingStyleTests: XCTestCase {
         XCTAssertNil(WritingStyleAnalyzer.sketch(fromBodies: allQuoted))
     }
 
-    // MARK: - HTML flattening (sent mail is usually multipart/HTML)
+    // MARK: - Translation input (the CSS-soup regression)
 
-    func testFlattenHTMLKeepsWordsDropsTags() {
-        let html = "<div>Hey Sam,</div><div>Can&#39;t make it &amp; sorry.</div>"
-        let flat = WritingStyleEngine.flattenHTML(html)
-        XCTAssertTrue(flat.contains("Hey Sam,"))
-        XCTAssertTrue(flat.contains("Can't make it & sorry."))
-        XCTAssertFalse(flat.contains("<div>"))
+    /// Marketing HTML fed to translation must arrive as READABLE TEXT — the
+    /// first build used a crude tag-stripper that kept `<style>` contents, so
+    /// the model's window filled with CSS before the first real sentence
+    /// (owner report 2026-08-15).
+    func testTranslationInputDropsStyleBlockContents() {
+        let html = """
+        <html><head><style>*{box-sizing:border-box}body{margin:0;padding:0}\
+        .desktop_hide{mso-hide:all;display:none}</style></head>\
+        <body><div>Dear LCS Family,</div><div>Staffing news follows.</div></body></html>
+        """
+        let input = MessageTranslationEngine.plainInput(body: html, isHTML: true)
+        XCTAssertTrue(input.contains("Dear LCS Family,"))
+        XCTAssertTrue(input.contains("Staffing news follows."))
+        XCTAssertFalse(input.contains("box-sizing"), "style-block contents must never reach the model")
+        XCTAssertFalse(input.contains("desktop_hide"))
+        // Plain text passes through untouched.
+        XCTAssertEqual(MessageTranslationEngine.plainInput(body: "plain words", isHTML: false),
+                       "plain words")
+    }
+
+    // MARK: - Returning to a translated message
+
+    @MainActor
+    func testRefreshReshowsTheStoredTranslation() throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("translate-test-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let store = AssistStore(directory: dir)
+        store.saveTranslation(messageID: "m1", language: "Spanish",
+                              text: "Estimada familia:", engine: "ollama")
+
+        let engine = MessageTranslationEngine(store: AssistStore(directory: dir))
+        engine.refresh(for: "m1")
+        guard case .shown(let t) = engine.phase else {
+            return XCTFail("stored translation should reappear; phase = \(engine.phase)")
+        }
+        XCTAssertEqual(t.text, "Estimada familia:")
+        XCTAssertEqual(t.language, "Spanish")
+        XCTAssertTrue(t.cached)
+        // An untranslated message goes quiet, not stale.
+        engine.refresh(for: "other")
+        XCTAssertEqual(engine.phase, .idle)
+        engine.refresh(for: nil)
+        XCTAssertEqual(engine.phase, .idle)
     }
 
     // MARK: - Sketch line + rebuild policy

@@ -289,9 +289,11 @@ final class WritingStyleEngine: ObservableObject {
         for id in ids {
             guard let m = try? await notmuch.show(messageID: id, lane: .background),
                   !m.isHTML || !m.body.isEmpty else { continue }
-            // HTML sent mail still carries the user's words — flatten crudely
-            // by dropping tags; the analyzer's own-words pass does the rest.
-            bodies.append(m.isHTML ? Self.flattenHTML(m.body) : m.body)
+            // HTML sent mail goes through the sanitizer's readable flattening
+            // (never a crude tag-stripper — that kept `<style>` contents and
+            // fed the analyzer CSS as if it were prose); the analyzer's
+            // own-words pass does the rest.
+            bodies.append(m.isHTML ? HTMLSanitizer.plainText(from: m.body) : m.body)
         }
         let cfg = config()
         let sketch: WritingStyleSketch?
@@ -329,22 +331,6 @@ final class WritingStyleEngine: ObservableObject {
         return WritingStyleSketch(greeting: nil, signoff: nil, traits: [],
                                   sampleCount: samples.count, builtAt: Date(),
                                   modelLine: line, source: provider.id.uuidString)
-    }
-
-    /// Tag stripper for sent HTML — good enough for statistics, never shown.
-    nonisolated static func flattenHTML(_ html: String) -> String {
-        var text = html
-        for block in ["</p>", "</div>", "<br>", "<br/>", "<br />"] {
-            text = text.replacingOccurrences(of: block, with: "\n", options: .caseInsensitive)
-        }
-        text = text.replacingOccurrences(of: #"<[^>]+>"#, with: "", options: .regularExpression)
-        text = text.replacingOccurrences(of: "&nbsp;", with: " ")
-            .replacingOccurrences(of: "&amp;", with: "&")
-            .replacingOccurrences(of: "&lt;", with: "<")
-            .replacingOccurrences(of: "&gt;", with: ">")
-            .replacingOccurrences(of: "&#39;", with: "'")
-            .replacingOccurrences(of: "&quot;", with: "\"")
-        return text
     }
 
     // MARK: - Persistence (AssistStore / assist.sqlite)

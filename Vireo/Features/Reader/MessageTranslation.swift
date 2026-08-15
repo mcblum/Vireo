@@ -48,6 +48,16 @@ final class MessageTranslationEngine: ObservableObject {
         return (system, ComposeAssistEngine.truncate(text, to: inputCap))
     }
 
+    /// What the model reads: the SANITIZER's readable flattening — the same
+    /// pass that builds a forward's text/plain part. A crude tag-stripper here
+    /// kept the CONTENTS of `<style>` blocks, so marketing-formatted mail fed
+    /// the model a wall of CSS before its first real sentence (owner report
+    /// 2026-08-15, LCS newsletter — Apple Intelligence's whole window went to
+    /// `box-sizing:border-box`).
+    nonisolated static func plainInput(body: String, isHTML: Bool) -> String {
+        isHTML ? HTMLSanitizer.plainText(from: body) : body
+    }
+
     func translate(_ m: ParsedMessage, into language: String, config: LLMConfig) {
         cancel()
         if let hit = store.translation(messageID: m.id, language: language) {
@@ -55,7 +65,7 @@ final class MessageTranslationEngine: ObservableObject {
                                        text: hit.text, engine: hit.engine, cached: true))
             return
         }
-        let plain = m.isHTML ? WritingStyleEngine.flattenHTML(m.body) : m.body
+        let plain = Self.plainInput(body: m.body, isHTML: m.isHTML)
         guard !plain.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
             phase = .failed("Nothing to translate in this message.")
             return
@@ -103,6 +113,23 @@ final class MessageTranslationEngine: ObservableObject {
         task?.cancel()
         task = nil
         phase = .idle
+    }
+
+    /// The display changed to `messageID` — show its stored translation if
+    /// one exists (the most recent language), else go quiet. This is why a
+    /// translated message still reads as translated when you come BACK to it
+    /// (owner report 2026-08-15: "when I returned to the message, there was
+    /// no visible translation").
+    func refresh(for messageID: String?) {
+        task?.cancel()
+        task = nil
+        guard let messageID,
+              let hit = store.latestTranslation(messageID: messageID) else {
+            phase = .idle
+            return
+        }
+        phase = .shown(Translation(messageID: messageID, language: hit.language,
+                                   text: hit.text, engine: hit.engine, cached: true))
     }
 }
 
