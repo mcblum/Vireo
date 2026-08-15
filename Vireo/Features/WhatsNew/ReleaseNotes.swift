@@ -20,6 +20,13 @@ struct ReleaseNote: Identifiable {
 enum ReleaseNotes {
     static let all: [ReleaseNote] = [
         ReleaseNote(
+            version: "0.0.66",
+            date: "August 2026",
+            headline: "Gmail sign-in, restored",
+            changes: [
+                "0.0.65 shipped without the key Vireo uses to keep Gmail sign-ins fresh, so Gmail accounts stopped syncing with \u{201C}the server rejected the sign-in.\u{201D} This release restores it \u{2014} your account reconnects on its own, no re-authorization needed \u{2014} and our release process now refuses to package a build without it, so this can\u{2019}t happen again.",
+            ]),
+        ReleaseNote(
             version: "0.0.65",
             date: "August 2026",
             headline: "Writing help in your voice \u{2014} from an AI you choose",

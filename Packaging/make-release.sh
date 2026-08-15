@@ -37,6 +37,16 @@ security find-identity -v -p codesigning | grep -qF "$SIGN_ID" || {
   echo "ERROR: signing identity not found in keychain: $SIGN_ID" >&2
   exit 1
 }
+# The Google OAuth client is gitignored (Vireo/Resources/oauth-client.json) and
+# must be hand-placed in each release worktree. 0.0.65 shipped WITHOUT it —
+# every Gmail account lost token refresh ("Server Gmail has no OAuth client
+# ID/secret", 2026-08-15). A release without a real client never ships again.
+OAUTH_CLIENT="Vireo/Resources/oauth-client.json"
+if [ ! -f "$OAUTH_CLIENT" ] || grep -q "YOUR_" "$OAUTH_CLIENT"; then
+  echo "ERROR: $OAUTH_CLIENT is missing or still a placeholder — Gmail OAuth would ship broken." >&2
+  echo "Copy the real client json from another worktree (e.g. ~/Code/Vireo/$OAUTH_CLIENT)." >&2
+  exit 1
+fi
 
 # GlitchTip's uploads volume filling up kills the dSYM upload at the END of the
 # release (2026-07-15: 0.0.44 hit "No space left on device" after build+notarize;
