@@ -24,6 +24,7 @@ final class MessageTranslationEngine: ObservableObject {
         case idle
         case running(String)         // language, for the spinner line
         case shown(Translation)
+        case hidden(Translation)     // Hide collapses to a slim Show row — never a dead end
         case failed(String)
     }
 
@@ -107,12 +108,25 @@ final class MessageTranslationEngine: ObservableObject {
         if case .running = phase { phase = .idle }
     }
 
-    /// Dismiss the band (the stored translation stays — dismissing hides,
-    /// it doesn't forget).
+    /// Dismiss the band entirely (error dismissal; display changes go
+    /// through `refresh`).
     func clear() {
         task?.cancel()
         task = nil
         phase = .idle
+    }
+
+    /// Collapse the shown translation to the slim "Show" row — the reader
+    /// gets its space back, the way back stays visible (owner ask
+    /// 2026-08-15: "is there a show translation button after I've hidden
+    /// it?").
+    func hide() {
+        if case .shown(let t) = phase { phase = .hidden(t) }
+    }
+
+    /// Expand the collapsed row back to the full band.
+    func show() {
+        if case .hidden(let t) = phase { phase = .shown(t) }
     }
 
     /// The display changed to `messageID` — show its stored translation if
@@ -158,7 +172,7 @@ struct TranslationBand: View {
                         Text(t.cached ? "\(t.engine) · saved" : t.engine)
                             .font(.caption).foregroundStyle(.tertiary)
                         Spacer(minLength: 0)
-                        bandButton("Hide") { engine.clear() }
+                        bandButton("Hide") { engine.hide() }
                     }
                     ScrollView {
                         Text(t.text)
@@ -167,6 +181,15 @@ struct TranslationBand: View {
                             .textSelection(.enabled)
                     }
                     .frame(maxHeight: 220)
+                }
+            case .hidden(let t):
+                // The slim way back — one line, same slot.
+                HStack(spacing: 10) {
+                    Image(systemName: "translate").font(.body).foregroundStyle(.secondary)
+                    Text("Translation to \(t.language) hidden")
+                        .font(.callout).foregroundStyle(.secondary)
+                    Spacer(minLength: 0)
+                    bandButton("Show") { engine.show() }
                 }
             case .failed(let why):
                 HStack(spacing: 10) {

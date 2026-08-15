@@ -137,6 +137,32 @@ final class WritingStyleTests: XCTestCase {
         XCTAssertEqual(engine.phase, .idle)
     }
 
+    @MainActor
+    func testHideCollapsesToShowRowAndBack() throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("translate-test-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let store = AssistStore(directory: dir)
+        store.saveTranslation(messageID: "m1", language: "Spanish",
+                              text: "Hola.", engine: "e")
+        let engine = MessageTranslationEngine(store: store)
+        engine.refresh(for: "m1")
+        engine.hide()
+        guard case .hidden(let t) = engine.phase else {
+            return XCTFail("Hide should collapse, not discard; phase = \(engine.phase)")
+        }
+        XCTAssertEqual(t.language, "Spanish")
+        engine.show()
+        guard case .shown = engine.phase else {
+            return XCTFail("Show should bring the full band back")
+        }
+        // hide()/show() outside their phases are no-ops, never corruption.
+        engine.clear()
+        engine.hide()
+        XCTAssertEqual(engine.phase, .idle)
+    }
+
     // MARK: - Sketch line + rebuild policy
 
     func testModelLineWinsOverDeterministicFields() {
