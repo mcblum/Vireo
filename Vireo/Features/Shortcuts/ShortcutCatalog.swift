@@ -29,12 +29,13 @@ enum ShortcutCatalog {
 
         ShortcutSection(
             title: "Navigation",
-            footnote: "With the message list focused.",
+            footnote: "Arrows move with the message list focused; J/K work anywhere in the window.",
             entries: [
                 // Native NSTableView arrow handling — PMTableView.keyDown falls
                 // through to super for arrows (MessageListView.swift).
                 ShortcutEntry(action: "Next / previous conversation", keys: "↓ / ↑"),
-                // PMTableView.keyDown "j"/"k" → onMove(±1) (MessageListView.swift).
+                // PMTableView.keyDown "j"/"k" → onMove(±1); reaches the handler from
+                // anywhere in the window via ListKeyFallback (MessageListView.swift).
                 ShortcutEntry(action: "Next / previous (vim style)", keys: "J / K"),
                 // PMTableView.keyDown ⌘A → onSelectAll (MessageListView.swift).
                 ShortcutEntry(action: "Select all conversations", keys: "⌘A"),
@@ -42,9 +43,11 @@ enum ShortcutCatalog {
 
         ShortcutSection(
             title: "Triage",
-            footnote: "With the message list focused — each acts on every selected conversation.",
+            footnote: "Anywhere in the window (outside a text field) — each acts on every selected conversation.",
             entries: [
-                // MessageListView.handleTriageChar — single-key triage verbs.
+                // MessageListView.handleTriageChar — single-key triage verbs. Keys
+                // arrive via PMTableView.keyDown (list focused) or the window-level
+                // ListKeyFallback monitor (focus in the reader or elsewhere).
                 ShortcutEntry(action: "Archive", keys: "E"),
                 // handleTriageChar "#"; delete/forward-delete via PMTableView.keyDown
                 // (codes 51/117) and the reader's delete monitor

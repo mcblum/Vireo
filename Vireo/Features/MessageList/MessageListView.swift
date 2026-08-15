@@ -283,7 +283,8 @@ struct MessageListView: View {
                     onMove: { moveSelection(by: $0) },
                     onChar: { handleTriageChar($0) },
                     onDelete: { deleteKeyPressed() },
-                    onSelectAll: { selection.selectedMessageIDs = Set(displayedThreads.map(\.id)) }
+                    onSelectAll: { selection.selectedMessageIDs = Set(displayedThreads.map(\.id)) },
+                    composeOpen: { state.composeDraft != nil }
                 )
             }
             // Footer: sync status (left) + message count (right). Top stays reserved
@@ -2233,9 +2234,10 @@ private struct ThreadTableView: NSViewRepresentable {
     let menu: (ThreadSummary) -> AnyView
     let childMenu: (ParsedMessage) -> AnyView   // expanded sub-row right-click (message-scoped)
     let onMove: (Int) -> Void              // j / k
-    let onChar: (Character) -> Bool        // e/#/s/u/r/a/f → was it handled?
+    let onChar: (Character) -> Bool        // e/#/s/u/r/a/f/! → was it handled?
     let onDelete: () -> Void
     let onSelectAll: () -> Void
+    let composeOpen: () -> Bool            // gate for the window-level key fallback
 
     func makeCoordinator() -> Coordinator { Coordinator(self) }
 
@@ -2715,6 +2717,42 @@ private final class BrandSelectionRowView: NSTableRowView {
     }
 }
 
+/// Pure decision for the message list's window-level key fallback (the monitor in
+/// `PMTableView.installFallbackMonitor`): should a keypress that did NOT land on the
+/// table still drive triage/navigation? Keys are meant to work Gmail-style anywhere
+/// in the main window — the catalog promised "R = Reply" but the reader pane
+/// (a WKWebView) held focus after reading and every triage key just beeped
+/// (owner report 2026-08-14). Kept pure and internal, mirroring
+/// `ReaderView.deleteKeyAction`, so tests can pin the guard set.
+enum ListKeyFallback {
+    enum Decision: Equatable {
+        case pass            // leave the event alone — normal dispatch owns it
+        case move(Int)       // j/k → step the list selection
+        case triage(Character)   // hand to handleTriageChar (may still decline)
+    }
+
+    /// `chars` is `charactersIgnoringModifiers` (shift is deliberately kept: "!" needs
+    /// it, and ⇧R should still reply — chars are lowercased here so it does).
+    static func decision(chars: String,
+                         modifiers: NSEvent.ModifierFlags,
+                         tableFocused: Bool,
+                         typingActive: Bool,
+                         composeOpen: Bool) -> Decision {
+        // The focused table's own keyDown handles everything (incl. multi-select
+        // semantics and the ⇧-click anchor); typing contexts keep their letters.
+        guard !tableFocused, !typingActive, !composeOpen else { return .pass }
+        guard modifiers.intersection([.command, .option, .control]).isEmpty else { return .pass }
+        guard let raw = chars.first, let ch = raw.lowercased().first else { return .pass }
+        switch ch {
+        case "j": return .move(1)
+        case "k": return .move(-1)
+        // The triage set — must stay in lockstep with handleTriageChar's cases.
+        case "e", "#", "s", "u", "r", "a", "f", "!": return .triage(ch)
+        default: return .pass
+        }
+    }
+}
+
 /// NSTableView subclass: routes keyboard triage + child clicks to the coordinator.
 private final class PMTableView: NSTableView {
     weak var coord: ThreadTableView.Coordinator?
@@ -2747,6 +2785,44 @@ private final class PMTableView: NSTableView {
     // and the row only selects on the second click).
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
 
+    /// Window-level fallback so single-key triage works Gmail-style anywhere in the
+    /// main window, not only with this table focused — after reading a message the
+    /// reader (a WKWebView) holds first responder and R/E/#/… otherwise just beep.
+    /// All policy lives in `ListKeyFallback.decision`; an undecided or declined key
+    /// passes through untouched, so search fields, the composer, and the reader's
+    /// own Esc/Delete monitors behave exactly as before.
+    private var fallbackMonitor: Any?
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        if window == nil {
+            removeFallbackMonitor()
+        } else {
+            installFallbackMonitor()
+        }
+    }
+    deinit { removeFallbackMonitor() }
+
+    private func installFallbackMonitor() {
+        guard fallbackMonitor == nil else { return }
+        fallbackMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
+            guard let self, let window = self.window, event.window === window,
+                  let coord = self.coord else { return event }
+            switch ListKeyFallback.decision(chars: event.charactersIgnoringModifiers ?? "",
+                                            modifiers: event.modifierFlags,
+                                            tableFocused: window.firstResponder === self,
+                                            typingActive: window.firstResponder is NSText,
+                                            composeOpen: coord.parent.composeOpen()) {
+            case .pass:            return event
+            case .move(let step):  coord.parent.onMove(step); return nil
+            case .triage(let ch):  return coord.parent.onChar(ch) ? nil : event
+            }
+        }
+    }
+    private func removeFallbackMonitor() {
+        if let m = fallbackMonitor { NSEvent.removeMonitor(m); fallbackMonitor = nil }
+    }
+
     override func keyDown(with event: NSEvent) {
         guard let coord else { return super.keyDown(with: event) }
         let cmd = event.modifierFlags.contains(.command)
@@ -2757,11 +2833,12 @@ private final class PMTableView: NSTableView {
         case 51, 117: coord.parent.onDelete(); return       // delete / forward-delete → trash
         default: break
         }
-        if let ch = chars.first {
+        // Lowercased so a shifted key still triages (⇧R must reply, not beep).
+        if let ch = chars.first?.lowercased().first {
             switch ch {
             case "j": coord.parent.onMove(1);  return
             case "k": coord.parent.onMove(-1); return
-            default: if coord.parent.onChar(ch) { return }   // e/#/s/u/r/a/f
+            default: if coord.parent.onChar(ch) { return }   // e/#/s/u/r/a/f/!
             }
         }
         super.keyDown(with: event)   // arrows: native selection move + scroll
