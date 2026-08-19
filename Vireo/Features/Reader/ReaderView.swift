@@ -513,6 +513,9 @@ struct ReaderView: View {
             }
             switch mode {
             case .reader:
+                if !ReaderHTML.hasVisibleContent(single, stripQuotes: true, loadRemote: loadRemote) {
+                    ReaderNoContentView { mode = .original }
+                } else {
                 MailWebView(html: doc, readerCSS: Self.readerCSS,
                             themeVars: Theme.cssVariables(for: colorScheme, textSize: textSize),
                             prefersDark: colorScheme == .dark, allowRemote: loadRemote,
@@ -521,6 +524,7 @@ struct ReaderView: View {
                             contextActions: contextActions(for: single),
                             printTarget: true,
                             findIndex: isWindow ? nil : 0)
+                }
             case .original:
                 MailWebView(html: doc, allowRemote: loadRemote,
                             inlineImages: single.inlineImageResources,
@@ -1502,7 +1506,10 @@ struct ReaderView: View {
             let strip = thread.count == 1 ? reader : true
             let t0 = Date()
             await Task.detached(priority: .userInitiated) {
-                for m in thread { _ = ReaderHTML.built(m, reader: reader, stripQuotes: strip, loadRemote: remote) }
+                for m in thread {
+                    _ = ReaderHTML.built(m, reader: reader, stripQuotes: strip, loadRemote: remote)
+                    _ = ReaderHTML.hasVisibleContent(m, stripQuotes: strip, loadRemote: remote)
+                }
             }.value
             let buildMS = Int(Date().timeIntervalSince(t0) * 1000)
             if buildMS > 100 { DebugLog.info("reader: html build \(thread.count) message(s) took \(buildMS)ms (off-main)") }
@@ -1678,6 +1685,30 @@ enum ReaderHTML {
         return html
     }
 
+    /// Whether the READER render of `m` shows anything at all — false swaps
+    /// the web view for the no-content fallback (image-only marketing mail
+    /// with remote images blocked renders a solid blank page otherwise).
+    /// Memoized like built() and pre-warmed by load(), so the render path is
+    /// a cache hit, not a main-thread parse.
+    private static let visibleFlags: NSCache<NSString, NSNumber> = {
+        let c = NSCache<NSString, NSNumber>()
+        c.countLimit = 300
+        return c
+    }()
+
+    nonisolated static func hasVisibleContent(_ m: ParsedMessage, stripQuotes: Bool,
+                                              loadRemote: Bool) -> Bool {
+        guard m.isHTML else {
+            return !m.body.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        }
+        let key = "\(m.id)|visible|\(stripQuotes)|\(loadRemote)" as NSString
+        if let hit = visibleFlags.object(forKey: key) { return hit.boolValue }
+        let html = built(m, reader: true, stripQuotes: stripQuotes, loadRemote: loadRemote)
+        let visible = HTMLSanitizer.hasVisibleContent(html, allowRemoteImages: loadRemote)
+        visibleFlags.setObject(NSNumber(value: visible), forKey: key)
+        return visible
+    }
+
     private nonisolated static func build(_ m: ParsedMessage, reader: Bool,
                                           stripQuotes: Bool, loadRemote: Bool) -> String {
         // cid: image references pass through untouched — MailWebView speaks the
@@ -1718,6 +1749,26 @@ enum ReaderHTML {
             "<img src=\"cid:\($0.contentID)\" alt=\"\" style=\"display:block;max-width:100%;height:auto;margin:12px 0 0;border-radius:6px\">"
         }.joined()
         return "<div class=\"vireo-attached-images\">\(imgs)</div>"
+    }
+}
+
+/// Shown in place of the Reader-mode web view when sanitization leaves nothing
+/// visible — image-only marketing mail with remote images blocked is the
+/// canonical case. Plain factual copy + the one action that helps; centered
+/// and box-free (the settings empty-state standard). Deliberately NOT a bird
+/// moment: the reader pane's bird is the no-selection state, and this surface
+/// carries an action button (DESIGN.md bird rules / empty-state carve-out).
+private struct ReaderNoContentView: View {
+    let showOriginal: () -> Void
+
+    var body: some View {
+        VStack(spacing: 12) {
+            Text("No content for Reader view")
+                .font(Theme.body)
+                .foregroundStyle(.secondary)
+            TextPillButton(title: "Show Original", filled: true) { showOriginal() }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 }
 

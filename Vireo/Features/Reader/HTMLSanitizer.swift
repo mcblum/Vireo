@@ -476,6 +476,33 @@ enum HTMLSanitizer {
         try table.remove()
     }
 
+    /// Whether a SANITIZED reader body has anything to actually show: real
+    /// text (alt attributes don't count — they only render when an image
+    /// loads and fails), or an image that will render NOW (inline data:/cid:
+    /// always; remote only when loading is allowed). False → ReaderView shows
+    /// the no-content fallback instead of a blank page (image-only marketing
+    /// mail with remote images blocked is the canonical case).
+    static func hasVisibleContent(_ sanitizedHTML: String, allowRemoteImages: Bool) -> Bool {
+        return HTMLGate.locked {
+            guard let doc = try? SwiftSoup.parse(sanitizedHTML) else { return true }
+            // Blocked-image placeholders are chrome, not content: sanitize()
+            // substitutes a visible "Image blocked" div per blocked remote
+            // image, and a page of NOTHING but those notices is exactly the
+            // blank page this fallback exists for.
+            for ph in (try? doc.select("div.vireo-blocked-img").array()) ?? [] {
+                try? ph.remove()
+            }
+            let text = ((try? doc.text()) ?? "")
+            if text.unicodeScalars.contains(where: { !invisibleInk.contains($0) }) { return true }
+            let images = (try? doc.select("img[src]").array()) ?? []
+            if allowRemoteImages { return !images.isEmpty }
+            return images.contains { img in
+                let src = (try? img.attr("src")) ?? ""
+                return src.hasPrefix("data:") || src.hasPrefix("cid:")
+            }
+        }
+    }
+
     /// The table's own cells — those whose NEAREST ancestor table is this one
     /// (a nested table's cells travel with their own table).
     private static func ownCells(of table: Element) throws -> [Element] {
@@ -489,6 +516,9 @@ enum HTMLSanitizer {
             return false
         }
     }
+    #else
+    /// Dev harness (no SwiftSoup): never claim emptiness we can't verify.
+    static func hasVisibleContent(_ sanitizedHTML: String, allowRemoteImages: Bool) -> Bool { true }
     #endif
 
     #if canImport(SwiftSoup)

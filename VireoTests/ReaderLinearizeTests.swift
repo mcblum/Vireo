@@ -262,6 +262,53 @@ final class ReaderLinearizeTests: XCTestCase {
         XCTAssertEqual(HTMLSanitizer.sanitize(html).blockedRemoteImageCount, 1)
     }
 
+    // MARK: no-content detection (the blank-page fallback)
+
+    func test_hasVisibleContent_realText() {
+        XCTAssertTrue(HTMLSanitizer.hasVisibleContent(
+            "<div>One line.</div>", allowRemoteImages: false))
+    }
+
+    func test_hasVisibleContent_emptyAndInvisibleInk() {
+        XCTAssertFalse(HTMLSanitizer.hasVisibleContent("", allowRemoteImages: false))
+        XCTAssertFalse(HTMLSanitizer.hasVisibleContent(
+            "<div>&nbsp;\u{200C}\u{00A0}</div>", allowRemoteImages: false))
+    }
+
+    func test_hasVisibleContent_altTextDoesNotCount() {
+        // Alt attributes only render if an image loads and fails — a page of
+        // blocked remote images with alt text is still a blank page.
+        let html = #"<div><img src="https://cdn.example.com/hero.png" alt="Summer styles are here"></div>"#
+        XCTAssertFalse(HTMLSanitizer.hasVisibleContent(html, allowRemoteImages: false))
+        XCTAssertTrue(HTMLSanitizer.hasVisibleContent(html, allowRemoteImages: true))
+    }
+
+    func test_hasVisibleContent_inlineImagesAlwaysCount() {
+        XCTAssertTrue(HTMLSanitizer.hasVisibleContent(
+            #"<img src="cid:logo">"#, allowRemoteImages: false))
+        XCTAssertTrue(HTMLSanitizer.hasVisibleContent(
+            #"<img src="data:image/png;base64,AAAA">"#, allowRemoteImages: false))
+    }
+
+    func test_imageOnlyMarketingMailDetectedAsBlank() {
+        // The American Tall shape: sliced hero images, alt text, no real copy.
+        let html = """
+        <html><body><table role="presentation">
+        <tr><td><img src="https://cdn.example.com/s1.jpg" width="600" height="400" alt="New arrivals"></td></tr>
+        <tr><td><img src="https://cdn.example.com/s2.jpg" width="600" height="400" alt="Shop tops"></td></tr>
+        </table></body></html>
+        """
+        // Sanitize PER MODE, like the pipeline: blocked mode substitutes
+        // placeholder divs for the images; Load Images re-sanitizes with
+        // remote images allowed, so the imgs survive.
+        let blocked = HTMLSanitizer.sanitize(html).html
+        XCTAssertFalse(HTMLSanitizer.hasVisibleContent(blocked, allowRemoteImages: false),
+                       "a page of nothing but blocked-image placeholders is blank")
+        let loaded = HTMLSanitizer.sanitize(html, allowRemoteImages: true).html
+        XCTAssertTrue(HTMLSanitizer.hasVisibleContent(loaded, allowRemoteImages: true),
+                      "with images loading, the same mail has content")
+    }
+
     // MARK: view-only — outgoing mail is untouched
 
     func test_forwardableHTMLKeepsHiddenContentAndTables() {
