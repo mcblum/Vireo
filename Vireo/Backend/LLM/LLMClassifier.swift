@@ -321,6 +321,18 @@ struct LLMClassifier: SpamClassifier {
             // reader's conversation-level summary passes the thread.
             if let sc = summaryClient, !parsed.spam {
                 summary = await generateSummary(msg, messageID: mid, using: sc, threadContext: nil)
+            } else if let s = summary, Self.summaryLeaksAnalysis(s) {
+                // The ham-side leak (field report 2026-08-18: "Domain mismatch"
+                // previews on real mail): a NON-spam verdict's inline summary can
+                // still carry the judging call's rationale, and the spam-vote-only
+                // drop above never sees it. Prompt rules have failed three times,
+                // so the firewall is deterministic now: an analysis-flavored
+                // inline summary is discarded and regenerated on the clean
+                // summary-only prompt, whose context has no verdict vocabulary to
+                // leak. The clean result is stored as-is — a message genuinely
+                // ABOUT phishing may honestly summarize with these words.
+                DebugLog.info("llm: inline summary leaked analysis — re-summarizing on the clean prompt · \(msg.subject)")
+                summary = await generateSummary(msg, messageID: mid, using: client, threadContext: nil)
             }
             // A non-spam message also carries a mail-KIND: the user's per-sender ruling
             // wins; else the model's pick from the closed set (validated at the boundary —
@@ -884,6 +896,28 @@ struct LLMClassifier: SpamClassifier {
     static func storableSummary(_ summary: String?, isSpam: Bool) -> String? {
         isSpam ? nil : summary
     }
+
+    /// Deterministic analysis-leak detector — the summary firewall's LAST line.
+    /// True when a summary reads as the model's VERDICT RATIONALE (domain
+    /// matching, free providers, spam/phishing/scam/legitimacy talk) rather than
+    /// the message's content. The prompt-level firewall has failed repeatedly
+    /// (0.0.43; 0.0.63's spam-vote drop; the ham-vote leak, field report
+    /// 2026-08-18: "Domain mismatch" previews on real mail) — small models write
+    /// their reasoning into whatever field is available, so the boundary check
+    /// is code, not prompt. Deliberately narrow phrases: mail genuinely ABOUT
+    /// security ("Suspicious sign-in attempt blocked") or domains ("Domain
+    /// example.com renews Sept 1") must stay summarizable.
+    static func summaryLeaksAnalysis(_ s: String) -> Bool {
+        s.range(of: analysisLeakPattern, options: [.regularExpression, .caseInsensitive]) != nil
+    }
+
+    /// The verdict vocabulary: single words only analysis uses, plus the judging
+    /// prompt's own phrases (which the model parrots when it leaks).
+    private static let analysisLeakPattern =
+        "\\b(spam|phish\\w*|scam\\w*|legitim\\w*|mismatch\\w*|impersonat\\w*|look-?alike\\w*|unsolicited)\\b"
+        + "|sender'?s?\\s+domain|free[- ]provider|credential[- ]harvest"
+        + "|domain\\s+(match\\w*|does\\s+not\\s+match|doesn'?t\\s+match)"
+        + "|suspicious\\s+(sender|domain|email|message|link)"
 
     static func cleanSummary(_ s: String?) -> String? {
         let junk = CharacterSet(charactersIn: "{}\"`").union(.whitespacesAndNewlines)

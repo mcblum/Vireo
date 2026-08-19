@@ -88,6 +88,36 @@ actor VerdictDB {
         return out
     }
 
+    /// ONE-SHOT summary-leak heal (user_version 0→1): until the deterministic
+    /// firewall landed, a HAM verdict's inline summary could carry the judging
+    /// call's rationale ("Domain mismatch; …") — and those rows wear the
+    /// indictment as their preview line forever. Null the summary on every
+    /// stored row that reads as analysis; the row falls back to the honest body
+    /// snippet, and any later Summarize refills it on the clean path. Gated by
+    /// user_version so honest CLEAN-path summaries that merely mention these
+    /// words (a real phishing-warning email) are never re-purged later —
+    /// post-firewall, no new leaked row can be written, so once is enough.
+    func healLeakedSummaries() {
+        guard let db = ensureOpen(), userVersion() < 1 else { return }
+        var healed: [String: LLMActivity] = [:]
+        for (mid, entry) in all()
+        where entry.summary.map(LLMClassifier.summaryLeaksAnalysis) == true {
+            var e = entry
+            e.summary = nil
+            healed[mid] = e
+        }
+        upsert(healed)
+        sqlite3_exec(db, "PRAGMA user_version = 1", nil, nil, nil)
+    }
+
+    private func userVersion() -> Int32 {
+        guard let db = ensureOpen() else { return 0 }
+        var stmt: OpaquePointer?
+        guard sqlite3_prepare_v2(db, "PRAGMA user_version", -1, &stmt, nil) == SQLITE_OK else { return 0 }
+        defer { sqlite3_finalize(stmt) }
+        return sqlite3_step(stmt) == SQLITE_ROW ? sqlite3_column_int(stmt, 0) : 0
+    }
+
     /// `reset()` — forget every recorded decision.
     func deleteAll() {
         guard let db = ensureOpen() else { return }

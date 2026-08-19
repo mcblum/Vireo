@@ -107,6 +107,36 @@ final class LLMActivityStoreSQLiteTests: XCTestCase {
         XCTAssertTrue(reloaded.byMessage.isEmpty, "reset forgets rows, not just memory")
     }
 
+    func test_prewarm_healsLeakedHamSummaries_once() async throws {
+        // Seed the DB directly — rows that predate the deterministic summary
+        // firewall, where a HAM verdict's preview could be the judging call's
+        // rationale ("Domain mismatch; …").
+        let db = VerdictDB(url: tempDir.appendingPathComponent("llm-verdicts.sqlite"))
+        await db.upsert([
+            "leak@x": entry(mid: "leak@x", verdict: "ham",
+                            summary: "Domain mismatch; energy bill $142.60 due July 28"),
+            "ok@x": entry(mid: "ok@x", verdict: "ham",
+                          summary: "Energy bill $142.60 due July 28"),
+        ])
+
+        let log = LLMActivityLog(url: jsonURL)
+        await log.ready()
+        XCTAssertNil(log.byMessage["leak@x"]?.summary,
+                     "a pre-firewall analysis summary is purged at prewarm")
+        XCTAssertEqual(log.byMessage["ok@x"]?.summary, "Energy bill $142.60 due July 28",
+                       "honest summaries survive the heal")
+
+        // ONE-shot: a post-heal clean-path summary that merely mentions the
+        // vocabulary (a real phishing warning) is never re-purged.
+        log.setSummary(messageID: "ok@x", summary: "Phishing warning from IT; reset password Friday")
+        await log.flushPendingWrites()
+        let reloaded = LLMActivityLog(url: jsonURL)
+        await reloaded.ready()
+        XCTAssertEqual(reloaded.byMessage["ok@x"]?.summary,
+                       "Phishing warning from IT; reset password Friday",
+                       "the heal is user_version-gated, not a standing purge")
+    }
+
     func test_decodeAndHeal_isPinned() throws {
         let encoder = JSONEncoder(); encoder.dateEncodingStrategy = .iso8601
         let older = entry(mid: "dup@x", date: Date(timeIntervalSinceNow: -100))

@@ -105,6 +105,9 @@ final class LLMActivityLog: ObservableObject {
                 try? FileManager.default.removeItem(at: importedURL)
                 try? FileManager.default.moveItem(at: legacyURL, to: importedURL)
             }
+            // One-shot leaked-summary heal (after the import, so legacy rows are
+            // covered too) — see VerdictDB.healLeakedSummaries.
+            await db.healLeakedSummaries()
             let rows = await db.all()
             guard let self, !Task.isCancelled else { return }
             // Session writes that landed during the prewarm beat are NEWER
