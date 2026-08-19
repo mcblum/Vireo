@@ -20,6 +20,15 @@ struct ReleaseNote: Identifiable {
 enum ReleaseNotes {
     static let all: [ReleaseNote] = [
         ReleaseNote(
+            version: "0.0.67",
+            date: "August 2026",
+            headline: "Previews stick to the message \u{2014} and image-only mail stops going blank",
+            changes: [
+                "The one-line AI summary under a message sometimes slipped into talking like a spam filter \u{2014} \u{201C}Domain mismatch; bill due July 28\u{201D} on a perfectly real bill. That judgment now stays where it belongs, in the assistant\u{2019}s own log: any summary that reads like analysis instead of the message is thrown out and rewritten from a clean pass, and previews already stored that way are cleaned up once, automatically. What you see under a message is what the message says \u{2014} never what the filter thought of it.",
+                "Marketing mail that\u{2019}s nothing but pictures used to render a silent blank page in Reader view while remote images were blocked. Now it says so \u{2014} \u{201C}No content for Reader view\u{201D} \u{2014} with Show Original one click away.",
+                "And behind the scenes, the release pipeline now verifies every packaged build actually contains the Gmail sign-in key 0.0.66 restored \u{2014} checked twice, shipped once.",
+            ]),
+        ReleaseNote(
             version: "0.0.66",
             date: "August 2026",
             headline: "Gmail sign-in, restored",
