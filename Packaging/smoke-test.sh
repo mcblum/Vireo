@@ -72,4 +72,19 @@ grep -q "ollama.nationalmachine.io" "$ROOT/Vireo/Models/LLMConfig.swift" \
   && fail "LLMConfig defaults to a private AI server"
 echo "  ✓ no seeded account, no default AI server"
 
+# 6) The Gmail OAuth client made it INTO the artifact. The source json is
+# gitignored and hand-placed per worktree — 0.0.65 shipped without it and
+# every Gmail account lost token refresh (2026-08-15). Enforced only when the
+# source tree HAS a real client (the release machine); CI checkouts don't
+# carry the secret, so there this is a skip, not a pass.
+SRC_OAUTH="$ROOT/Vireo/Resources/oauth-client.json"
+if [ -f "$SRC_OAUTH" ] && ! grep -q "YOUR_" "$SRC_OAUTH"; then
+  BUNDLED_OAUTH="$APP/Contents/Resources/oauth-client.json"
+  [ -f "$BUNDLED_OAUTH" ] || fail "oauth-client.json exists in source but is MISSING from the app bundle"
+  grep -q "YOUR_" "$BUNDLED_OAUTH" && fail "bundled oauth-client.json is still the placeholder"
+  echo "  ✓ Gmail OAuth client embedded in the bundle"
+else
+  echo "  – Gmail OAuth client check skipped (no real oauth-client.json in this checkout — CI)"
+fi
+
 echo "✅ SMOKE OK — the bundle is self-contained and indexes mail in a clean environment."

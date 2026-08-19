@@ -40,6 +40,12 @@ Never run `Packaging/make-release.sh` casually (notarization ≈ 20 min) — and
 never before the release commit is merged to `main` on starfish with GitHub
 Actions green on the synced mirror (merge → CI green → cut; the order is a
 rule, not a preference).
+**New worktree checklist — two gitignored secrets must be hand-copied in
+before building or cutting from it** (from an established worktree, e.g.
+`~/Code/Vireo`): `Vireo/Resources/oauth-client.json` (the embedded Gmail
+OAuth client — 0.0.65 shipped without it and Gmail token refresh died;
+`make-release.sh` and the smoke test now hard-fail when it's absent) and
+`Packaging/release.env` (upload host for `gitlab-release.sh`).
 Never launch a second Vireo against the real maildir (SingleInstanceLock exists
 because a dev build beside the release corrupted state once).
 
