@@ -33,7 +33,7 @@ Vireo/Resources/oauth-client.json
 
 # IMAP integration-test fixture: generated self-signed TLS pair
 /scripts/imap-fixture/ssl/
-/scripts/imap-fixture/__pycache__/
+/scripts/**/__pycache__/
 Packaging/release.env
 .claude/worktrees/
 .tools/
