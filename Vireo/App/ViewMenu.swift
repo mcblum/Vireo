@@ -12,6 +12,10 @@ import SwiftUI
 /// Observes AppState so those appear/disappear live.
 struct ViewMenuItems: View {
     @ObservedObject var state: AppState
+    /// Enables the message-inspection items (View Raw Source) — observed so
+    /// enable/disable tracks the selection live.
+    @ObservedObject var selection: SelectionModel
+    @Environment(\.openWindow) private var openWindow
     @AppStorage(ReadingPaneLayout.storageKey) private var readingPaneRaw = ReadingPaneLayout.right.rawValue
     @AppStorage(TextSize.storageKey) private var textSizeRaw = TextSize.standard.rawValue
     @AppStorage(AppearanceMode.storageKey) private var appearanceRaw = AppearanceMode.system.rawValue
@@ -77,6 +81,21 @@ struct ViewMenuItems: View {
                 showFlocks.toggle()
             }
         }
+        Divider()
+        // View ▸ View Raw Source — headers/body/MIME exactly as stored, for
+        // the selected message (Apple Mail's View ▸ Message ▸ Raw Source
+        // idiom, same ⌥⌘U). The subject rides the window title, so the
+        // reader's message resolves first (menu-bar parity 2026-08-21).
+        Button("View Raw Source") {
+            Task {
+                if let m = await state.selectedReaderMessage() {
+                    openWindow(id: "raw-source",
+                               value: RawSourceRequest(messageID: m.id, subject: m.subject))
+                }
+            }
+        }
+        .keyboardShortcut("u", modifiers: [.command, .option])
+        .disabled(selection.selectedMessageID == nil)
         Divider()
     }
 }

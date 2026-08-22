@@ -3060,6 +3060,35 @@ final class AppState: ObservableObject {
     func trashThread(messageID id: String)   { trashWithMove(selector: "thread:{\(NotmuchClient.idTerm(id))}") }
     func moveThread(messageID id: String, to folder: MailFolder) { moveToFolder(selector: "thread:{\(NotmuchClient.idTerm(id))}", to: folder) }
 
+    // Menu-bar parity (2026-08-21): the Message menu acts on the current
+    // selection but holds only its message id — thread-of-message variants of
+    // the row verbs, beside their archive/trash/move siblings above. Same
+    // selector scoping as the ThreadSummary versions (spam only files the
+    // received inbox copies; not-spam rescues via `notSpamClause`).
+    func markSpamThread(messageID id: String) {
+        let inbox = inboxFolderClause()
+        let base = "thread:{\(NotmuchClient.idTerm(id))}"
+        applySpamLabel(selector: inbox.isEmpty ? base : "\(base) and (\(inbox))", spam: true)
+    }
+    func markNotSpamThread(messageID id: String) {
+        applySpamLabel(selector: "thread:{\(NotmuchClient.idTerm(id))} and \(notSpamClause())", spam: false)
+    }
+    /// Explicit direction (the menu's paired verbs — a pair can't lie about
+    /// mixed/unknown state). `id` is a row's top message, so the optimistic
+    /// read overlay keys on it directly.
+    func setUnreadThread(_ on: Bool, messageID id: String) {
+        if on { optimisticallyRead.remove(id) } else { optimisticallyRead.insert(id) }
+        applyTags(add: on ? ["unread"] : [], remove: on ? [] : ["unread"],
+                  to: "thread:{\(NotmuchClient.idTerm(id))}")
+    }
+    /// The `toggleFlag(_ t:)` semantics at message-id granularity: flagging
+    /// stars the representative message (Gmail model), unflagging clears the
+    /// whole thread so the row's star actually goes out.
+    func setFlaggedThread(_ on: Bool, messageID id: String) {
+        if on { applyTags(add: ["flagged"], to: NotmuchClient.idTerm(id)) }
+        else  { applyTags(remove: ["flagged"], to: "thread:{\(NotmuchClient.idTerm(id))}") }
+    }
+
     // MARK: - Snooze & reminders (UserNotifications)
 
     /// Persisted snoozes/reminders + their scheduled system banners.
@@ -3543,7 +3572,9 @@ final class AppState: ObservableObject {
                            : true,
                        pendingHandOffNote: sub.flatMap { unsubscribeEngine.acknowledgedHandOffs[$0.id]?.label },
                        flocksEnabled: llm.isConfigured,
-                       currentKind: MailKind.allCases.first { t.tags.contains($0.tag) })
+                       // A multi-selection can span mixed kinds — the clicked row's
+                       // kind would lie about the rest, so disable nothing.
+                       currentKind: count == 1 ? MailKind.allCases.first { t.tags.contains($0.tag) } : nil)
     }
 
     /// The recorded subscription behind a message's sender (exact address
@@ -3829,6 +3860,31 @@ final class AppState: ObservableObject {
                 ?? replyTarget(in: thread)
             if let target { reply(to: target, all: all) }
         }
+    }
+
+    /// Forward the current selection from anywhere (Message ▸ Forward) — the
+    /// same target resolution as `replyToSelection`.
+    func forwardSelection() {
+        guard composeDraft == nil, let id = selectedMessageID else { return }
+        Task {
+            guard let thread = try? await notmuch.showThread(messageID: id),
+                  !thread.isEmpty else { return }
+            let target = focusedMessageID.flatMap { fid in thread.first { $0.id == fid } }
+                ?? replyTarget(in: thread)
+            if let target { forward(target) }
+        }
+    }
+
+    /// The message the reader is showing for the current selection — the
+    /// focused sub-message when one is singled out, else the newest of the
+    /// thread (the `exportSelectedMessage` resolution). Backs the menu-bar
+    /// inspection verbs (View ▸ View Raw Source), which need a subject the
+    /// selection id alone can't provide.
+    func selectedReaderMessage() async -> ParsedMessage? {
+        guard let id = selectedMessageID,
+              let thread = try? await notmuch.showThread(messageID: id),
+              !thread.isEmpty else { return nil }
+        return focusedMessageID.flatMap { fid in thread.first { $0.id == fid } } ?? thread.last
     }
 
     // MARK: - Subscriptions / unsubscribe

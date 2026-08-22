@@ -107,7 +107,7 @@ struct VireoApp: App {
             // Show/Hide toggles) — mirrors of Settings ▸ Appearance via the
             // same @AppStorage keys, so the two stay in lockstep (ViewMenu.swift).
             CommandGroup(after: .sidebar) {
-                ViewMenuItems(state: state)
+                ViewMenuItems(state: state, selection: state.selection)
             }
             CommandGroup(after: .pasteboard) {
                 FindMenuCommands(state: state, selection: state.selection,
@@ -252,7 +252,18 @@ struct VireoApp: App {
 private struct SaveAsCommand: View {
     @ObservedObject var state: AppState
     @ObservedObject var selection: SelectionModel
+    @Environment(\.openWindow) private var openWindow
     var body: some View {
+        // File ▸ Open in New Window — the row context menu's verb, from the
+        // menu bar (menu-bar parity 2026-08-21: every command reachable
+        // without a right-click). The selection id IS the row's top message.
+        Button("Open in New Window") {
+            if let id = selection.selectedMessageID {
+                openWindow(id: "message", value: MessageWindowRequest(messageID: id))
+            }
+        }
+        .disabled(selection.selectedMessageID == nil)
+        Divider()
         Button("Save As…") { state.exportSelectedMessage() }
             .keyboardShortcut("s", modifiers: [.command, .shift])
             .disabled(selection.selectedMessageID == nil)
@@ -356,6 +367,33 @@ private struct MessageMenuCommands: View {
         Button("Reply All") { state.replyToSelection(all: true) }
             .keyboardShortcut("r", modifiers: [.command, .shift])
             .disabled(selection.selectedMessageID == nil || state.composeDraft != nil || isFallenContext)
+        // ⇧⌘F belongs to the search bar (focus search), so Forward takes ⌥⌘F;
+        // the bare `f` key still works in the list.
+        Button("Forward") { state.forwardSelection() }
+            .keyboardShortcut("f", modifiers: [.command, .option])
+            .disabled(selection.selectedMessageID == nil || state.composeDraft != nil || isFallenContext)
+        Divider()
+        // Explicit pairs, not state-reading toggles (the multi-select menu
+        // ruling 2026-08-03: a pair can't lie) — the menu bar can't cheaply
+        // read the selected thread's live flag/read state.
+        Button("Flag") {
+            if let id = selection.selectedMessageID { state.setFlaggedThread(true, messageID: id) }
+        }
+        .keyboardShortcut("l", modifiers: [.command, .shift])
+        .disabled(selection.selectedMessageID == nil || isFallenContext)
+        Button("Unflag") {
+            if let id = selection.selectedMessageID { state.setFlaggedThread(false, messageID: id) }
+        }
+        .disabled(selection.selectedMessageID == nil || isFallenContext)
+        Button("Mark as Read") {
+            if let id = selection.selectedMessageID { state.setUnreadThread(false, messageID: id) }
+        }
+        .keyboardShortcut("u", modifiers: [.command, .shift])
+        .disabled(selection.selectedMessageID == nil || isFallenContext)
+        Button("Mark as Unread") {
+            if let id = selection.selectedMessageID { state.setUnreadThread(true, messageID: id) }
+        }
+        .disabled(selection.selectedMessageID == nil || isFallenContext)
         Divider()
         // Parity with the row / message context menus — every triage verb
         // reachable from the menu bar, acting on the selected conversation.
@@ -380,10 +418,52 @@ private struct MessageMenuCommands: View {
             if let id = selection.selectedMessageID { state.archiveThread(messageID: id) }
         }
         .disabled(selection.selectedMessageID == nil || isFallenContext)
+        Menu("Move to Folder") {
+            MoveToFolderItems(state: state) { folder in
+                if let id = selection.selectedMessageID { state.moveThread(messageID: id, to: folder) }
+            }
+        }
+        .disabled(selection.selectedMessageID == nil || isFallenContext)
+        // Context flip, not a pair: in a spam view the ONLY meaningful spam
+        // verb is rescue (the `MessageActions.spamAction` rule) — and unlike
+        // flag/read state, the view context IS cheaply observable here.
+        if state.isSpamContext(state.sidebarSelection) {
+            Button("Not Spam") {
+                if let id = selection.selectedMessageID { state.markNotSpamThread(messageID: id) }
+            }
+            .keyboardShortcut("j", modifiers: [.command, .shift])
+            .disabled(selection.selectedMessageID == nil || isFallenContext)
+        } else {
+            Button("Mark as Spam") {
+                if let id = selection.selectedMessageID { state.markSpamThread(messageID: id) }
+            }
+            .keyboardShortcut("j", modifiers: [.command, .shift])
+            .disabled(selection.selectedMessageID == nil || isFallenContext)
+        }
         Button("Trash") {
             if let id = selection.selectedMessageID { state.trashThread(messageID: id) }
         }
         .disabled(selection.selectedMessageID == nil || isFallenContext)
+        // Change Flock — the assistant's mail-kind correction, when Flocks
+        // exist. Current kind isn't cheaply known here, so nothing is
+        // disabled in the submenu (the multi-select precedent).
+        if state.llm.isConfigured {
+            Divider()
+            Menu("Change Flock") {
+                ChangeFlockItems(current: nil, senderLabel: "This Sender") { kind, remember in
+                    guard let id = selection.selectedMessageID else { return }
+                    if remember {
+                        Task {
+                            let addr = await state.senderAddress(ofMessageID: id)
+                            state.setMessageKind(messageID: id, kind: kind, sender: addr, remember: true)
+                        }
+                    } else {
+                        state.setMessageKind(messageID: id, kind: kind, sender: nil, remember: false)
+                    }
+                }
+            }
+            .disabled(selection.selectedMessageID == nil || isFallenContext)
+        }
     }
 }
 

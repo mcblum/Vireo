@@ -20,6 +20,15 @@ struct ReleaseNote: Identifiable {
 enum ReleaseNotes {
     static let all: [ReleaseNote] = [
         ReleaseNote(
+            version: "0.0.68",
+            date: "August 2026",
+            headline: "Nests tuck away their filters \u{2014} and the menu bar learns every trick",
+            changes: [
+                "A Nest is a saved search, but it doesn\u{2019}t have to look like one. The band of filter conditions atop a smart mailbox now folds down to a quiet \u{201C}3 conditions\u{201D} pill \u{2014} click the chevron to tuck it away, click the pill to unroll it. Every view remembers its own choice, and the search itself always applies, folded or not.",
+                "Change Flock now works on a whole selection: pick several messages, right-click, and re-file them all at once \u{2014} or choose \u{201C}Always File These Senders Here\u{201D} and every sender in the selection gets a standing rule, no model guesswork.",
+                "Every message command now lives in the menu bar, not just the right-click menu: View \u{25B8} View Raw Source (\u{2325}\u{2318}U), Forward, Flag, Mark as Read or Unread, Move to Folder, Mark as Spam, Change Flock, Open in New Window \u{2014} with keyboard shortcuts to match. Select a message and reach for the menu you\u{2019}d expect; it\u{2019}s there.",
+            ]),
+        ReleaseNote(
             version: "0.0.67",
             date: "August 2026",
             headline: "Previews stick to the message \u{2014} and image-only mail stops going blank",

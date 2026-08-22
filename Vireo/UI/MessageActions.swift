@@ -95,9 +95,11 @@ struct MessageActions {
     /// copy and would no-op or corrupt state on vault-only mail. Reading is
     /// unaffected — this governs the ACTION surfaces only.
     var showsTriage: Bool { !isDraft && !isFallen }
-    /// The "Change Flock" correction — offered on a single, live, triageable message
-    /// when the assistant is on. Multi-select, drafts, and fallen mail don't get it.
-    var showsChangeFlock: Bool { flocksEnabled && showsTriage && count == 1 }
+    /// The "Change Flock" correction — offered on live, triageable messages when
+    /// the assistant is on. Multi-select re-files the whole selection (owner
+    /// request 2026-08-21); drafts and fallen mail don't get it.
+    var showsChangeFlock: Bool { flocksEnabled && showsTriage }
+    var changeFlockLabel: String { count > 1 ? "Change Flock for \(count)" : "Change Flock" }
 
     // MARK: - State-toggling verbs
 

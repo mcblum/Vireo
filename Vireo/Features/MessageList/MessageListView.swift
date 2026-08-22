@@ -1289,6 +1289,36 @@ struct MessageListView: View {
         }
     }
 
+    /// Change Flock — correct the assistant's mail-kind. Rows have only a
+    /// display sender, so the "Always File …" rule resolves addresses lazily.
+    /// A multi-select re-files EVERY selected message; "Always File …" then
+    /// writes one rule per distinct sender in the selection. Shared by the
+    /// single-select and multi-select mounts in `standardContextMenuLive`.
+    @ViewBuilder private func changeFlockMenu(targets: [ThreadSummary], n: Int,
+                                              actions: MessageActions) -> some View {
+        if actions.showsChangeFlock {
+            Menu {
+                ChangeFlockItems(current: actions.currentKind,
+                                 senderLabel: n > 1 ? "These Senders" : "This Sender") { kind, remember in
+                    if remember {
+                        Task {
+                            for target in targets {
+                                let addr = await state.senderAddress(ofMessageID: target.topMessageID)
+                                state.setMessageKind(messageID: target.topMessageID, kind: kind, sender: addr, remember: true)
+                            }
+                        }
+                    } else {
+                        for target in targets {
+                            state.setMessageKind(messageID: target.topMessageID, kind: kind, sender: nil, remember: false)
+                        }
+                    }
+                }
+            } label: {
+                Label(actions.changeFlockLabel, systemImage: "square.grid.2x2")
+            }
+        }
+    }
+
     @ViewBuilder private func standardContextMenuLive(for thread: ThreadSummary,
                                                        targets: [ThreadSummary], n: Int,
                                                        actions: MessageActions) -> some View {
@@ -1368,24 +1398,11 @@ struct MessageListView: View {
             } label: {
                 Label("Treat Sender", systemImage: "person.crop.circle.badge.questionmark")
             }
-            // Change Flock — correct the assistant's mail-kind. The row has only a
-            // display sender, so the "Always File …" rule resolves the address lazily.
-            if actions.showsChangeFlock {
-                Menu {
-                    ChangeFlockItems(current: actions.currentKind, senderLabel: "This Sender") { kind, remember in
-                        if remember {
-                            Task {
-                                let addr = await state.senderAddress(ofMessageID: thread.topMessageID)
-                                state.setMessageKind(messageID: thread.topMessageID, kind: kind, sender: addr, remember: true)
-                            }
-                        } else {
-                            state.setMessageKind(messageID: thread.topMessageID, kind: kind, sender: nil, remember: false)
-                        }
-                    }
-                } label: {
-                    Label("Change Flock", systemImage: "square.grid.2x2")
-                }
-            }
+            // Change Flock — mounted here for single-select so it keeps its
+            // spot beside Treat Sender; the multi-select mount is below,
+            // OUTSIDE this n == 1 cluster (the 2026-08-21 miss: the block
+            // lived only in here, so a multi-selection never reached it).
+            changeFlockMenu(targets: targets, n: n, actions: actions)
             Divider()
             if thread.hasDraft {
                 // The thread holds an unsent draft — offer the draft verbs
@@ -1407,6 +1424,11 @@ struct MessageListView: View {
                 Button { perform(.forward, on: targets) } label: { Label("Forward", systemImage: "arrowshape.turn.up.right") }
                     .keyboardShortcut("f", modifiers: [])
             }
+        }
+        // Multi-select mount for Change Flock (single-select mounts inside the
+        // n == 1 cluster above, beside Treat Sender).
+        if n > 1 {
+            changeFlockMenu(targets: targets, n: n, actions: actions)
         }
         Divider()
         if state.sidebarSelection == "snoozed" {

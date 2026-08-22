@@ -383,6 +383,57 @@ final class MessageActionsTests: XCTestCase {
         XCTAssertEqual(state.messageActions(for: m).flagToggle.label, "Unflag")
     }
 
+    // MARK: - Change Flock (multi-select, 2026-08-21)
+
+    func test_changeFlock_offeredOnMultiSelect_withCountedLabel() {
+        // A multi-selection gets the correction too — it re-files the whole
+        // selection, and the label carries the count (the moveLabel idiom).
+        var multi = oracle(count: 3)
+        multi.flocksEnabled = true
+        XCTAssertTrue(multi.showsChangeFlock)
+        XCTAssertEqual(multi.changeFlockLabel, "Change Flock for 3")
+
+        var single = oracle(count: 1)
+        single.flocksEnabled = true
+        XCTAssertTrue(single.showsChangeFlock)
+        XCTAssertEqual(single.changeFlockLabel, "Change Flock")
+    }
+
+    func test_changeFlock_stillGatedOnFlocksDraftsAndFallen() {
+        // Assistant off = no Flocks to change; drafts and fallen mail keep
+        // their collapsed action surfaces (showsTriage).
+        XCTAssertFalse(oracle(count: 2).showsChangeFlock, "flocks off")
+        var draft = oracle(draft: true); draft.flocksEnabled = true
+        XCTAssertFalse(draft.showsChangeFlock)
+        var fallen = oracle(fallen: true); fallen.flocksEnabled = true
+        XCTAssertFalse(fallen.showsChangeFlock)
+    }
+
+    func test_threadVariant_multiSelectReportsNoCurrentKind() {
+        // The clicked row's kind would lie about a mixed selection — nothing
+        // is disabled in the submenu for a multi-select.
+        let state = AppState()
+        let t = ThreadSummary(threadID: "t", topMessageID: "t1", authors: "A",
+                              subject: "s", date: Date(timeIntervalSince1970: 1_784_200_000),
+                              dateRelative: "today", tags: ["inbox", "kind/travel"],
+                              matched: 1, total: 1)
+        XCTAssertEqual(state.messageActions(for: t, count: 1).currentKind, .travel)
+        XCTAssertNil(state.messageActions(for: t, count: 2).currentKind)
+    }
+
+    // MARK: - Menu-bar parity verbs (2026-08-21)
+
+    func test_setUnreadThread_drivesTheOptimisticReadOverlay() {
+        // The menu-bar Mark as Read/Unread pair keys the overlay on the
+        // selection id (a row's top message) — read shows instantly, and an
+        // explicit unread beats a stale optimistic read.
+        let state = AppState()
+        state.setUnreadThread(false, messageID: "m1")
+        XCTAssertTrue(state.optimisticallyRead.contains("m1"))
+        state.setUnreadThread(true, messageID: "m1")
+        XCTAssertFalse(state.optimisticallyRead.contains("m1"))
+    }
+
     func test_threadVariant_appliesReadOverlayToStaleSummaries() {
         let state = AppState()
         let t = ThreadSummary(threadID: "t", topMessageID: "t1", authors: "A",
