@@ -13,6 +13,14 @@ import AppKit
 enum SmokeTest {
     static var isActive: Bool { CommandLine.arguments.contains("--smoke") }
 
+    /// The Settings tabs the smoke asserts, by EXACT Tab raw value. Static so
+    /// the unit suite (which CI always runs, unlike the smoke jobs) pins every
+    /// name against `SettingsView.Tab` — a tab rename now fails the suite
+    /// instead of silently failing a smoke nobody was running (the "Assistant"
+    /// → "AI Assistant" drift shipped unnoticed for 3 releases).
+    static let expectedSettingsPanes =
+        ["Accounts", "Appearance", "AI Assistant", "MCP", "Backups", "Diagnostics", "Advanced"]
+
     /// Render probes: views that must not silently stop rendering flip these from
     /// `onAppear`. In-process AX-tree walking was tried and doesn't work headlessly
     /// (SwiftUI only materializes its AX elements for a real AX client), so the
@@ -99,8 +107,10 @@ enum SmokeTest {
 
         // Settings panes — structural check on the tab set (opening the window
         // headlessly is fiddly; the enum IS the source of truth for what renders).
+        // The expected list lives on `expectedSettingsPanes` so the unit suite
+        // pins it against the Tab enum — see its doc comment.
         let tabs = Set(SettingsView.Tab.allCases.map(\.id))
-        for expected in ["Accounts", "Appearance", "Assistant", "MCP", "Backups", "Diagnostics", "Advanced"] {
+        for expected in Self.expectedSettingsPanes {
             assert("settings pane: \(expected)", tabs.contains(expected))
         }
 
