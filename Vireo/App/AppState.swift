@@ -122,7 +122,9 @@ final class AppState: ObservableObject {
     let draftTombstones = DraftTombstones()
     let signatureStore = SignatureStore()
     let templateStore = TemplateStore()
-    let contactsStore = ContactsStore()
+    /// The mailing-list library (0.0.69) — named recipient groups. Its own
+    /// engine per doctrine; views observe it via `.environmentObject`.
+    private(set) lazy var mailingLists = MailingListStore()
     let sync = MbsyncRunner()
     let mailer = Mailer()
     let oauth = OAuthService()
@@ -3156,6 +3158,10 @@ final class AppState: ObservableObject {
     /// composer (key-window guard in ComposeView) consumes and clears it.
     /// Justified @Published: cross-window intent, the customSnoozeRequest shape.
     @Published var requestedTemplateInsertID: UUID?
+    /// Menu-bar Message ▸ Add Mailing List routing (0.0.69) — the Insert
+    /// Template mechanism exactly: every live composer sees the intent, the
+    /// key window's consumes it (chip lands in To). Same justification.
+    @Published var requestedMailingListInsertID: UUID?
 
     /// Snooze: the conversation leaves every view (`+snoozed -inbox`, and the
     /// standard query exclusions hide the tag) until `date`, when the wake
@@ -4445,6 +4451,22 @@ final class AppState: ObservableObject {
             scheduledSends.parkFailed(draft, error: "The sending account is no longer configured.")
             return
         }
+        // Mailing-list chips resolve NOW, against the current roster (the
+        // whole point of send-time expansion) — so the same staleness that
+        // can hit the account can hit a list. A deleted or emptied list
+        // parks, exactly like the account: silently sending to nobody (or
+        // to fewer people than the chip promised) is worse than not sending.
+        let resolveList: (UUID) -> [EmailAddress]? = { [weak self] in self?.mailingLists.members(for: $0) }
+        let refs = draft.allListRefs
+        if let missing = MailingListExpansion.unresolved(refs, resolve: resolveList).first {
+            scheduledSends.parkFailed(draft, error: "The mailing list \u{201C}\(missing.name)\u{201D} no longer exists.")
+            return
+        }
+        if MailingListExpansion.expand(draft.to + draft.cc + draft.bcc, refs: refs,
+                                       resolve: resolveList).isEmpty {
+            scheduledSends.parkFailed(draft, error: "This message has no recipients \u{2014} its mailing list is empty.")
+            return
+        }
         // CLAIM the record before the hold: scheduledAt clears and persists
         // NOW, so a crash anywhere between here and discard() restores the
         // draft as a pill, never as an auto-refiring overdue send (the
@@ -4452,7 +4474,8 @@ final class AppState: ObservableObject {
         // isScheduledFire so the failure path still knows to park.
         draft.scheduledAt = nil
         draftStore.save(draft)
-        let outgoing = OutgoingContent.outgoing(from: draft, account: account)
+        let outgoing = OutgoingContent.outgoing(from: draft, account: account,
+                                                listMembers: resolveList)
         queueSend(outgoing, account: account, draft: draft, isScheduledFire: true)
     }
 

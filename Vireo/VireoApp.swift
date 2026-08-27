@@ -123,6 +123,7 @@ struct VireoApp: App {
                 MessageMenuCommands(state: state, selection: state.selection)
                 Divider()
                 InsertTemplateMenu(state: state)
+                AddMailingListMenu(state: state, lists: state.mailingLists)
             }
             // Settings / About / Check for Updates, bundled into ONE Commands
             // node: the .commands result builder tops out at 10 elements, and
@@ -347,6 +348,31 @@ private struct InsertTemplateMenu: View {
             }
         }
         .disabled(state.templates.isEmpty ||
+                  (state.composeDraft == nil && state.windowedDrafts.isEmpty))
+    }
+}
+
+/// Message ▸ Add Mailing List (0.0.69) — the browsable path to lists (the
+/// Insert Template routing exactly): grouped by folder like the Settings
+/// pane, chip lands in the active composer's To field. Observes the STORE
+/// (lists live on MailingListStore, not AppState) so the menu stays current.
+private struct AddMailingListMenu: View {
+    @ObservedObject var state: AppState
+    @ObservedObject var lists: MailingListStore
+    var body: some View {
+        Menu("Add Mailing List") {
+            ForEach(lists.lists.filter { $0.folder == nil }) { list in
+                Button(list.name) { state.requestedMailingListInsertID = list.id }
+            }
+            ForEach(lists.folders, id: \.self) { folder in
+                Menu(folder) {
+                    ForEach(lists.lists.filter { $0.folder == folder }) { list in
+                        Button(list.name) { state.requestedMailingListInsertID = list.id }
+                    }
+                }
+            }
+        }
+        .disabled(lists.lists.isEmpty ||
                   (state.composeDraft == nil && state.windowedDrafts.isEmpty))
     }
 }

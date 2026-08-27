@@ -657,7 +657,7 @@ struct SidebarView: View {
                                   toGroup: group, atIndex: index)
             nestExpanded.insert(group)
         case .topLevel, .group, .groups, .folders, .sections, .smart,
-             .tokenOptions, .templates, .templateFolders:
+             .tokenOptions, .templates, .templateFolders, .mailingLists, .mailingListFolders:
             break   // nest drops never target these (accepts filter)
         }
     }
@@ -1104,7 +1104,7 @@ struct SidebarView: View {
         case .group(let name):
             state.moveAccount(address, toGroup: name, at: index)
             expanded.insert(name)
-        case .folders, .nests, .nestGroup, .groups, .sections, .smart, .tokenOptions, .templates, .templateFolders:
+        case .folders, .nests, .nestGroup, .groups, .sections, .smart, .tokenOptions, .templates, .templateFolders, .mailingLists, .mailingListFolders:
             break   // account drops never target these (accepts filter)
         }
     }
@@ -1114,7 +1114,7 @@ struct SidebarView: View {
         switch container {
         case .topLevel: state.moveAccount(address, toGroup: nil)
         case .group(let name): state.moveAccount(address, toGroup: name); expanded.insert(name)
-        case .folders, .nests, .nestGroup, .groups, .sections, .smart, .tokenOptions, .templates, .templateFolders:
+        case .folders, .nests, .nestGroup, .groups, .sections, .smart, .tokenOptions, .templates, .templateFolders, .mailingLists, .mailingListFolders:
             break   // never a move-into target
         }
     }

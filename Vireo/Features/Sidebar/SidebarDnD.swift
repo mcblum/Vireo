@@ -41,6 +41,10 @@ enum DropContainer: Equatable, Hashable {
     /// folder section (nil = top level), and the folder strip itself.
     case templates(String?)
     case templateFolders
+    /// The Mailing Lists pane (0.0.69) — the Templates pane's shape exactly:
+    /// lists within a folder section (nil = top level) + the folder strip.
+    case mailingLists(String?)
+    case mailingListFolders
 }
 
 /// An insertion point within a container — `index` is where the dragged item
@@ -341,6 +345,7 @@ func isAccountDragID(_ id: String?) -> Bool {
         && !id.hasPrefix("nestgroup:")
         && !id.hasPrefix("section:") && !id.hasPrefix("smart:") && !id.hasPrefix("option:")
         && !id.hasPrefix("template:") && !id.hasPrefix("tfolder:")
+        && !id.hasPrefix("mlist:") && !id.hasPrefix("mlfolder:")
 }
 
 /// Section headers serve TWO drags, like group rows: a SECTION drag reorders

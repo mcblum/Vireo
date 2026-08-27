@@ -9,6 +9,13 @@ final class ComposeDraft: ObservableObject, Identifiable {
     @Published var to: [EmailAddress]
     @Published var cc: [EmailAddress]
     @Published var bcc: [EmailAddress]
+    /// Mailing-list chips (0.0.69), one array per field beside the address
+    /// arrays — a "Book Club" chip IS the ref, and stays a ref until send:
+    /// membership resolves at assembly time (`OutgoingContent.outgoing`), so
+    /// roster edits reach every draft and scheduled send still carrying it.
+    @Published var toLists: [MailingListRef] = []
+    @Published var ccLists: [MailingListRef] = []
+    @Published var bccLists: [MailingListRef] = []
     @Published var showCc: Bool
     @Published var showBcc: Bool
     @Published var subject: String { didSet { refreshAttachmentReminder() } }
@@ -60,11 +67,14 @@ final class ComposeDraft: ObservableObject, Identifiable {
     /// Nothing worth keeping — used to drop blank drafts on minimize. A carried
     /// forward original counts as content: it lives outside the body text.
     var isEmpty: Bool {
-        to.isEmpty && cc.isEmpty && bcc.isEmpty && attachments.isEmpty &&
+        to.isEmpty && cc.isEmpty && bcc.isEmpty && allListRefs.isEmpty && attachments.isEmpty &&
         forwardedOriginal == nil &&
         subject.trimmingCharacters(in: .whitespaces).isEmpty &&
         body.string.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
+
+    /// Every list chip on the draft, across all three fields.
+    var allListRefs: [MailingListRef] { toLists + ccLists + bccLists }
 
     /// Plain text of the auto-inserted furniture — caret paragraphs, signature,
     /// and (reply/forward) the attribution + quoted history — captured at draft
@@ -495,6 +505,17 @@ struct ComposeView: View {
             state.requestedTemplateInsertID = nil
             insertTemplate(tpl, state: state, controller: editor)
         }
+        // Message ▸ Add Mailing List: same key-window routing — the chip
+        // lands in To (dedup by id; a chip you already placed stays put).
+        .onChange(of: state.requestedMailingListInsertID) {
+            guard let id = state.requestedMailingListInsertID,
+                  let list = state.mailingLists.list(id: id),
+                  editor.textView?.window?.isKeyWindow == true,
+                  windowed || state.composeDraft?.id == draft.id else { return }
+            state.requestedMailingListInsertID = nil
+            guard !draft.allListRefs.contains(where: { $0.id == list.id }) else { return }
+            draft.toLists.append(list.ref)
+        }
     }
 
     private var title: String {
@@ -601,7 +622,10 @@ struct ComposeView: View {
                 Divider()
             }
             HStack(alignment: .top) {
-                RecipientTokenField(label: "To", recipients: $draft.to, input: $toInput, focus: $focusedField, field: .to)
+                RecipientTokenField(lists: state.mailingLists, label: "To",
+                                    recipients: $draft.to, listRefs: $draft.toLists,
+                                    input: $toInput, focus: $focusedField, field: .to,
+                                    addToBcc: { ref in draft.bccLists.append(ref); draft.showBcc = true })
                 if !draft.showCc {
                     Button("Cc") { draft.showCc = true }.buttonStyle(.link).font(.caption).padding(.top, 4)
                 }
@@ -614,14 +638,19 @@ struct ComposeView: View {
             .zIndex(3)   // keep the autocomplete dropdown above the rows below
             if draft.showCc {
                 Divider()
-                RecipientTokenField(label: "Cc", recipients: $draft.cc, input: $ccInput, focus: $focusedField, field: .cc)
+                RecipientTokenField(lists: state.mailingLists, label: "Cc",
+                                    recipients: $draft.cc, listRefs: $draft.ccLists,
+                                    input: $ccInput, focus: $focusedField, field: .cc,
+                                    addToBcc: { ref in draft.bccLists.append(ref); draft.showBcc = true })
                     .padding(.horizontal, 24).padding(.vertical, 9)
                     .fieldRowHitArea { focusedField = .cc }
                     .zIndex(2)
             }
             if draft.showBcc {
                 Divider()
-                RecipientTokenField(label: "Bcc", recipients: $draft.bcc, input: $bccInput, focus: $focusedField, field: .bcc)
+                RecipientTokenField(lists: state.mailingLists, label: "Bcc",
+                                    recipients: $draft.bcc, listRefs: $draft.bccLists,
+                                    input: $bccInput, focus: $focusedField, field: .bcc)
                     .padding(.horizontal, 24).padding(.vertical, 9)
                     .fieldRowHitArea { focusedField = .bcc }
                     .zIndex(1)
@@ -1027,13 +1056,31 @@ struct ComposeView: View {
         // schedule (review find — Send Later with no recipient, fix, ⌘↩,
         // and the mail they watched "send" sits in Scheduled overnight).
         let everyone = draft.to + draft.cc + draft.bcc
-        guard !everyone.isEmpty else {
+        let listRefs = draft.allListRefs
+        guard !everyone.isEmpty || !listRefs.isEmpty else {
             pendingScheduleDate = nil
             status = "Add at least one recipient."
             focusedField = .to
             return
         }
-        if let bad = Self.firstInvalidRecipient(everyone) {
+        // Mailing-list chips resolve against the store NOW (and again at a
+        // scheduled fire — rosters are live until the message assembles). A
+        // deleted or empty list is a validation failure like any other:
+        // caught while the composer is open, never after the hold.
+        let resolveList: (UUID) -> [EmailAddress]? = { state.mailingLists.members(for: $0) }
+        if let missing = MailingListExpansion.unresolved(listRefs, resolve: resolveList).first {
+            pendingScheduleDate = nil
+            status = "The mailing list \u{201C}\(missing.name)\u{201D} no longer exists \u{2014} remove its chip."
+            focusedField = .to
+            return
+        }
+        let expandedEveryone = MailingListExpansion.expand(everyone, refs: listRefs, resolve: resolveList)
+        guard !expandedEveryone.isEmpty else {
+            pendingScheduleDate = nil
+            status = "\u{201C}\(listRefs.first?.name ?? "")\u{201D} has no members \u{2014} add some in Settings \u{25B8} Mailing Lists."
+            return
+        }
+        if let bad = Self.firstInvalidRecipient(expandedEveryone) {
             pendingScheduleDate = nil
             status = "\u{201C}\(bad.address)\u{201D} doesn\u{2019}t look like an email address."
             focusedField = .to
@@ -1084,7 +1131,8 @@ struct ComposeView: View {
         }
         // One Outgoing constructor for Send and scheduled fires — the
         // identity/envelope commentary lives on OutgoingContent.outgoing.
-        let outgoing = OutgoingContent.outgoing(from: draft, account: account)
+        let outgoing = OutgoingContent.outgoing(from: draft, account: account,
+                                                listMembers: resolveList)
         // The composer closes immediately; the message rides a short undo hold
         // (the "sent!" toast — AppState.sendHoldDuration) before SMTP fires.
         state.queueSend(outgoing, account: account, draft: draft)

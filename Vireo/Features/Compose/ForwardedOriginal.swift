@@ -108,13 +108,20 @@ enum OutgoingContent {
     /// messages (the chosen send-as identity rides the From header AND, via
     /// Mailer.send, the SMTP MAIL FROM envelope; the signature was inserted
     /// at draft creation).
-    static func outgoing(from draft: ComposeDraft, account: Account) -> Mailer.Outgoing {
+    ///
+    /// `listMembers` resolves the draft's mailing-list chips (0.0.69) — THIS
+    /// is the moment a "Book Club" chip becomes addresses, so both send paths
+    /// expand against the store's current roster. Callers validated the refs
+    /// first (composer error / scheduled park); an unresolvable ref here
+    /// expands to nothing rather than crashing an already-validated send.
+    static func outgoing(from draft: ComposeDraft, account: Account,
+                         listMembers: (UUID) -> [EmailAddress]? = { _ in nil }) -> Mailer.Outgoing {
         let (html, plain, inline) = assemble(from: draft)
         return Mailer.Outgoing(
             from: account.outgoingFrom(as: draft.fromIdentity),
-            to: draft.to,
-            cc: draft.cc,
-            bcc: draft.bcc,
+            to: MailingListExpansion.expand(draft.to, refs: draft.toLists, resolve: listMembers),
+            cc: MailingListExpansion.expand(draft.cc, refs: draft.ccLists, resolve: listMembers),
+            bcc: MailingListExpansion.expand(draft.bcc, refs: draft.bccLists, resolve: listMembers),
             subject: draft.subject,
             html: html,
             plain: plain,

@@ -26,6 +26,12 @@ struct DraftStore {
         var to: [EmailAddress]
         var cc: [EmailAddress]
         var bcc: [EmailAddress]?   // optional: drafts saved before Bcc existed
+        /// Mailing-list chips (0.0.69; optional: predate the feature). Refs
+        /// only — membership resolves at send, so a draft that waits days
+        /// still expands against the roster of the day it fires.
+        var toLists: [MailingListRef]?
+        var ccLists: [MailingListRef]?
+        var bccLists: [MailingListRef]?
         var subject: String
         var fromAddress: String?
         var fromIdentity: String?   // optional: drafts saved before send-as identities
@@ -72,6 +78,9 @@ struct DraftStore {
 
     func save(_ draft: ComposeDraft) {
         let rec = Record(id: draft.id, to: draft.to, cc: draft.cc, bcc: draft.bcc,
+                         toLists: draft.toLists.isEmpty ? nil : draft.toLists,
+                         ccLists: draft.ccLists.isEmpty ? nil : draft.ccLists,
+                         bccLists: draft.bccLists.isEmpty ? nil : draft.bccLists,
                          subject: draft.subject,
                          fromAddress: draft.fromAddress, fromIdentity: draft.fromIdentity,
                          inReplyTo: draft.inReplyTo,
@@ -142,6 +151,13 @@ struct DraftStore {
                                      body: body, fromAddress: rec.fromAddress,
                                      fromIdentity: rec.fromIdentity,
                                      inReplyTo: rec.inReplyTo, references: rec.references)
+            draft.toLists = rec.toLists ?? []
+            draft.ccLists = rec.ccLists ?? []
+            draft.bccLists = rec.bccLists ?? []
+            // init derived showCc/showBcc from the ADDRESS arrays only — a
+            // restored list chip must reopen its field too.
+            if !draft.ccLists.isEmpty { draft.showCc = true }
+            if !draft.bccLists.isEmpty { draft.showBcc = true }
             draft.forwardedOriginal = rec.forwarded
             draft.preserveImageMetadata = rec.preserveImageMetadata ?? false
             draft.scheduledAt = rec.scheduledFor

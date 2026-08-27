@@ -110,7 +110,9 @@ struct ScheduledListView: View {
 
     private func subtitle(_ draft: ComposeDraft) -> String {
         if let error = draft.sendError { return error }
-        let names = draft.to.map(\.display)
+        // List chips count as recipients here — a "To: Book Club" scheduled
+        // row must not read as "no recipients".
+        let names = draft.toLists.map(\.name) + draft.to.map(\.display)
         let to = names.isEmpty ? "no recipients" : names.joined(separator: ", ")
         return "To: \(to)"
     }

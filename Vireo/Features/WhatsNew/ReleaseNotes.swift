@@ -20,6 +20,16 @@ struct ReleaseNote: Identifiable {
 enum ReleaseNotes {
     static let all: [ReleaseNote] = [
         ReleaseNote(
+            version: "0.0.69",
+            date: "August 2026",
+            headline: "One chip for the whole book club \u{2014} mailing lists arrive",
+            changes: [
+                "Settings \u{25B8} Composing \u{25B8} Mailing Lists: import a CSV of people \u{2014} Vireo reads the columns, shows you exactly who it found (and names any row it has to skip, by line) \u{2014} or start an empty list and fill it as you go. Then type the list\u{2019}s name in To, Cc, or Bcc and one chip stands for everyone in it. The chip stays a chip: membership is read the moment the mail actually sends, so editing the roster updates every draft \u{2014} even one scheduled for next week.",
+                "Lists grow the way lists actually grow: right-click any address chip anywhere in Vireo and choose Add to Mailing List, add people by name in Settings with the same autocomplete the composer uses, or reach for Message \u{25B8} Add Mailing List while composing.",
+                "Named the team \u{201C}LDN 2026-2027 B3\u{201D} and can only remember it\u{2019}s the hockey list? Give it \u{201C}Also matches\u{201D} words \u{2014} hockey, team \u{2014} and typing any of them finds it, with the suggestion showing which word matched.",
+                "Lists sort into folders exactly like templates do: drag to reorder, drag one onto a folder to file it, right-click for New Folder. And a chip\u{2019}s right-click menu has the escape hatches \u{2014} Expand to Members for a one-off \u{201C}everyone except\u{2026}\u{201D} send; Move to Bcc when the roster shouldn\u{2019}t be public.",
+            ]),
+        ReleaseNote(
             version: "0.0.68",
             date: "August 2026",
             headline: "Nests tuck away their filters \u{2014} and the menu bar learns every trick",

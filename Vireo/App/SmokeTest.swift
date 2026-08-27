@@ -19,7 +19,8 @@ enum SmokeTest {
     /// instead of silently failing a smoke nobody was running (the "Assistant"
     /// → "AI Assistant" drift shipped unnoticed for 3 releases).
     static let expectedSettingsPanes =
-        ["Accounts", "Appearance", "AI Assistant", "MCP", "Backups", "Diagnostics", "Advanced"]
+        ["Accounts", "Appearance", "AI Assistant", "MCP", "Backups", "Diagnostics", "Advanced",
+         "Mailing Lists"]
 
     /// Render probes: views that must not silently stop rendering flip these from
     /// `onAppear`. In-process AX-tree walking was tried and doesn't work headlessly

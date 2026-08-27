@@ -25,6 +25,12 @@ struct LabeledField: View {
     /// smaller floor so the row can compress instead of shoving the split
     /// view's columns off the window (the 0.0.55 bleed class).
     var inputMinWidth: CGFloat = 150
+    /// Leading layout: the input hugs the label and fills the remaining row,
+    /// text leading-aligned — for wide detail-pane rows (the mailing-list
+    /// alias field). The default trailing layout is for Settings FORMS, where
+    /// the boxes right-align into a column; in a wide pane that reads as a
+    /// stray box floating far from its label (field find 2026-08-27).
+    var fill: Bool = false
 
     @FocusState private var focused: Bool
     @State private var pushedCursor = false
@@ -36,13 +42,13 @@ struct LabeledField: View {
                 if let help { FieldHelpDot(text: help) }
             }
             .frame(width: labelWidth, alignment: .leading)
-            Spacer(minLength: 12)
+            if !fill { Spacer(minLength: 12) }
             input
                 .textFieldStyle(.plain)
-                .multilineTextAlignment(multiline ? .leading : .trailing)
+                .multilineTextAlignment(multiline || fill ? .leading : .trailing)
                 .focused($focused)
                 .padding(.horizontal, 8).padding(.vertical, 5)
-                .frame(minWidth: inputMinWidth, maxWidth: multiline ? .infinity : 280)
+                .frame(minWidth: inputMinWidth, maxWidth: multiline || fill ? .infinity : 280)
                 .background(
                     RoundedRectangle(cornerRadius: Theme.controlRadius)
                         .fill(Color.secondary.opacity(focused ? 0.20 : 0.10))
