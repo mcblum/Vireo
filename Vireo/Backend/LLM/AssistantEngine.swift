@@ -615,7 +615,12 @@ final class AssistantEngine: ObservableObject {
         }
         // Canonical ids + one file per message: Gmail's duplicate copies (INBOX +
         // All Mail) otherwise cost two calls each — and flipped verdicts.
-        let ids = (try? await notmuch.messageIDs(matching: selector + exclusionClause(), limit: count)) ?? []
+        // Undecided suspects are excluded from the summarize pass too (0.0.63
+        // posture: nothing summarizes until Spam?/Not Spam is answered). The
+        // classify pass keeps seeing them — this clause is summary-only.
+        let ids = (try? await notmuch.messageIDs(
+            matching: "(\(selector)) and not tag:suspected-spam" + exclusionClause(),
+            limit: count)) ?? []
         let pairs = AppState.orderedPairs(ids: ids,
                                           pairs: (try? await notmuch.firstFiles(forMessageIDs: ids)) ?? [])
         let classifier = classifier(mode: .previewOnly, summaries: true)
@@ -872,6 +877,9 @@ final class AssistantEngine: ObservableObject {
             .sorted { $0.date > $1.date }
             .filter { !AppState.isAuthoredMail(tags: $0.tags, files: $0.filenames,
                                                draftsPaths: paths.drafts, sentPaths: paths.sent) }
+            // Undecided suspects are never summarized — the user answers
+            // Spam?/Not Spam first (0.0.63 posture; Not Spam drops the tag).
+            .filter { !$0.tags.contains("suspected-spam") }
             .filter { llmActivity.byMessage[$0.id]?.summary == nil }
             .prefix(cap)
         guard !want.isEmpty else { return }

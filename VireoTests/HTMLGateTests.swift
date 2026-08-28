@@ -37,8 +37,11 @@ final class HTMLGateTests: XCTestCase {
                 defer { group.leave() }
                 let text = HTMLSanitizer.plainText(from: self.html)
                 if !text.contains("Hello world") { note("plainText[\(i)]: \(text.prefix(60))") }
+                // 0.0.70: quotes collapse behind the disclosure chip — the
+                // history must survive INSIDE the wrapper, never be deleted.
                 let clean = HTMLSanitizer.sanitize(self.html, stripQuotes: true).html
-                if !clean.contains("world") || clean.contains("quoted history") { note("sanitize[\(i)]") }
+                if !clean.contains("world") || !clean.contains("vireo-quote")
+                    || !clean.contains("quoted history") { note("sanitize[\(i)]") }
                 let linked = Linkify.linkify(inSanitizedHTML: clean)
                 if !linked.contains("<a href=\"https://example.com\"") { note("linkify[\(i)]") }
                 if UnsubscribeLinkScanner.scan(html: self.html) != "https://lists.example.com/unsubscribe?u=1" {

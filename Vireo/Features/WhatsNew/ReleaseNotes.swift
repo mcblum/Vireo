@@ -20,6 +20,17 @@ struct ReleaseNote: Identifiable {
 enum ReleaseNotes {
     static let all: [ReleaseNote] = [
         ReleaseNote(
+            version: "0.0.70",
+            date: "August 2026",
+            headline: "Forwarded mail shows what it carries \u{2014} nothing hides in the reader",
+            changes: [
+                "When someone forwards you something, the forwarded message is the message \u{2014} and now Vireo treats it that way. It renders as its own card in the reader, with who originally sent it, when, and under what subject, right below the sender\u{2019}s note. Before this release, the reader\u{2019}s quote-tidying could mistake the forwarded content for reply history and hide it entirely \u{2014} a forward could look like an empty email. Never again.",
+                "Quoted history never disappears silently anymore. Where the reader used to remove the back-and-forth under a reply, it now folds it behind a quiet \u{201C}Show quoted message\u{201D} pill \u{2014} one click reveals it right in place, in the thread view too. And a message that\u{2019}s almost all quote arrives already unfolded, because there the quote is the point.",
+                "\u{201C}Original\u{201D} now means original, everywhere. The unstyled view used to quietly tidy quotes in conversation view; it no longer touches the message at all \u{2014} what the sender sent is exactly what you see.",
+                "Mail forwarded as an attachment (a .eml file) used to be a chip and nothing more. Now the attached message renders right in the reader \u{2014} headers, body, its own attachments listed \u{2014} with remote images blocked as always, and the chip still there if you want the file.",
+                "And a courtesy restored: when Vireo suspects a message might be spam, it now holds off on summarizing it \u{2014} no \u{201C}Summarizing\u{2026}\u{201D} over a message you haven\u{2019}t vouched for. Answer the Spam? question and the summary machinery comes right back.",
+            ]),
+        ReleaseNote(
             version: "0.0.69",
             date: "August 2026",
             headline: "One chip for the whole book club \u{2014} mailing lists arrive",

@@ -153,6 +153,21 @@ struct MailWebView: NSViewRepresentable {
         // rides the environment, the `readerCoveredByCompose` idiom, so every
         // rendered block (and standalone windows) inherits it untouched.
         (view as? PMWebView)?.onLinkHover = context.environment.onLinkHover
+        // Self-sized blocks re-measure after a click: a quote chip (<details>)
+        // toggle changes content height with no frame change and no content JS
+        // to report it. Two passes — one right after WebKit toggles, one after
+        // layout settles; measure() no-ops when the height is unchanged.
+        if onHeight != nil {
+            (view as? PMWebView)?.onContentClick = { [weak view, weak coordinator = context.coordinator] in
+                guard let view, let coordinator else { return }
+                coordinator.scheduleMeasure(view)
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { [weak view, weak coordinator] in
+                    if let view { coordinator?.scheduleMeasure(view) }
+                }
+            }
+        } else {
+            (view as? PMWebView)?.onContentClick = nil
+        }
         // Embedded-image bytes for this document — must be in place BEFORE the
         // load below fires the cid: subresource requests.
         (view as? PMWebView)?.cidHandler?.images = inlineImages

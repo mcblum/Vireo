@@ -204,8 +204,12 @@ struct ReaderView: View {
             // summary if it has none. The 2s dwell + task cancellation (keyed on
             // sourceID) make arrowing through the list free — only the thread
             // you stay on costs a model call.
+            // Undecided suspects are never summarized (0.0.63 posture) — the
+            // Spam?/Not Spam answer comes first; Not Spam re-triggers via the
+            // tag change reloading the thread.
             guard state.llm.isConfigured, state.llm.summaries, let id = sourceID,
-                  activity.byMessage[id]?.summary == nil else { return }
+                  activity.byMessage[id]?.summary == nil,
+                  !threadHoldsUndecidedSuspect else { return }
             try? await Task.sleep(for: .seconds(2))
             guard !Task.isCancelled else { return }
             resummarize(id)
@@ -429,7 +433,7 @@ struct ReaderView: View {
     private func refreshOpenThread() async {
         guard let id = sourceID, !messages.isEmpty else { return }
         if let thread = try? await state.notmuch.showThread(messageID: id), !thread.isEmpty {
-            messages = await resolveInlineImages(scopedToSolo(thread))
+            messages = await resolveEmbeddedMessages(resolveInlineImages(scopedToSolo(thread)))
             return
         }
         // The anchor id itself vanished from the index — a discarded draft
@@ -441,7 +445,7 @@ struct ReaderView: View {
         for member in messages.reversed() where member.id != id {
             if let thread = try? await state.notmuch.showThread(messageID: member.id),
                !thread.isEmpty {
-                messages = await resolveInlineImages(scopedToSolo(thread))
+                messages = await resolveEmbeddedMessages(resolveInlineImages(scopedToSolo(thread)))
                 return
             }
         }
@@ -483,6 +487,35 @@ struct ReaderView: View {
             }
             out[i].inlineData = resolved
             DebugLog.log("reader: images for \(m.id) — inline=\(m.inlineParts.count) referenced=\(referenced) unrendered=\(unrendered.count) resolved=\(resolved.count)")
+        }
+        return out
+    }
+
+    /// Fetch + parse every `message/rfc822` (.eml) attachment so the reader
+    /// can render it inline as a forward card (0.0.70 E5). Bytes ride the
+    /// same notmuch part-fetch path as inline images (the reader's own load —
+    /// a user gesture); the RFC822 parse itself is pure and runs right here,
+    /// off the main actor, never touching notmuch. A part that fails to
+    /// fetch or parse simply resolves to nothing — its attachment chip is
+    /// the visible fallback.
+    private func resolveEmbeddedMessages(_ thread: [ParsedMessage]) async -> [ParsedMessage] {
+        var out = thread
+        for i in out.indices {
+            let m = out[i]
+            guard !m.embeddedMessageParts.isEmpty, m.embeddedMessages.isEmpty else { continue }
+            var resolved: [ParsedMessage.EmbeddedMessage] = []
+            for part in m.embeddedMessageParts {
+                guard let bytes = try? await state.notmuch.attachmentData(messageID: m.id,
+                                                                          partID: part.partID),
+                      !bytes.isEmpty,
+                      let parsed = EmbeddedMessageParser.parse(bytes, partID: part.partID) else {
+                    DebugLog.log("reader: rfc822 part \(part.partID) of \(m.id) unparseable — chip only")
+                    continue
+                }
+                resolved.append(parsed)
+            }
+            out[i].embeddedMessages = resolved
+            DebugLog.log("reader: rfc822 for \(m.id) — parts=\(m.embeddedMessageParts.count) resolved=\(resolved.count)")
         }
         return out
     }
@@ -539,7 +572,9 @@ struct ReaderView: View {
             ConversationView(messages: messages, selected: $selectedInThread,
                              mode: mode, loadRemote: loadRemote, readerCSS: Self.readerCSS,
                              findHost: !isWindow,
-                             htmlFor: { displayHTML(for: $0, stripQuotes: true) },
+                             // Honest Original (0.0.70): Original mode renders raw in the
+                             // thread view too — quote handling is reader-mode-only.
+                             htmlFor: { displayHTML(for: $0, stripQuotes: mode == .reader) },
                              actionsFor: { contextActions(for: $0) },
                              translationFor: { translator.stripModel(for: $0.id) })
                 .environmentObject(state)
@@ -1241,14 +1276,25 @@ struct ReaderView: View {
     /// (ReaderSummaryStripTests); the view reads it via `summaryStripVisible`.
     nonisolated static func showsSummaryStrip(userEnabled: Bool,
                                               summariesConfigured: Bool,
-                                              hasLoadedThread: Bool) -> Bool {
-        userEnabled && summariesConfigured && hasLoadedThread
+                                              hasLoadedThread: Bool,
+                                              suspectedSpam: Bool) -> Bool {
+        userEnabled && summariesConfigured && hasLoadedThread && !suspectedSpam
     }
 
     private var summaryStripVisible: Bool {
         Self.showsSummaryStrip(userEnabled: showSummaryInReader,
                                summariesConfigured: state.llm.isConfigured && state.llm.summaries,
-                               hasLoadedThread: loadedID != nil)
+                               hasLoadedThread: loadedID != nil,
+                               suspectedSpam: threadHoldsUndecidedSuspect)
+    }
+
+    /// An undecided suspect anywhere in the loaded thread suppresses ALL
+    /// summarization UI and triggers: the 0.0.63 posture is that nothing is
+    /// summarized until the user answers the Spam?/Not Spam question — so no
+    /// strip, no "Summarizing…", no summarize-on-view. Clears the moment the
+    /// tag does (Not Spam removes `suspected-spam`; Mark as Spam files it).
+    private var threadHoldsUndecidedSuspect: Bool {
+        messages.contains { $0.tags.contains("suspected-spam") }
     }
 
     @ViewBuilder private func summaryStrip() -> some View {
@@ -1476,7 +1522,7 @@ struct ReaderView: View {
         DebugLog.log("reader: load thread for id=\(id)")
         loadFailed = false
         do {
-            let thread = await resolveInlineImages(scopedToSolo(try await loadThreadResilient(id)))
+            let thread = await resolveEmbeddedMessages(resolveInlineImages(scopedToSolo(try await loadThreadResilient(id))))
             // The awaits above can run for SECONDS on a stale-path reconcile; if the selection
             // moved meanwhile, don't clobber the reader (or mark the wrong thread read).
             guard sourceID == id else { return }
@@ -1503,7 +1549,7 @@ struct ReaderView: View {
             // 100s of ms, and doing it during render made held-arrow navigation
             // stutter (2026-07-07). After this, the render path is cache hits.
             let reader = newMode == .reader, remote = newRemote
-            let strip = thread.count == 1 ? reader : true
+            let strip = reader   // quote collapse rides reader mode everywhere (0.0.70)
             let t0 = Date()
             await Task.detached(priority: .userInitiated) {
                 for m in thread {
@@ -1678,7 +1724,10 @@ enum ReaderHTML {
 
     nonisolated static func built(_ m: ParsedMessage, reader: Bool,
                                   stripQuotes: Bool, loadRemote: Bool) -> String {
-        let key = "\(m.id)|\(reader)|\(stripQuotes)|\(loadRemote)" as NSString
+        // `embeddedMessages` resolves asynchronously at load time (like
+        // inlineData) — the count keys the cache so a pre-resolution build
+        // can't mask the resolved forward cards.
+        let key = "\(m.id)|\(reader)|\(stripQuotes)|\(loadRemote)|e\(m.embeddedMessages.count)" as NSString
         if let hit = cache.object(forKey: key) { return hit as String }
         let html = build(m, reader: reader, stripQuotes: stripQuotes, loadRemote: loadRemote)
         cache.setObject(html as NSString, forKey: key)
@@ -1701,7 +1750,7 @@ enum ReaderHTML {
         guard m.isHTML else {
             return !m.body.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         }
-        let key = "\(m.id)|visible|\(stripQuotes)|\(loadRemote)" as NSString
+        let key = "\(m.id)|visible|\(stripQuotes)|\(loadRemote)|e\(m.embeddedMessages.count)" as NSString
         if let hit = visibleFlags.object(forKey: key) { return hit.boolValue }
         let html = built(m, reader: true, stripQuotes: stripQuotes, loadRemote: loadRemote)
         let visible = HTMLSanitizer.hasVisibleContent(html, allowRemoteImages: loadRemote)
@@ -1719,21 +1768,112 @@ enum ReaderHTML {
         let body: String
         if reader {
             if m.isHTML {
-                let sanitized = HTMLSanitizer.sanitize(m.body, allowRemoteImages: loadRemote, stripQuotes: stripQuotes).html
+                let sanitized = HTMLSanitizer.sanitize(m.body, allowRemoteImages: loadRemote,
+                                                       stripQuotes: stripQuotes, subject: m.subject).html
                 body = Linkify.linkify(inSanitizedHTML: sanitized)
+            } else if stripQuotes {
+                // Plaintext parity (0.0.70): a forward marker protects its
+                // tail (card), a reply tail collapses behind the chip.
+                body = plaintextDisplayHTML(m.body)
             } else {
-                let text = stripQuotes ? HTMLSanitizer.stripQuotesPlaintext(m.body) : m.body
-                body = "<div style=\"white-space:pre-wrap\">\(Linkify.escapedLinkified(text))</div>"
+                body = "<div style=\"white-space:pre-wrap\">\(Linkify.escapedLinkified(m.body))</div>"
             }
         } else {
             if m.isHTML {
-                body = stripQuotes ? HTMLSanitizer.stripQuotesHTML(m.body) : m.body
+                body = stripQuotes ? HTMLSanitizer.stripQuotesHTML(m.body, subject: m.subject) : m.body
             } else {
                 let text = stripQuotes ? HTMLSanitizer.stripQuotesPlaintext(m.body) : m.body
                 body = "<pre>\(Linkify.escapedLinkified(text))</pre>"
             }
         }
-        return body + unrenderedImagesHTML(m)
+        // Embedded rfc822 forwards render as cards in reader mode only —
+        // Original stays the sender's raw markup (the chip still saves them).
+        return body + unrenderedImagesHTML(m) + (reader ? embeddedMessagesHTML(m) : "")
+    }
+
+    /// A plaintext body assembled for the reader (E6): visible text, then a
+    /// forward card for a marker-protected tail, then a collapse chip for a
+    /// reply tail — with the E3 proportionality guard deciding whether the
+    /// chip renders pre-expanded.
+    nonisolated static func plaintextDisplayHTML(_ text: String) -> String {
+        let split = HTMLSanitizer.splitPlaintextForDisplay(text)
+        var out = ""
+        if !split.visible.isEmpty {
+            out += "<div style=\"white-space:pre-wrap\">\(Linkify.escapedLinkified(split.visible))</div>"
+        }
+        if let fwd = split.forwarded {
+            let attribution = HTMLSanitizer.parseForwardAttribution(in: fwd)
+            var meta = ""
+            if attribution.isParseable {
+                let rows: [(String, String?)] = [("From", attribution.from), ("Date", attribution.date),
+                                                 ("Subject", attribution.subject)]
+                let rendered = rows.compactMap { name, value in
+                    value.map { "<div class=\"vireo-forward-meta-row\">\(name): \(ReaderView.escaped($0))</div>" }
+                }
+                meta = "<div class=\"vireo-forward-meta\">\(rendered.joined())</div>"
+            }
+            out += """
+            <div class="\(HTMLSanitizer.forwardCardClass)">\
+            <div class="vireo-forward-label">\(HTMLSanitizer.forwardCardLabel)</div>\(meta)\
+            <div class="vireo-forward-body"><div style="white-space:pre-wrap">\(Linkify.escapedLinkified(fwd))</div></div>\
+            </div>
+            """
+        }
+        if let tail = split.collapsed {
+            let open = split.visible.count < HTMLSanitizer.quoteGuardMinSurvivorChars
+                && tail.count > split.visible.count * HTMLSanitizer.quoteGuardDominanceRatio
+            out += """
+            <details class="\(HTMLSanitizer.quoteWrapperClass)"\(open ? " open" : "")>\
+            <summary>\(HTMLSanitizer.quoteSummaryLabel)</summary>\
+            <div style="white-space:pre-wrap">\(Linkify.escapedLinkified(tail))</div>\
+            </details>
+            """
+        }
+        return out.isEmpty ? "<div style=\"white-space:pre-wrap\"></div>" : out
+    }
+
+    /// Every resolved `message/rfc822` attachment as an inline forward card
+    /// (E5) — mini-header, recursively sanitized body with remote images
+    /// blocked, nested attachments as inert name chips. Appended below the
+    /// body like the unrendered-images strip.
+    private nonisolated static func embeddedMessagesHTML(_ m: ParsedMessage) -> String {
+        guard !m.embeddedMessages.isEmpty else { return "" }
+        return m.embeddedMessages.map { forwardCardHTML(for: $0) }.joined()
+    }
+
+    /// One embedded message's card. Internal (not private) as a test pin.
+    nonisolated static func forwardCardHTML(for e: ParsedMessage.EmbeddedMessage) -> String {
+        var meta = ""
+        let rows: [(String, String)] = [("From", e.from), ("Date", e.date), ("Subject", e.subject)]
+            .filter { !$0.1.isEmpty }
+        if !rows.isEmpty {
+            let rendered = rows.map {
+                "<div class=\"vireo-forward-meta-row\">\($0.0): \(ReaderView.escaped($0.1))</div>"
+            }
+            meta = "<div class=\"vireo-forward-meta\">\(rendered.joined())</div>"
+        }
+        let inner: String
+        if e.isHTML {
+            // Recursively sanitized; an embedded (foreign) message's remote
+            // images stay blocked regardless of the carrier's Load Images.
+            let sanitized = HTMLSanitizer.sanitize(e.body, allowRemoteImages: false, stripQuotes: false).html
+            inner = Linkify.linkify(inSanitizedHTML: sanitized)
+        } else {
+            inner = "<div style=\"white-space:pre-wrap\">\(Linkify.escapedLinkified(e.body))</div>"
+        }
+        var chips = ""
+        if !e.attachmentNames.isEmpty {
+            let rendered = e.attachmentNames.map {
+                "<div class=\"vireo-forward-attachment-chip\">\(ReaderView.escaped($0))</div>"
+            }
+            chips = "<div class=\"vireo-forward-attachments\">\(rendered.joined())</div>"
+        }
+        return """
+        <div class="\(HTMLSanitizer.forwardCardClass)">\
+        <div class="vireo-forward-label">\(HTMLSanitizer.forwardCardLabel)</div>\(meta)\
+        <div class="vireo-forward-body">\(inner)</div>\(chips)\
+        </div>
+        """
     }
 
     /// The images the body itself won't show — orphans (no Content-ID; the

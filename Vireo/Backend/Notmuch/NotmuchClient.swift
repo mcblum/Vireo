@@ -666,7 +666,33 @@ actor NotmuchClient {
         )
         parsed.calendarPart = calendarPart(from: msg["body"] as? [Any] ?? [])
         parsed.orphanImageParts = orphanImageParts(from: msg["body"] as? [Any] ?? [])
+        parsed.embeddedMessageParts = embeddedMessageParts(from: msg["body"] as? [Any] ?? [])
         return parsed
+    }
+
+    /// `message/rfc822` parts (and `.eml`-named leaves) — forwards attached as
+    /// whole messages, which the reader renders inline as forward cards
+    /// (0.0.70 E5). Never descends INTO an rfc822 part: its contents belong to
+    /// the embedded message. Internal as a pure test pin.
+    static func embeddedMessageParts(from parts: [Any]) -> [ParsedMessage.EmbeddedMessagePart] {
+        var result: [ParsedMessage.EmbeddedMessagePart] = []
+        func walk(_ ps: [Any]) {
+            for case let p as [String: Any] in ps {
+                let ct = (p["content-type"] as? String ?? "").lowercased()
+                let filename = (p["filename"] as? String).flatMap { $0.isEmpty ? nil : $0 }
+                if ct == "message/rfc822"
+                    || (filename?.lowercased().hasSuffix(".eml") ?? false) {
+                    if let partID = p["id"] as? Int {
+                        result.append(ParsedMessage.EmbeddedMessagePart(partID: partID,
+                                                                        filename: filename))
+                    }
+                    continue
+                }
+                if let sub = p["content"] as? [Any] { walk(sub) }   // multipart container
+            }
+        }
+        walk(parts)
+        return result
     }
 
     /// The message's calendar part (an invite): the first leaf whose
@@ -709,6 +735,22 @@ actor NotmuchClient {
         var result: [Attachment] = []
         func walk(_ ps: [Any]) {
             for case let p as [String: Any] in ps {
+                let ct = (p["content-type"] as? String ?? "").lowercased()
+                if ct == "message/rfc822" {
+                    // Forward-as-attachment: chip the .eml itself (save/open),
+                    // never descend — the inner message's parts belong to IT,
+                    // not the carrier. notmuch nests the embedded message as
+                    // this part's `content`, which the plain walk would
+                    // otherwise dive into and lose the chip.
+                    if let partID = p["id"] as? Int {
+                        let filename = (p["filename"] as? String).flatMap { $0.isEmpty ? nil : $0 }
+                        result.append(Attachment(partID: partID,
+                                                 filename: filename ?? "forwarded-message.eml",
+                                                 mimeType: "message/rfc822",
+                                                 byteSize: p["content-length"] as? Int))
+                    }
+                    continue
+                }
                 if let sub = p["content"] as? [Any] {
                     walk(sub)                                    // multipart container
                 } else if let filename = p["filename"] as? String, !filename.isEmpty,

@@ -253,6 +253,19 @@ final class PMWebView: WKWebView {
         }
     }
 
+    /// Fired after any click inside the view. A `<details>` quote chip
+    /// (0.0.70) toggles content height with NO frame change and NO content JS
+    /// to observe it — a self-sized conversation block would clip the revealed
+    /// quote. The block's coordinator re-measures on click (a no-op when the
+    /// height didn't change). Set per render by `MailWebView`; cleared on
+    /// pool release.
+    var onContentClick: (() -> Void)?
+
+    override func mouseUp(with event: NSEvent) {
+        super.mouseUp(with: event)
+        onContentClick?()
+    }
+
     /// When a page finishes loading WebKit makes this view first responder, and AppKit
     /// then calls `scrollToVisible` to "reveal" it — which scrolls our SwiftUI ancestors
     /// and shoves the WHOLE window up the moment the reader loads. The view already fills
@@ -469,6 +482,7 @@ final class WebViewPool {
         (view as? PMWebView)?.cidHandler?.images = [:]              // drop the prior message's image bytes
         (view as? PMWebView)?.reportLinkHover(nil)                  // the capsule must not outlive the render
         (view as? PMWebView)?.onLinkHover = nil                     // drop the prior reader's hover sink
+        (view as? PMWebView)?.onContentClick = nil                  // drop the prior block's re-measure hook
         if available.count < warmCount { available.append(view) }
     }
 

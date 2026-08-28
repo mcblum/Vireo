@@ -102,6 +102,30 @@ struct ParsedMessage: Identifiable, Hashable {
         }
     }
 
+    /// `message/rfc822` (.eml) attachment parts — a forward-as-attachment.
+    /// Surfaced at parse time; bytes fetch and parse at reader load (see
+    /// `embeddedMessages`). The part keeps its ordinary attachment chip too.
+    struct EmbeddedMessagePart: Hashable {
+        let partID: Int
+        let filename: String?
+    }
+    var embeddedMessageParts: [EmbeddedMessagePart] = []
+
+    /// One PARSED embedded message (headers + best body + nested attachment
+    /// names), resolved from an `EmbeddedMessagePart` by the reader's load —
+    /// empty until then. Rendered inline as a forward card; a part that fails
+    /// to parse simply never lands here (its chip is the fallback).
+    struct EmbeddedMessage: Hashable {
+        let partID: Int
+        let from: String
+        let date: String
+        let subject: String
+        let body: String
+        let isHTML: Bool
+        let attachmentNames: [String]
+    }
+    var embeddedMessages: [EmbeddedMessage] = []
+
     /// The maildir file(s) backing this message. notmuch dedups by Message-ID, so
     /// a message can have several files (e.g. a draft re-saved to the server before
     /// the old copy was expunged) — and `body` comes from only ONE of them.
