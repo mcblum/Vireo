@@ -23,6 +23,8 @@ struct ReaderView: View {
     /// The system appearance. Reader mode follows it (so a plain-text or restyled
     /// message goes dark with the rest of the app); Original mode stays on white.
     @Environment(\.colorScheme) private var colorScheme
+    /// Embedded forward cards open in their own window (`pmembed:` clicks).
+    @Environment(\.openWindow) private var openWindow
     /// Text Size setting — changes re-render this view, which rebuilds the web
     /// document with the new `--body-size`, so the OPEN message re-typesets live.
     @AppStorage(TextSize.storageKey) private var textSizeRaw = TextSize.standard.rawValue
@@ -460,35 +462,7 @@ struct ReaderView: View {
     /// per message with images: the line that answers "the image doesn't
     /// render" field reports (2026-08-03).
     private func resolveInlineImages(_ thread: [ParsedMessage]) async -> [ParsedMessage] {
-        var out = thread
-        for i in out.indices {
-            let m = out[i]
-            let unrendered = m.unrenderedImageParts
-            guard m.inlineData.isEmpty,
-                  (m.isHTML && !m.inlineParts.isEmpty
-                    && m.body.range(of: "cid:", options: .caseInsensitive) != nil)
-                    || !unrendered.isEmpty else { continue }
-            var resolved: [String: Data] = [:]
-            var referenced = 0
-            if m.isHTML {
-                for part in m.inlineParts where m.references(part) {
-                    referenced += 1
-                    guard let bytes = try? await state.notmuch.attachmentData(messageID: m.id,
-                                                                              partID: part.partID),
-                          !bytes.isEmpty else { continue }
-                    resolved[part.contentID] = bytes
-                }
-            }
-            for part in unrendered where resolved[part.contentID] == nil {
-                guard let bytes = try? await state.notmuch.attachmentData(messageID: m.id,
-                                                                          partID: part.partID),
-                      !bytes.isEmpty else { continue }
-                resolved[part.contentID] = bytes
-            }
-            out[i].inlineData = resolved
-            DebugLog.log("reader: images for \(m.id) — inline=\(m.inlineParts.count) referenced=\(referenced) unrendered=\(unrendered.count) resolved=\(resolved.count)")
-        }
-        return out
+        await ReaderHTML.resolvingInlineImages(thread, notmuch: state.notmuch)
     }
 
     /// Fetch + parse every `message/rfc822` (.eml) attachment so the reader
@@ -554,6 +528,8 @@ struct ReaderView: View {
                             prefersDark: colorScheme == .dark, allowRemote: loadRemote,
                             inlineImages: single.inlineImageResources,
                             onExternalLink: { state.handleUnsubscribeClick($0, in: single) },
+                            onOpenEmbedded: { openEmbedded(partID: $0, of: single) },
+                            onOpenForwardCard: { openForwardCard(index: $0, of: single) },
                             contextActions: contextActions(for: single),
                             printTarget: true,
                             findIndex: isWindow ? nil : 0)
@@ -580,6 +556,26 @@ struct ReaderView: View {
                 .environmentObject(state)
         }
         #endif
+    }
+
+    /// An embedded forward card's "Open in New Window" click — the request
+    /// carries the parent id + part id; the window re-fetches and re-parses
+    /// the part itself (an embedded message has no store identity of its own).
+    private func openEmbedded(partID: Int, of m: ParsedMessage) {
+        let subject = m.embeddedMessages.first(where: { $0.partID == partID })?.subject ?? ""
+        openWindow(id: "embedded-message",
+                   value: EmbeddedMessageWindowRequest(parentMessageID: m.id,
+                                                       source: .rfc822Part(partID),
+                                                       subject: subject))
+    }
+
+    /// An inline forward card's "Open in New Window" click — the window
+    /// re-builds this message's reader HTML and extracts the card at `index`.
+    private func openForwardCard(index: Int, of m: ParsedMessage) {
+        openWindow(id: "embedded-message",
+                   value: EmbeddedMessageWindowRequest(parentMessageID: m.id,
+                                                       source: .inlineCard(index),
+                                                       subject: m.subject))
     }
 
     /// One message's displayed body: the TRANSLATION when one is active for
@@ -1814,7 +1810,8 @@ enum ReaderHTML {
             }
             out += """
             <div class="\(HTMLSanitizer.forwardCardClass)">\
-            <div class="vireo-forward-label">\(HTMLSanitizer.forwardCardLabel)</div>\(meta)\
+            <div class="vireo-forward-label">\(HTMLSanitizer.forwardCardLabel)</div>\
+            <a class="\(HTMLSanitizer.forwardOpenLinkClass)" href="pmfwd:0">\(HTMLSanitizer.forwardOpenLinkLabel)</a>\(meta)\
             <div class="vireo-forward-body"><div style="white-space:pre-wrap">\(Linkify.escapedLinkified(fwd))</div></div>\
             </div>
             """
@@ -1824,7 +1821,8 @@ enum ReaderHTML {
                 && tail.count > split.visible.count * HTMLSanitizer.quoteGuardDominanceRatio
             out += """
             <details class="\(HTMLSanitizer.quoteWrapperClass)"\(open ? " open" : "")>\
-            <summary>\(HTMLSanitizer.quoteSummaryLabel)</summary>\
+            <summary><div class="\(HTMLSanitizer.quoteShowLabelClass)">\(HTMLSanitizer.quoteSummaryLabel)</div>\
+            <div class="\(HTMLSanitizer.quoteHideLabelClass)">\(HTMLSanitizer.quoteSummaryOpenLabel)</div></summary>\
             <div style="white-space:pre-wrap">\(Linkify.escapedLinkified(tail))</div>\
             </details>
             """
@@ -1836,13 +1834,74 @@ enum ReaderHTML {
     /// (E5) — mini-header, recursively sanitized body with remote images
     /// blocked, nested attachments as inert name chips. Appended below the
     /// body like the unrendered-images strip.
+    /// Fetch the bytes of every image the reader will show: inline parts the
+    /// HTML references via `cid:`, PLUS the unrendered set — orphan images
+    /// (no Content-ID; the iPhone-photo shape) and cid images the body never
+    /// cites — which ReaderHTML appends below the body, Apple Mail-style.
+    /// Runs on the reader's own load (a user gesture); the embedded-forward
+    /// window reuses it for its carrier message. One summary log line per
+    /// message with images: the line that answers "the image doesn't render"
+    /// field reports (2026-08-03).
+    nonisolated static func resolvingInlineImages(_ thread: [ParsedMessage],
+                                                  notmuch: NotmuchClient) async -> [ParsedMessage] {
+        var out = thread
+        for i in out.indices {
+            let m = out[i]
+            let unrendered = m.unrenderedImageParts
+            guard m.inlineData.isEmpty,
+                  (m.isHTML && !m.inlineParts.isEmpty
+                    && m.body.range(of: "cid:", options: .caseInsensitive) != nil)
+                    || !unrendered.isEmpty else { continue }
+            var resolved: [String: Data] = [:]
+            var referenced = 0
+            if m.isHTML {
+                for part in m.inlineParts where m.references(part) {
+                    referenced += 1
+                    guard let bytes = try? await notmuch.attachmentData(messageID: m.id,
+                                                                        partID: part.partID),
+                          !bytes.isEmpty else { continue }
+                    resolved[part.contentID] = bytes
+                }
+            }
+            for part in unrendered where resolved[part.contentID] == nil {
+                guard let bytes = try? await notmuch.attachmentData(messageID: m.id,
+                                                                    partID: part.partID),
+                      !bytes.isEmpty else { continue }
+                resolved[part.contentID] = bytes
+            }
+            out[i].inlineData = resolved
+            DebugLog.log("reader: images for \(m.id) — inline=\(m.inlineParts.count) referenced=\(referenced) unrendered=\(unrendered.count) resolved=\(resolved.count)")
+        }
+        return out
+    }
+
     private nonisolated static func embeddedMessagesHTML(_ m: ParsedMessage) -> String {
         guard !m.embeddedMessages.isEmpty else { return "" }
-        return m.embeddedMessages.map { forwardCardHTML(for: $0) }.joined()
+        return m.embeddedMessages.map { forwardCardHTML(for: $0, openable: true) }.joined()
     }
 
     /// One embedded message's card. Internal (not private) as a test pin.
-    nonisolated static func forwardCardHTML(for e: ParsedMessage.EmbeddedMessage) -> String {
+    /// `openable` adds the "Open in New Window" link (`pmembed:` — the
+    /// JS-free link channel; the hosting view owns the window) — true for
+    /// inline cards, false where there is no window to open from (the
+    /// embedded-message window itself, which reuses the inner render).
+    nonisolated static func forwardCardHTML(for e: ParsedMessage.EmbeddedMessage,
+                                            openable: Bool = false) -> String {
+        let open = openable
+            ? "<a class=\"\(HTMLSanitizer.forwardOpenLinkClass)\" href=\"pmembed:\(e.partID)\">\(HTMLSanitizer.forwardOpenLinkLabel)</a>"
+            : ""
+        return """
+        <div class="\(HTMLSanitizer.forwardCardClass)">\
+        <div class="vireo-forward-label">\(HTMLSanitizer.forwardCardLabel)</div>\(open)\
+        \(forwardCardInnerHTML(for: e))\
+        </div>
+        """
+    }
+
+    /// The card's content without the bordered card chrome: mini-header,
+    /// sanitized body, nested-attachment chips. The embedded-message window
+    /// renders THIS as its whole page (its title bar plays the card label).
+    nonisolated static func forwardCardInnerHTML(for e: ParsedMessage.EmbeddedMessage) -> String {
         var meta = ""
         let rows: [(String, String)] = [("From", e.from), ("Date", e.date), ("Subject", e.subject)]
             .filter { !$0.1.isEmpty }
@@ -1868,12 +1927,7 @@ enum ReaderHTML {
             }
             chips = "<div class=\"vireo-forward-attachments\">\(rendered.joined())</div>"
         }
-        return """
-        <div class="\(HTMLSanitizer.forwardCardClass)">\
-        <div class="vireo-forward-label">\(HTMLSanitizer.forwardCardLabel)</div>\(meta)\
-        <div class="vireo-forward-body">\(inner)</div>\(chips)\
-        </div>
-        """
+        return "\(meta)<div class=\"vireo-forward-body\">\(inner)</div>\(chips)"
     }
 
     /// The images the body itself won't show — orphans (no Content-ID; the

@@ -164,6 +164,18 @@ struct VireoApp: App {
         }
         .defaultSize(width: 720, height: 640)
 
+        // Embedded-forward windows — a forward card's "Open in New Window"
+        // link: the rfc822 part alone, read-only, at full width. Keyed by the
+        // request so re-opening the same card fronts the existing window.
+        WindowGroup(id: "embedded-message", for: EmbeddedMessageWindowRequest.self) { $request in
+            if let request {
+                EmbeddedMessageWindowView(request: request)
+                    .environmentObject(state)
+                    .frame(minWidth: 480, minHeight: 360)
+            }
+        }
+        .defaultSize(width: 680, height: 640)
+
         // Popped-out compose windows — "Open in separate window" on the compose panel.
         WindowGroup(id: "compose", for: UUID.self) { $draftID in
             if let draftID {

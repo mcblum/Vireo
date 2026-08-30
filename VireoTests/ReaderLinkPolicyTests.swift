@@ -26,6 +26,27 @@ final class ReaderLinkPolicyTests: XCTestCase {
         XCTAssertEqual(action("pmfocus:"), .block, "an empty id can't select anything")
     }
 
+    func testEmbeddedLinksOpenTheirPart() {
+        XCTAssertEqual(action("pmembed:2"), .openEmbedded(2))
+        XCTAssertEqual(action("pmembed:0"), .openEmbedded(0))
+        // Strictly an integer part id — anything else is blocked, so a
+        // sender-authored pmembed link can't smuggle arbitrary payloads.
+        XCTAssertEqual(action("pmembed:"), .block)
+        XCTAssertEqual(action("pmembed:-1"), .block)
+        XCTAssertEqual(action("pmembed:2x"), .block)
+        XCTAssertEqual(action("pmembed:two"), .block)
+    }
+
+    func testForwardCardLinksOpenTheirCard() {
+        XCTAssertEqual(action("pmfwd:0"), .openForwardCard(0))
+        XCTAssertEqual(action("pmfwd:12"), .openForwardCard(12))
+        // Strict integer, like pmembed — sender-authored pmfwd links survive
+        // the clean allowlist, so the parse is the whole attack surface.
+        XCTAssertEqual(action("pmfwd:"), .block)
+        XCTAssertEqual(action("pmfwd:-2"), .block)
+        XCTAssertEqual(action("pmfwd:0x1"), .block)
+    }
+
     func testEveryOtherSchemeIsBlocked() {
         XCTAssertEqual(action("file:///etc/passwd"), .block)
         XCTAssertEqual(action("javascript:alert(1)"), .block)

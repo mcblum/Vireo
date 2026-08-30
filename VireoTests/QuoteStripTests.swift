@@ -61,7 +61,12 @@ final class QuoteStripTests: XCTestCase {
         assertCollapsed("Hello!", in: html)
         assertCollapsed("scheduling poll", in: html)
         assertCollapsed("Kirk", in: html)
-        XCTAssertTrue(html.contains("<summary>Show quoted message</summary>"))
+        // Both state labels ride in the summary (as class-tagged divs that
+        // survive the clean allowlist); reader.css shows one per state.
+        XCTAssertTrue(html.contains("vireo-quote-show"))
+        XCTAssertTrue(html.contains("Show quoted message"))
+        XCTAssertTrue(html.contains("vireo-quote-hide"))
+        XCTAssertTrue(html.contains("Hide quoted message"))
     }
 
     func test_unmarkedQuote_originalModeCollapsesToo() {

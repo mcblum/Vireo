@@ -20,6 +20,16 @@ struct ReleaseNote: Identifiable {
 enum ReleaseNotes {
     static let all: [ReleaseNote] = [
         ReleaseNote(
+            version: "0.0.71",
+            date: "August 2026",
+            headline: "Quotes fold like they mean it \u{2014} and any forward opens in its own window",
+            changes: [
+                "Collapsing a quoted reply now actually gives the space back. The \u{201C}Show quoted message\u{201D} pill from last release revealed history fine, but folding it again left the message holding a page of blank space \u{2014} now the message glides shut to just what was written, and the pill honestly says \u{201C}Hide quoted message\u{201D} while the history is open.",
+                "A short reply stays a short reply. \u{201C}No worries \u{2014} thanks!\u{201D} on top of a five-message chain used to arrive with the whole chain unfolded (and any signature logo in the quote forced it open too). Now only a message that is essentially nothing but quote arrives unfolded \u{2014} everything else waits politely behind the pill, with the revealed history dimmed a touch so your correspondent\u{2019}s words stay the loudest thing on the page.",
+                "Replies from Outlook no longer dress up as \u{201C}Forwarded message\u{201D} cards. Outlook marks reply history and forwards with the same scaffolding, and Vireo took the bait \u{2014} an ordinary Re: thread could render every reply as a forward, fully unfolded. The message\u{2019}s own subject now settles it: Re: means reply history behind the pill, FW: still means a card.",
+                "Every \u{201C}Forwarded message\u{201D} card grew an Open in New Window button \u{2014} inline forwards, plaintext forwards, and .eml attachments alike. The forwarded message gets its own window at full width, titled with its subject, pictures included, remote images blocked as always.",
+            ]),
+        ReleaseNote(
             version: "0.0.70",
             date: "August 2026",
             headline: "Forwarded mail shows what it carries \u{2014} nothing hides in the reader",

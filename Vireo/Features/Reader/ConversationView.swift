@@ -141,6 +141,7 @@ private struct MessageBlock: View {
     let onSelect: () -> Void
 
     @State private var bodyHeight: CGFloat = 24
+    @State private var didSizeBody = false
     @State private var hovering = false
     // "Discard Draft…" pending confirmation (destructive → always confirm).
     @State private var draftToDiscard: ParsedMessage?
@@ -193,7 +194,29 @@ private struct MessageBlock: View {
                         allowRemote: loadRemote,
                         inlineImages: message.inlineImageResources,
                         onExternalLink: { state.handleUnsubscribeClick($0, in: message) },
-                        onHeight: { bodyHeight = max($0, 16) },
+                        onOpenEmbedded: { partID in
+                            let subject = message.embeddedMessages
+                                .first(where: { $0.partID == partID })?.subject ?? ""
+                            openWindow(id: "embedded-message",
+                                       value: EmbeddedMessageWindowRequest(
+                                           parentMessageID: message.id,
+                                           source: .rfc822Part(partID), subject: subject))
+                        },
+                        onOpenForwardCard: { index in
+                            openWindow(id: "embedded-message",
+                                       value: EmbeddedMessageWindowRequest(
+                                           parentMessageID: message.id,
+                                           source: .inlineCard(index),
+                                           subject: message.subject))
+                        },
+                        onHeight: { h in
+                            let new = max(h, 16)
+                            // First measurement sizes the block in place (no
+                            // grow-from-placeholder jank); later changes — a
+                            // quote chip toggling, late images — animate.
+                            if didSizeBody { withAnimation(.easeOut(duration: 0.18)) { bodyHeight = new } }
+                            else { bodyHeight = new; didSizeBody = true }
+                        },
                         compact: true,
                         contextActions: contextActions,
                         printTarget: isPrintTarget,

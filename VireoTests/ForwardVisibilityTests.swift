@@ -75,12 +75,58 @@ final class ForwardVisibilityTests: XCTestCase {
         XCTAssertTrue(html.contains("Subject: Updated invoice"))
     }
 
+    func test_inlineForwardCard_carriesOpenLink_throughClean() {
+        // The open link is generated BEFORE the clean pass — this pins the
+        // a[href] class + pmfwd protocol whitelist entries that let it survive.
+        let html = HTMLSanitizer.sanitize(gmailForward, stripQuotes: true).html
+        XCTAssertTrue(html.contains("pmfwd:0"), "first card in document order gets index 0")
+        XCTAssertTrue(html.contains("vireo-forward-open"))
+        XCTAssertTrue(html.contains("Open in New Window"))
+    }
+
+    func test_forwardCardContent_extractsTheCard_byIndex() {
+        let built = HTMLSanitizer.sanitize(gmailForward, stripQuotes: true).html
+        let inner = HTMLSanitizer.forwardCardContent(inBuiltHTML: built, at: 0)
+        let unwrapped = inner ?? ""
+        XCTAssertTrue(unwrapped.contains("net thirty as agreed"), "the payload is the page")
+        XCTAssertFalse(unwrapped.contains("vireo-forward-label"), "card chrome stripped")
+        XCTAssertFalse(unwrapped.contains("pmfwd:"), "no open link inside the window")
+        // A bogus index (e.g. a sender-authored pmfwd link) extracts nothing.
+        XCTAssertNil(HTMLSanitizer.forwardCardContent(inBuiltHTML: built, at: 7))
+    }
+
     func test_outlookForward_divRplyFwdMsg_rendersAsCard() {
         let html = HTMLSanitizer.sanitize(outlookForward, stripQuotes: true).html
         XCTAssertTrue(html.contains("vireo-forward-card"))
         XCTAssertTrue(html.contains("From: Dana Ops"))
         XCTAssertTrue(html.contains("numbers are final"), "the sibling body must stay visible")
         XCTAssertFalse(html.contains("<details"))
+    }
+
+    func test_outlookReply_reSubject_collapsesInsteadOfCarding() throws {
+        // Outlook uses the SAME divRplyFwdMsg container for replies and
+        // forwards — 0.0.71 field find: every Outlook reply in a Re: thread
+        // rendered as a fully-visible "Forwarded message" card. A Re:
+        // subject means reply quoting: collapse chip, no card.
+        let outlookReply = """
+        <html><body dir="ltr"><div>Are you looking for flexibility on the days onsite? Let me know if you want to hop on a call Monday to hash this out, and hope you have a good weekend.</div><hr><div id="divRplyFwdMsg" dir="ltr"><font face="Calibri"><b>From:</b> Matt Blum &lt;matt@mattblum.com&gt;<br><b>Sent:</b> Friday, August 28, 2026 5:06 PM<br><b>To:</b> Dylan Cole &lt;dcole@corp.example&gt;<br><b>Subject:</b> Re: Digital Product Engineer Opportunities</font><div>&nbsp;</div></div><div>Potentially, yes. The only complication would be the on-site part.</div></body></html>
+        """
+        let html = HTMLSanitizer.sanitize(outlookReply, stripQuotes: true,
+                                          subject: "Re: Digital Product Engineer Opportunities").html
+        XCTAssertFalse(html.contains("vireo-forward-card"), "a Re: thread is not a forward")
+        XCTAssertTrue(html.contains("<details"), "the quoted layer folds behind the chip")
+        // The quoted body follows the header as a SIBLING — it must travel
+        // INTO the fold (a header-only fold left the whole chain visible).
+        let detailsStart = try XCTUnwrap(html.range(of: "<details"))
+        let detailsEnd = try XCTUnwrap(html.range(of: "</details>"))
+        let quoted = try XCTUnwrap(html.range(of: "Potentially, yes"))
+        XCTAssertTrue(detailsStart.lowerBound < quoted.lowerBound
+                      && quoted.upperBound < detailsEnd.lowerBound,
+                      "quoted content is preserved inside the chip, one click away")
+        // Outlook's own <hr> separator is absorbed — the chip draws its rule.
+        XCTAssertFalse(html.contains("<hr"))
+        // The cover text is a real reply (>30 chars): the chip stays closed.
+        XCTAssertFalse(html.contains("open"), "chip renders closed for a substantial reply")
     }
 
     func test_thunderbirdForward_payloadStaysVisible() {
@@ -145,8 +191,30 @@ final class ForwardVisibilityTests: XCTestCase {
     // MARK: - E3: proportionality guard
 
     func test_guardConstants() {
-        XCTAssertEqual(HTMLSanitizer.quoteGuardMinSurvivorChars, 200)
+        // 30, not 200: a short-but-real reply over a long chain is the most
+        // common reply shape — 200 pre-expanded nearly every one of them,
+        // defeating the chip (0.0.71 retune). Only a near-empty survivor
+        // means the quote IS the message.
+        XCTAssertEqual(HTMLSanitizer.quoteGuardMinSurvivorChars, 30)
         XCTAssertEqual(HTMLSanitizer.quoteGuardDominanceRatio, 2)
+    }
+
+    func test_shortRealReply_overLongChainWithImages_staysClosed() {
+        // The 0.0.70 field find: a one-liner reply ("No worries — thanks for
+        // thinking of me!") atop a five-message recruiter chain whose
+        // signature carries logo images. The old 200-char bar plus the
+        // hasImage trigger force-opened it; a ~100-char reply is a real
+        // message and the chip must stay closed.
+        let chain = String(repeating: "Position overview and a long quoted back-and-forth about the role. ", count: 20)
+        let html = HTMLSanitizer.sanitize("""
+        <html><body><div>No worries - yeah I've just been doing remote work for too long to drive to Eagan :) Thanks for thinking of me!</div>\
+        <blockquote type="cite"><div>\(chain)</div><img src="cid:logo@x" width="60"></blockquote></body></html>
+        """, stripQuotes: true).html
+        XCTAssertTrue(html.contains("<details"))
+        // Mirror of test_dominantQuote's positive check: no content word here
+        // contains "open", so its absence proves the chip rendered closed.
+        XCTAssertFalse(html.contains("open"),
+                       "a real reply, however short, keeps the quote folded")
     }
 
     func test_dominantQuote_rendersPreExpanded() {
@@ -396,6 +464,23 @@ final class ForwardVisibilityTests: XCTestCase {
         XCTAssertTrue(card.contains("vireo-blocked-img"), "embedded remote images stay blocked")
         XCTAssertFalse(card.contains("tracker.example"))
         XCTAssertTrue(card.contains("deck.pdf"), "nested attachments list as chips")
+    }
+
+    func test_embeddedCard_openLink_onlyWhenOpenable() {
+        let e = ParsedMessage.EmbeddedMessage(
+            partID: 3, from: "Jane <jane@studio.example>", date: "Mon, 24 Aug 2026",
+            subject: "Mockups", body: "plain text", isHTML: false, attachmentNames: [])
+        let inline = ReaderHTML.forwardCardHTML(for: e, openable: true)
+        XCTAssertTrue(inline.contains("href=\"pmembed:3\""), "inline cards open in a window")
+        XCTAssertTrue(inline.contains("Open in New Window"))
+        let windowed = ReaderHTML.forwardCardHTML(for: e)
+        XCTAssertFalse(windowed.contains("pmembed:"),
+                       "no open link where there is no window to open from")
+        // The window's own render (inner only): content, no card chrome.
+        let innerOnly = ReaderHTML.forwardCardInnerHTML(for: e)
+        XCTAssertTrue(innerOnly.contains("plain text"))
+        XCTAssertFalse(innerOnly.contains("vireo-forward-card"))
+        XCTAssertFalse(innerOnly.contains("pmembed:"))
     }
 
     func test_embeddedCard_appendsInReaderMode_notOriginal() {

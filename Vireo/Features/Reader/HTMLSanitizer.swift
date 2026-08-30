@@ -42,7 +42,8 @@ enum HTMLSanitizer {
 
                 if stripQuotes {
                     try collapseQuotes(from: parsed,
-                                       subjectIsForward: subjectIndicatesForward(subject))
+                                       subjectIsForward: subjectIndicatesForward(subject),
+                                       subjectIsReply: subjectIndicatesReply(subject))
                 }
                 try linearize(parsed)
                 // The proportionality guard measures AFTER linearize so hidden
@@ -73,7 +74,14 @@ enum HTMLSanitizer {
                 let allow = try Whitelist.relaxed()
                     .addTags("hr", "u", "s", "strike", "del", "span", "div", "br",
                              "picture", "source", "details", "summary")
-                    .addAttributes("a", "href")
+                    // Forward-card "Open in New Window" links: class for the
+                    // pill styling, the pmfwd protocol so the href survives
+                    // (relaxed() otherwise limits a[href] to web schemes).
+                    // Sender-authored pmfwd links survive too — harmless:
+                    // strict-Int parse, and the target is one of their own
+                    // message's sanitized cards (see MailWebView.clickAction).
+                    .addAttributes("a", "href", "class")
+                    .addProtocols("a", "href", "pmfwd")
                     // The quote-collapse wrapper (`details.vireo-quote`) and
                     // its pre-expanded state (E3 proportionality guard).
                     .addAttributes("details", "class", "open")
@@ -131,7 +139,8 @@ enum HTMLSanitizer {
         #if canImport(SwiftSoup)
         return HTMLGate.locked {
             guard let doc = try? SwiftSoup.parse(html) else { return html }
-            try? collapseQuotes(from: doc, subjectIsForward: subjectIndicatesForward(subject))
+            try? collapseQuotes(from: doc, subjectIsForward: subjectIndicatesForward(subject),
+                                subjectIsReply: subjectIndicatesReply(subject))
             try? applyQuoteProportionality(in: doc)
             return (try? doc.body()?.html()) ?? html
         }
@@ -275,6 +284,15 @@ enum HTMLSanitizer {
         return t.hasPrefix("fwd:") || t.hasPrefix("fw:")
     }
 
+    /// A subject whose prefix says "this is a reply" (case-insensitive:
+    /// Re: plus the common locale variants). Used to disambiguate Outlook's
+    /// `divRplyFwdMsg` container, which is the SAME element for replies and
+    /// forwards — the subject is the only reliable tiebreak.
+    static func subjectIndicatesReply(_ subject: String) -> Bool {
+        let t = subject.trimmingCharacters(in: .whitespaces).lowercased()
+        return ["re:", "aw:", "sv:", "antw:", "res:"].contains { t.hasPrefix($0) }
+    }
+
     /// Forward markers across the common clients, plus common locale variants.
     /// One body list, compiled two ways: whole-line (a marker standing alone —
     /// plaintext lines, a marker-only sibling div) and prefix (a container
@@ -349,11 +367,26 @@ enum HTMLSanitizer {
     static let quoteWrapperClass = "vireo-quote"
     static let forwardCardClass = "vireo-forward-card"
     static let quoteSummaryLabel = "Show quoted message"
+    /// The open-state label. Both labels live in the summary as class-tagged
+    /// divs; reader.css shows exactly one per state (content JS is disabled,
+    /// so the flip must be pure CSS).
+    static let quoteSummaryOpenLabel = "Hide quoted message"
+    static let quoteShowLabelClass = "vireo-quote-show"
+    static let quoteHideLabelClass = "vireo-quote-hide"
     static let forwardCardLabel = "Forwarded message"
+    /// The card's "open alone in a window" link — shared by inline cards
+    /// (`pmfwd:` + card index) and .eml cards (`pmembed:` + part id).
+    static let forwardOpenLinkClass = "vireo-forward-open"
+    static let forwardOpenLinkLabel = "Open in New Window"
 
     /// E3 — when the visible remainder is thinner than this, the collapsed
-    /// portion is suspected of BEING the message…
-    static let quoteGuardMinSurvivorChars = 200
+    /// portion is suspected of BEING the message… The bar is deliberately
+    /// near-zero: a short reply riding a long quoted chain ("No worries —
+    /// thanks!") is the single most common shape of business email and the
+    /// exact case the chip exists for. 200 force-opened nearly all of them
+    /// (0.0.70 field find); only a survivor with essentially no prose ("FYI",
+    /// "See below.") means the quote is the message.
+    static let quoteGuardMinSurvivorChars = 30
     /// …and a collapsed portion more than this many times the survivor (or one
     /// carrying an image) renders pre-expanded.
     static let quoteGuardDominanceRatio = 2
@@ -685,19 +718,36 @@ enum HTMLSanitizer {
     /// labeled card instead (E2 — a forward's payload IS the message).
     /// Display path only: `plainText` (reply quoting) and the compose
     /// pipeline never come through here.
-    private static func collapseQuotes(from doc: Document, subjectIsForward: Bool) throws {
+    private static func collapseQuotes(from doc: Document, subjectIsForward: Bool,
+                                       subjectIsReply: Bool = false) throws {
         // MUST run before the container pass: it decides whether to wrap by
         // looking at what follows the attribution, and that evidence moves
         // once the containers are wrapped.
         try wrapAtUnmarkedAttribution(in: doc)
         let combined = quoteSelectors.joined(separator: ", ")
+        // Document-order card counter — becomes each card's pmfwd: index.
+        // select() returns document order, and cards land at their
+        // container's position, so generation order IS document order.
+        var forwardCardIndex = 0
         for el in try doc.select(combined).array() {
             guard el.parent() != nil else { continue }
             // Nested containers travel with their outer wrapper — one outer
             // card/chip, inner content untouched.
             guard !isInsideDisplayWrapper(el) else { continue }
-            if isForwardContainer(el, subjectIsForward: subjectIsForward) {
-                try renderForwardCard(around: el)
+            if isForwardContainer(el, subjectIsForward: subjectIsForward,
+                                  subjectIsReply: subjectIsReply) {
+                try renderForwardCard(around: el, openIndex: forwardCardIndex)
+                forwardCardIndex += 1
+            } else if el.tagName() == "div", el.id().lowercased().hasPrefix("divrplyfwdmsg") {
+                // Outlook's container is the quoted HEADER only — the quoted
+                // body follows as siblings, so the chip must absorb them too
+                // (a header-only fold would leave the whole chain visible).
+                // Outlook's own <hr> separator above the header goes with it:
+                // the chip draws its own rule.
+                if let prev = try? el.previousElementSibling(), prev.tagName() == "hr" {
+                    try prev.remove()
+                }
+                try wrapSelfAndFollowing(el)
             } else {
                 try wrapInQuoteDisclosure(el)
             }
@@ -729,9 +779,19 @@ enum HTMLSanitizer {
     }
 
     /// E2 — classify a quote container: any one signal makes it a forward.
-    static func isForwardContainer(_ el: Element, subjectIsForward: Bool) -> Bool {
+    static func isForwardContainer(_ el: Element, subjectIsForward: Bool,
+                                   subjectIsReply: Bool = false) -> Bool {
         if subjectIsForward { return true }
-        if el.tagName() == "div", el.id().lowercased().hasPrefix("divrplyfwdmsg") { return true }
+        // Outlook wraps the quoted header of replies AND forwards in this
+        // same div (it is literally named "RplyFwd") — on its own it proves
+        // nothing. A Re: subject means reply quoting: collapse chip, not a
+        // card (0.0.71 field find — every Outlook reply in a Re: thread
+        // rendered as a fully-visible "Forwarded message" card). The
+        // explicit dashed/`Begin forwarded` markers below are unambiguous
+        // and stay trusted regardless of subject.
+        if el.tagName() == "div", el.id().lowercased().hasPrefix("divrplyfwdmsg") {
+            return !subjectIsReply
+        }
         let text = ((try? el.text()) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         if startsWithForwardMarker(text) { return true }
         if let prevText = precedingContentText(before: el), isForwardMarkerLine(prevText) { return true }
@@ -794,7 +854,14 @@ enum HTMLSanitizer {
         let details = Element(try Tag.valueOf("details"), "")
         try details.addClass(quoteWrapperClass)
         let summary = try details.appendElement("summary")
-        try summary.text(quoteSummaryLabel)
+        // Both state labels ride along as divs (div+class survives the clean
+        // allowlist); reader.css displays one per open state.
+        let show = try summary.appendElement("div")
+        try show.addClass(quoteShowLabelClass)
+        try show.text(quoteSummaryLabel)
+        let hide = try summary.appendElement("div")
+        try hide.addClass(quoteHideLabelClass)
+        try hide.text(quoteSummaryOpenLabel)
         return details
     }
 
@@ -803,7 +870,7 @@ enum HTMLSanitizer {
     /// when the attribution block parses, the container's own content as the
     /// card body. A marker-only line immediately before the container is
     /// absorbed — the label replaces it.
-    private static func renderForwardCard(around el: Element) throws {
+    private static func renderForwardCard(around el: Element, openIndex: Int) throws {
         if let prev = previousContent(before: el) as? Element,
            let prevText = precedingContentText(before: el),
            isForwardMarkerLine(prevText),
@@ -815,6 +882,14 @@ enum HTMLSanitizer {
         let label = try card.appendElement("div")
         try label.addClass("vireo-forward-label")
         try label.text(forwardCardLabel)
+        // The card's escape hatch: `pmfwd:<index>` opens THIS card alone in
+        // a window (the index is document order — the window re-builds the
+        // carrier's reader HTML and extracts the same card). The link and
+        // its class survive clean() via the a-tag whitelist entries.
+        let open = try card.appendElement("a")
+        try open.addClass(forwardOpenLinkClass)
+        try open.attr("href", "pmfwd:\(openIndex)")
+        try open.text(forwardOpenLinkLabel)
         let attribution = parseForwardAttribution(in: (try? el.text()) ?? "")
         if attribution.isParseable {
             let meta = try card.appendElement("div")
@@ -834,6 +909,29 @@ enum HTMLSanitizer {
         try body.appendChild(el)
     }
 
+    /// The INNER content of the `index`-th forward card (document order) in
+    /// BUILT reader HTML — the inline-forward window's page. The window
+    /// re-runs the same build the reader used, so indexes and rendering
+    /// match exactly; the card chrome (label, open link) is stripped because
+    /// the window's title bar and existence play those roles. nil when the
+    /// html holds no such card (e.g. a sender-authored pmfwd link with a
+    /// bogus index) — the caller shows its honest empty state.
+    static func forwardCardContent(inBuiltHTML html: String, at index: Int) -> String? {
+        #if canImport(SwiftSoup)
+        return HTMLGate.locked {
+            guard let doc = try? SwiftSoup.parse(html),
+                  let cards = try? doc.select("div.\(forwardCardClass)").array(),
+                  cards.indices.contains(index) else { return nil }
+            let card = cards[index]
+            try? card.select("div.vireo-forward-label").remove()
+            try? card.select("a.\(forwardOpenLinkClass)").remove()
+            return try? card.html()
+        }
+        #else
+        return nil
+        #endif
+    }
+
     // MARK: E3 — proportionality guard
 
     /// A message that is almost entirely "quote" IS the message: when the
@@ -847,7 +945,10 @@ enum HTMLSanitizer {
         var measured: [(el: Element, collapsed: Int, hasImage: Bool)] = []
         for d in wrappers {
             let text = ((try? d.text()) ?? "")
-            let collapsed = max(0, text.count - quoteSummaryLabel.count)
+            // The chip's own chrome (both state labels) isn't quoted content.
+            let chrome = d.children().array().first(where: { $0.tagName() == "summary" })
+                .flatMap { try? $0.text() } ?? ""
+            let collapsed = max(0, text.count - chrome.count)
             let hasImage = ((try? d.select("img").array().isEmpty) == false)
             measured.append((d, collapsed, hasImage))
             collapsedTotal += text.count

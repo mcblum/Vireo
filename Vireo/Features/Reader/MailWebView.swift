@@ -64,6 +64,15 @@ struct MailWebView: NSViewRepresentable {
     /// divert to the blocked sheet instead of a dead tab). False = the view
     /// opens it normally.
     var onExternalLink: ((URL) -> Bool)? = nil
+    /// Called with the rfc822 part id when the user clicks an embedded
+    /// forward card's "Open in New Window" link (`pmembed:` — same
+    /// JS-free link-navigation channel as `pmfocus:`). The host view knows
+    /// which message carries the part and owns opening the window.
+    var onOpenEmbedded: ((Int) -> Void)? = nil
+    /// Called with the card INDEX (document order) when the user clicks an
+    /// inline forward card's "Open in New Window" link (`pmfwd:`) — the
+    /// window re-builds the carrier's reader HTML and extracts that card.
+    var onOpenForwardCard: ((Int) -> Void)? = nil
     /// When set, the view reports its rendered content height (so a per-message block in
     /// the conversation can size to its message). Measured via host-initiated
     /// `evaluateJavaScript` — which works even though *content* JS is disabled.
@@ -129,6 +138,8 @@ struct MailWebView: NSViewRepresentable {
     func updateNSView(_ view: WKWebView, context: Context) {
         context.coordinator.onPick = onPick       // keep current even when the document is unchanged
         context.coordinator.onExternalLink = onExternalLink
+        context.coordinator.onOpenEmbedded = onOpenEmbedded
+        context.coordinator.onOpenForwardCard = onOpenForwardCard
         context.coordinator.onHeight = onHeight
         // Keep the ⌘P and ⌘F registrations tracking the current render (before
         // the document guard — the flags can flip without the document changing,
@@ -316,6 +327,8 @@ struct MailWebView: NSViewRepresentable {
         var lastImageFingerprint = 0
         var onPick: ((String) -> Void)?
         var onExternalLink: ((URL) -> Bool)?
+        var onOpenEmbedded: ((Int) -> Void)?
+        var onOpenForwardCard: ((Int) -> Void)?
         var onHeight: ((CGFloat) -> Void)?
         var frameObserver: NSObjectProtocol?
         private var lastHeight: CGFloat = 0
@@ -375,9 +388,20 @@ struct MailWebView: NSViewRepresentable {
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.05, execute: work)
         }
 
+        /// `documentElement.scrollHeight` is clamped to the layout viewport —
+        /// the view's CURRENT frame, which is the last reported height — so a
+        /// block could only ever grow: collapsing a quote chip re-measured
+        /// exactly the old height and the block kept the acres of blank space
+        /// (0.0.70 field find). The BODY is content-sized (margin 0, no height
+        /// rule in wrap()), so its box shrinks with the content; the max with
+        /// `body.scrollHeight` keeps overflowing/late-layout content counted
+        /// (2026-08-03 image audit, case #8).
+        static let measureJS =
+            "Math.ceil(Math.max(document.body.scrollHeight, document.body.getBoundingClientRect().height))"
+
         private func measure(_ webView: WKWebView) {
             guard let onHeight else { return }
-            webView.evaluateJavaScript("document.documentElement.scrollHeight") { [weak self] result, _ in
+            webView.evaluateJavaScript(Self.measureJS) { [weak self] result, _ in
                 guard let self, let n = result as? NSNumber else { return }
                 let h = CGFloat(n.doubleValue)
                 guard h > 0, abs(h - self.lastHeight) > 0.5 else { return }
@@ -390,9 +414,11 @@ struct MailWebView: NSViewRepresentable {
         /// is unit-testable (ReaderLinkPolicyTests) — the coordinator below
         /// only executes the decision.
         enum LinkClickAction: Equatable {
-            case focus(String)   // pmfocus: → select that thread message
-            case openExternal    // http/https/mailto → hand to macOS
-            case block           // everything else (file:, javascript:, data:, …)
+            case focus(String)         // pmfocus: → select that thread message
+            case openEmbedded(Int)     // pmembed: → open that rfc822 part's window
+            case openForwardCard(Int)  // pmfwd: → open that inline forward card's window
+            case openExternal          // http/https/mailto → hand to macOS
+            case block                 // everything else (file:, javascript:, data:, …)
         }
 
         /// Allowlist policy for a clicked link: `pmfocus:` selects, http(s) and
@@ -405,6 +431,20 @@ struct MailWebView: NSViewRepresentable {
                 let raw = String(url.absoluteString.dropFirst("pmfocus:".count))
                 guard let id = raw.removingPercentEncoding, !id.isEmpty else { return .block }
                 return .focus(id)
+            case "pmembed":
+                // Strictly an integer part id — anything else is blocked like
+                // any unknown scheme.
+                let raw = String(url.absoluteString.dropFirst("pmembed:".count))
+                guard let part = Int(raw), part >= 0 else { return .block }
+                return .openEmbedded(part)
+            case "pmfwd":
+                // Same strict-integer rule. A sender CAN author a pmfwd link
+                // (the protocol survives the clean allowlist so our own card
+                // links do) — worst case it opens a window on one of their
+                // own message's sanitized cards, or the honest empty state.
+                let raw = String(url.absoluteString.dropFirst("pmfwd:".count))
+                guard let index = Int(raw), index >= 0 else { return .block }
+                return .openForwardCard(index)
             case "http", "https", "mailto":
                 return .openExternal
             default:
@@ -431,6 +471,10 @@ struct MailWebView: NSViewRepresentable {
             switch Self.clickAction(for: url) {
             case .focus(let id):
                 onPick?(id)
+            case .openEmbedded(let partID):
+                onOpenEmbedded?(partID)
+            case .openForwardCard(let index):
+                onOpenForwardCard?(index)
             case .openExternal:
                 // http(s) clicks offer the handler first; true = it consumed
                 // the click and owns the open (see onExternalLink).
