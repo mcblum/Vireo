@@ -20,6 +20,14 @@ struct ReleaseNote: Identifiable {
 enum ReleaseNotes {
     static let all: [ReleaseNote] = [
         ReleaseNote(
+            version: "0.0.72",
+            date: "August 2026",
+            headline: "The pop-out composer keeps its address book \u{2014} and stops crashing to prove it",
+            changes: [
+                "Typing an address in a separate compose window \u{2014} including every new message, if you\u{2019}d chosen \u{201C}New messages open in a window\u{201D} \u{2014} crashed Vireo on the very first character. The address autocomplete\u{2019}s contact book simply never made it into that window. It rides along now, and suggestions there work exactly as they do in the compose panel.",
+                "Behind the scenes, every other window \u{2014} message, raw source, settings, and the rest \u{2014} was audited for the same class of failure and came back clean, with two near-misses defused before they could ever bite.",
+            ]),
+        ReleaseNote(
             version: "0.0.71",
             date: "August 2026",
             headline: "Quotes fold like they mean it \u{2014} and any forward opens in its own window",

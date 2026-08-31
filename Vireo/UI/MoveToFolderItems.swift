@@ -9,7 +9,6 @@ import SwiftUI
 /// Trash is omitted — it has a dedicated Trash action that also marks the mail
 /// deleted, so routing through here would leave the local state inconsistent.
 struct MoveToFolderItems: View {
-    @EnvironmentObject var folderStore: FolderStore
     // Passed explicitly (not via @EnvironmentObject): SwiftUI does not reliably
     // propagate the environment into `.contextMenu` content, which would leave
     // this submenu empty or crash when opened from the message-list right-click.

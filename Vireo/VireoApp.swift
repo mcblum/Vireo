@@ -181,6 +181,12 @@ struct VireoApp: App {
             if let draftID {
                 ComposeWindowView(draftID: draftID)
                     .environmentObject(state)
+                    // Scenes do NOT inherit RootView's environment (see the
+                    // Settings window below). RecipientTokenField reads the
+                    // contact store for autocomplete — without this, the first
+                    // keystroke in To/Cc/Bcc here is an assertion crash
+                    // (found live: pop-out compose, 2026-08-31).
+                    .environmentObject(state.contactStore)
                     .frame(minWidth: 520, minHeight: 440)
             }
         }

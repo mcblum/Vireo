@@ -153,6 +153,12 @@ struct ReaderView: View {
             // the MAIN window's reader (the Message-menu convention), so
             // standalone windows never mount it. Placed at the pane's true
             // width, above the squeeze scroller, so it never pans.
+            // LOAD-BEARING guard, not just a style choice: the "message"
+            // scene does not inject ReaderFindModel (VireoApp.swift), so
+            // mounting the host in a standalone window is an instant
+            // EnvironmentObject assertion crash — the pop-out-compose
+            // ContactStore bug's shape (2026-08-31). Find-in-window needs a
+            // per-window model injected into that scene, not this guard gone.
             if !isWindow { ReaderFindBarHost() }
             if sourceID == nil {
                 BirdOnWireEmptyState(
