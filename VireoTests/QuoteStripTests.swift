@@ -130,6 +130,88 @@ final class QuoteStripTests: XCTestCase {
         XCTAssertEqual(html.components(separatedBy: "<details class=\"vireo-quote\"").count - 1, 1)
     }
 
+    // 0.0.73 — one chip per run: sibling quote fragments separated only by
+    // whitespace/<br> (or a removed cruft line) merge into ONE wrapper, and
+    // every fragment's content survives inside it.
+    func test_adjacentQuoteFragmentsMergeIntoOneChip() {
+        let html = HTMLSanitizer.sanitize("""
+        <html><body><div>Confirmed.</div>\
+        <blockquote type="cite"><div>First quoted layer.</div></blockquote>\
+        <br>\
+        <blockquote type="cite"><div>Second quoted layer.</div></blockquote>\
+        </body></html>
+        """, stripQuotes: true).html
+        assertVisible("Confirmed.", in: html)
+        assertCollapsed("First quoted layer", in: html)
+        assertCollapsed("Second quoted layer", in: html)
+        XCTAssertEqual(html.components(separatedBy: "<details class=\"vireo-quote\"").count - 1, 1,
+                       "adjacent quote fragments must share one chip: \(html)")
+    }
+
+    // The 2026-09-03 field find (hockey-roster thread): iPhone Mail puts the
+    // attribution in its OWN <blockquote type=cite> nested a div deeper than
+    // the body blockquote — the wrappers are adjacent in document order but
+    // NOT siblings. One chip, with the attribution and the body both inside.
+    func test_iPhoneAttributionBlockquoteMergesWithBodyBlockquote() {
+        let html = HTMLSanitizer.sanitize("""
+        <html><body dir="auto">Confirmed<br id="lineBreakAtBeginningOfSignature">\
+        <div dir="ltr">Sent from my iPhone</div>\
+        <div dir="ltr"><br><blockquote type="cite">On Sep 2, 2026, at 9:36 AM, Luan Chan &lt;luan@example.com&gt; wrote:<br><br></blockquote></div>\
+        <blockquote type="cite"><div dir="ltr"><div dir="auto">All right folks. Steve rounds out the squad.</div></div></blockquote>\
+        </body></html>
+        """, stripQuotes: true).html
+        assertVisible("Confirmed", in: html)
+        XCTAssertFalse(html.contains("Sent from my iPhone"))
+        assertCollapsed("Luan Chan", in: html)
+        assertCollapsed("All right folks", in: html)
+        XCTAssertEqual(html.components(separatedBy: "<details class=\"vireo-quote\"").count - 1, 1,
+                       "attribution and body blockquotes must share one chip: \(html)")
+    }
+
+    // Real content between two quote containers keeps them as separate chips —
+    // merging across it would move the content into the wrong wrapper.
+    func test_contentBetweenQuotesKeepsSeparateChips() {
+        let html = HTMLSanitizer.sanitize("""
+        <html><body><div>Top reply, long enough that no proportionality guard fires here.</div>\
+        <blockquote type="cite"><div>First quote.</div></blockquote>\
+        <div>An inline comment between the quoted sections, also plainly visible.</div>\
+        <blockquote type="cite"><div>Second quote.</div></blockquote>\
+        </body></html>
+        """, stripQuotes: true).html
+        XCTAssertEqual(html.components(separatedBy: "<details class=\"vireo-quote\"").count - 1, 2)
+        XCTAssertTrue(html.contains("inline comment between"))
+    }
+
+    // 0.0.73 — thread context: `preExpandDominantQuote: false` disables the
+    // E3 guard, so a one-word reply riding a long chain renders its chip
+    // CLOSED (the conversation view shows the history as messages above).
+    func test_threadContextNeverPreExpands() {
+        let shortReplyOnLongChain = """
+        <html><body><div>Confirmed</div>\
+        <blockquote type="cite"><div>\(String(repeating: "Quoted history line. ", count: 30))</div></blockquote>\
+        </body></html>
+        """
+        let single = HTMLSanitizer.sanitize(shortReplyOnLongChain, stripQuotes: true).html
+        XCTAssertTrue(single.contains("<details class=\"vireo-quote\" open"),
+                      "default (single view) keeps the E3 pre-expansion")
+        let thread = HTMLSanitizer.sanitize(shortReplyOnLongChain, stripQuotes: true,
+                                            preExpandDominantQuote: false).html
+        XCTAssertFalse(thread.contains("<details class=\"vireo-quote\" open"),
+                       "thread context must never pre-expand: \(thread.prefix(300))")
+        assertCollapsed("Quoted history line", in: thread)
+    }
+
+    // Plaintext parity for the thread contract.
+    func test_plaintextThreadContextNeverPreExpands() {
+        let text = "Confirmed\n\nOn Sep 2, 2026, Luan Chan wrote:\n> " +
+            String(repeating: "quoted history ", count: 20)
+        let single = ReaderHTML.plaintextDisplayHTML(text)
+        XCTAssertTrue(single.contains("<details class=\"vireo-quote\" open"))
+        let thread = ReaderHTML.plaintextDisplayHTML(text, preExpand: false)
+        XCTAssertFalse(thread.contains("<details class=\"vireo-quote\" open"))
+        XCTAssertTrue(thread.contains("quoted history"), "the tail still collapses, never deletes")
+    }
+
     // An attribution mentioned mid-prose (not alone on its line/element) is
     // content, not a quote marker.
     func test_attributionInsideProseIsKept() {

@@ -23,8 +23,13 @@ enum HTMLSanitizer {
     /// content is wrapped, never deleted (0.0.70: a deleted forward body read
     /// as "there is nothing there"); forwarded containers render as a visible
     /// card instead of collapsing (`subject` feeds the forward classifier).
+    /// `preExpandDominantQuote` false skips the E3 proportionality guard —
+    /// the conversation view passes false because the quoted history is
+    /// redundant there (the prior messages render right above; 0.0.73 field
+    /// find: every short "Confirmed" reply in a thread opened its whole
+    /// chain pre-expanded).
     static func sanitize(_ rawHTML: String, allowRemoteImages: Bool = false, stripQuotes: Bool = false,
-                         subject: String = "") -> Result {
+                         subject: String = "", preExpandDominantQuote: Bool = true) -> Result {
         #if canImport(SwiftSoup)
         do {
             return try HTMLGate.locked {
@@ -48,7 +53,7 @@ enum HTMLSanitizer {
                 try linearize(parsed)
                 // The proportionality guard measures AFTER linearize so hidden
                 // preheader ink and spacer images don't inflate either side.
-                if stripQuotes { try applyQuoteProportionality(in: parsed) }
+                if stripQuotes, preExpandDominantQuote { try applyQuoteProportionality(in: parsed) }
 
                 // Collect remote images AFTER linearize, so removed
                 // hidden/spacer images neither count nor draw placeholders.
@@ -135,13 +140,14 @@ enum HTMLSanitizer {
     /// Collapse quoted text in raw HTML without otherwise altering it — the
     /// display path that skips the full reader restyle. Same wrap-never-delete
     /// semantics as `sanitize(stripQuotes: true)`.
-    static func stripQuotesHTML(_ html: String, subject: String = "") -> String {
+    static func stripQuotesHTML(_ html: String, subject: String = "",
+                                preExpandDominantQuote: Bool = true) -> String {
         #if canImport(SwiftSoup)
         return HTMLGate.locked {
             guard let doc = try? SwiftSoup.parse(html) else { return html }
             try? collapseQuotes(from: doc, subjectIsForward: subjectIndicatesForward(subject),
                                 subjectIsReply: subjectIndicatesReply(subject))
-            try? applyQuoteProportionality(in: doc)
+            if preExpandDominantQuote { try? applyQuoteProportionality(in: doc) }
             return (try? doc.body()?.html()) ?? html
         }
         #else
@@ -767,7 +773,71 @@ enum HTMLSanitizer {
             let noMedia = ((try? el.select("img, hr, table").array().isEmpty) ?? true)
             if isCruftLine(text), noMedia { try? el.remove() }
         }
+        // AFTER cruft removal — a removed attribution/signature line between
+        // two wrappers is exactly what makes them adjacent.
+        try mergeAdjacentQuoteWrappers(in: doc)
         try removeTrailingBlanks(from: doc)
+    }
+
+    /// 0.0.73 — one chip per run: clients that emit several quote fragments
+    /// used to stack a chip per fragment. iPhone Mail is the worst offender —
+    /// the attribution rides in its OWN `<blockquote type=cite>` nested a div
+    /// deeper than the body blockquote, so adjacency is by DOCUMENT ORDER,
+    /// not siblinghood (`nextQuoteWrapper` climbs and descends the same way
+    /// `previousContent` does). Wrappers with nothing visible between them
+    /// merge into the first; content is moved, never deleted.
+    private static func mergeAdjacentQuoteWrappers(in doc: Document) throws {
+        for wrapper in try doc.select("details.\(quoteWrapperClass)").array() {
+            guard wrapper.parent() != nil else { continue }   // already merged away
+            while let next = nextQuoteWrapper(after: wrapper) {
+                for n in Array(next.getChildNodes()) {
+                    if let e = n as? Element, e.tagName() == "summary" { continue }
+                    try n.remove()
+                    try wrapper.appendChild(n)
+                }
+                try next.remove()
+            }
+        }
+    }
+
+    /// The next collapse wrapper after `el` in document order, when only
+    /// blank text, `<br>`s, and empty spacer elements separate them —
+    /// forward mirror of `previousContent`, plus one descent: a sibling
+    /// that is just a wrapper in a shell (`<div><details…></details></div>`)
+    /// yields its inner wrapper. Real content between wrappers returns nil —
+    /// merging across it would move it into the wrong place.
+    private static func nextQuoteWrapper(after el: Element) -> Element? {
+        var node: Node = el
+        while true {
+            if let sib = node.nextSibling() {
+                node = sib
+            } else if let parent = node.parent(), parent.nodeName() != "#root",
+                      parent.nodeName() != "body" {
+                node = parent
+                continue   // re-loop to take the parent's next sibling, not the parent itself
+            } else {
+                return nil
+            }
+            if let t = node as? TextNode {
+                if t.text().trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { continue }
+                return nil
+            }
+            guard let e = node as? Element else { continue }
+            if e.tagName() == "br" { continue }
+            if e.tagName() == "details", e.hasClass(quoteWrapperClass) { return e }
+            let text = ((try? e.text()) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            let media = (try? e.select("img, hr, table").array().count) ?? 0
+            if text.isEmpty, media == 0 { continue }   // empty spacer element
+            // A shell holding ONLY a wrapper (all its visible text and media
+            // are the wrapper's own) — descend to that wrapper.
+            if let inner = try? e.select("details.\(quoteWrapperClass)").first() {
+                let innerText = ((try? inner.text()) ?? "")
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                let innerMedia = (try? inner.select("img, hr, table").array().count) ?? 0
+                if text == innerText, media == innerMedia { return inner }
+            }
+            return nil   // real content — never merge across it
+        }
     }
 
     /// Whether `el` already lives inside a collapse wrapper or forward card.

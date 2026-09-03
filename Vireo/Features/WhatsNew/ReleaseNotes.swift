@@ -20,6 +20,15 @@ struct ReleaseNote: Identifiable {
 enum ReleaseNotes {
     static let all: [ReleaseNote] = [
         ReleaseNote(
+            version: "0.0.73",
+            date: "September 2026",
+            headline: "Quoted history gets out of the way \u{2014} one quiet dot-dot-dot per message",
+            changes: [
+                "In a conversation, the history under each reply is the thread itself \u{2014} so it stays folded. A one-word \u{201C}Confirmed\u{201D} used to arrive with its entire quoted chain unfolded (the \u{201C}almost all quote\u{201D} rule firing on every short reply); in the thread view nothing pre-expands anymore. A message opened on its own still unfolds when the quote really is the message.",
+                "One message, one fold. Some mail apps \u{2014} iPhone Mail especially \u{2014} split the quoted history into several fragments, and Vireo dutifully stacked a pill on every one of them: an \u{201C}On Sep 2, Luan wrote:\u{201D} sliver here, the actual message there. Fragments now gather behind a single fold, attribution and content together, exactly as one quoted message.",
+                "And the pill itself slimmed down. The centered capsule sitting on a full-width rule read like a section divider stamped on every message; folded history is now a small \u{201C}\u{2022} \u{2022} \u{2022}\u{201D} tucked under the reply, the mark you already know from every other mail app. Click it and the history opens with a quote bar and a \u{201C}Hide quoted message\u{201D} pill to fold it back \u{2014} and VoiceOver still announces it by its full name.",
+            ]),
+        ReleaseNote(
             version: "0.0.72",
             date: "August 2026",
             headline: "The pop-out composer keeps its address book \u{2014} and stops crashing to prove it",

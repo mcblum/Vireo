@@ -556,7 +556,10 @@ struct ReaderView: View {
                              findHost: !isWindow,
                              // Honest Original (0.0.70): Original mode renders raw in the
                              // thread view too — quote handling is reader-mode-only.
-                             htmlFor: { displayHTML(for: $0, stripQuotes: mode == .reader) },
+                             // Thread blocks NEVER pre-expand a dominant quote (0.0.73):
+                             // the quoted history is the messages rendered right above.
+                             htmlFor: { displayHTML(for: $0, stripQuotes: mode == .reader,
+                                                    preExpandQuotes: false) },
                              actionsFor: { contextActions(for: $0) },
                              translationFor: { translator.stripModel(for: $0.id) })
                 .environmentObject(state)
@@ -587,11 +590,12 @@ struct ReaderView: View {
     /// One message's displayed body: the TRANSLATION when one is active for
     /// this message (the anchored text swap — same pipeline, different text),
     /// else the normal built body.
-    private func displayHTML(for m: ParsedMessage, stripQuotes: Bool) -> String {
+    private func displayHTML(for m: ParsedMessage, stripQuotes: Bool,
+                             preExpandQuotes: Bool = true) -> String {
         if let t = translator.displayTranslation(for: m.id) {
             return MessageTranslationEngine.swappedHTML(t.text)
         }
-        return body(of: m, stripQuotes: stripQuotes)
+        return body(of: m, stripQuotes: stripQuotes, preExpandQuotes: preExpandQuotes)
     }
 
     /// The single message to render full-page (a collapsed sub-message focus, or a
@@ -606,9 +610,10 @@ struct ReaderView: View {
     /// costs 100s of ms and MUST NOT run on the main thread per render; load()
     /// pre-warms the cache off-main, so this is a dictionary hit in the common
     /// path (a mode/images toggle rebuilds once, synchronously, acceptably).
-    private func body(of m: ParsedMessage?, stripQuotes: Bool) -> String {
+    private func body(of m: ParsedMessage?, stripQuotes: Bool, preExpandQuotes: Bool = true) -> String {
         guard let m else { return "" }
-        return ReaderHTML.built(m, reader: mode == .reader, stripQuotes: stripQuotes, loadRemote: loadRemote)
+        return ReaderHTML.built(m, reader: mode == .reader, stripQuotes: stripQuotes,
+                                loadRemote: loadRemote, preExpandQuotes: preExpandQuotes)
     }
 
     /// Reply/triage actions for one message — shared by the reader body's right-click menu
@@ -1552,10 +1557,16 @@ struct ReaderView: View {
             // stutter (2026-07-07). After this, the render path is cache hits.
             let reader = newMode == .reader, remote = newRemote
             let strip = reader   // quote collapse rides reader mode everywhere (0.0.70)
+            // Pre-warm the variant the render path will ask for: the single
+            // full-page view pre-expands a dominant quote (E3), conversation
+            // blocks never do (0.0.73). A later sub-message focus rebuilds
+            // its one message synchronously — acceptable, like a mode toggle.
+            let preExpand = thread.count == 1
             let t0 = Date()
             await Task.detached(priority: .userInitiated) {
                 for m in thread {
-                    _ = ReaderHTML.built(m, reader: reader, stripQuotes: strip, loadRemote: remote)
+                    _ = ReaderHTML.built(m, reader: reader, stripQuotes: strip, loadRemote: remote,
+                                         preExpandQuotes: preExpand)
                     _ = ReaderHTML.hasVisibleContent(m, stripQuotes: strip, loadRemote: remote)
                 }
             }.value
@@ -1725,13 +1736,15 @@ enum ReaderHTML {
     }()
 
     nonisolated static func built(_ m: ParsedMessage, reader: Bool,
-                                  stripQuotes: Bool, loadRemote: Bool) -> String {
+                                  stripQuotes: Bool, loadRemote: Bool,
+                                  preExpandQuotes: Bool = true) -> String {
         // `embeddedMessages` resolves asynchronously at load time (like
         // inlineData) — the count keys the cache so a pre-resolution build
         // can't mask the resolved forward cards.
-        let key = "\(m.id)|\(reader)|\(stripQuotes)|\(loadRemote)|e\(m.embeddedMessages.count)" as NSString
+        let key = "\(m.id)|\(reader)|\(stripQuotes)|\(loadRemote)|p\(preExpandQuotes)|e\(m.embeddedMessages.count)" as NSString
         if let hit = cache.object(forKey: key) { return hit as String }
-        let html = build(m, reader: reader, stripQuotes: stripQuotes, loadRemote: loadRemote)
+        let html = build(m, reader: reader, stripQuotes: stripQuotes, loadRemote: loadRemote,
+                         preExpandQuotes: preExpandQuotes)
         cache.setObject(html as NSString, forKey: key)
         return html
     }
@@ -1761,7 +1774,8 @@ enum ReaderHTML {
     }
 
     private nonisolated static func build(_ m: ParsedMessage, reader: Bool,
-                                          stripQuotes: Bool, loadRemote: Bool) -> String {
+                                          stripQuotes: Bool, loadRemote: Bool,
+                                          preExpandQuotes: Bool) -> String {
         // cid: image references pass through untouched — MailWebView speaks the
         // cid: scheme natively (CIDSchemeHandler serves the part bytes), so the
         // HTML stays small. An early data:-URI rewrite here pushed multi-MB
@@ -1771,18 +1785,22 @@ enum ReaderHTML {
         if reader {
             if m.isHTML {
                 let sanitized = HTMLSanitizer.sanitize(m.body, allowRemoteImages: loadRemote,
-                                                       stripQuotes: stripQuotes, subject: m.subject).html
+                                                       stripQuotes: stripQuotes, subject: m.subject,
+                                                       preExpandDominantQuote: preExpandQuotes).html
                 body = Linkify.linkify(inSanitizedHTML: sanitized)
             } else if stripQuotes {
                 // Plaintext parity (0.0.70): a forward marker protects its
                 // tail (card), a reply tail collapses behind the chip.
-                body = plaintextDisplayHTML(m.body)
+                body = plaintextDisplayHTML(m.body, preExpand: preExpandQuotes)
             } else {
                 body = "<div style=\"white-space:pre-wrap\">\(Linkify.escapedLinkified(m.body))</div>"
             }
         } else {
             if m.isHTML {
-                body = stripQuotes ? HTMLSanitizer.stripQuotesHTML(m.body, subject: m.subject) : m.body
+                body = stripQuotes
+                    ? HTMLSanitizer.stripQuotesHTML(m.body, subject: m.subject,
+                                                    preExpandDominantQuote: preExpandQuotes)
+                    : m.body
             } else {
                 let text = stripQuotes ? HTMLSanitizer.stripQuotesPlaintext(m.body) : m.body
                 body = "<pre>\(Linkify.escapedLinkified(text))</pre>"
@@ -1796,8 +1814,9 @@ enum ReaderHTML {
     /// A plaintext body assembled for the reader (E6): visible text, then a
     /// forward card for a marker-protected tail, then a collapse chip for a
     /// reply tail — with the E3 proportionality guard deciding whether the
-    /// chip renders pre-expanded.
-    nonisolated static func plaintextDisplayHTML(_ text: String) -> String {
+    /// chip renders pre-expanded (`preExpand` false disables the guard, same
+    /// thread-context contract as `sanitize`).
+    nonisolated static func plaintextDisplayHTML(_ text: String, preExpand: Bool = true) -> String {
         let split = HTMLSanitizer.splitPlaintextForDisplay(text)
         var out = ""
         if !split.visible.isEmpty {
@@ -1823,7 +1842,8 @@ enum ReaderHTML {
             """
         }
         if let tail = split.collapsed {
-            let open = split.visible.count < HTMLSanitizer.quoteGuardMinSurvivorChars
+            let open = preExpand
+                && split.visible.count < HTMLSanitizer.quoteGuardMinSurvivorChars
                 && tail.count > split.visible.count * HTMLSanitizer.quoteGuardDominanceRatio
             out += """
             <details class="\(HTMLSanitizer.quoteWrapperClass)"\(open ? " open" : "")>\

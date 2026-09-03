@@ -81,49 +81,63 @@ code { background: var(--surface2, #f4f4f5) !important; padding: 0.1em 0.3em; bo
   font-size: 0.9em;
 }
 
-/* Collapsed quoted message (0.0.70 E1): a quiet pill sitting on a horizontal
-   rule. `!important` where needed to outrank the `body *` hammer above (both
-   important; this selector is more specific). Toggling is native <details>
-   behavior — no JS (content JS is disabled by design). */
+/* Collapsed quoted message (0.0.70 E1, restyled 0.0.73): a small left-aligned
+   "• • •" pill — the universal trimmed-content mark — quiet enough to repeat
+   down a long thread (the old centered pill-on-a-rule read as a heavy section
+   divider on every message). `!important` where needed to outrank the
+   `body *` hammer above (both important; this selector is more specific).
+   Toggling is native <details> behavior — no JS (content JS is disabled by
+   design). */
 details.vireo-quote {
-  margin: 1.4em 0 1em;
-  position: relative;
-}
-details.vireo-quote::before {
-  content: "";
-  position: absolute;
-  left: 0; right: 0; top: 0.8em;
-  height: 1px;
-  background-color: var(--line, #d4d4da) !important;
+  margin: 1.1em 0 0.4em;
 }
 details.vireo-quote > summary {
-  position: relative;            /* above the rule */
+  position: relative;            /* anchors the clipped a11y label below */
   list-style: none;              /* no disclosure triangle — the pill is the affordance */
-  display: table;                /* shrink-to-fit so margin:auto centers it */
-  margin: 0 auto;
-  padding: 2px 12px;
-  border: 1px solid var(--line, #d4d4da) !important;
+  display: inline-block;         /* shrink-to-fit, anchored left with the text */
+  padding: 1px 10px;
   border-radius: 999px;
-  background-color: var(--surface, #ffffff) !important;
+  background-color: var(--surface2, #f4f4f5) !important;
   color: var(--muted, #6b6b70) !important;
   font-size: 0.85em;
+  line-height: 1.5;
   cursor: pointer;
   user-select: none;
   -webkit-user-select: none;
 }
 details.vireo-quote > summary::-webkit-details-marker { display: none; }
 details.vireo-quote > summary:hover {
-  background-color: var(--surface2, #f4f4f5) !important;
+  background-color: var(--line, #d4d4da) !important;
 }
-details.vireo-quote[open] > summary { margin-bottom: 0.9em; }
+
+/* Closed state: the pill shows only the dots; the "Show quoted message" label
+   stays in the DOM for VoiceOver (clipped off-screen, NOT display:none). */
+details.vireo-quote:not([open]) > summary::before {
+  content: "\2022\2009\2022\2009\2022";   /* • • • with thin spaces */
+  font-weight: 700;
+}
+details.vireo-quote:not([open]) > summary .vireo-quote-show {
+  position: absolute;
+  width: 1px; height: 1px;
+  overflow: hidden;
+  clip: rect(0 0 0 0);
+  white-space: nowrap;
+}
 
 /* State labels: the summary carries both as divs (content JS is disabled, so
-   the flip is pure CSS) — show exactly one per state. */
+   the flip is pure CSS) — show exactly one per state. Open shows the plain
+   "Hide quoted message" text so the collapse control names itself. */
 details.vireo-quote > summary .vireo-quote-hide { display: none; }
 details.vireo-quote[open] > summary .vireo-quote-show { display: none; }
 details.vireo-quote[open] > summary .vireo-quote-hide { display: block; }
 
-/* Expanded quoted history reads as subordinate to the reply, not equal to it. */
+/* Expanded quoted history reads as subordinate to the reply, not equal to
+   it: a quote bar down the whole block (Hide pill included), slight fade. */
+details.vireo-quote[open] {
+  padding-left: 12px;
+  border-left: 2px solid var(--line, #d4d4da);
+}
+details.vireo-quote[open] > summary { margin-bottom: 0.9em; }
 details.vireo-quote[open] > :not(summary) { opacity: 0.8; }
 
 /* Forwarded message card (0.0.70 E2/E5): an inset bordered card — forwarded
