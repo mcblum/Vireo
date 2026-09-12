@@ -136,6 +136,21 @@ struct MessageMenuItems: View {
         } label: {
             Label("Move to Folder", systemImage: "folder")
         }
+        // Labels sit beside Move on purpose: same shape of decision ("which
+        // folder"), opposite effect on where the mail lives.
+        if actions.showsAddToFolder {
+            Menu {
+                AddToFolderItems(state: state,
+                           accountMaildirs: MessageFolders.locations(files: message.filenames).map(\.accountMaildir),
+                           current: Set(actions.currentFolders)) { folder in
+                    state.addToFolder(messageID: message.id, folder: folder)
+                } onRemove: { folder in
+                    state.removeFromFolder(messageID: message.id, folder: folder)
+                }
+            } label: {
+                Label(actions.addToFolderLabel, systemImage: "tag")
+            }
+        }
         Button {
             if state.messageActions(for: message).spamAction.isRescue {
                 state.markNotSpam(messageID: message.id)

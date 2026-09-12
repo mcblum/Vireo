@@ -301,6 +301,40 @@ and the sub-row menu offered "Mark as Spam" inside the Spam folder. New
 surfaces MUST route through the oracle; if it can't answer your case, extend
 it (with tests in `MessageActionsTests`), don't branch locally.
 
+## One noun: folders (REQUIRED, 0.0.74)
+
+There is no "label" in Vireo's vocabulary. A Gmail label and a Fastmail folder
+are the same IMAP mailbox — verified on disk: a folder created as a label in
+Gmail and one created as a folder in a mail client are byte-identical maildirs,
+and Gmail's own IMAP layer presents its labels as folders. "Folder" is the true
+noun on every server, so it is the only noun the UI uses. `New Folder…` creates
+one; the sidebar section is FOLDERS; the reader chips are the folders a message
+is in.
+
+What differs is the VERB, and only in one bit — whether the source copy is
+removed:
+
+- **Move to Folder** — it lives there now, and not where it was.
+- **Add to Folder** — it lives there *too*. This is the capability Gmail users
+  know as labelling, named so that someone who has only ever used folders
+  understands it without learning a second noun.
+
+Two consequences the UI must respect:
+
+- **Adding moves nothing.** The row stays in the list, the message keeps its
+  `inbox` tag, the reader does not advance past it, and no veil fires. Anything
+  that treats an add like a move is a bug — `MailEvent.Outcome.removesRow`
+  answers this so no surface branches on the outcome kind itself.
+- **Removing from a folder never deletes mail.** Expunging the last copy would
+  destroy the message, so `TriageEngine` carries that case out as a MOVE to the
+  account's archive instead. No withheld verb, no disabled menu item, no
+  copy-count concept in the UI. It is not SILENT, though: the undo toast says
+  where the message went ("Removed from Receipts · moved to Archive"), because
+  someone will go looking for it (ops never end in silence).
+
+**What cannot be hidden:** on servers without Gmail's label support, *Add to
+Folder* is a real second copy of the bytes. Behaviour unifies; storage does not.
+
 ## Destructive actions (REQUIRED)
 
 - **Never delete without a confirmation.** Every delete (account, server, group,

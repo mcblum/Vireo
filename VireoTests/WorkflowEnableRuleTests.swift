@@ -30,7 +30,7 @@ final class WorkflowEnableRuleTests: XCTestCase {
     }
 
     func test_needsNewerVireo_blocks() {
-        let unknownAction = workflow(actions: [.unknown(type: "teleport")])
+        let unknownAction = workflow(actions: [.unknown(type: "teleport", raw: nil)])
         var b = WorkflowEnableRule.blockers(for: unknownAction, authorizedHosts: [])
         XCTAssertTrue(b.needsNewerVireo)
         XCTAssertFalse(b.isClear)
@@ -92,7 +92,7 @@ final class WorkflowEnableRuleTests: XCTestCase {
     func test_blockersCompose_consentAndHardCanCoexist() {
         // A newer-Vireo workflow that ALSO names an unauthorized host: both
         // facts are reported — the caller decides which message to lead with.
-        let w = workflow(actions: [webhook, .unknown(type: "teleport")])
+        let w = workflow(actions: [webhook, .unknown(type: "teleport", raw: nil)])
         let b = WorkflowEnableRule.blockers(for: w, authorizedHosts: [])
         XCTAssertTrue(b.needsNewerVireo)
         XCTAssertEqual(b.missingHosts, ["hooks.example.com"])

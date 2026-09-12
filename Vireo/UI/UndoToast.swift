@@ -52,6 +52,8 @@ struct UndoToast: View {
         case .move:        return "folder"
         case .markSpam:    return "xmark.bin"
         case .markNotSpam: return "tray.and.arrow.down"
+        case .addToFolder:    return "tag"
+        case .removeFromFolder: return "tag.slash"
         }
     }
 }

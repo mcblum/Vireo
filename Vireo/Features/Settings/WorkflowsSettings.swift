@@ -956,6 +956,8 @@ struct WorkflowsSettings: View {
 struct WorkflowActionDraft: Identifiable, Equatable {
     enum Kind: String, CaseIterable, Identifiable {
         case move = "Move to folder"
+        case addToFolder = "Add to folder"
+        case removeFromFolder = "Remove from folder"
         case archive = "Archive"
         case trash = "Trash"
         case markSpam = "Mark as spam"
@@ -1030,6 +1032,9 @@ struct WorkflowActionDraft: Identifiable, Equatable {
     var preservedHeaders: [String: String]?
     /// Set for actions this Vireo doesn't know — rendered read-only.
     var unknownType: String?
+    /// The original JSON of an action type this build doesn't know, kept so a
+    /// round-trip through the editor is lossless (see `WorkflowAction.unknown`).
+    var unknownRaw: JSONValue?
 
     init(kind: Kind) {
         self.kind = kind
@@ -1039,6 +1044,8 @@ struct WorkflowActionDraft: Identifiable, Equatable {
     init(action: WorkflowAction) {
         switch action {
         case .move(let f):        kind = .move; folder = f
+        case .addToFolder(let l):    kind = .addToFolder; folder = l
+        case .removeFromFolder(let l): kind = .removeFromFolder; folder = l
         case .archive:            kind = .archive
         case .trash:              kind = .trash
         case .markSpam:           kind = .markSpam
@@ -1072,18 +1079,23 @@ struct WorkflowActionDraft: Identifiable, Equatable {
             llmOutput = output
             llmModel = model
             llmScope = scope
-        case .unknown(let type):
+        case .unknown(let type, let raw):
             kind = .archive   // placeholder; never used while unknownType is set
             unknownType = type
+            unknownRaw = raw
         }
     }
 
     /// nil while the draft is invalid (see `problem`).
     var action: WorkflowAction? {
-        if let unknownType { return .unknown(type: unknownType) }
+        // Hand the original object back untouched, so editing a config that
+        // contains a NEWER action type can't strip its parameters.
+        if let unknownType { return .unknown(type: unknownType, raw: unknownRaw) }
         guard problem == nil else { return nil }
         switch kind {
         case .move:     return .move(folder: folder.trimmingCharacters(in: .whitespaces))
+        case .addToFolder: return .addToFolder(label: folder.trimmingCharacters(in: .whitespaces))
+        case .removeFromFolder: return .removeFromFolder(label: folder.trimmingCharacters(in: .whitespaces))
         case .archive:  return .archive
         case .trash:    return .trash
         case .markSpam: return .markSpam
@@ -1117,6 +1129,10 @@ struct WorkflowActionDraft: Identifiable, Equatable {
         switch kind {
         case .move where folder.trimmingCharacters(in: .whitespaces).isEmpty:
             return "pick a folder to move to"
+        case .addToFolder where folder.trimmingCharacters(in: .whitespaces).isEmpty:
+            return "pick a folder to add to"
+        case .removeFromFolder where folder.trimmingCharacters(in: .whitespaces).isEmpty:
+            return "pick a folder to remove from"
         case .tag where splitTags(tagAdd).isEmpty && splitTags(tagRemove).isEmpty:
             return "name at least one tag to add or remove"
         case .setReminder where WorkflowReminderTime.fireDate(
@@ -1313,39 +1329,57 @@ struct WorkflowActionDraftRow: View {
         .padding(.vertical, 2)
     }
 
-    @ViewBuilder private var params: some View {
-        switch draft.kind {
-        case .move:
-            HStack(spacing: 6) {
-                LabeledField(label: "Folder", text: $draft.folder,
-                             help: "Matched per receiving account and created there if missing (top-level names). Pick from a specific account below to also limit this workflow to that inbox.")
-                Menu {
-                    if !knownFolders.isEmpty {
-                        Section("In whichever account receives the mail (created if missing)") {
-                            ForEach(knownFolders, id: \.self) { name in
-                                Button(name) { draft.folder = name }
-                            }
+    /// The folder/label field + hybrid picker, shared by `move`, `addToFolder`
+    /// and `removeFromFolder` — one question ("which folder"), one control.
+    @ViewBuilder private func folderPickerField(label: String, glyph: String,
+                                                help: String) -> some View {
+        HStack(spacing: 6) {
+            LabeledField(label: label, text: $draft.folder, help: help)
+            Menu {
+                if !knownFolders.isEmpty {
+                    Section("In whichever account receives the mail (created if missing)") {
+                        ForEach(knownFolders, id: \.self) { name in
+                            Button(name) { draft.folder = name }
                         }
                     }
-                    if !accountFolders.isEmpty {
-                        Section("In one specific account — also limits the workflow to it") {
-                            ForEach(accountFolders, id: \.address) { account in
-                                Menu(account.address) {
-                                    ForEach(account.folders, id: \.self) { name in
-                                        Button(name) {
-                                            draft.folder = name
-                                            onScopeToAccount(account.address)
-                                        }
+                }
+                if !accountFolders.isEmpty {
+                    Section("In one specific account — also limits the workflow to it") {
+                        ForEach(accountFolders, id: \.address) { account in
+                            Menu(account.address) {
+                                ForEach(account.folders, id: \.self) { name in
+                                    Button(name) {
+                                        draft.folder = name
+                                        onScopeToAccount(account.address)
                                     }
                                 }
                             }
                         }
                     }
-                } label: {
-                    Image(systemName: "folder")
                 }
-                .fixedSize()
+            } label: {
+                Image(systemName: glyph)
             }
+            .fixedSize()
+        }
+    }
+
+    @ViewBuilder private var params: some View {
+        switch draft.kind {
+        case .move:
+            folderPickerField(
+                label: "Folder", glyph: "folder",
+                help: "Matched per receiving account and created there if missing. Pick from a specific account below to also limit this workflow to that inbox.")
+        // Labels reuse the move picker verbatim — same question ("which
+        // folder"), same per-account resolution, same auto-create policy.
+        case .addToFolder:
+            folderPickerField(
+                label: "Folder", glyph: "tag",
+                help: "Applied on top of wherever the mail already is — it is not moved. Use a slash for a subfolder, like “Work/Clients”. Created in the receiving account if missing.")
+        case .removeFromFolder:
+            folderPickerField(
+                label: "Folder", glyph: "tag.slash",
+                help: "Removes just this label; the message keeps its other labels. Refused when it would delete the message's only copy.")
         case .tag:
             LabeledField(label: "Add tags", text: $draft.tagAdd,
                          help: "Raw notmuch tags, space-separated — they feed Nests and queries. Variables work here too ({{llm.category}} from an earlier “Ask model” action) — templated names need that field to carry allowed values unless you allow free-form below.")

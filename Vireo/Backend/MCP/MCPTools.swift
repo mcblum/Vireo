@@ -79,29 +79,39 @@ enum MCPTools {
             "name": "triage",
             "description": """
             File mail the way the user would: archive, trash, flag/unflag, mark read/unread, \
-            mark spam/not spam, or move to a folder. Acts on whole conversations by default \
-            (scope "thread"); pass scope "message" to touch only the given messages. \
-            All actions are undoable in Vireo (⌘Z) and train its filters, same as manual triage.
+            mark spam/not spam, move to a folder, or apply/remove a LABEL. Acts on whole \
+            conversations by default (scope "thread"); pass scope "message" to touch only the \
+            given messages. All actions are undoable in Vireo (⌘Z) and train its filters, same \
+            as manual triage.
+
+            move vs add_to_folder: a move RELOCATES the mail; add_to_folder leaves it exactly \
+            where it is and gives it an ADDITIONAL home, so one message can be in several \
+            folders at once (this is what Gmail calls a label — over IMAP they are the same \
+            thing, and Vireo treats them as folders everywhere). remove_from_folder takes it \
+            out of one folder and leaves the others, and never deletes mail: if that folder \
+            holds the message's only copy, the message is MOVED to the account's archive \
+            instead of being expunged. Use trash if you actually mean to delete.
             """,
             "inputSchema": [
                 "type": "object",
                 "properties": [
                     "action": ["type": "string",
                                "enum": ["archive", "trash", "flag", "unflag", "mark_read",
-                                        "mark_unread", "spam", "not_spam", "move"]],
+                                        "mark_unread", "spam", "not_spam", "move",
+                                        "add_to_folder", "remove_from_folder"]],
                     "message_ids": ["type": "array", "items": ["type": "string"],
                                     "description": "message ids from search_mail/read_thread"],
                     "scope": ["type": "string", "enum": ["thread", "message"],
                               "description": "act on the whole conversation (default) or just these messages"],
                     "folder": ["type": "string",
-                               "description": "for move: a folder path from list_mailboxes (e.g. matt_example_com/Receipts)"],
+                               "description": "for move/add_to_folder/remove_from_folder: a folder path from list_mailboxes (e.g. matt_example_com/Receipts, or a nested matt_example_com/Work/Clients)"],
                 ],
                 "required": ["action", "message_ids"],
             ],
         ],
         [
             "name": "list_mailboxes",
-            "description": "The user's accounts (with folders and unread counts), account groups, Nests (saved searches — each with its sidebar `group` when grouped), and `nest_groups` (the sidebar Nest groups, in display order). Folder `path` values are what triage's move action takes.",
+            "description": "The user's accounts (with folders and unread counts), account groups, Nests (saved searches — each with its sidebar `group` when grouped), and `nest_groups` (the sidebar Nest groups, in display order). Folder `path` values are what triage's move, add_to_folder and remove_from_folder actions take. Folders are listed FLAT in sidebar order, depth-first; `parent` names the enclosing folder and `depth` its nesting level, so \"Work/Clients\" is a sub-folder of \"Work\". A folder with `hidden: true` is unsubscribed and not shown in the sidebar. A folder with a `role` (inbox/archive/sent/drafts/trash/junk) is where mail LIVES, not a label — only role-less folders can be used with add_to_folder/remove_from_folder.",
             "inputSchema": ["type": "object", "properties": [String: Any]()],
         ],
         [
@@ -444,14 +454,14 @@ enum MCPTools {
         ],
         [
             "name": "manage_folder",
-            "description": "Create, rename, empty, or delete a mail folder — the same server-side + on-disk lockstep operations as the app's sidebar. `empty` and `delete` are NOT undoable and require confirm=true (ask the user first). System folders (Inbox/Sent/Trash/…) can't be renamed or deleted. Folder paths come from list_mailboxes.",
+            "description": "Create, rename, empty, or delete a mail folder (a Gmail-style label) — the same server-side + on-disk lockstep operations as the app's sidebar. Use a slash for a SUB-LABEL: create with name \"Work/Clients\" nests it under \"Work\". `empty` and `delete` are NOT undoable and require confirm=true (ask the user first); note that delete takes the folder's subfolders and all their mail with it, while empty affects only the folder itself. System folders (Inbox/Sent/Trash/…) can't be renamed or deleted. Folder paths come from list_mailboxes.",
             "inputSchema": [
                 "type": "object",
                 "properties": [
                     "action": ["type": "string", "enum": ["create", "rename", "empty", "delete"]],
                     "account": ["type": "string", "description": "the account's email address (from list_mailboxes)"],
                     "folder": ["type": "string", "description": "the folder's relative path (rename/empty/delete)"],
-                    "name": ["type": "string", "description": "the new folder's name (create) or new leaf name (rename)"],
+                    "name": ["type": "string", "description": "create: the new folder's name, slash-separated for a subfolder (\"Work/Clients\"). rename: a bare leaf name keeps the current parent, while a slash-separated full path RE-PARENTS the folder (and moves its subfolders with it)."],
                     "confirm": ["type": "boolean", "description": "must be true for empty/delete — they are not undoable"],
                 ],
                 "required": ["action", "account"],
@@ -666,14 +676,24 @@ enum MCPTools {
         let wholeThread = (args["scope"] as? String ?? "thread") == "thread"
 
         var folder: MailFolder?
-        if action == "move" {
+        let needsFolder = ["move", "add_to_folder", "remove_from_folder"].contains(action)
+        if needsFolder {
             guard let path = args["folder"] as? String, !path.isEmpty else {
-                throw MCPToolError("move needs a folder (a path from list_mailboxes)")
+                throw MCPToolError("\(action) needs a folder (a path from list_mailboxes)")
             }
             let all = state.accounts.flatMap { state.folders(forAccountID: $0.id) }
             folder = all.first { $0.notmuchPath == path }
                 ?? all.first { $0.display.caseInsensitiveCompare(path) == .orderedSame }
-            guard folder != nil else { throw MCPToolError("no folder matches \"\(path)\" — use a path from list_mailboxes") }
+            guard let resolved = folder else {
+                throw MCPToolError("no folder matches \"\(path)\" — use a path from list_mailboxes")
+            }
+            // A role folder is where mail LIVES, not a label. Labelling mail
+            // "Trash" or "Sent" would corrupt the state those folders encode,
+            // and "removing" the Inbox label would be a disguised archive.
+            if action != "move", resolved.common != nil {
+                throw MCPToolError("“\(resolved.display)” is a system folder (\(resolved.common!.rawValue)), "
+                                   + "not a label — use action \"move\", \"archive\" or \"trash\" instead")
+            }
         }
 
         for id in ids {
@@ -682,6 +702,14 @@ enum MCPTools {
             case "trash":       if wholeThread { state.trashThread(messageID: id) } else { state.trash(messageID: id) }
             case "move":        if wholeThread { state.moveThread(messageID: id, to: folder!) }
                                 else { state.move(messageID: id, to: folder!) }
+            // Labels are additive — the mail does not leave where it is.
+            case "add_to_folder":   if wholeThread { state.addToFolderForThread(messageID: id, folder: folder!) }
+                                else { state.addToFolder(messageID: id, folder: folder!) }
+            // TriageEngine refuses this per message when the label holds the
+            // only copy, and says so in the log — the agent gets a normal
+            // success line because the rest of the batch DID apply.
+            case "remove_from_folder": if wholeThread { state.removeFromFolderForThread(messageID: id, folder: folder!) }
+                                 else { state.removeFromFolder(messageID: id, folder: folder!) }
             case "flag":        state.setFlag(true, messageID: id)
             case "unflag":      state.setFlag(false, messageID: id)
             case "mark_read":   state.setUnread(false, messageID: id)
@@ -691,8 +719,13 @@ enum MCPTools {
             default: throw MCPToolError("unknown action: \(action)")
             }
         }
-        let unit = wholeThread && ["archive", "trash", "move"].contains(action)
+        let unit = wholeThread && ["archive", "trash", "move", "add_to_folder", "remove_from_folder"].contains(action)
             ? "conversation(s)" : "message(s)"
+        if action == "remove_from_folder" {
+            return "\(action): \(ids.count) \(unit) done — any message whose ONLY copy was in "
+                 + "“\(folder?.display ?? "")” was moved to the account's archive instead of "
+                 + "being deleted. The user can undo with ⌘Z in Vireo."
+        }
         return "\(action): \(ids.count) \(unit) done. The user can undo with ⌘Z in Vireo."
     }
 
@@ -702,9 +735,18 @@ enum MCPTools {
                 "id": account.id,
                 "address": account.address,
                 "unread_inbox": state.unreadCounter.accountUnread[account.id] ?? 0,
+                // Flat and depth-first (0.0.74) — a nested shape would break
+                // every existing consumer, so hierarchy rides along as
+                // `parent`/`depth` instead. `hidden` is honest about folders
+                // the sidebar isn't showing, which agents previously couldn't see.
                 "folders": state.folders(forAccountID: account.id).map { f -> [String: Any] in
-                    var row: [String: Any] = ["path": f.notmuchPath, "name": f.display]
+                    var row: [String: Any] = ["path": f.notmuchPath, "name": f.display,
+                                              "depth": f.depth]
                     if let role = f.common?.rawValue { row["role"] = role }
+                    if let parent = f.parentPath { row["parent"] = "\(f.accountMaildir)/\(parent)" }
+                    if state.isFolderHidden(accountID: account.id, relativePath: f.relativePath) {
+                        row["hidden"] = true
+                    }
                     return row
                 },
             ]
@@ -1292,15 +1334,28 @@ enum MCPTools {
 
         var warnings: [String] = []
         for action in workflow.actions {
-            if case .move(let folderName) = action {
-                let anyAccountHasIt = state.accounts.contains {
-                    state.workflowResolveFolder(named: folderName, accountMaildir: $0.maildir) != nil
-                }
-                if !anyAccountHasIt {
-                    warnings.append(folderName.contains("/")
-                        ? "no account has a folder named \"\(folderName)\", and nested folders aren't auto-created — the move will fail until one exists"
-                        : "no account has a folder named \"\(folderName)\" yet — it will be created in the receiving account the first time the workflow fires")
-                }
+            // The target of any folder-shaped action (0.0.74: labels too).
+            // `creates` is false for removeFromFolder — you cannot remove a label
+            // that doesn't exist, so a miss there is a real problem, not a
+            // "we'll make it on first fire".
+            let target: (name: String, verb: String, creates: Bool)?
+            switch action {
+            case .move(let f):        target = (f, "move", true)
+            case .addToFolder(let l):    target = (l, "label", true)
+            case .removeFromFolder(let l): target = (l, "label removal", false)
+            default:                  target = nil
+            }
+            guard let target else { continue }
+            let anyAccountHasIt = state.accounts.contains {
+                state.workflowResolveFolder(named: target.name, accountMaildir: $0.maildir) != nil
+            }
+            guard !anyAccountHasIt else { continue }
+            if !target.creates {
+                warnings.append("no account has a label named \"\(target.name)\" — the \(target.verb) will find nothing to do")
+            } else if target.name.contains("{{") && target.name.contains("/") {
+                warnings.append("\"\(target.name)\" is a templated nested name — nested folders are only auto-created from a name written in the workflow, so the \(target.verb) will fail until one exists")
+            } else {
+                warnings.append("no account has a folder named \"\(target.name)\" yet — it will be created in the receiving account the first time the workflow fires")
             }
         }
         let unauthorized = workflow.webhookHosts.filter { !state.authorizedWebhookHosts.contains($0) }
@@ -1690,8 +1745,14 @@ enum MCPTools {
         switch action {
         case "create":
             guard let name = args["name"] as? String, !name.isEmpty else { throw MCPToolError("name is required") }
-            state.folderStore.createFolder(in: account, named: name)
-            return json(["ok": true, "created": name, "note": "created locally and on the server (subscribed)"])
+            guard let path = FolderStore.validatedFolderPath(name) else {
+                throw MCPToolError("\"\(name)\" isn't a usable folder name — no empty path segments, \"..\", or the maildir names cur/new/tmp")
+            }
+            state.folderStore.createFolder(in: account, named: path)
+            return json(["ok": true, "created": path,
+                         "note": path.contains("/")
+                             ? "created locally and on the server (subscribed), nested under \(path.split(separator: "/").dropLast().joined(separator: "/"))"
+                             : "created locally and on the server (subscribed)"])
         case "rename":
             guard let name = args["name"] as? String, !name.isEmpty else { throw MCPToolError("name is required") }
             let folder = try resolveFolder()
@@ -1704,13 +1765,25 @@ enum MCPTools {
             }
             let folder = try resolveFolder()
             if action == "empty" {
+                // Non-recursive, matching what emptyMailbox actually expunges.
                 let count = await state.folderStore.folderMessageCount(folder)
                 state.folderStore.emptyFolder(folder)
-                return json(["ok": true, "emptied": folder.relativePath, "messages_removed": count])
+                return json(["ok": true, "emptied": folder.relativePath, "messages_removed": count,
+                             "note": "subfolders are not affected"])
             }
-            guard folder.common == nil else { throw MCPToolError("system folders can't be deleted") }
+            // DELETE takes the subtree, so the receipt has to count it that way.
+            let subfolders = state.folderStore.subfolderCount(folder, accountID: account.id)
+            let count = await state.folderStore.folderMessageCount(folder, recursive: true)
+            // A REDUNDANT, empty role folder is deletable; the one the account
+            // relies on is not. (The old `common == nil` guard refused both.)
+            if let refusal = FolderStore.deletionRefusal(
+                folder, in: state.folderStore.folders(forAccountID: account.id),
+                messageCount: count) {
+                throw MCPToolError(refusal)
+            }
             state.folderStore.deleteFolder(folder)
-            return json(["ok": true, "deleted": folder.relativePath])
+            return json(["ok": true, "deleted": folder.relativePath,
+                         "sub_labels_removed": subfolders, "messages_removed": count])
         default:
             throw MCPToolError("unknown action: \(action)")
         }

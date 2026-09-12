@@ -77,6 +77,17 @@ struct MessageActions {
     /// disable the one it is already in.
     var currentKind: MailKind? = nil
 
+    // MARK: - Labels (0.0.74)
+
+    /// The account in context has at least one CUSTOM folder, so there is
+    /// something to label with. False → the Label menu is hidden entirely
+    /// rather than opening onto nothing.
+    var userFoldersAvailable: Bool = false
+    /// The labels this message already carries (relativePaths), so the menu can
+    /// check them and offer removal. Resolved at menu-open time from the
+    /// message's files plus the pending `FolderMembershipOverlay`.
+    var currentFolders: [String] = []
+
     // MARK: - Collapses
 
     /// Drafts collapse to Edit / Discard + inspection: reply and triage verbs
@@ -199,6 +210,14 @@ struct MessageActions {
     }
 
     // MARK: - Count/scope-aware labels
+
+    // MARK: - Labels
+
+    /// The Label menu rides the triage cluster — so it collapses with it on
+    /// drafts and Fallen mail (an unsent draft has no server copy to label,
+    /// and vault-only mail has no live one).
+    var showsAddToFolder: Bool { showsTriage && userFoldersAvailable }
+    var addToFolderLabel: String { count > 1 ? "Add \(count) to Folder" : "Add to Folder" }
 
     var archiveLabel: String { count > 1 ? "Archive \(count)" : "Archive" }
     var trashLabel: String { count > 1 ? "Trash \(count)" : "Trash" }

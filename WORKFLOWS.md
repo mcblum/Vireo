@@ -336,7 +336,9 @@ v1 — all local, all built on existing verbs, plus one gated egress:
 
 | Action | Params | Notes |
 |---|---|---|
-| `move`       | `folder` | Account-relative folder name; real server-side move, undoable |
+| `move`       | `folder` | Account-relative folder name; real server-side move, undoable. Nested ("Work/Clients") allowed |
+| `addToFolder`   | `label` | APPLIES a label — the message gains a place and leaves nothing (Gmail semantics; it can carry several). `UID COPY`, undoable. Nested allowed |
+| `removeFromFolder`| `folder` | Removes it from ONE folder, leaving the others. **Never deletes mail:** when that folder holds the message's only copy, the message is MOVED to the account's archive (INBOX if it has none) instead of being expunged — the same thing Gmail does by keeping a copy in All Mail. The split is per message in `TriageEngine`, so UI, workflows and MCP all inherit it |
 | `archive`    | — | |
 | `trash`      | — | |
 | `markSpam`   | — | Trains bogofilter like a click. RULED 2026-07-12: a message the user explicitly marked NOT spam is skipped — receipt "markSpam: skipped — user marked not spam", no training — checked against both the `llm-user` tags and the durable verdict store; the guard lives at markSpam execution, so arrival, scheduled, reminder, retroactive apply, and manual runs all inherit it |
@@ -346,7 +348,17 @@ v1 — all local, all built on existing verbs, plus one gated egress:
 | `notify`     | `priority: timeSensitive/standard/quiet`, `sound` (default true) | The existing pipeline banner, templated body. One arrival tick that fires the same workflow's notify for N>1 messages posts ONE banner ("<subject> (+N more)", the pipeline shape); a lone match keeps full template rendering incl. the deferred `{{summary}}`. `sound` is the pipeline's independent toggle (§8 fidelity). |
 | `setReminder`| `after: "2h" / at: "18:00"` | Rides the reminder store |
 | `webhook`    | `url`, `method` (POST), `body` (templated), `headers?` | THE bridge to Slack/HA/ntfy/n8n itself. Per-host consent at enable; 10s timeout; failures logged, never retried into a storm (3 attempts, exponential, then drop + log) |
-| `llm` | `prompt` (templated), `fields?` (name → instruction, or `{instruction, oneOf: [allowed values]}`), `output?` (default `llm`), `gate?`, `model?`, `scope?` (`message`/`run`) | ONE call to the configured assistant engine (Settings ▸ Assistant — the API endpoint or, since 0.0.40, on-device Apple Intelligence; never any other endpoint). Outputs bind as `{{llm}}` / `{{llm.field}}` for LATER actions in the array — so move folders, tag names, notify/webhook bodies, and setReminder times can be model-directed; failure/timeout/budget-skip ⇒ empty outputs (fallback chains apply) and, with `gate`, remaining actions skip — fail closed. HARD RULE: a `move` folder templated from an llm output must name a `oneOf` (choice) field — the model cannot invent folders; same for `tag` names unless that action sets `freeform: true` (values sanitized to the tag charset). `scope: "run"` = digest synthesis: per-message prompt blocks collect (1,000 chars each, 25 max) and ONE call fires at end of run, binding into the batched notify body. 30s timeout. Consent + per-workflow daily call budget at enable time (§4.1); 25 calls/arrival tick, 20/retroactive apply. Every call audited (`llm-calls.jsonl` + activity log) |
+| `llm` | `prompt` (templated), `fields?` (name → instruction, or `{instruction, oneOf: [allowed values]}`), `output?` (default `llm`), `gate?`, `model?`, `scope?` (`message`/`run`) | ONE call to the configured assistant engine (Settings ▸ Assistant — the API endpoint or, since 0.0.40, on-device Apple Intelligence; never any other endpoint). Outputs bind as `{{llm}}` / `{{llm.field}}` for LATER actions in the array — so move folders, tag names, notify/webhook bodies, and setReminder times can be model-directed; failure/timeout/budget-skip ⇒ empty outputs (fallback chains apply) and, with `gate`, remaining actions skip — fail closed. HARD RULE: a `move` folder — or an `addToFolder`/`removeFromFolder` folder — templated from an llm output must name a `oneOf` (choice) field; the model cannot invent folders. Folder targets get NO `freeform` escape hatch of the kind `tag` has: a stray tag is recoverable, but a hallucinated folder name either conjures one server-side or resolves to a real one and expunges a copy of the message. `tag` names still allow `freeform: true` (values sanitized to the tag charset). `scope: "run"` = digest synthesis: per-message prompt blocks collect (1,000 chars each, 25 max) and ONE call fires at end of run, binding into the batched notify body. 30s timeout. Consent + per-workflow daily call budget at enable time (§4.1); 25 calls/arrival tick, 20/retroactive apply. Every call audited (`llm-calls.jsonl` + activity log) |
+
+**4.2 Auto-creating the target.** `move` and `addToFolder` create the folder in
+the receiving account when it is missing (local maildir + server CREATE +
+SUBSCRIBE; the queue's `[TRYCREATE]` path is the fallback if the op races
+ahead). Whether a NESTED name may be created depends on who chose it, not on
+its depth (`WorkflowFolderPolicy`): a **static, author-written** name creates
+at any depth — the user typed it into the editor — while a **templated** name
+creates only at top level, so a hallucinated `Q3/Clients/Acme` can't conjure a
+folder tree. `removeFromFolder` never creates anything; a miss is simply a label the
+message doesn't have, and the receipt says so.
 
 **4.1 `llm` consent & budget.** Approval is per workflow: enabling a workflow
 with llm actions asks once, plainly — what leaves (the fields the prompt
@@ -430,7 +442,7 @@ New tools (all behind the existing opt-in server + its auth token):
 | Tool | Does |
 |---|---|
 | `list_workflows`   | Full definitions + enabled/pending state + recent activity counts |
-| `upsert_workflow`  | Create/update. Validates schema, compiles the condition, resolves folder names, rejects unknown actions. **Created/updated workflows are DISABLED + pending-review** — the response says so and tells the agent to direct the user to Settings ▸ Workflows |
+| `upsert_workflow`  | Create/update. Validates schema, compiles the condition, resolves folder/label names (warning when none exists, and distinguishing "created on first fire" from "nothing to remove"), rejects unknown actions. **Created/updated workflows are DISABLED + pending-review** — the response says so and tells the agent to direct the user to Settings ▸ Workflows |
 | `delete_workflow`  | Only workflows with `source: "mcp"`; user-created ones refuse. Requires `confirm: true` — the user may have edited it since the agent created it (agents ask before destroying anything) |
 | `test_workflow`    | Dry-run: evaluates the SAME condition × trigger slice a real firing sees (`workflowMatchSelector`) and returns the true total match count, a daily histogram (last 7 days + older), a small sample (date/from/subject), and the static action plan. No side effects. The agent's self-check loop — same evaluation the UI preview pane (§7) renders. Works on enabled AND disabled workflows |
 | `apply_workflow`   | v1.5, rescoped 0.0.38: retroactive apply over a scoped slice of existing matches (§9 item 2, §6.1 below). Requires the workflow to be ENABLED already, an explicit `scope` (max_messages / newer_than_days / message_ids), **and `confirm: true`** — the user's explicit go-ahead relayed from conversation. Naming the scope is no longer the confirmation by itself |

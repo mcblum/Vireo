@@ -150,6 +150,20 @@ enum WorkflowLLM {
                 if let problem = modelSuppliedProblem(template: folder, what: "the move folder") {
                     return problem
                 }
+            // Labels get the SAME rule as a move, and there is no `freeform`
+            // escape hatch like `.tag` has. A stray tag is recoverable; a
+            // hallucinated label name either conjures a folder server-side
+            // (addToFolder auto-creates) or, worse, resolves to a real label and
+            // removeFromFolder expunges a copy of the message. Neither is a mistake
+            // the user can take back.
+            case let .addToFolder(label):
+                if let problem = modelSuppliedProblem(template: label, what: "the label") {
+                    return problem
+                }
+            case let .removeFromFolder(label):
+                if let problem = modelSuppliedProblem(template: label, what: "the label to remove") {
+                    return problem
+                }
             case let .tag(add, remove, freeform):
                 guard !freeform else { continue }
                 for name in add + remove {

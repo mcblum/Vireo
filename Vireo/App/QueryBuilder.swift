@@ -87,6 +87,16 @@ struct QueryBuilder {
             }
             return .folder(path)
         }
+        // A SYNTHETIC container (0.0.74): an IMAP `\Noselect` parent that holds
+        // subfolders but no maildir of its own, so there is nothing for
+        // `folder:` to match. `path:…/**` is recursive — "everything filed
+        // under Work" — which is the only honest reading of a row that has no
+        // mail of its own. A REAL parent deliberately stays non-recursive
+        // above: clicking "Work" in Gmail shows mail labelled Work, not
+        // Work/Clients.
+        if let sel = id, sel.hasPrefix("vfolder:") {
+            return .path(String(sel.dropFirst("vfolder:".count)))
+        }
         // A saved search: its stored query IS the mailbox (narrowed to the
         // inbox when the nest is marked Inbox Only — badges and Mark All as
         // Read must agree with what the list shows).

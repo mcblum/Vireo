@@ -117,18 +117,35 @@ final class NestNotifier {
         try? await UNUserNotificationCenter.current().add(request)
     }
 
-    /// A queued folder move failed server-side (missing/renamed folder,
-    /// connectivity, permissions). Unlike trash/spam, a move has no reconcile to
-    /// self-heal it — the mail is still in the Inbox, NOT where a rule or workflow
-    /// already reported it went. Staying silent here is exactly "said it worked
-    /// when it didn't", so tell the user.
-    static func postMoveFailed(count: Int, folder: String, account: String) async {
+    /// A queued folder move was ABANDONED: the server refused it outright
+    /// (missing/renamed folder, permissions), or the post-sync retry lane
+    /// (MoveRetryStore) exhausted its attempt/age caps. Transient network
+    /// failures no longer banner — they park and retry once the account's
+    /// channel syncs again (owner ruling 2026-09-05) — but a move Vireo is
+    /// giving up on must be said out loud: the mail is still in the Inbox,
+    /// NOT where a rule or workflow already reported it went, and staying
+    /// silent is exactly "said it worked when it didn't".
+    /// `noun` names the abandoned VERB (0.0.74): "move", "label", or
+    /// "label removal". A label that never landed must not report itself as a
+    /// failed move — the mail did not stay in the Inbox, it simply never gained
+    /// (or lost) the label.
+    static func postMoveFailed(count: Int, folder: String, account: String,
+                               noun verb: String = "move") async {
         guard await ReminderStore.ensureAuthorized() else { return }
         let content = UNMutableNotificationContent()
-        content.title = "Move failed"
         if !account.isEmpty { content.subtitle = account }
         let noun = count == 1 ? "message" : "messages"
-        content.body = "Couldn’t move \(count) \(noun) to “\(folder)”. They’re still in your Inbox."
+        switch verb {
+        case "label":
+            content.title = "Filing failed"
+            content.body = "Couldn’t add \(count) \(noun) to “\(folder)”. Nothing else changed."
+        case "label removal":
+            content.title = "Removal failed"
+            content.body = "Couldn’t remove \(count) \(noun) from “\(folder)”. They’re still in it."
+        default:
+            content.title = "Move failed"
+            content.body = "Couldn’t move \(count) \(noun) to “\(folder)”. They’re still in your Inbox."
+        }
         content.interruptionLevel = .active
         content.sound = .default
         content.categoryIdentifier = NotificationCategory.nestAlert

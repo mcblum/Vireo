@@ -45,7 +45,10 @@ final class SyncEngine: ObservableObject {
         /// periodic-maintenance pieces (contacts top-up, LSUB subscription
         /// reconcile) that belong on the timer's cadence, while the routing
         /// reconciles (spam/not-spam/restore/trash) run after EVERY pass.
-        var afterSync: @MainActor (_ scopedPass: Bool) async -> Void
+        /// `syncedOK` = the account maildirs whose channel succeeded THIS
+        /// pass — the folder-move retry lane's reachability signal (a parked
+        /// move only re-queues once its account's server answered a sync).
+        var afterSync: @MainActor (_ scopedPass: Bool, _ syncedOK: Set<String>) async -> Void
     }
 
     private let runner: MbsyncRunner
@@ -241,7 +244,7 @@ final class SyncEngine: ObservableObject {
                              : "sync: scoped INBOX pass (\(pulling.first?.address ?? "?")) completed OK")
             }
             activity.progress = nil
-            await hooks.afterSync(box != nil)
+            await hooks.afterSync(box != nil, Set(report.succeeded))
         } catch {
             indexer.cancel()
             let message = (error as? MbsyncRunner.SyncError).map { e -> String in

@@ -824,19 +824,32 @@ struct ReaderView: View {
                 VStack(alignment: .leading, spacing: 3) {
                     Text(m.subject.isEmpty ? "(no subject)" : m.subject)
                         .font(Theme.title).lineLimit(2)
-                    if let fid = selection.focusedMessageID,
-                       let idx = messages.firstIndex(where: { $0.id == fid }) {
-                        // Single-message view: offer a way back to the full thread.
-                        HStack(spacing: 8) {
+                    // The caption line under the subject — the message count
+                    // and the message's labels share it (0.0.74). FlowLayout so
+                    // a long label set wraps within the subject column instead
+                    // of pushing the header controls off the right edge.
+                    //
+                    // Gated so the line isn't rendered at all when it would be
+                    // empty: the VStack has spacing, so an empty row would add
+                    // a few points under every plain single-message subject.
+                    let hasCaption = selection.focusedMessageID != nil || count > 1
+                        || !state.messageActions(for: m).currentFolders.isEmpty
+                    if hasCaption {
+                    FlowLayout(spacing: 6) {
+                        if let fid = selection.focusedMessageID,
+                           let idx = messages.firstIndex(where: { $0.id == fid }) {
+                            // Single-message view: a way back to the full thread.
                             Button { selection.focusedMessageID = nil } label: {
                                 Label("Conversation", systemImage: "chevron.left").font(.caption)
                             }
                             .buttonStyle(.borderless).foregroundStyle(.tint)
                             Text("Message \(idx + 1) of \(count)")
                                 .font(.caption).foregroundStyle(.secondary)
+                        } else if count > 1 {
+                            Text("\(count) messages").font(.caption).foregroundStyle(.secondary)
                         }
-                    } else if count > 1 {
-                        Text("\(count) messages").font(.caption).foregroundStyle(.secondary)
+                        folderChips(m)
+                    }
                     }
                 }
                 Spacer()
@@ -906,6 +919,50 @@ struct ReaderView: View {
         let f = DateFormatter(); f.dateFormat = "MM/dd/yy, h:mm a"; return f
     }()
     static func fullDateString(_ d: Date) -> String { fullDateFormatter.string(from: d) }
+
+    /// The labels the open message carries (0.0.74) — inline under the subject,
+    /// beside the message count.
+    ///
+    /// NOT its own full-width band, and NOT folded into the summary strip
+    /// (which was the first instinct). The summary strip is assistant-gated —
+    /// `showsSummaryStrip` needs summaries configured AND enabled AND a
+    /// non-suspected-spam thread — so labels would vanish for anyone with the
+    /// assistant off, which has nothing to do with labels. Its constant height
+    /// is load-bearing too: it exists so the body doesn't jump as you arrow
+    /// through messages, and wrapping pills would reintroduce exactly that.
+    ///
+    /// The subject block is the real "about this message" surface, and it
+    /// already carries a secondary caption line ("3 messages"), so the chips
+    /// join that line for free — no new band, no new height.
+    @ViewBuilder private func folderChips(_ m: ParsedMessage) -> some View {
+        let actions = state.messageActions(for: m)
+        if !actions.currentFolders.isEmpty {
+            let all = state.userFolders(forMessageFiles: m.filenames)
+            ForEach(all.filter { actions.currentFolders.contains($0.relativePath) }) { folder in
+                // Same palette colour as the label's list pill, so a label is
+                // recognisable at a glance in both places (NestStyle.stableColor
+                // is derived from the path, so it never drifts between them).
+                TextPillButton(title: folder.leaf,
+                               tint: NestStyle.stableColor(for: folder.leaf),
+                               filled: true) {
+                    state.sidebarSelection = folder.id     // click → show that label
+                }
+                // The full path, so a subfolder's parent is legible without
+                // spelling "Work/Clients" into every chip.
+                .help(folder.display)
+                .contextMenu {
+                    // Always available: when this label holds the message's
+                    // only copy, TriageEngine moves the message to the
+                    // account's archive rather than expunging it, and the
+                    // toast says where it went. Not destructive, so no
+                    // destructive role.
+                    Button("Remove from Folder") {
+                        state.removeFromFolder(messageID: m.id, folder: folder)
+                    }
+                }
+            }
+        }
+    }
 
     /// Attachment chips under the header — wraps to multiple rows when needed.
     private var attachmentBar: some View {
@@ -1097,6 +1154,24 @@ struct ReaderView: View {
                     advancePastCurrent()
                 }
             }
+            // The reader is where REMOVAL lives: it holds the real message, so
+            // its files can answer the last-copy question the list can't.
+            // Labelling never advances past the message — the mail didn't go
+            // anywhere, and jumping away would misreport what just happened.
+            let labelActions = state.messageActions(for: m)
+            if labelActions.showsAddToFolder {
+                Menu(focused ? "Add Message to Folder" : "Add Thread to Folder") {
+                    AddToFolderItems(state: state,
+                               accountMaildirs: MessageFolders.locations(files: m.filenames).map(\.accountMaildir),
+                               current: Set(labelActions.currentFolders)) { folder in
+                        if focused { state.addToFolder(messageID: m.id, folder: folder) }
+                        else { state.addToFolderForThread(messageID: m.id, folder: folder) }
+                    } onRemove: { folder in
+                        if focused { state.removeFromFolder(messageID: m.id, folder: folder) }
+                        else { state.removeFromFolderForThread(messageID: m.id, folder: folder) }
+                    }
+                }
+            }
             // Change Flock — correct the assistant's mail-kind for this message; the
             // nested "Always File … Here" pins the sender. Assistant-only.
             let flockActions = state.messageActions(for: m)
@@ -1229,6 +1304,23 @@ struct ReaderView: View {
                     if focused { state.move(messageID: m.id, to: folder) }
                     else { state.moveThread(messageID: m.id, to: folder) }
                     advancePastCurrent()
+                }
+            }
+            // Beside Move, and deliberately NOT followed by advancePastCurrent:
+            // a labelled message stays exactly where it is.
+            let toolbarLabels = state.messageActions(for: m)
+            if toolbarLabels.showsAddToFolder {
+                TriageMenu(systemName: "tag",
+                           help: focused ? "Add message to a folder" : "Add thread to a folder") {
+                    AddToFolderItems(state: state,
+                               accountMaildirs: MessageFolders.locations(files: m.filenames).map(\.accountMaildir),
+                               current: Set(toolbarLabels.currentFolders)) { folder in
+                        if focused { state.addToFolder(messageID: m.id, folder: folder) }
+                        else { state.addToFolderForThread(messageID: m.id, folder: folder) }
+                    } onRemove: { folder in
+                        if focused { state.removeFromFolder(messageID: m.id, folder: folder) }
+                        else { state.removeFromFolderForThread(messageID: m.id, folder: folder) }
+                    }
                 }
             }
             // Conversation view → act on the whole thread; a focused sub-message →

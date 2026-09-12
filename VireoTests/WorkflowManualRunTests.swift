@@ -42,7 +42,7 @@ final class WorkflowManualRunEligibilityTests: XCTestCase {
         // ...and via an unknown action type — either parks it, either way it's
         // never offered (running what we can't faithfully execute is the one
         // thing needsNewerVireo exists to prevent).
-        let unknownAction = workflow(name: "Future action", actions: [.unknown(type: "llmSummarize")])
+        let unknownAction = workflow(name: "Future action", actions: [.unknown(type: "llmSummarize", raw: nil)])
         XCTAssertTrue(unknownAction.needsNewerVireo)
         XCTAssertTrue(AppState.eligibleForManualRun([unknownTrigger, unknownAction]).isEmpty)
     }

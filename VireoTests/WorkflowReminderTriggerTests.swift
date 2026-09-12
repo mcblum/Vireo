@@ -25,7 +25,7 @@ final class WorkflowReminderTriggerEligibilityTests: XCTestCase {
         let good = workflow(name: "Escalation")
         let disabled = workflow(name: "Disabled", enabled: false)
         let otherTrigger = workflow(name: "Nightly sweep", trigger: .scheduled)
-        let parked = workflow(name: "Future action", actions: [.unknown(type: "llmSummarize")])
+        let parked = workflow(name: "Future action", actions: [.unknown(type: "llmSummarize", raw: nil)])
         let result = AppState.activeReminderWorkflows([good, disabled, otherTrigger, parked])
         XCTAssertEqual(result.map(\.name), ["Escalation"])
     }

@@ -363,6 +363,13 @@ enum WorkflowLLMScope: String, Hashable {
 /// never run).
 enum WorkflowAction: Hashable, Codable {
     case move(folder: String)
+    /// APPLY a label (0.0.74): the message GAINS a place without leaving the
+    /// one it has — the difference from `.move`, which relocates it. Account-
+    /// relative label path, nested allowed ("Work/Clients").
+    case addToFolder(label: String)
+    /// REMOVE a label: expunge that one copy. Refused by
+    /// `TriageEngine.removeFromFolder` when it would take the message's last copy.
+    case removeFromFolder(label: String)
     case archive
     case trash
     case markSpam
@@ -391,10 +398,18 @@ enum WorkflowAction: Hashable, Codable {
     /// `scope` is per-message or per-run (§ digest synthesis).
     case llm(prompt: String, fields: [WorkflowLLMField], output: String,
              gate: String?, model: String, scope: WorkflowLLMScope)
-    case unknown(type: String)
+    /// An action this build doesn't know — a config written by a NEWER Vireo.
+    ///
+    /// `raw` carries the original JSON object verbatim so re-encoding is
+    /// lossless. Without it `{"type":"addToFolder","label":"Work"}` would come
+    /// back out as `{"type":"addToFolder"}` and the label would be destroyed by
+    /// the very mechanism meant to preserve it — silently degrading a config
+    /// every time an older build opened it. (Latent since `.unknown` was
+    /// introduced; 0.0.74's parameterised actions are the first to trip it.)
+    case unknown(type: String, raw: JSONValue?)
 
     enum CodingKeys: String, CodingKey {
-        case type, folder, add, remove, freeform, priority, body, sound, after, at, url, method, headers
+        case type, folder, label, add, remove, freeform, priority, body, sound, after, at, url, method, headers
         case prompt, fields, output, gate, model, scope
     }
 
@@ -439,6 +454,10 @@ enum WorkflowAction: Hashable, Codable {
         switch type {
         case "move":
             self = .move(folder: try c.decodeIfPresent(String.self, forKey: .folder) ?? "")
+        case "addToFolder":
+            self = .addToFolder(label: try c.decodeIfPresent(String.self, forKey: .label) ?? "")
+        case "removeFromFolder":
+            self = .removeFromFolder(label: try c.decodeIfPresent(String.self, forKey: .label) ?? "")
         case "archive":  self = .archive
         case "trash":    self = .trash
         case "markSpam": self = .markSpam
@@ -477,7 +496,7 @@ enum WorkflowAction: Hashable, Codable {
                         model: try c.decodeIfPresent(String.self, forKey: .model) ?? "",
                         scope: WorkflowLLMScope(rawValue: try c.decodeIfPresent(String.self, forKey: .scope) ?? "message") ?? .message)
         default:
-            self = .unknown(type: type)
+            self = .unknown(type: type, raw: try? JSONValue(from: decoder))
         }
     }
 
@@ -487,6 +506,14 @@ enum WorkflowAction: Hashable, Codable {
         case let .move(folder):
             try c.encode("move", forKey: .type)
             try c.encode(folder, forKey: .folder)
+        // `label` is always encoded (like move's `folder`): the sparse rule is
+        // about OPTIONAL keys, and an action without its target is meaningless.
+        case let .addToFolder(label):
+            try c.encode("addToFolder", forKey: .type)
+            try c.encode(label, forKey: .label)
+        case let .removeFromFolder(label):
+            try c.encode("removeFromFolder", forKey: .type)
+            try c.encode(label, forKey: .label)
         case .archive:  try c.encode("archive", forKey: .type)
         case .trash:    try c.encode("trash", forKey: .type)
         case .markSpam: try c.encode("markSpam", forKey: .type)
@@ -525,8 +552,14 @@ enum WorkflowAction: Hashable, Codable {
             try c.encodeIfPresent(gate, forKey: .gate)
             if !model.isEmpty { try c.encode(model, forKey: .model) }
             if scope != .message { try c.encode(scope.rawValue, forKey: .scope) }
-        case let .unknown(type):
-            try c.encode(type, forKey: .type)
+        case let .unknown(type, raw):
+            // Re-emit the original object untouched when we have it, so a
+            // round-trip through an older build preserves every parameter.
+            if let raw, case .object = raw {
+                try raw.encode(to: encoder)
+            } else {
+                try c.encode(type, forKey: .type)
+            }
         }
     }
 
@@ -535,6 +568,8 @@ enum WorkflowAction: Hashable, Codable {
     var summary: String {
         switch self {
         case let .move(folder):       return "move to \(folder)"
+        case let .addToFolder(folder):   return "add to \(folder)"
+        case let .removeFromFolder(folder): return "remove from \(folder)"
         case .archive:                return "archive"
         case .trash:                  return "trash"
         case .markSpam:               return "mark as spam"

@@ -120,6 +120,32 @@ actor IMAPClient {
     /// no hierarchy.
     private var probedDelimiter: String??
 
+    /// The server's advertised capabilities, probed once per instance.
+    /// Load-bearing for `removeFrom` (0.0.74): removing a label expunges ONE
+    /// message from ONE mailbox, which is only safe with RFC 4315 `UID EXPUNGE`
+    /// — a bare `EXPUNGE` would also drop every OTHER `\Deleted` message in
+    /// that mailbox. Same instance-cache shape as `probedDelimiter`.
+    private var probedCapabilities: Set<String>?
+
+    private func capabilities() async -> Set<String> {
+        if let probedCapabilities { return probedCapabilities }
+        guard let lines = try? await run("CAPABILITY") else { return [] }   // transient: don't cache
+        let caps = Self.capabilities(fromLines: lines)
+        probedCapabilities = caps
+        return caps
+    }
+
+    /// Pure parse of the `* CAPABILITY …` untagged response — unit-tested.
+    nonisolated static func capabilities(fromLines lines: [String]) -> Set<String> {
+        var out: Set<String> = []
+        for line in lines where line.hasPrefix("*") {
+            let parts = line.split(separator: " ").map { $0.uppercased() }
+            guard parts.count > 1, parts[1] == "CAPABILITY" else { continue }
+            out.formUnion(parts.dropFirst(2))
+        }
+        return out
+    }
+
     private func serverDelimiter() async -> String? {
         if case .some(let cached) = probedDelimiter { return cached }
         // A failed probe (dead connection) is transient — don't cache it.
@@ -219,6 +245,75 @@ actor IMAPClient {
         let connection = try await openSession(username: username, auth: auth)
         defer { connection.cancel(); conn = nil; buffer.removeAll(); tagSeq = 0 }
         return try await moveLocations(locations, to: destination, stampingJunk: stampingJunk)
+    }
+
+    // MARK: - Labels (0.0.74)
+
+    /// APPLY A LABEL: `UID COPY` the messages into `destination`, leaving every
+    /// source copy exactly where it is. That second copy IS the label — it is
+    /// how Gmail's IMAP surface represents one message wearing two labels, and
+    /// notmuch already folds the copies back into one message by Message-ID.
+    ///
+    /// Shares `move`'s whole machinery: the same per-source-folder SELECT, the
+    /// same Message-ID→UID resolution, the same hierarchy-delimiter mapping (so
+    /// a nested "Work/Clients" works), and the same `[TRYCREATE]`
+    /// create-and-retry — so labelling into a brand-new label just works.
+    /// Returns the locations the server definitively didn't have.
+    @discardableResult
+    func copy(locations: [(folder: String, messageID: String)],
+              toMailbox destination: String, username: String,
+              auth: SMTPClient.Auth) async throws -> [(folder: String, messageID: String)] {
+        guard !locations.isEmpty, !destination.isEmpty else { return [] }
+        let connection = try await openSession(username: username, auth: auth)
+        defer { connection.cancel(); conn = nil; buffer.removeAll(); tagSeq = 0 }
+        return try await moveLocations(locations, to: destination, mode: .copy)
+    }
+
+    /// REMOVE A LABEL: expunge the messages from `mailbox` only, leaving every
+    /// other copy untouched.
+    ///
+    /// **Gated on RFC 4315 UIDPLUS, and the gate is not optional.** Without
+    /// `UID EXPUNGE` the only alternative is a bare `EXPUNGE`, which would also
+    /// destroy every OTHER `\Deleted` message in that mailbox — someone else's
+    /// mail, for our operation. Falling back to "leave it flagged and let
+    /// mbsync sort it out" is no better: a message flagged deleted but not
+    /// expunged is invisible here and still unread on the phone, which is the
+    /// exact split-brain SingleInstanceLock exists to prevent. So an unsupported
+    /// server gets a PERMANENT error — `MoveRetryStore.isRetryable` reads
+    /// `.auth` as permanent, so it banners at once instead of retrying forever.
+    /// Gmail, Fastmail and Dovecot all advertise UIDPLUS.
+    ///
+    /// Returns the Message-IDs the server didn't have in that mailbox (already
+    /// unlabelled elsewhere) — a fact about server state, not a guess.
+    @discardableResult
+    func removeFrom(mailbox: String, messageIDs: [String], username: String,
+                    auth: SMTPClient.Auth) async throws -> [String] {
+        guard !messageIDs.isEmpty, !mailbox.isEmpty else { return [] }
+        let connection = try await openSession(username: username, auth: auth)
+        defer { connection.cancel(); conn = nil; buffer.removeAll(); tagSeq = 0 }
+        guard await capabilities().contains("UIDPLUS") else {
+            throw IMAPError.auth("server does not support UID EXPUNGE (RFC 4315 UIDPLUS) — "
+                                 + "removing one label would risk expunging other deleted mail in “\(mailbox)”")
+        }
+        try await run("SELECT \(quote(await serverMailboxName(mailbox)))")
+        var uids: [String] = []
+        var unresolved: [String] = []
+        for messageID in messageIDs {
+            if let uid = try await uid(forMessageID: messageID) { uids.append(uid) }
+            else { unresolved.append(messageID) }
+        }
+        guard !uids.isEmpty else { return unresolved }
+        for command in Self.folderRemoveCommands(uidSet: uids.joined(separator: ",")) {
+            try await run(command)
+        }
+        return unresolved
+    }
+
+    /// The wire commands a label removal issues, extracted like
+    /// `junkStoreCommands` so they are pinned by tests without a live server.
+    nonisolated static func folderRemoveCommands(uidSet: String) -> [String] {
+        ["UID STORE \(uidSet) +FLAGS (\\Deleted)",
+         "UID EXPUNGE \(uidSet)"]
     }
 
     /// IMAP has no standard "report spam" verb. `$Junk` / `$NotJunk` (RFC 5788
@@ -339,7 +434,8 @@ actor IMAPClient {
     @discardableResult
     private func moveLocations(_ locations: [(folder: String, messageID: String)],
                                to destination: String,
-                               stampingJunk: JunkKeyword? = nil) async throws -> [(folder: String, messageID: String)] {
+                               stampingJunk: JunkKeyword? = nil,
+                               mode: RelocateMode = .move) async throws -> [(folder: String, messageID: String)] {
         var unresolved: [(folder: String, messageID: String)] = []
         var destinationEnsured = false   // CREATE the destination at most once, lazily on [TRYCREATE]
         let dest = await serverMailboxName(destination)
@@ -374,7 +470,7 @@ actor IMAPClient {
                 }
             }
             do {
-                try await moveOrCopy(set, to: dest)
+                try await relocate(set, to: dest, mode: mode)
             } catch {
                 // The server rejected the move because the destination mailbox
                 // doesn't exist (`NO [TRYCREATE]`). The RFC 3501 idiom is exactly
@@ -385,7 +481,7 @@ actor IMAPClient {
                 try await run("CREATE \(quote(dest))")
                 try? await run("SUBSCRIBE \(quote(dest))")   // so LSUB-filtering clients see it
                 destinationEnsured = true
-                try await moveOrCopy(set, to: dest)
+                try await relocate(set, to: dest, mode: mode)
             }
         }
         return unresolved
@@ -405,6 +501,21 @@ actor IMAPClient {
             try await run("UID COPY \(set) \(quote(destination))")
             try await run("UID STORE \(set) +FLAGS (\\Deleted)")
             try? await run("UID EXPUNGE \(set)")
+        }
+    }
+
+    /// What a relocation does to the SOURCE copy.
+    ///
+    /// This is the whole difference between "move to folder" and "apply label"
+    /// (0.0.74). Gmail models a label as a second copy of the same message, so
+    /// adding one is a COPY that leaves the original exactly where it is; a
+    /// move is a COPY that then removes it.
+    enum RelocateMode { case move, copy }
+
+    private func relocate(_ set: String, to destination: String, mode: RelocateMode) async throws {
+        switch mode {
+        case .move: try await moveOrCopy(set, to: destination)
+        case .copy: try await run("UID COPY \(set) \(quote(destination))")
         }
     }
 

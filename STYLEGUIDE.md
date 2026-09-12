@@ -99,7 +99,7 @@ here first.
 | **`TriageButton`** | `UI/TriageButton.swift` | **Compact icon actions in a tight cluster** (message triage; the reader's right-side icon row). |
 | **`TriageMenu`** | `UI/TriageButton.swift` | A **pull-down with the `TriageButton` contract** (same faint chip, hover deepen, hand cursor) so a menu sits flush in a triage cluster (reader toolbar folding, `CalendarInviteCard` RSVP change). Gotcha baked in: the menu's `.tint` must match `activeTint`. |
 | **`FilterChip`** | `UI/FilterChip.swift` | A **toggleable pill** (icon + label) for filters. |
-| **`TextPillButton`** | `UI/TextPillButton.swift` | A **small text pill action** (filled/unfilled variants) — RSVP rows, toasts, settings. |
+| **`TextPillButton`** | `UI/TextPillButton.swift` | A **small text pill action** (filled/unfilled variants) — RSVP rows, toasts, settings, and the reader's **label chips** (0.0.74). |
 | **`HoverLinkText`** | `UI/HoverLinkText.swift` | An **inline text link** — plain text, no fill/chip; hover = underline + hand cursor. |
 
 **`HoverIconButton`** — configurable size (default 34×32), `RoundedRectangle`
@@ -283,6 +283,56 @@ attachment bar (the card IS that attachment's presentation; an unparseable
 .ics keeps its chip as the fallback). The message LIST marks event-bearing
 rows with a small `.caption2` `.secondary` `calendar` glyph beside the
 paperclip, driven by the `event` tag (post-index retag pass).
+
+
+### Folders (0.0.74) — nesting, membership chips
+
+Gmail labels are IMAP folders, so they reuse the folder vocabulary rather than
+inventing one.
+
+- **Sidebar nesting.** `SidebarRow` already carries `indent` and a trailing
+  chevron, so the folder tree needs no new component: indent by
+  `depth * Theme.sidebarMemberIndent`, chevron on any row with children, click
+  both selects and toggles — the account-group / nest-group behavior, so
+  adjacent sections read identically. A **synthetic parent** (an IMAP
+  `\Noselect` container with no maildir of its own) keeps the plain `folder`
+  glyph and offers only Expand/Collapse and New Subfolder.
+- **Folder-membership pills are COLOURED**, from `NestStyle.palette` (the appearance-aware
+  7-colour set Nests already use), tinted 0.22 behind the leaf name. Two grey
+  treatments were tried and both read as invisible on a dark row — a 9pt
+  capsule has too little area for a subtle tint. This is not a new exception to
+  the one-accent rule: Nests, the other user-created organisational object,
+  already carry per-object palette colours. The colour comes from
+  `NestStyle.stableColor(for:)` — an FNV hash of the label path, NOT
+  `hashValue` (Swift seeds that per process, so a folder would change colour on
+  every relaunch) — so nothing needs configuring and a folder looks the same in
+  the list and the reader. On a SELECTED row the accent fill owns the colour,
+  so the pill goes white-on-white rather than fighting it.
+- **Only user folders take membership.** `MailFolder.isUserFolder` is the single
+  definition: not a role folder (Inbox/Sent/Trash/… are where mail LIVES), and
+  not the provider's namespace. That second test is a PREFIX match on
+  `[Gmail]`/`[Google Mail]`, which catches malformed siblings like
+  `[Gmail]Trash` — and is deliberately not "starts with a bracket", because
+  `[Notion]` is a real user folder. It also excludes role-NAMED folders that
+  never claimed a role: servers with an INBOX. namespace put their real
+  Trash/Sent/Drafts under `INBOX/`, and those are server machinery, not
+  labels. Keyed on the LEAF, so a genuine `INBOX/Receipts` still works.
+- **The reader's membership chips.** Under `metadataBox`, styled exactly like
+  `attachmentBar` (`FlowLayout`, `Theme.gutter`/10 padding,
+  `secondary.opacity(0.04)`), rendered ONLY when the message carries a label —
+  most mail carries none, and a new band starts from "no". Chips are
+  **unfilled `TextPillButton`s**, not a new `LabelChip`: that component is
+  already caption-medium text in a capsule with the hover fill and pointing
+  hand, so a second one would be duplication. The chip shows the **leaf**, its
+  tooltip the full path; removal is on its **context menu** (the most specific
+  menu wins) rather than a hover ⨯ — that would mean growing a new affordance
+  on a shared component for one caller. If hover-⨯ is ever wanted, add it as an
+  optional trailing affordance ON `TextPillButton`, used everywhere.
+- **Removal is always offered.** There is no disabled state and no copy-count
+  concept in the UI: when unlabelling would expunge a message's only copy,
+  `TriageEngine` moves the message to the archive instead. The undo toast
+  carries the disclosure ("Removed label Receipts · moved to Archive") — the
+  one place it belongs, since it is only interesting for the seconds after.
 
 ---
 

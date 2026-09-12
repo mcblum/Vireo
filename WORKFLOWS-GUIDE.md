@@ -71,7 +71,9 @@ training, and the activity log all keep working:
 
 | Action | What it does |
 |---|---|
-| Move to folder | Real server-side move, undoable |
+| Move to folder | Real server-side move, undoable. Use a slash for a sub-folder: `Work/Clients` |
+| Add to folder | Files the message in a folder **without moving it** — it stays in the Inbox (or wherever it is) and gains a second home. One message can be in several folders at once; this is what Gmail calls a label |
+| Remove from folder | Takes it out of one folder and leaves the rest. It never loses a message: if that folder was the only place a message lived, it moves to Archive instead of vanishing, and the undo toast tells you |
 | Archive / Trash / Mark spam / Mark read / Flag | The usual triage verbs — mark spam trains the filter like a click |
 | Add/remove tags | Power-user notmuch tags — feeds Nests and searches |
 | Notify | Posts a Vireo notification, with your template rendered in |

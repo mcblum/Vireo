@@ -21,7 +21,7 @@ final class ScopedSyncTests: XCTestCase {
             prepareCredentials: { _, _ in },
             vaultPass: { _ in },
             indexNewMail: { },
-            afterSync: { _ in }))
+            afterSync: { _, _ in }))
     }
 
     // MARK: - Invocation golden

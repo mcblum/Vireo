@@ -13,9 +13,12 @@ import Foundation
 /// its tag commits, `.undone` un-veils, query changes clear) is unchanged.
 ///
 /// Scope rules, deliberate:
-///  - every `.outcome` kind veils — archived / trashed / moved all REMOVE
-///    mail from the view it's sitting in (the kinds are defined as "a message
-///    left the inbox another way"),
+///  - an `.outcome` veils only when the message actually LEFT the view —
+///    archived / trashed / moved always do. **Labelling does not** (0.0.74):
+///    applying a label is additive, so a labelled row must stay exactly where
+///    it is. Removing a label empties the view only when the view IS that
+///    label. `Outcome.removesRow(fromFolderPath:)` owns that decision so no
+///    caller branches on the kind itself,
 ///  - a spam decision veils only when it IS spam — not-spam restores
 ///    visibility, never removes it,
 ///  - `.undone` is the caller's separate un-veil path, `.purged` flows
@@ -26,10 +29,14 @@ import Foundation
 /// thread's top message id): a sub-message acted on alone doesn't hide its
 /// parent row — the row still has mail in the view; the reload settles it.
 enum ListEventVeil {
-    static func rowIDs(for event: MailEvent, displayedRowIDs: [String]) -> [String] {
+    /// `viewingFolderPath` is the notmuch path of the folder currently on
+    /// screen, when the view IS a folder — only a label removal needs it.
+    static func rowIDs(for event: MailEvent, displayedRowIDs: [String],
+                       viewingFolderPath: String? = nil) -> [String] {
         let acted: Set<String>
         switch event {
         case .outcome(let outcome):
+            guard outcome.removesRow(fromFolderPath: viewingFolderPath) else { return [] }
             acted = Set(outcome.messageIDs)
         case .spamDecision(let messageIDs, _, let isSpam, _, _) where isSpam:
             acted = Set(messageIDs)

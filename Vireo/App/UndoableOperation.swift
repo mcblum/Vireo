@@ -31,11 +31,17 @@ struct UndoableOperation: Identifiable, Equatable {
     /// 0.0.39 sender rules) — the inverse retracts them, so a mis-click + ⌘Z
     /// can't leave a permanent auto-filing rule behind.
     var ruledSenders: [String]
+    /// Label add/remove to reverse (0.0.74). `MoveBack` doesn't fit — a label
+    /// has no from/to, only a folder that gained or lost a copy — so the
+    /// inverse carries its own payload and `applyInverse` enqueues the
+    /// opposite intent. Before the drain that cancels the pair outright and
+    /// the network never hears about either.
+    var folderChanges: [FolderChange]
 
     init(id: UUID, kind: Kind, messageIDs: [String], moves: [MoveBack],
          unreadMessageIDs: [String], destinationName: String?,
          groupID: UUID? = nil, groupLabel: String? = nil,
-         ruledSenders: [String] = []) {
+         ruledSenders: [String] = [], folderChanges: [FolderChange] = []) {
         self.id = id
         self.kind = kind
         self.messageIDs = messageIDs
@@ -45,9 +51,13 @@ struct UndoableOperation: Identifiable, Equatable {
         self.groupID = groupID
         self.groupLabel = groupLabel
         self.ruledSenders = ruledSenders
+        self.folderChanges = folderChanges
     }
 
-    enum Kind: Equatable { case trash, archive, move, markSpam, markNotSpam }
+    enum Kind: Equatable { case trash, archive, move, markSpam, markNotSpam, addToFolder, removeFromFolder }
+
+    /// One label applied to (or removed from) a set of messages in one account.
+    struct FolderChange: Equatable { let accountMaildir, folder: String; let messageIDs: [String] }
 
     /// Fold another same-kind op from the same group into this entry.
     mutating func merge(_ other: UndoableOperation) {
@@ -55,6 +65,7 @@ struct UndoableOperation: Identifiable, Equatable {
         moves += other.moves
         unreadMessageIDs += other.unreadMessageIDs.filter { !unreadMessageIDs.contains($0) }
         ruledSenders += other.ruledSenders.filter { !ruledSenders.contains($0) }
+        folderChanges += other.folderChanges
     }
 
     /// A batch of messages to move on the server from one folder to another, within one
@@ -72,6 +83,8 @@ struct UndoableOperation: Identifiable, Equatable {
         case .move:        return "Move"
         case .markSpam:    return "Mark as Spam"
         case .markNotSpam: return "Mark as Not Spam"
+        case .addToFolder:    return "Add to Folder"
+        case .removeFromFolder: return "Remove from Folder"
         }
     }
 
@@ -83,6 +96,16 @@ struct UndoableOperation: Identifiable, Equatable {
         case .move:        return destinationName.map { "Moved to \($0)" } ?? "Conversation moved"
         case .markSpam:    return "Marked as spam"
         case .markNotSpam: return "Marked as not spam"
+        case .addToFolder:    return destinationName.map { "Added to \($0)" } ?? "Added to folder"
+        case .removeFromFolder:
+            let base = destinationName.map { "Removed from \($0)" } ?? "Removed from folder"
+            // A non-empty `moves` means the label held the message's only copy,
+            // so the removal was carried out as a MOVE. Say where it went —
+            // otherwise someone goes looking for it in the label and finds
+            // nothing (ops never end in silence).
+            guard let landed = moves.first?.from else { return base }
+            let leaf = landed.split(separator: "/").last.map(String.init) ?? landed
+            return "\(base) · moved to \(leaf)"
         }
     }
 }

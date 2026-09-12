@@ -86,6 +86,39 @@ struct MessageListView: View {
     // underlying data changes (recompute()) — never on selection.
     @State private var displayedCache: [ThreadSummary] = []
     @State private var verdictsCache: [String: AssistantBadge] = [:]
+
+    /// The account(s) a right-click target set lives in, for scoping the Label
+    /// menu (0.0.74).
+    ///
+    /// In a unified view the sidebar names no account and a ThreadSummary
+    /// carries none, so this reads the background-built `FolderMembershipIndex`, which
+    /// maps every thread to its account. Falls back to the sidebar context
+    /// (an account or folder view) and then to nothing — which lets the menu
+    /// show every account rather than guessing wrong.
+    private func folderAccounts(for targets: [ThreadSummary]) -> [String] {
+        let resolved = Set(targets.flatMap { state.membershipIndex.accounts(forThreadID: $0.threadID) })
+        if !resolved.isEmpty { return resolved.sorted() }
+        return [state.accountMaildirInContext].compactMap { $0 }
+    }
+
+    /// threadID → label leaf names for the row pills (0.0.74). Built once per
+    /// render from the background-built `FolderMembershipIndex`, with the pending
+    /// `FolderMembershipOverlay` applied so a just-applied label shows on the next frame
+    /// instead of after the next sync. Only threads that actually carry a
+    /// label appear, so the common case is an empty map and a cheap lookup.
+    private var foldersByThread: [String: [String]] {
+        let index = state.membershipIndex
+        guard !index.byThread.isEmpty || !state.membershipOverlay.pending.isEmpty else { return [:] }
+        let all = state.accounts.flatMap { state.folders(forAccountID: $0.id) }
+        var out: [String: [String]] = [:]
+        for thread in displayedThreads {
+            let folders = index.labels(forThreadID: thread.threadID,
+                                       messageID: thread.topMessageID,
+                                       overlay: state.membershipOverlay, all: all)
+            if !folders.isEmpty { out[thread.threadID] = folders.map(\.leaf) }
+        }
+        return out
+    }
     @State private var messageCountCache = 0
     @State private var listVersion = 0   // bumps only when the cached data changes; ThreadList is Equatable on this
     @State private var badgeVersion = 0  // bumps when verdict badges change → reload visible rows, not a full rebuild
@@ -251,6 +284,7 @@ struct MessageListView: View {
                     reminders: reminderIDs,
                     flags: state.optimisticFlagState,
                     pops: pops,
+                    foldersByThread: foldersByThread,
                     version: listVersion,
                     badgeVersion: badgeVersion,
                     // Every state renders a preview line now (AI summary when
@@ -452,8 +486,13 @@ struct MessageListView: View {
             // reminder pipelines — hides its rows NOW instead of waiting for
             // the next full re-query. Keypress paths already veiled at click
             // time, so their echo finds no displayed rows (policy-pinned).
-            let hits = Set(ListEventVeil.rowIDs(for: event,
-                                                displayedRowIDs: displayedThreads.map(\.id)))
+            let hits = Set(ListEventVeil.rowIDs(
+                for: event,
+                displayedRowIDs: displayedThreads.map(\.id),
+                // A label removal only empties the row when the view IS that
+                // label — the selection already names which folder that is.
+                viewingFolderPath: state.sidebarSelection
+                    .flatMap { $0.hasPrefix("folder:") ? String($0.dropFirst("folder:".count)) : nil }))
             guard !hits.isEmpty else { return }
             let rows = displayedThreads.filter { hits.contains($0.id) }
             if rows.contains(where: { selection.selectedMessageIDs.contains($0.id) }) {
@@ -1125,7 +1164,7 @@ struct MessageListView: View {
 
     // MARK: - Triage actions
 
-    private enum Action { case archive, trash, restore, restoreFromFallen, restoreFromFallenToOriginal, move(MailFolder), markSpam, notSpam, toggleFlag, toggleUnread, setUnread(Bool), reply, replyAll, forward, snooze(Date), remind(Date) }
+    private enum Action { case archive, trash, restore, restoreFromFallen, restoreFromFallenToOriginal, move(MailFolder), addToFolder(MailFolder), removeFromFolder(MailFolder), markSpam, notSpam, toggleFlag, toggleUnread, setUnread(Bool), reply, replyAll, forward, snooze(Date), remind(Date) }
 
     /// Run a triage verb on one or more threads (a single row, the whole
     /// selection, or a right-click target set). For actions that remove threads
@@ -1161,6 +1200,13 @@ struct MessageListView: View {
         case .move(let folder):
             dismiss(targets)
             state.move(targets, to: folder)
+        // Labels do NOT dismiss: the mail is still in this view — it just
+        // gained (or lost) a label. Dismissing would be the same bug the
+        // ListEventVeil fix exists to prevent, one layer up.
+        case .addToFolder(let folder):
+            state.addToFolder(targets, folder: folder)
+        case .removeFromFolder(let folder):
+            state.removeFromFolder(targets, folder: folder)
         case .markSpam:
             dismiss(targets)
             state.markSpam(targets)
@@ -1487,6 +1533,26 @@ struct MessageListView: View {
             MoveToFolderItems(state: state) { folder in perform(.move(folder), on: targets) }
         } label: {
             Label(actions.moveLabel, systemImage: "folder")
+        }
+        // Applies AND removes, including across a multi-selection. The row
+        // can't know which labels a message already carries (a ThreadSummary
+        // has no filenames, and resolving them per row would put a second
+        // notmuch query on the reload hot path), so nothing shows as checked
+        // here — but either verb is safe to issue: TriageEngine resolves the
+        // per-message reality, and a removal that would take the last copy
+        // becomes a move to the archive instead.
+        if actions.showsAddToFolder {
+            Menu {
+                AddToFolderItems(state: state,
+                           accountMaildirs: folderAccounts(for: targets),
+                           current: Set(actions.currentFolders)) { folder in
+                    perform(.addToFolder(folder), on: targets)
+                } onRemove: { folder in
+                    perform(.removeFromFolder(folder), on: targets)
+                }
+            } label: {
+                Label(actions.addToFolderLabel, systemImage: "tag")
+            }
         }
         let spam = actions.spamAction
         if spam.isRescue {
@@ -2242,6 +2308,11 @@ private struct ThreadTableView: NSViewRepresentable {
     let reminders: Set<String>             // topMessageIDs with a pending reminder → bell per-row (read-set pattern)
     let flags: [String: Bool]              // optimistic flag overlay (message-id keyed) → star per-row before the tag write lands
     let pops: PopLedger                    // flag/remind gesture pops — the row's icon consumes exactly once
+    /// threadID → label leaf names (0.0.74). Resolved ONCE per reload by the
+    /// list, not per row: the index is a dictionary lookup, but reading an
+    /// ObservableObject inside every hosted cell would defeat the row's
+    /// Equatable gate.
+    let foldersByThread: [String: [String]]
     let version: Int                       // rebuild the flat model only when this changes
     let badgeVersion: Int                  // verdict badges changed → reload visible rows only, no rebuild
     let rowHeight: CGFloat
@@ -2588,6 +2659,7 @@ private struct ThreadTableView: NSViewRepresentable {
                           hasReminder: reminders.contains(t.topMessageID),
                           flagOverride: flags[t.topMessageID],
                           pops: parent.pops,
+                          labels: parent.foldersByThread[t.threadID] ?? [],
                           emphasis: emphasis,
                           onToggleExpand: { self.parent.onToggleExpand(t) })
                     .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
@@ -3043,6 +3115,12 @@ struct ThreadRow: View, Equatable {
     /// when INSERTED by the gesture's reload. Reference type, deliberately
     /// outside the Equatable gate — it never drives a rebuild on its own.
     var pops: PopLedger? = nil
+    /// Label leaf names to show before the subject (0.0.74), already resolved
+    /// by the parent from `FolderMembershipIndex` + `FolderMembershipOverlay`. A plain value, NOT an
+    /// observed index: the Equatable gate below is what keeps selecting and
+    /// arrowing through the list from rebuilding every cell, and an observed
+    /// object would rebuild them all whenever ANY thread's labels changed.
+    var labels: [String] = []
     // Selection emphasis is OBSERVED (not a stored bool) so selecting a row re-tints just
     // the text in place — the cell never rebuilds its SwiftUI tree or context menu, which
     // is what made selecting/arrowing through the list feel laggy.
@@ -3077,6 +3155,7 @@ struct ThreadRow: View, Equatable {
     static func == (a: ThreadRow, b: ThreadRow) -> Bool {
         a.thread == b.thread && a.isExpanded == b.isExpanded && a.badge == b.badge
             && a.hasReminder == b.hasReminder && a.flagOverride == b.flagOverride
+            && a.labels == b.labels
     }
 
     // White on an emphasized selection; normal otherwise. Unselected secondary is a
@@ -3149,6 +3228,7 @@ struct ThreadRow: View, Equatable {
             }
             HStack(spacing: 6) {
                 flagBellGlyphs
+                folderPills
                 Text(thread.subject.isEmpty ? "(no subject)" : thread.subject)
                     .font(Theme.listBody(textSize)).foregroundStyle(selected ? primary : .primary).lineLimit(1)
                 statusGlyphs
@@ -3199,6 +3279,7 @@ struct ThreadRow: View, Equatable {
             .foregroundStyle(selected ? primary : .primary)
             .lineLimit(1)
             .truncationMode(.tail)
+            folderPills
             Spacer(minLength: 6)
             statusGlyphs
             threadCountCapsule
@@ -3222,6 +3303,47 @@ struct ThreadRow: View, Equatable {
                 .foregroundStyle(selected ? Color.white : Theme.accent)
                 .help("Reminder set")
                 .iconPop(consume: { [id = thread.topMessageID, pops] in pops?.consumeReminder(id) ?? false })
+        }
+    }
+
+    /// Gmail-style label pills, LEADING the subject (0.0.74).
+    ///
+    /// COLOURED, from `NestStyle.palette` — the same appearance-aware palette
+    /// Nests already use. Two grey treatments were tried first
+    /// (`secondary.opacity`, then `.quaternary`) and both read as invisible
+    /// against the dark row (owner, 2026-09-11): a 9pt capsule has too little
+    /// area for a tint that subtle to register.
+    ///
+    /// This is not a new exception to DESIGN's one-accent rule — Nests, the
+    /// other user-created organisational object, already carry per-object
+    /// palette colours, and a label is the same kind of thing. The colour is
+    /// derived from the label's PATH and is stable across launches, so nothing
+    /// needs configuring and "Receipts" looks the same on every row.
+    ///
+    /// Leaf name only ("Clients", not "Work/Clients"); the full path is on
+    /// hover.
+    ///
+    /// Capped at two with a "+N" overflow, single line, no wrap: the row height
+    /// is FIXED (the whole reason the preview line reserves two lines), so a
+    /// wrapping pill strip would break every row's shape.
+    @ViewBuilder private var folderPills: some View {
+        ForEach(labels.prefix(2), id: \.self) { name in
+            let tint = NestStyle.stableColor(for: name)
+            Text(name)
+                .font(.system(size: 9, weight: .semibold))
+                .lineLimit(1)
+                .padding(.horizontal, 5).padding(.vertical, 1)
+                // On a selected row the accent fill already owns the colour, so
+                // the pill goes white-on-white rather than fighting it.
+                .background(Capsule().fill(selected ? Color.white.opacity(0.28)
+                                                    : tint.opacity(0.22)))
+                .foregroundStyle(selected ? primary : tint)
+        }
+        if labels.count > 2 {
+            Text("+\(labels.count - 2)")
+                .font(.system(size: 9, weight: .medium))
+                .foregroundStyle(selected ? primary : Color.secondary)
+                .help(labels.dropFirst(2).joined(separator: ", "))
         }
     }
 

@@ -81,6 +81,13 @@ struct SidebarView: View {
     /// is its own set so a nest group and an account group sharing a name
     /// never toggle together.
     @State private var nestExpanded: Set<String> = []
+    /// Expanded folder/label nodes, keyed by node id so a real folder and a
+    /// synthetic container never toggle together. Persisted so a label tree
+    /// doesn't re-collapse on every relaunch.
+    @State private var folderExpanded: Set<String> = SidebarView.loadFolderExpansion()
+    /// The user's own folders group — collapsible, persisted, defaults open.
+    @State private var myFoldersExpanded: Bool =
+        UserDefaults.standard.object(forKey: "myFoldersExpanded") as? Bool ?? true
     @State private var renamingNestGroup: String?
     @State private var nestGroupRenameText = ""
     @State private var deletingNestGroup: String?
@@ -197,7 +204,10 @@ struct SidebarView: View {
             }
             Button("Cancel", role: .cancel) { newFolderAccount = nil; newFolderName = "" }
         } message: {
-            Text("Create a folder in “\(newFolderAccount?.displayName ?? "")”. It syncs to the server on the next sync.")
+            // "Work/Clients" is how a subfolder is spelled — the same way
+            // Gmail writes a nested label — so say so rather than making the
+            // user discover it.
+            Text("Create a folder in “\(newFolderAccount?.displayName ?? "")”. Use a slash for a subfolder, like “Work/Clients”. It syncs to the server on the next sync.")
         }
         .alert("New Group", isPresented: $showNewGroupPrompt) {
             TextField("Group name", text: $newGroupName)
@@ -925,8 +935,12 @@ struct SidebarView: View {
     private var folderContext: FolderContext {
         guard let sel = state.sidebarSelection else { return .none }
         if let account = state.accounts.first(where: { $0.id == sel }) { return .account(account) }
-        if sel.hasPrefix("folder:") {
-            let maildir = String(sel.dropFirst("folder:".count).prefix { $0 != "/" })
+        // Both a real folder and a synthetic container (0.0.74) carry their
+        // account's maildir as the first path segment — selecting either must
+        // keep the Folders section on that account, or the tree would collapse
+        // back to the smart mailboxes the moment a parent row was clicked.
+        for prefix in ["folder:", "vfolder:"] where sel.hasPrefix(prefix) {
+            let maildir = String(sel.dropFirst(prefix.count).prefix { $0 != "/" })
             if let account = state.accounts.first(where: { $0.maildir == maildir }) { return .account(account) }
         }
         if sel.hasPrefix("group:"), let g = state.resolvedGroup(named: String(sel.dropFirst("group:".count))) { return .group(g) }
@@ -961,55 +975,50 @@ struct SidebarView: View {
         switch folderContext {
         case .account(let account):
             if let all = folderStore.accountFolders[account.id] {
-                // Enumerate against the FULL list (reorder uses full indices), then
-                // drop hidden rows unless the reveal toggle is on.
-                let rows = Array(all.enumerated()).filter {
-                    state.showHiddenFolders
-                        || !state.isFolderHidden(accountID: account.id, relativePath: $0.element.relativePath)
+                // The tree, and the hidden set DERIVED from it — a hidden
+                // parent hides its subtree at render time, because
+                // hiddenFolders itself must keep one entry per folder to
+                // mirror LSUB (see FolderVisibility).
+                let tree = FolderTree.build(all)
+                let hiddenPaths = FolderVisibility.hidden(
+                    tree: tree,
+                    hiddenPaths: Set(all.map(\.relativePath).filter {
+                        state.isFolderHidden(accountID: account.id, relativePath: $0)
+                    }))
+                let visible = FolderTree.visibleRows(tree, expanded: folderExpanded)
+                    .filter { state.showHiddenFolders || !hiddenPaths.contains($0.relativePath) }
+                // Gmail's shape: the mailboxes every account has, then the ones
+                // the user made. Split by ROLE at the top level — a node under
+                // a role folder (a server's INBOX/… namespace) travels with it.
+                let standard = visible.filter { $0.folder?.common != nil || isUnderRole($0, in: tree) }
+                let mine = visible.filter { !($0.folder?.common != nil || isUnderRole($0, in: tree)) }
+                ForEach(standard, id: \.id) { node in
+                    folderRow(node, account: account, hidden: hiddenPaths.contains(node.relativePath),
+                              siblingIndex: siblingIndex(of: node, in: all))
                 }
-                ForEach(rows, id: \.element.id) { entry in
-                    let folder = entry.element
-                    let hidden = state.isFolderHidden(accountID: account.id, relativePath: folder.relativePath)
-                    SidebarRow(title: folder.display, icon: folder.icon,
-                               selected: state.sidebarSelection == folder.id) {
-                        state.sidebarSelection = folder.id
+                if !mine.isEmpty {
+                    // A little air between the two groups, then a collapsible
+                    // header for the user's own — so a long folder list can be
+                    // folded away without hiding the mailboxes you navigate by.
+                    Color.clear.frame(height: 8)
+                    SidebarRow(title: "FOLDERS", icon: nil, selected: false,
+                               chevron: "chevron.right", chevronRotated: myFoldersExpanded) {
+                        myFoldersExpanded.toggle()
+                        UserDefaults.standard.set(myFoldersExpanded, forKey: Self.myFoldersKey)
                     }
-                    .opacity(hidden ? 0.45 : 1)
-                    .reorderable(id: folder.id, container: .folders(account.id), index: entry.offset,
-                                 drag: dragState,
-                                 accepts: { $0.hasPrefix("folder:") },
-                                 onMove: { id, _, idx in
-                                     state.moveFolder(accountID: account.id, folderID: id, toIndex: idx)
-                                 })
-                    .contextMenu {
-                        Button("Mark All as Read") { state.markFolderRead(folder) }
-                        Divider()
-                        if folder.common == nil {
-                            Button("Rename…") { folderRenameText = folder.display; renamingFolder = folder }
-                        }
-                        Button("Empty Folder…") {
-                            let f = folder
-                            Task { emptyTarget = FolderConfirm(folder: f, count: await state.folderMessageCount(f)) }
-                        }
-                        // Custom folders: hiding IS unsubscribing (pushed to the
-                        // server, so Postbox & co. match). Common folders stay
-                        // local-only hides.
-                        Button(hidden
-                               ? (folder.common == nil ? "Subscribe & Show" : "Show Folder")
-                               : (folder.common == nil ? "Unsubscribe & Hide" : "Hide Folder")) {
-                            state.setFolder(relativePath: folder.relativePath, hidden: !hidden, accountID: account.id)
-                        }
-                        if folder.common == nil {
-                            Divider()
-                            Button("Delete Folder…", role: .destructive) {
-                                let f = folder
-                                Task { deleteTarget = FolderConfirm(folder: f, count: await state.folderMessageCount(f)) }
-                            }
+                    .font(.caption).foregroundStyle(.secondary)
+                    if myFoldersExpanded {
+                        ForEach(mine, id: \.id) { node in
+                            folderRow(node, account: account,
+                                      hidden: hiddenPaths.contains(node.relativePath),
+                                      siblingIndex: siblingIndex(of: node, in: all))
                         }
                     }
                 }
-                // Tail drop zone: reorder to the very end.
-                ReorderTail(container: .folders(account.id), count: all.count, drag: dragState,
+                // Tail drop zone: reorder to the end of the TOP-LEVEL group
+                // (nested rows reorder among their own siblings inline).
+                ReorderTail(container: .folders(account.id),
+                            count: all.filter { $0.parentPath == nil }.count, drag: dragState,
                             accepts: { $0.hasPrefix("folder:") },
                             onMove: { id, _, idx in
                                 state.moveFolder(accountID: account.id, folderID: id, toIndex: idx)
@@ -1020,10 +1029,9 @@ struct SidebarView: View {
                 // the shared defaults — otherwise advertise hidden folders the
                 // reveal can't show ("Show 24 hidden" revealing nothing, the
                 // 2026-07-24 demo field find; the reveal filters the scan, so
-                // the count must too).
-                let hiddenCount = all.filter {
-                    state.isFolderHidden(accountID: account.id, relativePath: $0.relativePath)
-                }.count
+                // the count must too). Counts the DERIVED set, so a hidden
+                // parent's subfolders are included — they're hidden too.
+                let hiddenCount = hiddenPaths.count
                 if hiddenCount > 0 {
                     SidebarRow(title: state.showHiddenFolders ? "Hide hidden folders" : "Show \(hiddenCount) hidden",
                                icon: state.showHiddenFolders ? "eye.slash" : "eye", selected: false) {
@@ -1068,11 +1076,127 @@ struct SidebarView: View {
         }
     }
 
+    /// Whether this node sits under a ROLE folder — a server's `INBOX/…`
+    /// namespace travels with the standard mailboxes, not with the user's own.
+    private func isUnderRole(_ node: FolderTreeNode, in tree: [FolderTreeNode]) -> Bool {
+        guard let folder = node.folder, let parent = folder.parentPath else { return false }
+        let root = parent.split(separator: "/").first.map(String.init) ?? parent
+        return MailFolder.canonicalize(root) != nil
+    }
+
+    /// A folder's position among its OWN siblings — what the reorder takes
+    /// (the sidebar shows a tree, so a flat index would be meaningless).
+    private func siblingIndex(of node: FolderTreeNode, in all: [MailFolder]) -> Int {
+        guard let folder = node.folder else { return 0 }
+        return all.filter { $0.parentPath == folder.parentPath }
+            .firstIndex { $0.relativePath == folder.relativePath } ?? 0
+    }
+
+    /// One folder/label row. A node with children gets a trailing chevron and
+    /// a click that BOTH selects and toggles — the nest-group/account-group
+    /// behavior, so adjacent sections read identically.
+    @ViewBuilder
+    private func folderRow(_ node: FolderTreeNode, account: Account,
+                           hidden: Bool, siblingIndex: Int) -> some View {
+        let hasChildren = !node.children.isEmpty
+        let isOpen = folderExpanded.contains(node.id)
+        SidebarRow(title: node.title, icon: node.icon,
+                   selected: state.sidebarSelection == node.id,
+                   indent: CGFloat(node.depth) * Theme.sidebarMemberIndent,
+                   chevron: hasChildren ? "chevron.right" : nil,
+                   chevronRotated: isOpen) {
+            state.sidebarSelection = node.id
+            if hasChildren { toggleFolder(node.id) }
+        }
+        .opacity(hidden ? 0.45 : 1)
+        // A synthetic container has no maildir to reorder, rename or delete —
+        // it only exists to hold children.
+        .modifier(FolderRowReorder(node: node, accountID: account.id, drag: dragState,
+                                   index: siblingIndex, state: state))
+        .contextMenu { folderMenu(node, account: account, hidden: hidden, isOpen: isOpen) }
+    }
+
+    @ViewBuilder
+    private func folderMenu(_ node: FolderTreeNode, account: Account,
+                            hidden: Bool, isOpen: Bool) -> some View {
+        if !node.children.isEmpty {
+            Button(isOpen ? "Collapse" : "Expand") { toggleFolder(node.id) }
+            Divider()
+        }
+        if let folder = node.folder {
+            Button("Mark All as Read") { state.markFolderRead(folder) }
+            Divider()
+            Button("New Folder…") { newFolderName = ""; newFolderAccount = account }
+            Button("New Subfolder…") {
+                newFolderName = folder.relativePath + "/"
+                newFolderAccount = account
+            }
+            if folder.common == nil {
+                Button("Rename…") { folderRenameText = folder.leaf; renamingFolder = folder }
+            }
+            Button("Empty Folder…") {
+                let f = folder
+                Task { emptyTarget = FolderConfirm(folder: f, count: await state.folderMessageCount(f)) }
+            }
+            // Hide/Show sits in its own band: it is the one item here that
+            // changes what you SEE rather than what the folder holds, so it
+            // gets a rule above and (via Delete's) below.
+            Divider()
+            // Plain verb, jargon in the tooltip. For a folder the user made,
+            // hiding IS an IMAP UNSUBSCRIBE pushed to the server — so it also
+            // hides in Postbox and anything else honouring the subscription
+            // list. That's worth disclosing, but "Subscribe & Show" put the
+            // protocol in the menu title and read as jargon (owner, 2026-09-12).
+            // Role folders are hidden locally only and never unsubscribed.
+            Button(hidden ? "Show Folder" : "Hide Folder") {
+                state.setFolder(relativePath: folder.relativePath, hidden: !hidden, accountID: account.id)
+            }
+            .help(folder.common == nil
+                  ? (hidden ? "Show it here, and in other apps that hide unsubscribed folders"
+                            : "Hides it here, and in other apps that hide unsubscribed folders")
+                  : (hidden ? "Show it in this list" : "Hides it from this list only"))
+            if folder.common == nil {
+                Divider()
+                Button("Delete Folder…", role: .destructive) {
+                    let f = folder
+                    // Delete takes the subtree (IMAP DELETE + the local
+                    // removeItem both do), so the confirm counts it.
+                    Task {
+                        emptyTarget = nil
+                        deleteTarget = FolderConfirm(
+                            folder: f,
+                            count: await state.folderMessageCount(f, recursive: true),
+                            subfolders: state.folderStore.subfolderCount(f, accountID: account.id))
+                    }
+                }
+            }
+        } else {
+            // Synthetic container: the server exposes it only to hold children.
+            Button("New Folder…") { newFolderName = ""; newFolderAccount = account }
+            Button("New Subfolder…") {
+                newFolderName = node.relativePath + "/"
+                newFolderAccount = account
+            }
+        }
+    }
+
+    private func toggleFolder(_ id: String) {
+        if folderExpanded.contains(id) { folderExpanded.remove(id) } else { folderExpanded.insert(id) }
+        UserDefaults.standard.set(Array(folderExpanded), forKey: Self.folderExpansionKey)
+    }
+
+    private static let folderExpansionKey = "folderExpanded"
+    private static let myFoldersKey = "myFoldersExpanded"
+
+    private static func loadFolderExpansion() -> Set<String> {
+        Set(UserDefaults.standard.stringArray(forKey: folderExpansionKey) ?? [])
+    }
+
     /// "FOLDERS" header — with a right-justified ＋ to add a folder when a single
     /// account is in context.
     private var foldersHeader: some View {
         HStack(spacing: 4) {
-            SectionHeaderToggle(title: "FOLDERS", collapsed: sectionCollapsed("folders")) {
+            SectionHeaderToggle(title: "MAILBOXES", collapsed: sectionCollapsed("folders")) {
                 toggleSection("folders")
             }
             Spacer()
@@ -1139,9 +1263,49 @@ struct SidebarView: View {
 
 /// A folder + its message count, captured when a destructive folder action is
 /// invoked so the confirmation alert can name the folder and the count.
+/// Destructive-confirm wording for a folder, kept pure and out of the view so
+/// the subfolder clause is unit-testable. That clause is the point: IMAP DELETE
+/// takes the whole subtree, so a confirm naming only this folder's own mail
+/// would understate what is about to be destroyed.
+enum SidebarDeleteCopy {
+    static func deleteMessage(count: Int, subfolders: Int) -> String {
+        let mail = "\(count) message\(count == 1 ? "" : "s")"
+        let subs = subfolders == 0 ? ""
+            : ", its \(subfolders) subfolder\(subfolders == 1 ? "" : "s") and everything in them,"
+        return "This removes the folder\(subs) and its \(mail) from the server and this Mac. This can't be undone."
+    }
+}
+
+/// Makes a folder row drag-reorderable among its own siblings — and leaves a
+/// SYNTHETIC container alone, since there is no maildir to reorder and no
+/// persisted order entry to write.
+private struct FolderRowReorder: ViewModifier {
+    let node: FolderTreeNode
+    let accountID: String
+    let drag: SidebarDragState
+    let index: Int
+    let state: AppState
+
+    func body(content: Content) -> some View {
+        if node.isSynthetic {
+            content
+        } else {
+            content.reorderable(id: node.id, container: .folders(accountID), index: index,
+                                drag: drag,
+                                accepts: { $0.hasPrefix("folder:") },
+                                onMove: { id, _, idx in
+                                    state.moveFolder(accountID: accountID, folderID: id, toIndex: idx)
+                                })
+        }
+    }
+}
+
 private struct FolderConfirm: Identifiable {
     let folder: MailFolder
     let count: Int
+    /// Subfolders that go with it (Delete only — IMAP DELETE and the local
+    /// removeItem both take the subtree, so the confirm has to say so).
+    var subfolders: Int = 0
     var id: String { folder.id }
 }
 
@@ -1240,7 +1404,11 @@ private struct FolderActionAlerts: ViewModifier {
                 }
                 Button("Cancel", role: .cancel) { deleteTarget = nil }
             } message: {
-                Text("This removes the folder and its \(deleteTarget?.count ?? 0) message\(deleteTarget?.count == 1 ? "" : "s") from the server and this Mac. This can't be undone.")
+                // The subfolder clause is the point: DELETE takes the whole
+                // subtree server-side, so a confirm that named only this
+                // folder's own mail would understate what is about to go.
+                Text(SidebarDeleteCopy.deleteMessage(count: deleteTarget?.count ?? 0,
+                                                     subfolders: deleteTarget?.subfolders ?? 0))
             }
     }
 }

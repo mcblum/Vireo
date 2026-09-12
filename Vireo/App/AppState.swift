@@ -72,6 +72,16 @@ enum MailEvent {
             /// in (captured from the move), so undo moves it back from the right place.
             case trashed(destinations: [String: String])
             case moved(destination: String)
+            /// A label was APPLIED (0.0.74) — additive: the message did not
+            /// leave anywhere. `label` is the folder's relativePath.
+            case labeled(label: String)
+            /// A label was REMOVED — one copy expunged, the rest untouched.
+            ///
+            /// `movedTo` is set when that label held the message's ONLY copy:
+            /// expunging it would have destroyed the mail, so the op became a
+            /// MOVE to the account's archive instead. The label still comes
+            /// off (the file leaves that folder); the message survives.
+            case unlabeled(label: String, movedTo: String?)
         }
         let kind: Kind
         let messageIDs: [String]
@@ -83,9 +93,40 @@ enum MailEvent {
         /// Human label for the assistant activity log ("Archived" / "Deleted" / "Moved").
         var label: String {
             switch kind {
-            case .archived: return "Archived"
-            case .trashed:  return "Deleted"
-            case .moved:    return "Moved"
+            case .archived:  return "Archived"
+            case .trashed:   return "Deleted"
+            case .moved:     return "Moved"
+            case .labeled:   return "Added to folder"
+            case .unlabeled: return "Removed from folder"
+            }
+        }
+
+        /// Does this outcome mean "the user dealt with this message"?
+        ///
+        /// Archive, trash, move and labelling do — the assistant log strikes
+        /// its verdict through. REMOVING a label does not: the message is
+        /// still sitting wherever it was, now with one fewer label, and
+        /// striking it would claim a disposition the user never made.
+        /// Consumers ask this instead of branching on the kind themselves.
+        var strikesActivityLog: Bool {
+            if case .unlabeled = kind { return false }
+            return true
+        }
+
+        /// Did the message LEAVE the view it was acted on from?
+        ///
+        /// `ListEventVeil` hides a row on every outcome by its original design
+        /// ("a message left the inbox another way"). Applying a label is
+        /// additive, so a labelled row must stay put — without this the message
+        /// would vanish from the inbox the moment it was labelled.
+        /// Removing a label only empties the view when the view IS that label.
+        func removesRow(fromFolderPath path: String?) -> Bool {
+            switch kind {
+            case .archived, .trashed, .moved: return true
+            case .labeled:                    return false
+            case .unlabeled(let label, _):
+                guard let path else { return false }
+                return path.hasSuffix("/\(label)") || path == label
             }
         }
     }
@@ -225,7 +266,7 @@ final class AppState: ObservableObject {
                                                           junkPaths: self.folderStore.junkFolderPaths())
         },
         indexNewMail: { [weak self] in await self?.indexNewMail() },
-        afterSync: { [weak self] scopedPass in
+        afterSync: { [weak self] scopedPass, syncedOK in
             guard let self else { return }
             // Second Vault pass ("catch files that arrived in the same tick",
             // BACKUPS.md §2.1) — runs on EVERY pass (not gated by scopedPass,
@@ -268,6 +309,10 @@ final class AppState: ObservableObject {
             await self.reconcileNotSpamRouting() // …and stranded not-spam rescues, the other direction
             await self.reconcileRestoreRouting() // …and undone deletes still stuck in Trash
             await self.reconcileTrashRouting()   // …and deletes the server never heard about
+            await self.retryStrandedMoves(syncedOK: syncedOK) // …and parked folder moves, once their account answers again
+            // Age out any label overlay entry that outlived its op, so a
+            // crashed or abandoned change can't leave a chip on screen forever.
+            self.membershipOverlay.settleAfterSync()
             await self.outbox.reconcileDiscardedDrafts() // …and discarded drafts the server kept
             // Runs LAST (BACKUPS.md §2.2): a message mid-transit between
             // Trash/Spam/Inbox this same sync must resolve via the four
@@ -543,6 +588,21 @@ final class AppState: ObservableObject {
             },
             publishPurge: { [weak self] ids, reason in
                 self?.mailEvents.send(.purged(messageIDs: ids, reason: reason, source: .user))
+            },
+            rekeyExternalPaths: { [weak self] accountID, accountMaildir, old, new in
+                guard let self else { return }
+                // Role overrides ("which folder is Sent") pointing inside the
+                // renamed subtree.
+                if let i = self.accounts.firstIndex(where: { $0.id == accountID }),
+                   let roles = self.accounts[i].folderRoles, !roles.isEmpty {
+                    let rekeyed = roles.mapValues { MailIntent.rekeyedPath($0, from: old, to: new) ?? $0 }
+                    if rekeyed != roles {
+                        self.accounts[i].folderRoles = rekeyed
+                        self.saveConfig()
+                    }
+                }
+                // Parked retries — otherwise one re-creates the old folder.
+                self.moveRetries.rekey(accountMaildir: accountMaildir, from: old, to: new)
             }))
     @Published var showHiddenFolders = false
 
@@ -882,6 +942,12 @@ final class AppState: ObservableObject {
             UserDefaults.standard.set(true, forKey: Self.onboardingCompletedKey)
         }
 
+        // Build the label index once at launch. The steady-state trigger is a
+        // CHANGED reindex, and a quiet startup reports none — without this the
+        // list would show no label pills until the next message arrived.
+        // Background lane, so it never delays the first paint.
+        if !accounts.isEmpty { membershipIndex.refresh() }
+
         // Launch-splash fallbacks: with no accounts there's no list load to wait for,
         // and the hard timeout keeps a hung first query from stranding the overlay.
         if accounts.isEmpty { dismissLaunchOverlayWhenReady() }
@@ -943,6 +1009,10 @@ final class AppState: ObservableObject {
                     if !isSpam { Task { await self.assistant.reviewMessages(ids: ids, files: files) } }
                 }
             case let .outcome(o):
+                // Ask the outcome, don't branch on the kind: REMOVING a label
+                // isn't a disposition — the message is still where it was, just
+                // with one fewer label — so it must not strike the verdict.
+                guard o.strikesActivityLog else { break }
                 self.llmActivity.note(messageIDs: Set(o.messageIDs), outcome: o.label)
             case .undone:
                 break   // applyInverse un-strikes the activity log itself (clearOutcome)
@@ -1497,6 +1567,12 @@ final class AppState: ObservableObject {
         // move coming home — re-gains `inbox` (+`unread`) here. Runs after
         // hygiene, watermarked, cheap no-op steady-state.
         let adopted = await inboxAdoption.reconcile()
+        // Label pills for the list (0.0.74). Hooked to the INDEX, not to a
+        // successful sync: folder membership changes when notmuch reindexes,
+        // and hanging this off afterSync meant an account that couldn't reach
+        // its server never showed a label at all. Background lane and
+        // coalesced, so a burst of passes costs one rebuild.
+        if changed { membershipIndex.refresh() }
         if changed {
             // The pre-render visibility sweep (no-flash workflow filing): file
             // this tick's workflow-matched arrivals BEFORE the version bump so
@@ -1844,7 +1920,9 @@ final class AppState: ObservableObject {
     }
     func reconcileSubscriptions() { folderStore.reconcileSubscriptions() }
     func createFolder(in account: Account, named name: String) { folderStore.createFolder(in: account, named: name) }
-    func folderMessageCount(_ folder: MailFolder) async -> Int { await folderStore.folderMessageCount(folder) }
+    func folderMessageCount(_ folder: MailFolder, recursive: Bool = false) async -> Int {
+        await folderStore.folderMessageCount(folder, recursive: recursive)
+    }
     func markFolderRead(_ folder: MailFolder) { folderStore.markFolderRead(folder) }
     func renameFolder(_ folder: MailFolder, to newName: String) { folderStore.renameFolder(folder, to: newName) }
     func emptyFolder(_ folder: MailFolder) { folderStore.emptyFolder(folder) }
@@ -3062,6 +3140,37 @@ final class AppState: ObservableObject {
     func trashThread(messageID id: String)   { trashWithMove(selector: "thread:{\(NotmuchClient.idTerm(id))}") }
     func moveThread(messageID id: String, to folder: MailFolder) { moveToFolder(selector: "thread:{\(NotmuchClient.idTerm(id))}", to: folder) }
 
+    // MARK: - Labels (0.0.74)
+    //
+    // A label is additive: the message gains a place without leaving the one
+    // it has. Every surface routes here; availability and wording come from
+    // the `MessageActions` oracle, never from a local branch.
+
+    @discardableResult
+    func addToFolder(messageID id: String, folder: MailFolder,
+                  source: MailEventSource = .user) -> Task<Void, Never> {
+        triage.addToFolder(selector: "id:{\(NotmuchClient.idTerm(id))}", folder: folder, source: source)
+    }
+    @discardableResult
+    func removeFromFolder(messageID id: String, folder: MailFolder,
+                     source: MailEventSource = .user) -> Task<Void, Never> {
+        triage.removeFromFolder(selector: "id:{\(NotmuchClient.idTerm(id))}", folder: folder, source: source)
+    }
+    func addToFolder(_ threads: [ThreadSummary], folder: MailFolder) {
+        guard !threads.isEmpty else { return }
+        triage.addToFolder(selector: selector(threads: threads), folder: folder)
+    }
+    func removeFromFolder(_ threads: [ThreadSummary], folder: MailFolder) {
+        guard !threads.isEmpty else { return }
+        triage.removeFromFolder(selector: selector(threads: threads), folder: folder)
+    }
+    func addToFolderForThread(messageID id: String, folder: MailFolder) {
+        triage.addToFolder(selector: "thread:{\(NotmuchClient.idTerm(id))}", folder: folder)
+    }
+    func removeFromFolderForThread(messageID id: String, folder: MailFolder) {
+        triage.removeFromFolder(selector: "thread:{\(NotmuchClient.idTerm(id))}", folder: folder)
+    }
+
     // Menu-bar parity (2026-08-21): the Message menu acts on the current
     // selection but holds only its message id — thread-of-message variants of
     // the row verbs, beside their archive/trash/move siblings above. Same
@@ -3154,6 +3263,10 @@ final class AppState: ObservableObject {
     @Published var scheduledSendCount = 0
     /// A pending "Custom…" date+time pick (sheet presented at the window root).
     @Published var customSnoozeRequest: CustomSnoozeRequest?
+    /// A pending "New Folder…" prompt (0.0.74). Justified @Published, same
+    /// shape and reason as `customSnoozeRequest`: a menu can't present its own
+    /// text field, so it parks the intent here and the root view presents it.
+    @Published var newFolderRequest: NewFolderRequest?
     /// Menu-bar Message ▸ Insert Template routing (0.0.55): the ACTIVE
     /// composer (key-window guard in ComposeView) consumes and clears it.
     /// Justified @Published: cross-window intent, the customSnoozeRequest shape.
@@ -3396,6 +3509,7 @@ final class AppState: ObservableObject {
     func reconcileTrashRouting() async { await triage.reconcileTrashRouting() }
     func reconcileRestoreRouting() async { await triage.reconcileRestoreRouting() }
     func reconcileNotSpamRouting() async { await triage.reconcileNotSpamRouting() }
+    func retryStrandedMoves(syncedOK: Set<String>) async { await triage.retryStrandedMoves(syncedOK: syncedOK) }
     // The Fallen reconcile lives on its own engine (BACKUPS.md §2.2);
     // forwarded for the sync engine's afterSync hook and tests.
     func reconcileFallen() async { await fallenEngine.reconcile() }
@@ -3420,9 +3534,37 @@ final class AppState: ObservableObject {
     /// STACK lives on UndoModel (observed UI state — Edit menu + list toast
     /// watch the model); the engine records via the pushUndo hook and
     /// AppState's undo() hands popped ops back to applyInverse.
+    /// Parked folder moves awaiting the post-sync retry (durable — see
+    /// MoveRetryStore). Owned here so it shares the support-directory seam.
+    private(set) lazy var moveRetries = MoveRetryStore()
+
+    /// The L0 overlay for label add/remove — the reader's chips reflect the
+    /// gesture on the next frame, while the copy/expunge rides the op queue.
+    /// Views observe it directly (`.environmentObject`), so a settled overlay
+    /// re-renders the chips and nothing else.
+    let membershipOverlay = FolderMembershipOverlay()
+
+    /// threadID → labels, so the message list can show label pills without a
+    /// per-row query. Refreshed on the background lane after a sync and after a
+    /// label op; the overlay covers the gap in between.
+    private(set) lazy var membershipIndex = FolderMembershipIndex(
+        notmuch: notmuch,
+        folders: { [weak self] in
+            guard let self else { return [] }
+            return self.accounts.flatMap { self.folders(forAccountID: $0.id) }
+        },
+        warmFolders: { [weak self] in
+            guard let self else { return }
+            for account in self.accounts {
+                await self.folderStore.warmFolderCacheIfCold(for: account)
+            }
+        },
+        allAccountMaildirs: { [weak self] in self?.accounts.map(\.maildir) ?? [] })
+
     private(set) lazy var triage = TriageEngine(
         notmuch: notmuch, llmActivity: llmActivity, senderRules: senderRules,
-        folders: folderStore, mailEvents: mailEvents,
+        folders: folderStore, moveRetries: moveRetries, membershipOverlay: membershipOverlay,
+        mailEvents: mailEvents,
         hooks: .init(
             accounts: { [weak self] in self?.accounts ?? [] },
             mailServer: { [weak self] in self?.mailServer(for: $0) },
@@ -3545,7 +3687,42 @@ final class AppState: ObservableObject {
                        reportAbuseEnabled: abuseReportEngine.reportability(for: m) ?? true,
                        pendingHandOffNote: sub.flatMap { unsubscribeEngine.acknowledgedHandOffs[$0.id]?.label },
                        flocksEnabled: llm.isConfigured,
-                       currentKind: MailKind.allCases.first { m.tags.contains($0.tag) })
+                       currentKind: MailKind.allCases.first { m.tags.contains($0.tag) },
+                       // Labels: the reader holds a real message, so its files
+                       // say which labels it carries (overlay applied, so one
+                       // just applied is already checked).
+                       userFoldersAvailable: !userFolders(forMessageFiles: m.filenames).isEmpty,
+                       currentFolders: membershipOverlay.labels(forMessageID: m.id, files: m.filenames,
+                                                          folders: userFolders(forMessageFiles: m.filenames))
+                           .map(\.relativePath))
+    }
+
+    /// The account the current VIEW is about, when the sidebar names one — an
+    /// account row, one of its folders, or a synthetic label container.
+    ///
+    /// Lets a list surface scope its Label menu without resolving any files: a
+    /// `ThreadSummary` carries no filenames, and a per-row notmuch query would
+    /// land on the list-reload hot path. nil in a unified/smart view, where the
+    /// selection genuinely may span accounts and the menu falls back to
+    /// per-account submenus.
+    var accountMaildirInContext: String? {
+        guard let sel = sidebarSelection else { return nil }
+        if let account = accounts.first(where: { $0.id == sel }) { return account.maildir }
+        for prefix in ["folder:", "vfolder:"] where sel.hasPrefix(prefix) {
+            let maildir = String(sel.dropFirst(prefix.count).prefix { $0 != "/" })
+            if accounts.contains(where: { $0.maildir == maildir }) { return maildir }
+        }
+        return nil
+    }
+
+    /// The custom folders that could serve as labels for a message, resolved
+    /// from the account its files live in. Empty when the message's account
+    /// has no custom folders (nothing to label with) or can't be resolved.
+    func userFolders(forMessageFiles files: [String]) -> [MailFolder] {
+        guard let maildir = MessageFolders.locations(files: files).first?.accountMaildir,
+              let account = accounts.first(where: { $0.maildir == maildir })
+        else { return [] }
+        return folders(forAccountID: account.id).filter(\.isUserFolder)
     }
 
     /// Thread-row variant (list surfaces). The row's `ThreadSummary` already
@@ -3580,7 +3757,17 @@ final class AppState: ObservableObject {
                        flocksEnabled: llm.isConfigured,
                        // A multi-selection can span mixed kinds — the clicked row's
                        // kind would lie about the rest, so disable nothing.
-                       currentKind: count == 1 ? MailKind.allCases.first { t.tags.contains($0.tag) } : nil)
+                       currentKind: count == 1 ? MailKind.allCases.first { t.tags.contains($0.tag) } : nil,
+                       // A row can apply AND remove labels, including across a
+                       // multi-selection. It doesn't need to know how many
+                       // copies a message has — TriageEngine decides per
+                       // message at execution time whether a removal is an
+                       // expunge or a move to the archive. `currentFolders` is
+                       // left empty because a ThreadSummary carries no
+                       // filenames: resolving them per row would put a second
+                       // notmuch query on the list-reload hot path.
+                       userFoldersAvailable: accounts.contains { !folders(forAccountID: $0.id)
+                           .filter(\.isUserFolder).isEmpty })
     }
 
     /// The recorded subscription behind a message's sender (exact address

@@ -581,36 +581,43 @@ extension AppState {
                     failures.append("move: folder rendered empty")
                     continue
                 }
-                var folder = workflowResolveFolder(named: folderName, accountMaildir: meta.accountMaildir)
-                // Relative move, folder absent in the receiving account →
-                // AUTO-CREATE it there (top-level only). createFolder makes the
-                // local maildir (shows in the sidebar at once) AND creates +
-                // subscribes it server-side; the op queue's `[TRYCREATE]` path is a
-                // fallback if the move races ahead. The hybrid picker's contract: a
-                // relative name means "this folder, wherever the mail landed,
-                // making it if needed".
-                if folder == nil, !folderName.contains("/"),
-                   let maildir = meta.accountMaildir,
-                   let account = accounts.first(where: { $0.maildir == maildir }) {
-                    createFolder(in: account, named: folderName)
-                    // Construct the folder directly — the accountFolders cache
-                    // warms ASYNC (never scan on a miss; the 2026-07-08 launch
-                    // crash), so a re-resolve here would read stale truth.
-                    let trimmed = folderName.trimmingCharacters(in: .whitespaces)
-                    if !trimmed.isEmpty {
-                        folder = MailFolder.classify(accountMaildir: maildir, relativePath: trimmed)
-                        taken.append("created folder \(trimmed) in \(account.address)")
-                    }
-                }
-                if let folder {
+                let resolved = resolveWorkflowFolder(
+                    named: folderName, template: folderTemplate, verb: "move",
+                    accountMaildir: meta.accountMaildir, taken: &taken, failures: &failures)
+                if let folder = resolved {
                     let verb = move(messageID: messageID, to: folder, source: source)
                     if preRender { await verb.value }
                     taken.append("move to \(folderName)")   // the RENDERED target, receipts tell the truth
-                } else {
-                    failures.append(folderName.contains("/")
-                        ? "move: no folder “\(folderName)” for this account (nested folders aren't auto-created)"
-                        : "move: couldn't find or create folder “\(folderName)” for this account")
                 }
+            // Labels (0.0.74). Applying one auto-creates on the same policy as
+            // a move; REMOVING one never creates anything — a miss is simply a
+            // label the message doesn't have.
+            case .addToFolder(let labelTemplate):
+                guard let labelName = renderedParam(labelTemplate) else {
+                    failures.append("addToFolder: label rendered empty")
+                    continue
+                }
+                let resolved = resolveWorkflowFolder(
+                    named: labelName, template: labelTemplate, verb: "addToFolder",
+                    accountMaildir: meta.accountMaildir, taken: &taken, failures: &failures)
+                if let folder = resolved {
+                    let verb = addToFolder(messageID: messageID, folder: folder, source: source)
+                    if preRender { await verb.value }
+                    taken.append("label as \(labelName)")
+                }
+            case .removeFromFolder(let labelTemplate):
+                guard let labelName = renderedParam(labelTemplate) else {
+                    failures.append("removeFromFolder: label rendered empty")
+                    continue
+                }
+                guard let folder = workflowResolveFolder(named: labelName,
+                                                         accountMaildir: meta.accountMaildir) else {
+                    failures.append("removeFromFolder: no label “\(labelName)” for this account")
+                    continue
+                }
+                let verb = removeFromFolder(messageID: messageID, folder: folder, source: source)
+                if preRender { await verb.value }
+                taken.append("remove label \(labelName)")
             case .archive:
                 let verb = archive(messageID: messageID, source: source, captureRetry: !preRender)
                 if preRender { await verb.value }
@@ -1011,6 +1018,40 @@ extension AppState {
         }
         DebugLog.log("workflow: summary wait timed out for \(messageID) — rendering fallback")
         return ""
+    }
+
+    /// Resolve a folder/label for `move` / `addToFolder`, auto-creating it in the
+    /// receiving account when the policy allows. Shared so the two verbs can't
+    /// drift; appends to the run's receipts on either outcome.
+    ///
+    /// Auto-create makes the local maildir (so it shows in the sidebar at once)
+    /// AND creates + subscribes it server-side; the op queue's `[TRYCREATE]`
+    /// path is a fallback if the op races ahead. The hybrid picker's contract:
+    /// a relative name means "this folder, wherever the mail landed, making it
+    /// if needed".
+    private func resolveWorkflowFolder(named name: String, template: String, verb: String,
+                                       accountMaildir: String?,
+                                       taken: inout [String],
+                                       failures: inout [String]) -> MailFolder? {
+        if let folder = workflowResolveFolder(named: name, accountMaildir: accountMaildir) {
+            return folder
+        }
+        let wasTemplated = template.contains("{{")
+        guard WorkflowFolderPolicy.autoCreateAllowed(name: name, wasTemplated: wasTemplated),
+              let maildir = accountMaildir,
+              let account = accounts.first(where: { $0.maildir == maildir }),
+              let path = FolderStore.validatedFolderPath(name)
+        else {
+            failures.append(WorkflowFolderPolicy.refusal(verb: verb, name: name,
+                                                         wasTemplated: wasTemplated))
+            return nil
+        }
+        createFolder(in: account, named: path)
+        // Construct the folder directly — the accountFolders cache warms ASYNC
+        // (never scan on a miss; the 2026-07-08 launch crash), so a re-resolve
+        // here would read stale truth.
+        taken.append("created folder \(path) in \(account.address)")
+        return MailFolder.classify(accountMaildir: maildir, relativePath: path)
     }
 
     /// Account-relative folder resolution for the `move` action — match on

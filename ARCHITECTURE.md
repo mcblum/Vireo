@@ -96,7 +96,8 @@ check that ignores Vault and All Mail copies. See the engine's header doc.
 
 - **Intents are pure data**: `{accountMaildir, messageID, sourceFolder, kind}`.
   Kinds: `.trash`, `.restoreFromTrash(to:)`, `.routeSpam`, `.rescueSpam`,
-  `.moveTo(folder:)`, `.moveBack(from:to:)`.
+  `.moveTo(folder:)`, `.moveBack(from:to:)`, `.addLabel(folder:)`,
+  `.removeLabel(folder:)`.
 - **Coalescing** (`MailOpQueue.merging`, unit-tested): an incoming intent that is
   the *inverse* of a pending one (trash↔restore, routeSpam↔rescueSpam, same
   account + message) removes both. Duplicates (reconciles re-offering owed work)
@@ -110,8 +111,38 @@ check that ignores Vault and All Mail copies. See the engine's header doc.
 - **Failure policy**: the executor logs and moves on. Tags (L1) already hold the
   user's truth; the post-sync reconciles (L3) detect tag-vs-folder disagreement
   and re-route with a per-file attempt cap; local files whose server copy is
-  definitively gone get purged (orphan cleanup). Nothing retries in a loop and
-  nothing is silently lost.
+  definitively gone get purged (orphan cleanup). Folder moves (`.moveTo` /
+  `.moveBack`) and label ops (`.addToFolder` / `.removeFromFolder`) carry their target
+  in the intent, not in tags — `owedFolder` names the folder a copy must appear
+  in, or disappear from — so their L3
+  state is the persisted `MoveRetryStore`: a network-class failure parks the
+  intent (and rolls the `inbox` tag back so the mail stays visible), and it
+  re-queues after the next sync in which its account's channel succeeded — the
+  channel's success is the reachability probe. The "Move failed" banner fires
+  only when a move is *abandoned*: a permanent refusal (a tagged `NO`) at once,
+  or the attempt/age cap later — never on a transient blip. Nothing retries in
+  a loop and nothing is silently lost. A failed LABEL op rolls back its L0
+  overlay instead of a tag (there is none to write) and parks the same way;
+  the banner names the verb, so an abandoned label never reports a failed move.
+- **Labels are additive, and one of them can delete mail** (0.0.74). `.addToFolder`
+  is `UID COPY` with no expunge — the message gains a place and leaves nothing,
+  which is why it must NOT strip `inbox` or veil the row the way a move does.
+  `.removeFromFolder` expunges that one copy, so when it is the message's LAST copy
+  expunging would destroy the mail — no Trash, no recoverable undo. So
+  `TriageEngine.removeLabel` splits the batch per message
+  (`MessageFolders.locationCount`): messages with other copies get
+  `.removeFromFolder`, and the rest get `.moveTo` the account's ARCHIVE instead
+  (INBOX when the account has none). The label still comes off; the mail
+  survives; the op is an ordinary, already-tested move that undoes as a
+  move-back into the label. This mirrors Gmail, where removing a last label
+  leaves the message in All Mail rather than the inbox — Archive is Vireo's
+  All Mail. **`.removeFromFolder` therefore never reaches the server for a
+  last-copy message**, which is what makes the kind safe by construction.
+  Because the split happens per message at EXECUTION time, no UI surface needs
+  to know the copy count — which is why list rows and multi-selections can
+  offer removal at all. `IMAPClient.removeFrom` additionally requires RFC 4315
+  UIDPLUS: a bare `EXPUNGE` would take every other `\Deleted` message in that
+  mailbox with it.
 - **Trash-folder resolution happens at execution time** on both sides (trash
   and restore use the same explicit-override-or-LIST resolution), so undo
   records don't need to know server folder names in advance
@@ -198,4 +229,6 @@ is per data dir, so `--smoke`/test runs with `VIREO_DATA_DIR` never collide.
   one source of truth for "acted on but not yet indexed" (nice-to-have — the
   current pruning is correct in practice).
 - `.moveTo`/`.moveBack` pairs don't auto-cancel (rare; both execute, correct
-  either way).
+  either way). Same for `.moveTo(X)` followed by `.addLabel(X)`: the COPY finds
+  nothing in the now-vacated source folder and returns it as unresolved.
+  Self-correcting.

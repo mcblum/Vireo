@@ -28,13 +28,49 @@ final class MessageActionsTests: XCTestCase {
                         scope: MessageActions.Scope = .message, count: Int = 1,
                         hasSubscription: Bool = false, unsubscribed: Bool = false,
                         singleMessage: Bool = false,
-                        handOffNote: String? = nil) -> MessageActions {
+                        handOffNote: String? = nil,
+                        userFoldersAvailable: Bool = false,
+                        currentFolders: [String] = []) -> MessageActions {
         MessageActions(isUnread: unread, isFlagged: flagged, isDraft: draft,
                        inSpamContext: spamContext, inSnoozedContext: snoozed,
                        isTrashed: trashed, isFallen: fallen, scope: scope, count: count,
                        hasKnownSubscription: hasSubscription, isUnsubscribed: unsubscribed,
                        isSingleMessage: singleMessage,
-                       pendingHandOffNote: handOffNote)
+                       pendingHandOffNote: handOffNote,
+                       userFoldersAvailable: userFoldersAvailable,
+                       currentFolders: currentFolders)
+    }
+
+    // MARK: - Labels (0.0.74)
+
+    func test_labelMenu_hiddenWhenThereAreNoCustomFolders() {
+        XCTAssertFalse(oracle().showsAddToFolder, "nothing to label with — don't open onto an empty menu")
+        XCTAssertTrue(oracle(userFoldersAvailable: true).showsAddToFolder)
+    }
+
+    /// Labels ride the triage cluster, so they collapse with it: an unsent
+    /// draft has no server copy to label, and vault-only mail has no live one.
+    func test_labelMenu_collapsesWithTriage() {
+        XCTAssertFalse(oracle(draft: true, userFoldersAvailable: true).showsAddToFolder)
+        XCTAssertFalse(oracle(fallen: true, userFoldersAvailable: true).showsAddToFolder)
+    }
+
+    /// The oracle deliberately does NOT gate removal on copy count. Removing a
+    /// label can never destroy mail — when a label holds the message's only
+    /// copy, TriageEngine carries the removal out as a MOVE to the account's
+    /// archive — so there is nothing for the UI to withhold, and the decision
+    /// stays where the files are actually known. (Which is also what lets list
+    /// rows and multi-selections offer removal at all: a ThreadSummary carries
+    /// no filenames and could never answer the question.)
+    func test_everyAppliedLabelIsOfferedForRemoval() {
+        let actions = oracle(userFoldersAvailable: true, currentFolders: ["Work", "Work/Clients"])
+        XCTAssertEqual(actions.currentFolders, ["Work", "Work/Clients"])
+        XCTAssertTrue(actions.showsAddToFolder)
+    }
+
+    func test_addToFolderLabel_isCountAware() {
+        XCTAssertEqual(oracle(userFoldersAvailable: true).addToFolderLabel, "Add to Folder")
+        XCTAssertEqual(oracle(count: 4, userFoldersAvailable: true).addToFolderLabel, "Add 4 to Folder")
     }
 
     // MARK: - Pure decisions

@@ -20,6 +20,17 @@ struct ReleaseNote: Identifiable {
 enum ReleaseNotes {
     static let all: [ReleaseNote] = [
         ReleaseNote(
+            version: "0.0.74",
+            date: "September 2026",
+            headline: "One message, many folders \u{2014} and a folder list shaped like your mail",
+            changes: [
+                "Your nested folders are finally a tree. A Gmail sub-label like \u{201C}Work/Clients\u{201D} used to land in the sidebar as one flat row with a slash in its name, and there was no way to make one from Vireo at all. Now they nest, fold, and reorder among their siblings \u{2014} and you can create one by typing a slash: \u{201C}Work/Clients\u{201D} makes Clients inside Work, on the server too.",
+                "A message can live in more than one folder. That is what Gmail calls a label, and over IMAP it is the same thing \u{2014} so Vireo just calls it a folder and gives you a second verb for it. \u{201C}Move to Folder\u{201D} puts mail somewhere and takes it out of where it was; the new \u{201C}Add to Folder\u{201D} leaves it where it is and gives it another home. The folders a message is in show as coloured pills beside its subject in the list, and under the subject when you open it.",
+                "Removing a message from a folder never loses it. If that folder was the only place the message lived, it moves to your archive instead of being deleted \u{2014} the same thing Gmail does by keeping a copy in All Mail \u{2014} and the undo toast tells you where it went. You will not see a warning about it, because there is nothing you need to decide.",
+                "The folder list now reads the way you actually think about it: the mailboxes every account has \u{2014} Inbox, Archive, Sent, Drafts, Junk, Trash \u{2014} then a little air, then a collapsible \u{201C}Folders\u{201D} group for the ones you made. Server-side oddities stay out of it, and INBOX is finally spelled Inbox.",
+                "Workflows can file mail into a folder without moving it, and remove it from one, with the same safety rule. Connected agents can too, and they can see your folder tree \u{2014} including which folder is a subfolder of which \u{2014} for the first time.",
+            ]),
+        ReleaseNote(
             version: "0.0.73",
             date: "September 2026",
             headline: "Quoted history gets out of the way \u{2014} one quiet dot-dot-dot per message",

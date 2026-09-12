@@ -272,6 +272,21 @@ enum NestStyle {
         PaletteColor(key: "orange", name: "Orange", color: dynamic(0xC25E2F, 0xE8895B)),
     ]
 
+    /// A STABLE palette colour for a name that has no user-chosen one — label
+    /// pills (0.0.74), so "Receipts" is the same colour on every row and across
+    /// launches without anyone configuring anything.
+    ///
+    /// FNV-1a, not `hashValue`: Swift seeds its hasher randomly per PROCESS, so
+    /// a label would change colour on every relaunch.
+    static func stableColor(for key: String) -> Color {
+        var hash: UInt64 = 0xcbf29ce484222325
+        for byte in key.utf8 {
+            hash ^= UInt64(byte)
+            hash = hash &* 0x100000001b3
+        }
+        return palette[Int(hash % UInt64(palette.count))].color
+    }
+
     /// nil / unknown key → nil, meaning "use the row's default grey".
     static func color(forKey key: String?) -> Color? {
         guard let key else { return nil }

@@ -5,14 +5,24 @@ import Foundation
 /// funnels through these: the UI and the local index update instantly elsewhere
 /// (see ARCHITECTURE.md layers L0/L1); a MailIntent is only the part the SERVER
 /// still needs to hear about.
-struct MailIntent: Equatable {
-    enum Kind: Equatable {
+/// Codable so a FAILED `.moveTo`/`.moveBack` can be parked on disk verbatim
+/// (MoveRetryStore) and retried across relaunches.
+struct MailIntent: Equatable, Codable {
+    enum Kind: Equatable, Codable {
         case trash                              // → the account's Trash (resolved at execution)
         case restoreFromTrash(to: String)       // Trash → original folder (undo of trash)
         case routeSpam                          // → the account's Spam (resolved at execution)
         case rescueSpam                         // → INBOX (not-spam / undo of spam)
         case moveTo(folder: String)             // → a named folder (move / archive-with-folder)
         case moveBack(from: String, to: String) // undo of a folder move
+        /// APPLY a label (0.0.74): `UID COPY` into the folder — the message
+        /// keeps every place it already lives. Not a move.
+        case addToFolder(folder: String)
+        /// REMOVE a label: expunge from that one folder, leaving the other
+        /// copies alone. Only ever enqueued for a message that HAS other
+        /// copies — when a label holds the last one, `TriageEngine` enqueues a
+        /// `.moveTo` the archive instead, so this kind can never destroy mail.
+        case removeFromFolder(folder: String)
     }
 
     let accountMaildir: String
@@ -29,6 +39,14 @@ struct MailIntent: Equatable {
         case (.trash, .restoreFromTrash), (.restoreFromTrash, .trash),
              (.routeSpam, .rescueSpam), (.rescueSpam, .routeSpam):
             return true
+        // Label on/off for the SAME folder is a true no-op pair: the user
+        // changed their mind faster than the network moved. Different folders
+        // are independent labels and must both execute — and `.moveTo(X)` is
+        // NOT the inverse of `.removeFromFolder(X)` (one relocates the message, the
+        // other deletes one of its copies).
+        case (.addToFolder(let a), .removeFromFolder(let b)),
+             (.removeFromFolder(let a), .addToFolder(let b)):
+            return a.caseInsensitiveCompare(b) == .orderedSame
         default:
             return false
         }
@@ -46,8 +64,83 @@ struct MailIntent: Equatable {
         case .rescueSpam:                   kindKey = "rescue"
         case .moveTo(let folder):           kindKey = "move→\(folder)"
         case .moveBack(let from, let to):   kindKey = "back:\(from)→\(to)"
+        // Deliberately distinct from "move→X": a move and a label-add to the
+        // same destination are different IMAP verbs and must never share a
+        // batch (the executor issues one command per batch).
+        case .addToFolder(let folder):         kindKey = "label+→\(folder)"
+        case .removeFromFolder(let folder):      kindKey = "label-→\(folder)"
         }
         return "\(accountMaildir)|\(kindKey)"
+    }
+
+    /// The folder this intent is owed something AGAINST — where a copy must
+    /// appear (`.moveTo`/`.moveBack`/`.addToFolder`) or must disappear
+    /// (`.removeFromFolder`). Nil for the kinds whose destination resolves at
+    /// execution (trash/spam/rescue), which self-heal via the tag-based
+    /// reconciles instead of MoveRetryStore.
+    ///
+    /// Named for what it MEANS rather than for "destination": a removal owes
+    /// the folder an expunge, not an arrival, and all four kinds park and
+    /// retry the same way. Every one of them is idempotent — copying a label
+    /// that is already there is a no-op, and removing one that is already gone
+    /// resolves no UID — so the existing attempt/age caps apply unchanged.
+    var owedFolder: String? {
+        switch kind {
+        case .moveTo(let folder):           return folder
+        case .moveBack(_, let to):          return to
+        case .addToFolder(let folder):         return folder
+        case .removeFromFolder(let folder):      return folder
+        case .trash, .restoreFromTrash,
+             .routeSpam, .rescueSpam:       return nil
+        }
+    }
+
+    /// What to call this in a user-facing failure banner — "Move failed" would
+    /// be a lie about a label operation.
+    var failureNoun: String {
+        switch kind {
+        case .addToFolder:     return "filing"
+        case .removeFromFolder:  return "removal"
+        default:            return "move"
+        }
+    }
+
+    /// Rewrite folder paths under a renamed/re-parented label — `old` itself
+    /// and anything beneath `old + "/"`. Returns nil when nothing matched, so
+    /// callers can skip a rewrite cheaply.
+    ///
+    /// This exists for one specific hazard: a PARKED intent still naming the
+    /// old path retries after the rename, the server answers `NO [TRYCREATE]`,
+    /// and the executor's create-and-retry idiom (IMAPClient.moveLocations)
+    /// dutifully **re-creates the folder the user just renamed away**.
+    func rekeyed(from old: String, to new: String) -> MailIntent? {
+        func rewrite(_ path: String) -> String? { MailIntent.rekeyedPath(path, from: old, to: new) }
+        let newSource = rewrite(sourceFolder)
+        let newKind: Kind? = {
+            switch kind {
+            case .moveTo(let f):            return rewrite(f).map { .moveTo(folder: $0) }
+            case .addToFolder(let f):          return rewrite(f).map { .addToFolder(folder: $0) }
+            case .removeFromFolder(let f):       return rewrite(f).map { .removeFromFolder(folder: $0) }
+            case .moveBack(let from, let to):
+                let f = rewrite(from), t = rewrite(to)
+                guard f != nil || t != nil else { return nil }
+                return .moveBack(from: f ?? from, to: t ?? to)
+            case .restoreFromTrash(let to): return rewrite(to).map { .restoreFromTrash(to: $0) }
+            case .trash, .routeSpam, .rescueSpam: return nil
+            }
+        }()
+        guard newSource != nil || newKind != nil else { return nil }
+        return MailIntent(accountMaildir: accountMaildir, messageID: messageID,
+                          sourceFolder: newSource ?? sourceFolder, kind: newKind ?? kind)
+    }
+
+    /// Exact match, or a descendant under `old + "/"`. Returns nil when the
+    /// path is unrelated — crucially, a SIBLING whose name merely starts with
+    /// `old` ("Workshop" must survive a Work → Projects rename).
+    nonisolated static func rekeyedPath(_ path: String, from old: String, to new: String) -> String? {
+        if path == old { return new }
+        guard path.hasPrefix(old + "/") else { return nil }
+        return new + path.dropFirst(old.count)
     }
 }
 

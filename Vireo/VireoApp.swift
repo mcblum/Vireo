@@ -468,6 +468,20 @@ private struct MessageMenuCommands: View {
             }
         }
         .disabled(selection.selectedMessageID == nil || isFallenContext)
+        // Menu-bar parity with the context menus (the 0.0.68 rule). Nothing
+        // shows as checked — the menu bar holds only a message id, and
+        // resolving its files would mean a notmuch query on every menu open —
+        // but both verbs are safe to issue: TriageEngine resolves the
+        // per-message reality when the op runs.
+        Menu("Add to Folder") {
+            AddToFolderItems(state: state,
+                       accountMaildirs: [state.accountMaildirInContext].compactMap { $0 }) { folder in
+                if let id = selection.selectedMessageID { state.addToFolderForThread(messageID: id, folder: folder) }
+            } onRemove: { folder in
+                if let id = selection.selectedMessageID { state.removeFromFolderForThread(messageID: id, folder: folder) }
+            }
+        }
+        .disabled(selection.selectedMessageID == nil || isFallenContext)
         // Context flip, not a pair: in a spam view the ONLY meaningful spam
         // verb is rescue (the `MessageActions.spamAction` rule) — and unlike
         // flag/read state, the view context IS cheaply observable here.
@@ -979,6 +993,7 @@ struct RootView: View {
             // (adding ONE more link here failed to type-check), and each sheet
             // needs its own node anyway (the stacked-alert-modifier lesson).
             .modifier(RootSheets(state: state))
+            .modifier(NewFolderPrompt(state: state))
             // One-time crash-reporting consent for existing users (see
             // maybeAskDiagnosticsConsent). Either answer records that we've asked.
             .alert("Vireo can now report crashes", isPresented: $showDiagnosticsConsent) {
@@ -1305,6 +1320,33 @@ struct RootView: View {
             }
             .padding(20)
             .transition(.move(edge: .bottom).combined(with: .opacity))
+        }
+    }
+}
+
+/// The "New Folder…" prompt (0.0.74). Its OWN node, not folded into
+/// `RootSheets`: alert-family modifiers stacked on one node silently drop all
+/// but the last (DESIGN.md ▸ destructive actions), and that chain already
+/// carries sheets. Menus can't host a text field, so `AddToFolderItems` parks a
+/// `NewFolderRequest` on AppState and this resolves it — the
+/// `customSnoozeRequest` pattern.
+private struct NewFolderPrompt: ViewModifier {
+    @ObservedObject var state: AppState
+    @State private var name = ""
+
+    func body(content: Content) -> some View {
+        content.alert("New Folder", isPresented: Binding(
+            get: { state.newFolderRequest != nil },
+            set: { if !$0 { state.newFolderRequest = nil; name = "" } }
+        )) {
+            TextField("Folder name", text: $name)
+            Button("Create & Apply") {
+                state.newFolderRequest?.apply(name)
+                state.newFolderRequest = nil; name = ""
+            }
+            Button("Cancel", role: .cancel) { state.newFolderRequest = nil; name = "" }
+        } message: {
+            Text("Create a folder in “\(state.newFolderRequest?.accountDisplayName ?? "")” and file this message in it. Use a slash for a subfolder, like “Work/Clients”.")
         }
     }
 }

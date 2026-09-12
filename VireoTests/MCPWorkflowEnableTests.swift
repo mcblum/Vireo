@@ -184,7 +184,7 @@ final class MCPWorkflowEnableTests: XCTestCase {
     func test_enable_needsNewerVireo_plainError() async throws {
         let state = AppState()
         let workflow = Workflow(name: "Future", source: .mcp, condition: "is:unread",
-                                actions: [.unknown(type: "teleport")])
+                                actions: [.unknown(type: "teleport", raw: nil)])
         add(workflow, to: state)
         await XCTAssertThrowsErrorAsync(
             try await self.call("enable_workflow",

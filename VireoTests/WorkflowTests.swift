@@ -41,8 +41,99 @@ final class WorkflowTests: XCTestCase {
     func test_unknownActionType_decodesAsUnknown_andParksTheWorkflow() throws {
         let json = #"{"name": "Future", "condition": "is:unread", "actions": [{"type": "llmSummarize"}]}"#
         let wf = try JSONDecoder().decode(Workflow.self, from: Data(json.utf8))
-        XCTAssertEqual(wf.actions, [.unknown(type: "llmSummarize")])
+        guard case let .unknown(type, raw) = wf.actions.first else {
+            return XCTFail("expected an unknown action, got \(wf.actions)")
+        }
+        XCTAssertEqual(type, "llmSummarize")
+        XCTAssertNotNil(raw, "the original object is kept so re-encoding is lossless")
         XCTAssertTrue(wf.needsNewerVireo, "unknown actions park the workflow, never fail the config")
+    }
+
+    /// The preservation mechanism used to destroy what it preserved: `.unknown`
+    /// carried only `type`, so an older build re-encoding a NEWER config
+    /// silently dropped every other key — degrading the config once per
+    /// round-trip. 0.0.74's parameterised actions are the first to trip it in
+    /// practice (addToFolder/removeFromFolder carry `label`), so it is fixed here.
+    func test_unknownAction_reEncodesEveryParameter() throws {
+        // A type from some hypothetical LATER Vireo, with parameters this
+        // build has no concept of.
+        let json = #"{"name": "Future", "condition": "is:unread", "actions": [{"type": "teleport", "destination": "mars", "warp": 9}]}"#
+        let wf = try JSONDecoder().decode(Workflow.self, from: Data(json.utf8))
+        let encoded = try JSONEncoder().encode(wf.actions)
+        let back = try JSONSerialization.jsonObject(with: encoded) as? [[String: Any]]
+        XCTAssertEqual(back?.first?["type"] as? String, "teleport")
+        XCTAssertEqual(back?.first?["destination"] as? String, "mars")
+        XCTAssertEqual(back?.first?["warp"] as? Int, 9,
+                       "a whole number must not come back as 9.0 either")
+    }
+
+    // MARK: - Label actions (0.0.74)
+
+    func test_folderActions_roundTripThroughJSON() throws {
+        let json = #"{"name": "Filing", "condition": "is:unread", "actions": [{"type": "addToFolder", "label": "Work/Clients"}, {"type": "removeFromFolder", "label": "Later"}]}"#
+        let wf = try JSONDecoder().decode(Workflow.self, from: Data(json.utf8))
+        XCTAssertEqual(wf.actions, [.addToFolder(label: "Work/Clients"), .removeFromFolder(label: "Later")])
+        XCTAssertFalse(wf.needsNewerVireo)
+
+        let back = try JSONDecoder().decode(Workflow.self, from: try JSONEncoder().encode(wf))
+        XCTAssertEqual(back.actions, wf.actions)
+    }
+
+    func test_folderActions_summariesReadAsEnglish() {
+        XCTAssertEqual(WorkflowAction.addToFolder(label: "School").summary, "add to School")
+        XCTAssertEqual(WorkflowAction.removeFromFolder(label: "Later").summary, "remove from Later")
+    }
+
+    func test_folderActions_alwaysEncodeTheirTarget() throws {
+        // `label` is required, like move's `folder` — the sparse-encode rule is
+        // about OPTIONAL keys, and an action with no target is meaningless.
+        let encoded = try JSONEncoder().encode([WorkflowAction.addToFolder(label: "")])
+        let back = try JSONSerialization.jsonObject(with: encoded) as? [[String: Any]]
+        XCTAssertNotNil(back?.first?["label"])
+    }
+
+    /// Labels get the same model-routing rule as a move, with NO freeform
+    /// escape hatch: a stray tag is recoverable, but a hallucinated label
+    /// either conjures a folder server-side or resolves to a real one and
+    /// expunges a copy of the message.
+    func test_routingGuard_coversBothLabelActions() {
+        let freeText = WorkflowAction.llm(prompt: "which?", fields: [], output: "llm",
+                                          gate: nil, model: "", scope: .message)
+        XCTAssertNotNil(WorkflowLLM.routingProblem(
+            actions: [freeText, .addToFolder(label: "{{llm}}")]))
+        XCTAssertNotNil(WorkflowLLM.routingProblem(
+            actions: [freeText, .removeFromFolder(label: "{{llm}}")]))
+
+        // A CHOICE field is allowed — the model picks from a fixed list.
+        let choice = WorkflowAction.llm(
+            prompt: "which?",
+            fields: [WorkflowLLMField(name: "cat", instruction: "pick", oneOf: ["Work", "Home"])],
+            output: "llm", gate: nil, model: "", scope: .message)
+        XCTAssertNil(WorkflowLLM.routingProblem(
+            actions: [choice, .addToFolder(label: "{{llm.cat}}")]))
+    }
+
+    /// Auto-create policy: a STATIC author-written name may create at any
+    /// depth (the user typed it); a TEMPLATED one only at top level, so a
+    /// hallucinated "Q3/Clients/Acme" can't conjure a folder tree.
+    func test_autoCreatePolicy_truthTable() {
+        XCTAssertTrue(WorkflowFolderPolicy.autoCreateAllowed(name: "Work", wasTemplated: false))
+        XCTAssertTrue(WorkflowFolderPolicy.autoCreateAllowed(name: "Work/Clients", wasTemplated: false))
+        XCTAssertTrue(WorkflowFolderPolicy.autoCreateAllowed(name: "Work", wasTemplated: true))
+        XCTAssertFalse(WorkflowFolderPolicy.autoCreateAllowed(name: "Work/Clients", wasTemplated: true))
+        XCTAssertFalse(WorkflowFolderPolicy.autoCreateAllowed(name: "", wasTemplated: false))
+        XCTAssertFalse(WorkflowFolderPolicy.autoCreateAllowed(name: "../escape", wasTemplated: false))
+    }
+
+    /// Receipts have to say WHICH rule stopped it, or the author can't tell a
+    /// typo from a policy refusal.
+    func test_autoCreateRefusal_namesTheRule() {
+        XCTAssertTrue(WorkflowFolderPolicy.refusal(verb: "move", name: "A/B", wasTemplated: true)
+            .contains("won't create the nested folder"))
+        XCTAssertTrue(WorkflowFolderPolicy.refusal(verb: "move", name: "//", wasTemplated: false)
+            .contains("isn't a usable folder name"))
+        XCTAssertTrue(WorkflowFolderPolicy.refusal(verb: "addToFolder", name: "Work", wasTemplated: false)
+            .contains("couldn't find or create"))
     }
 
     func test_messageSentTrigger_decodes_roundTrips_andRuns() throws {
@@ -638,9 +729,11 @@ final class WorkflowActionDraftTests: XCTestCase {
     }
 
     func test_unknownAction_passesThroughUneditable() {
-        let draft = WorkflowActionDraft(action: .unknown(type: "teleport"))
+        let raw = JSONValue.object(["type": .string("teleport"), "destination": .string("mars")])
+        let draft = WorkflowActionDraft(action: .unknown(type: "teleport", raw: raw))
         XCTAssertEqual(draft.unknownType, "teleport")
-        XCTAssertEqual(draft.action, .unknown(type: "teleport"))
+        XCTAssertEqual(draft.action, .unknown(type: "teleport", raw: raw),
+                       "the editor hands the original object back untouched")
     }
 
     func test_invalidDrafts_nameTheirProblem_andYieldNoAction() {

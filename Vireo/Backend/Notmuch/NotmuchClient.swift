@@ -269,6 +269,19 @@ actor NotmuchClient {
         return Self.parseThreadIDs(String(decoding: data, as: UTF8.self))
     }
 
+    /// Thread ids whose mail lives in one folder — the cheap half of the label
+    /// index (0.0.74). `--output=threads --format=text` is the lightest thing
+    /// notmuch can answer: Xapian term lookup, no JSON, no per-message work.
+    ///
+    /// `--exclude=false` on purpose: a labelled message that is ALSO in Spam or
+    /// Trash still carries the label, and the list row should say so rather
+    /// than silently losing its pill because of a tag the view never mentions.
+    func threadIDs(matching selector: String, lane: Lane = .background) async throws -> [String] {
+        let data = try await run(["search", "--output=threads", "--format=text",
+                                  "--exclude=false", selector], lane: lane)
+        return Self.parseThreadIDs(String(decoding: data, as: UTF8.self))
+    }
+
     /// Message-ids with a change inside the revision window — INCLUDING
     /// excluded (spam/deleted/fallen) messages, at MESSAGE granularity
     /// (`changedThreadIDs` above is thread-level). This is the Fallen

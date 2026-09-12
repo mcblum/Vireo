@@ -63,4 +63,43 @@ final class ListEventVeilTests: XCTestCase {
         let event = outcome(.trashed(destinations: [:]), ids: ["already-hidden@x"], source: .user)
         XCTAssertTrue(ListEventVeil.rowIDs(for: event, displayedRowIDs: displayed).isEmpty)
     }
+
+    // MARK: - Labels (0.0.74)
+
+    /// The break this policy would otherwise have: every `.outcome` used to
+    /// veil, so applying a label — which is purely ADDITIVE — would have made
+    /// the row disappear from the inbox the moment it was labelled.
+    func test_labeledOutcome_neverVeils() {
+        let event = outcome(.labeled(label: "Work"), ids: ["row-2@x"])
+        XCTAssertTrue(ListEventVeil.rowIDs(for: event, displayedRowIDs: displayed).isEmpty,
+                      "a labelled message did not leave the view")
+        XCTAssertTrue(ListEventVeil.rowIDs(for: event, displayedRowIDs: displayed,
+                                           viewingFolderPath: "acct/Work").isEmpty,
+                      "not even while viewing the label it just gained")
+    }
+
+    /// Removing a label empties the row only in the view that IS that label.
+    /// True whether the removal was a plain expunge or the archive rescue —
+    /// either way the message has left that label.
+    func test_unlabeledOutcome_veilsOnlyInsideThatLabel() {
+        let event = outcome(.unlabeled(label: "Work", movedTo: nil), ids: ["row-2@x"])
+        XCTAssertEqual(ListEventVeil.rowIDs(for: event, displayedRowIDs: displayed,
+                                            viewingFolderPath: "acct/Work"),
+                       ["row-2@x"])
+        XCTAssertTrue(ListEventVeil.rowIDs(for: event, displayedRowIDs: displayed,
+                                           viewingFolderPath: "acct/INBOX").isEmpty,
+                      "the message is still in the inbox — it only lost a label")
+        XCTAssertTrue(ListEventVeil.rowIDs(for: event, displayedRowIDs: displayed).isEmpty,
+                      "a smart mailbox names no folder, so nothing veils")
+    }
+
+    func test_unlabeledOutcome_matchesNestedLabelPaths() {
+        let event = outcome(.unlabeled(label: "Work/Clients", movedTo: nil), ids: ["row-1@x"])
+        XCTAssertEqual(ListEventVeil.rowIDs(for: event, displayedRowIDs: displayed,
+                                            viewingFolderPath: "acct/Work/Clients"),
+                       ["row-1@x"])
+        XCTAssertTrue(ListEventVeil.rowIDs(for: event, displayedRowIDs: displayed,
+                                           viewingFolderPath: "acct/Work").isEmpty,
+                      "the parent label is a different mailbox")
+    }
 }

@@ -50,16 +50,21 @@ final class TriageEngine {
     private let llmActivity: LLMActivityLog
     private let senderRules: SenderRuleStore
     private let folders: FolderStore
+    private let moveRetries: MoveRetryStore
+    private let membershipOverlay: FolderMembershipOverlay
     private let mailEvents: PassthroughSubject<MailEvent, Never>
     private let hooks: Hooks
 
     init(notmuch: NotmuchClient, llmActivity: LLMActivityLog,
          senderRules: SenderRuleStore, folders: FolderStore,
+         moveRetries: MoveRetryStore, membershipOverlay: FolderMembershipOverlay,
          mailEvents: PassthroughSubject<MailEvent, Never>, hooks: Hooks) {
         self.notmuch = notmuch
         self.llmActivity = llmActivity
         self.senderRules = senderRules
         self.folders = folders
+        self.moveRetries = moveRetries
+        self.membershipOverlay = membershipOverlay
         self.mailEvents = mailEvents
         self.hooks = hooks
     }
@@ -254,6 +259,158 @@ final class TriageEngine {
         }
     }
 
+    // MARK: - Labels (0.0.74)
+
+    /// APPLY a label: the message gains a place without leaving the one it has.
+    ///
+    /// Same five steps as `moveToFolder` — scope to the account, ONE
+    /// `notmuch.files` query feeding both the server op and the undo capture,
+    /// publish BEFORE, optimistic local truth, enqueue — with one deliberate
+    /// difference that is the whole reason this can't just call it: **no
+    /// `inbox` strip and no `vireo::unboxed` marker.** A label does not move
+    /// mail out of the inbox, and nothing about the list's contents changes, so
+    /// there is no `bumpInboxVersion` either (that would be a free whole-window
+    /// invalidation for a change the list cannot show).
+    @discardableResult
+    func addToFolder(selector: String, folder: MailFolder,
+                  source: MailEventSource = .user) -> Task<Void, Never> {
+        Task {
+            let scoped = "(\(selector)) and path:\(folder.accountMaildir)/**"
+            guard hooks.accounts().contains(where: { $0.maildir == folder.accountMaildir }) else { return }
+            let files = (try? await notmuch.files(matching: scoped)) ?? []
+            // ONE source location per message — a COPY needs exactly one, and
+            // offering several would issue redundant commands for one label.
+            var locations: [(folder: String, messageID: String)] = []
+            var seenIDs: Set<String> = []
+            var alreadyLabelled: Set<String> = []
+            for path in files {
+                guard let (acct, f) = MaildirMessage.folderLocation(path), acct == folder.accountMaildir,
+                      let mid = MaildirMessage.messageID(fromFile: path) else { continue }
+                if f.caseInsensitiveCompare(folder.relativePath) == .orderedSame {
+                    alreadyLabelled.insert(mid)     // the label is already on it
+                    continue
+                }
+                guard seenIDs.insert(mid).inserted else { continue }
+                locations.append((f, mid))
+            }
+            locations.removeAll { alreadyLabelled.contains($0.messageID) }
+            guard !locations.isEmpty else {
+                // Nothing matched. The label belongs to ONE account, so this is
+                // almost always a label picked from a different account than
+                // the message lives in — which the menus now prevent, but
+                // workflows and MCP can still ask for. Never silently no-op a
+                // user gesture (DESIGN: ops never end in silence).
+                if source == .user, alreadyLabelled.isEmpty {
+                    hooks.notifyOpFailed("“\(folder.display)” is a label in a different account — "
+                                         + "a message can only be labelled within its own mailbox.")
+                }
+                return
+            }
+            let ids = locations.map(\.messageID)
+            mailEvents.send(.outcome(.init(kind: .labeled(label: folder.relativePath),
+                                           messageIDs: ids, files: files, source: source)))
+            membershipOverlay.add(messageIDs: ids, folder: folder)
+            await mailOps.enqueue(locations.map {
+                MailIntent(accountMaildir: folder.accountMaildir, messageID: $0.messageID,
+                           sourceFolder: $0.folder, kind: .addToFolder(folder: folder.relativePath))
+            })
+        }
+    }
+
+    /// REMOVE a label: expunge the copy living in that one folder.
+    ///
+    /// **A removal never destroys mail.** Expunging is unrecoverable — no
+    /// Trash copy, no undo that can bring bytes back — so when the label holds
+    /// the message's ONLY copy, this does not refuse and it does not delete:
+    /// it MOVES the message to the account's archive instead. The label still
+    /// comes off (the file leaves that folder), the mail survives, and the
+    /// whole thing is one ordinary `.moveTo` — already batched, parked,
+    /// retried and undoable.
+    ///
+    /// That mirrors Gmail, where removing a message's last label leaves it in
+    /// All Mail rather than putting it back in the inbox. Archive is Vireo's
+    /// All Mail; INBOX is the fallback for an account that has no Archive
+    /// folder, because somewhere visible beats nowhere.
+    ///
+    /// The split is decided per MESSAGE at execution time, not by the caller —
+    /// which is why list rows and multi-selections can offer this at all
+    /// (a `ThreadSummary` carries no filenames and could never answer it).
+    @discardableResult
+    func removeFromFolder(selector: String, folder: MailFolder,
+                     source: MailEventSource = .user) -> Task<Void, Never> {
+        Task {
+            guard let account = hooks.accounts().first(where: { $0.maildir == folder.accountMaildir })
+            else { return }
+            // Unscoped by account: the copy count must see EVERY copy,
+            // including ones filed under other accounts.
+            let allFiles = (try? await notmuch.files(matching: "(\(selector))")) ?? []
+            var byMessage: [String: [String]] = [:]
+            for path in allFiles {
+                guard let mid = MaildirMessage.messageID(fromFile: path) else { continue }
+                byMessage[mid, default: []].append(path)
+            }
+            var unlabel: [String] = []     // has other copies → plain expunge
+            var rescue: [String] = []      // only copy → move to the archive
+            for (mid, paths) in byMessage {
+                let carriesLabel = paths.contains { path in
+                    guard let (acct, f) = MaildirMessage.folderLocation(path) else { return false }
+                    return acct == folder.accountMaildir
+                        && f.caseInsensitiveCompare(folder.relativePath) == .orderedSame
+                }
+                guard carriesLabel else { continue }       // label isn't on it
+                if MessageFolders.locationCount(files: paths) > 1 { unlabel.append(mid) }
+                else { rescue.append(mid) }
+            }
+
+            if !unlabel.isEmpty {
+                mailEvents.send(.outcome(.init(kind: .unlabeled(label: folder.relativePath, movedTo: nil),
+                                               messageIDs: unlabel, files: allFiles, source: source)))
+                membershipOverlay.remove(messageIDs: unlabel, folder: folder)
+                await mailOps.enqueue(unlabel.map {
+                    MailIntent(accountMaildir: folder.accountMaildir, messageID: $0,
+                               sourceFolder: folder.relativePath,
+                               kind: .removeFromFolder(folder: folder.relativePath))
+                })
+            }
+
+            guard !rescue.isEmpty else { return }
+            let destination = rescueDestination(for: account)
+            guard destination.relativePath.caseInsensitiveCompare(folder.relativePath) != .orderedSame else {
+                // The label IS the archive — there is nowhere safer to put it,
+                // and removing it would be a delete. Say so instead.
+                DebugLog.log("folders: refusing to empty “\(folder.relativePath)” — it is the archive itself")
+                if source == .user {
+                    hooks.notifyOpFailed("“\(folder.display)” is the only place \(rescue.count == 1 ? "that message exists" : "those messages exist") — "
+                                         + "removing it would delete \(rescue.count == 1 ? "it" : "them") for good. Use Trash instead.")
+                }
+                return
+            }
+            DebugLog.log("folders: \(rescue.count) message(s) would lose their last copy — "
+                         + "moving to \(destination.relativePath) instead of expunging")
+            mailEvents.send(.outcome(.init(kind: .unlabeled(label: folder.relativePath,
+                                                            movedTo: destination.relativePath),
+                                           messageIDs: rescue, files: allFiles, source: source)))
+            membershipOverlay.remove(messageIDs: rescue, folder: folder)
+            await mailOps.enqueue(rescue.map {
+                MailIntent(accountMaildir: folder.accountMaildir, messageID: $0,
+                           sourceFolder: folder.relativePath,
+                           kind: .moveTo(folder: destination.relativePath))
+            })
+        }
+    }
+
+    /// Where a message goes when removing its last label would otherwise
+    /// destroy it: the account's Archive, or INBOX when it has none.
+    ///
+    /// `archiveMailFolder` honors the user's per-account role override, so a
+    /// custom archive folder is respected. The INBOX fallback is constructed
+    /// rather than looked up — every account has one, and a cold folder cache
+    /// must not turn a rescue into a refusal.
+    private func rescueDestination(for account: Account) -> MailFolder {
+        folders.archiveMailFolder(for: account)
+            ?? MailFolder.classify(accountMaildir: account.maildir, relativePath: "INBOX")
+    }
+
     /// The mail-state half of a spam decision: capture the files, tag, and relocate.
     /// It does NOT call the reactions directly — it PUBLISHES a `.spamDecision`, and the
     /// listeners (training, assistant sync, future plugins) each do their own thing.
@@ -396,9 +553,16 @@ final class TriageEngine {
     private func executeMailIntents(_ batch: [MailIntent]) async {
         guard let first = batch.first else { return }
         guard let account = hooks.accounts().first(where: { $0.maildir == first.accountMaildir }),
-              let server = hooks.mailServer(account),
-              let auth = try? await hooks.smtpAuth(account, server) else {
-            DebugLog.log("ops: batch skipped (\(first.batchKey)) — no account/server/auth")
+              let server = hooks.mailServer(account) else {
+            DebugLog.log("ops: batch skipped (\(first.batchKey)) — no account/server in config")
+            return
+        }
+        guard let auth = try? await hooks.smtpAuth(account, server) else {
+            // Auth resolution can fail for NETWORK reasons (an OAuth refresh
+            // against a dead link) — treat it like a transport failure so a
+            // folder move parks for the post-sync retry instead of vanishing.
+            DebugLog.log("ops: batch skipped (\(first.batchKey)) — auth unavailable")
+            await settleFailedMoveBatch(batch, account: account, error: nil)
             return
         }
         let client = IMAPClient(server: server)
@@ -443,30 +607,101 @@ final class TriageEngine {
             case .moveBack(let from, let to):
                 try await client.move(locations: batch.map { (folder: from, messageID: $0.messageID) },
                                       toMailbox: to, username: account.username, auth: auth)
+            // Labels (0.0.74). A COPY leaves the source copy alone, so — unlike
+            // `.moveTo` — there is no `inbox` tag owed afterwards.
+            case .addToFolder(let folder):
+                try await client.copy(locations: locations, toMailbox: folder,
+                                      username: account.username, auth: auth)
+            case .removeFromFolder(let folder):
+                try await client.removeFrom(mailbox: folder, messageIDs: batch.map(\.messageID),
+                                            username: account.username, auth: auth)
             }
+            moveRetries.clear(batch)   // a parked move that landed on retry is done
         } catch {
             DebugLog.log("ops: batch failed (\(first.batchKey)): \(error.localizedDescription)")
-            // trash/spam self-heal (the post-sync reconciles re-route them), but a
-            // folder move does not — the mail stays in the Inbox while a rule or
-            // workflow already reported it moved. Never let that pass silently.
-            switch first.kind {
-            case .moveTo(let folder):
-                await NestNotifier.postMoveFailed(count: batch.count, folder: folder,
-                                                  account: account.address)
-                // Roll back moveToFolder's optimistic Inbox removal — the move
-                // didn't happen, so put the mail back where the user still sees it.
-                // Background per ARCHITECTURE.md rule 2 — no user gesture: this is
-                // the queue worker's failure path (parks before the write gate).
-                try? await notmuch.tag(add: ["inbox"], remove: [InboxAdoptionEngine.unboxedTag],
-                                       matching: AppState.idSelector(batch.map(\.messageID)),
-                                       lane: .background)
-                hooks.bumpInboxVersion()
-            case .moveBack(_, let folder):
-                await NestNotifier.postMoveFailed(count: batch.count, folder: folder,
-                                                  account: account.address)
-            case .trash, .restoreFromTrash, .routeSpam, .rescueSpam:
-                break
-            }
+            await settleFailedMoveBatch(batch, account: account, error: error)
+        }
+    }
+
+    /// Failed-batch disposition. Trash/spam/restore self-heal via the
+    /// tag-based reconciles, but a folder move does not — the mail stays in
+    /// the Inbox while a rule or workflow already reported it moved. So a
+    /// network-class failure PARKS the intents for the post-sync retry
+    /// (MoveRetryStore), and the "Move failed" banner fires only when the
+    /// move is abandoned: a permanent refusal (the server answered NO) now,
+    /// or the attempt/age cap later (owner ruling 2026-09-05 — banner on
+    /// give-up, not on every blip). `error == nil` = auth never resolved,
+    /// treated as transient.
+    private func settleFailedMoveBatch(_ batch: [MailIntent], account: Account, error: Error?) async {
+        guard let first = batch.first else { return }
+        switch first.kind {
+        case .moveTo(let folder):
+            // Roll back moveToFolder's optimistic Inbox removal — the move
+            // didn't happen (yet), so put the mail back where the user still
+            // sees it; a later retry that lands re-strips `inbox` via the
+            // drain's postSyncInboxUntagIDs pass. Background per
+            // ARCHITECTURE.md rule 2 — no user gesture: this is the queue
+            // worker's failure path (parks before the write gate).
+            try? await notmuch.tag(add: ["inbox"], remove: [InboxAdoptionEngine.unboxedTag],
+                                   matching: AppState.idSelector(batch.map(\.messageID)),
+                                   lane: .background)
+            hooks.bumpInboxVersion()
+            await parkOrBanner(batch, folder: folder, account: account, error: error)
+        case .moveBack(_, let folder):
+            await parkOrBanner(batch, folder: folder, account: account, error: error)
+        // Labels roll back the L0 OVERLAY instead of a tag — the chip goes
+        // away, because the label didn't happen. Same park-or-banner policy:
+        // the intents are idempotent, so the retry lane is safe for both.
+        case .addToFolder(let folder), .removeFromFolder(let folder):
+            membershipOverlay.rollback(batch)
+            await parkOrBanner(batch, folder: folder, account: account, error: error)
+        case .trash, .restoreFromTrash, .routeSpam, .rescueSpam:
+            break
+        }
+    }
+
+    /// Park a retryable move failure quietly; banner a permanent one (or the
+    /// intents a park just exhausted) immediately.
+    private func parkOrBanner(_ batch: [MailIntent], folder: String,
+                              account: Account, error: Error?) async {
+        if let error, !MoveRetryStore.isRetryable(error) {
+            moveRetries.clear(batch)   // no point retrying a refusal already parked
+            await NestNotifier.postMoveFailed(count: batch.count, folder: folder,
+                                              account: account.address)
+            return
+        }
+        let exhausted = moveRetries.park(batch)
+        guard !exhausted.isEmpty else { return }
+        await NestNotifier.postMoveFailed(count: exhausted.count, folder: folder,
+                                          account: account.address)
+    }
+
+    /// The folder-move reconcile (AppState's afterSync): re-queue parked moves
+    /// whose account's channel just synced OK — the channel's success is the
+    /// "server is reachable again" signal — and banner the moves being
+    /// abandoned for age (the give-up moment can arrive without another
+    /// execution attempt).
+    func retryStrandedMoves(syncedOK: Set<String>) async {
+        let (retry, gaveUp) = moveRetries.dueForRetry(syncedOK: syncedOK)
+        await bannerAbandonedMoves(gaveUp)
+        guard !retry.isEmpty else { return }
+        DebugLog.log("move reconcile: re-queuing \(retry.count) parked folder move(s)")
+        await mailOps.enqueue(retry)
+    }
+
+    /// One failure banner per account × folder × verb group. Grouping by the
+    /// NOUN too (0.0.74) so an abandoned label never banners "Move failed".
+    private func bannerAbandonedMoves(_ intents: [MailIntent]) async {
+        var groups: [String: (folder: String, address: String, noun: String, count: Int)] = [:]
+        for intent in intents {
+            guard let folder = intent.owedFolder else { continue }
+            let address = account(forMaildir: intent.accountMaildir)?.address ?? ""
+            let key = "\(intent.accountMaildir)|\(folder)|\(intent.failureNoun)"
+            groups[key, default: (folder, address, intent.failureNoun, 0)].count += 1
+        }
+        for group in groups.values {
+            await NestNotifier.postMoveFailed(count: group.count, folder: group.folder,
+                                              account: group.address, noun: group.noun)
         }
     }
 
@@ -856,6 +1091,15 @@ final class TriageEngine {
 
     // MARK: - Undo recording + inverses (the stack itself is AppState UI state)
 
+    /// Resolve a label's `MailFolder` from the account maildir + relative path
+    /// an undo record carries (it stores paths, not folder objects — a folder
+    /// can be renamed between the op and the undo).
+    private func userFolder(accountMaildir: String, relativePath: String) -> MailFolder? {
+        guard let account = account(forMaildir: accountMaildir) else { return nil }
+        return folders.folders(forAccountID: account.id)
+            .first { $0.relativePath == relativePath }
+    }
+
     private func account(forMaildir maildir: String) -> Account? {
         hooks.accounts().first { $0.maildir == maildir }
     }
@@ -890,6 +1134,7 @@ final class TriageEngine {
         let kind: UndoableOperation.Kind
         let moves: [UndoableOperation.MoveBack]
         var destinationName: String?
+        var folderChanges: [UndoableOperation.FolderChange] = []
         switch o.kind {
         case .archived:
             kind = .archive; moves = []                          // tag-only — nothing to move back
@@ -902,11 +1147,62 @@ final class TriageEngine {
             kind = .move
             destinationName = destination.split(separator: "/").last.map(String.init) ?? destination
             moves = UndoableOperation.moveBacks(locations: locations) { _ in destination }
+        // Labels (0.0.74). The inverse is normally the opposite label intent,
+        // carried in `folderChanges` — there is nothing to move BACK. The toast
+        // names the leaf, matching the chip the user just saw appear or vanish.
+        case let .labeled(label):
+            kind = .addToFolder
+            destinationName = Self.leaf(label)
+            moves = []
+            folderChanges = Self.folderChanges(from: locations, folder: label, ids: o.messageIDs)
+        case let .unlabeled(label, movedTo):
+            kind = .removeFromFolder
+            destinationName = Self.leaf(label)
+            if let movedTo {
+                // The RESCUE case: this was really a move, so the inverse is a
+                // move back INTO the label. `moves` being non-empty is also how
+                // `applyInverse` and the toast tell the two apart.
+                moves = UndoableOperation.moveBacks(
+                    locations: locations.filter { o.messageIDs.contains($0.messageID) }
+                        .map { .init(accountMaildir: $0.accountMaildir,
+                                     sourceFolder: label, messageID: $0.messageID) }
+                ) { _ in movedTo }
+                folderChanges = []
+            } else {
+                moves = []
+                folderChanges = Self.folderChanges(from: locations, folder: label, ids: o.messageIDs)
+            }
         }
         hooks.pushUndo(UndoableOperation(id: UUID(), kind: kind, messageIDs: o.messageIDs,
                                          moves: moves, unreadMessageIDs: o.unreadMessageIDs,
                                          destinationName: destinationName,
-                                         groupID: groupID, groupLabel: groupLabel))
+                                         groupID: groupID, groupLabel: groupLabel,
+                                         folderChanges: folderChanges))
+    }
+
+    /// Last path component — what a toast or chip shows.
+    nonisolated static func leaf(_ path: String) -> String {
+        path.split(separator: "/").last.map(String.init) ?? path
+    }
+
+    /// Group a label change by account, so the inverse is one intent batch per
+    /// account. Pure so the grouping is unit-testable.
+    nonisolated static func folderChanges(from locations: [UndoableOperation.Location],
+                                         folder: String,
+                                         ids: [String]) -> [UndoableOperation.FolderChange] {
+        var byAccount: [String: [String]] = [:]
+        var order: [String] = []
+        let acted = Set(ids)
+        for loc in locations where acted.contains(loc.messageID) {
+            if byAccount[loc.accountMaildir] == nil { order.append(loc.accountMaildir) }
+            if !(byAccount[loc.accountMaildir]?.contains(loc.messageID) ?? false) {
+                byAccount[loc.accountMaildir, default: []].append(loc.messageID)
+            }
+        }
+        return order.compactMap { account in
+            guard let ids = byAccount[account] else { return nil }
+            return UndoableOperation.FolderChange(accountMaildir: account, folder: folder, messageIDs: ids)
+        }
     }
 
     /// Record a mark-spam / mark-not-spam for undo. The op moved the mail to Spam (spam)
@@ -965,6 +1261,42 @@ final class TriageEngine {
             await mailOps.enqueue(op.moves.flatMap { m in
                 m.messageIDs.map { MailIntent(accountMaildir: m.accountMaildir, messageID: $0,
                                               sourceFolder: m.from, kind: .moveBack(from: m.from, to: m.to)) }
+            })
+        // Labels (0.0.74): no tag to restore — the inverse is simply the
+        // opposite intent. Enqueued, so an undo BEFORE the drain cancels the
+        // pair outright and the server never hears about either.
+        case .addToFolder:                                          // undo label → remove it
+            for change in op.folderChanges {
+                if let folder = userFolder(accountMaildir: change.accountMaildir, relativePath: change.folder) {
+                    membershipOverlay.remove(messageIDs: change.messageIDs, folder: folder)
+                }
+            }
+            await mailOps.enqueue(op.folderChanges.flatMap { c in
+                c.messageIDs.map { MailIntent(accountMaildir: c.accountMaildir, messageID: $0,
+                                              sourceFolder: c.folder,
+                                              kind: .removeFromFolder(folder: c.folder)) }
+            })
+        case .removeFromFolder:                                       // undo removal → put it back
+            // The RESCUE case removed the label by MOVING the message out, so
+            // its inverse is a move back into the label — not an addToFolder,
+            // which would leave a stray copy in the archive.
+            if !op.moves.isEmpty {
+                await mailOps.enqueue(op.moves.flatMap { m in
+                    m.messageIDs.map { MailIntent(accountMaildir: m.accountMaildir, messageID: $0,
+                                                  sourceFolder: m.from,
+                                                  kind: .moveBack(from: m.from, to: m.to)) }
+                })
+                break
+            }
+            for change in op.folderChanges {
+                if let folder = userFolder(accountMaildir: change.accountMaildir, relativePath: change.folder) {
+                    membershipOverlay.add(messageIDs: change.messageIDs, folder: folder)
+                }
+            }
+            await mailOps.enqueue(op.folderChanges.flatMap { c in
+                c.messageIDs.map { MailIntent(accountMaildir: c.accountMaildir, messageID: $0,
+                                              sourceFolder: c.folder,
+                                              kind: .addToFolder(folder: c.folder)) }
             })
         case .markSpam:                                          // undo mark-spam → not spam
             try? await notmuch.tag(add: ["inbox", "spam-checked"], remove: ["spam", "spam-routing"], matching: sel)

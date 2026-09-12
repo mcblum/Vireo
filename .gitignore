@@ -37,3 +37,6 @@ Vireo/Resources/oauth-client.json
 Packaging/release.env
 .claude/worktrees/
 .tools/
+
+# graphify knowledge-graph output (regenerable, ~485 files)
+graphify-out/

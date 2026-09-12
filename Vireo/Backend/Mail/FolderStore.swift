@@ -44,6 +44,11 @@ final class FolderStore: ObservableObject {
         /// tombstone writer is just another `mailEvents` subscriber; this
         /// store never touches the sidecar directly.
         var publishPurge: @MainActor (_ messageIDs: [String], _ reason: String) -> Void
+        /// Rewrite the two path stores this one does NOT own after a folder
+        /// rename/re-parent: the account's `folderRoles` overrides and any
+        /// parked `MoveRetryStore` intents. See `rekeyFolderPaths`.
+        var rekeyExternalPaths: @MainActor (_ accountID: String, _ accountMaildir: String,
+                                            _ old: String, _ new: String) -> Void
     }
 
     private let notmuch: NotmuchClient
@@ -129,15 +134,21 @@ final class FolderStore: ObservableObject {
         }
     }
 
-    /// Drag-reorder a folder within an account's list to `toIndex`; persists.
+    /// Drag-reorder a folder to `toIndex` among its OWN SIBLINGS; persists.
+    ///
+    /// `toIndex` is an index within the moved folder's sibling group, not into
+    /// the flat list — the sidebar enumerates each group separately. A folder
+    /// carries its whole subtree, and a drop that would change its parent is
+    /// refused (re-parenting is a server-side RENAME, not a drag — see
+    /// `FolderOrdering`).
     func moveFolder(accountID: String, folderID: String, toIndex: Int) {
-        guard var folders = accountFolders[accountID],
-              let from = folders.firstIndex(where: { $0.id == folderID }) else { return }
-        let moved = folders.remove(at: from)
-        let dest = min(max(from < toIndex ? toIndex - 1 : toIndex, 0), folders.count)
-        folders.insert(moved, at: dest)
-        accountFolders[accountID] = folders
-        folderOrder[accountID] = folders.map { $0.relativePath }
+        guard let folders = accountFolders[accountID],
+              let moving = folders.first(where: { $0.id == folderID }),
+              let order = FolderOrdering.reorder(folders, movingPath: moving.relativePath,
+                                                 toSiblingIndex: toIndex)
+        else { return }
+        folderOrder[accountID] = order
+        accountFolders[accountID] = applyFolderOrder(folders, accountID: accountID)
         persistFolderOrder()
     }
 
@@ -152,6 +163,49 @@ final class FolderStore: ObservableObject {
            let decoded = try? JSONDecoder().decode([String: [String]].self, from: data) {
             folderOrder = decoded
         }
+    }
+
+    // MARK: - Rename / re-parent migration
+
+    /// Rewrite a list of folder paths after `old` was renamed to `new`: the
+    /// path itself, plus every descendant under `old + "/"`.
+    ///
+    /// The prefix test deliberately includes the separator. Matching on a bare
+    /// `hasPrefix(old)` would drag a SIBLING along — renaming "Work" would
+    /// rewrite "Workshop" too.
+    nonisolated static func rekeyed(_ paths: [String], from old: String, to new: String) -> [String] {
+        paths.map { MailIntent.rekeyedPath($0, from: old, to: new) ?? $0 }
+    }
+
+    /// Follow a rename/re-parent through every store that keys off a folder
+    /// path. An IMAP RENAME moves the whole subtree server-side and
+    /// `FileManager.moveItem` moves it locally, so all of these go stale at once:
+    ///
+    ///  1. `folderOrder`   — cosmetic, but the subtree loses the user's order.
+    ///  2. `hiddenFolders` — NOT cosmetic: a hidden child becomes visible, and
+    ///     RFC 3501 does not require RENAME to carry subscriptions across.
+    ///  3. `Account.folderRoles` — a role pointed inside the subtree is lost.
+    ///  4. Parked `MoveRetryStore` intents — the dangerous one: a stale intent
+    ///     retries, the server answers `NO [TRYCREATE]`, and the executor's
+    ///     create-and-retry idiom re-creates the folder just renamed away.
+    ///
+    /// Deliberately NOT paired with a prune of `hiddenFolders` against the
+    /// scan: a folder missing from a cold or mid-mbsync scan would lose its
+    /// hidden state and pop back into the sidebar.
+    func rekeyFolderPaths(accountID: String, accountMaildir: String,
+                          from old: String, to new: String) {
+        guard old != new else { return }
+        if let order = folderOrder[accountID] {
+            folderOrder[accountID] = Self.rekeyed(order, from: old, to: new)
+            persistFolderOrder()
+        }
+        if let hidden = hiddenFolders[accountID] {
+            hiddenFolders[accountID] = Set(Self.rekeyed(Array(hidden), from: old, to: new))
+            if let data = try? JSONEncoder().encode(hiddenFolders.mapValues(Array.init)) {
+                UserDefaults.standard.set(data, forKey: "hiddenFolders")
+            }
+        }
+        hooks.rekeyExternalPaths(accountID, accountMaildir, old, new)
     }
 
     // MARK: - Hidden folders ↔ server subscriptions
@@ -232,23 +286,55 @@ final class FolderStore: ObservableObject {
     /// from the server's LSUB — doesn't flicker it hidden until a later sync.
     /// (mbsync's `Create Both` would mirror the maildir up eventually, but without
     /// subscribing it, which is exactly what left a fresh folder hidden.)
+    /// Validate a user-typed folder path, returning the cleaned form or nil.
+    ///
+    /// `/` is ALLOWED since 0.0.74 — that is how a Gmail subfolder is spelled
+    /// ("Work/Clients"). What isn't allowed: empty components (a stray "//" or
+    /// a leading/trailing slash), path traversal, and the maildir's own
+    /// reserved directory names, which would make the folder unreadable.
+    nonisolated static func validatedFolderPath(_ raw: String) -> String? {
+        let parts = raw.split(separator: "/", omittingEmptySubsequences: false)
+            .map { $0.trimmingCharacters(in: .whitespaces) }
+        guard !parts.isEmpty, parts.count <= 10,
+              parts.allSatisfy({ !$0.isEmpty && $0 != "." && $0 != ".."
+                                 && !["cur", "new", "tmp"].contains($0.lowercased())
+                                 && $0.count <= 120 })
+        else { return nil }
+        return parts.joined(separator: "/")
+    }
+
+    /// Create a folder — or, with a "/"-joined `name`, a subfolder at any depth.
+    ///
+    /// Intermediate levels are created as bare directories with no `cur/`, so
+    /// `FolderScanner` won't emit them and `FolderTree` renders them as
+    /// synthetic parents until the server mirrors real ones back down. Each
+    /// ancestor is CREATEd server-side too: most IMAP servers make intermediates
+    /// implicitly, but the ones that don't would otherwise reject the leaf.
     func createFolder(in account: Account, named name: String) {
-        let trimmed = name.trimmingCharacters(in: .whitespaces)
-        guard !trimmed.isEmpty, !trimmed.contains("/") else { return }
-        let base = "\(MbsyncConfig.maildirRoot)/\(account.maildir)/\(trimmed)"
+        guard let path = Self.validatedFolderPath(name) else { return }
+        let root = "\(MbsyncConfig.maildirRoot)/\(account.maildir)"
         let fm = FileManager.default
         for sub in ["cur", "new", "tmp"] {
-            try? fm.createDirectory(atPath: "\(base)/\(sub)", withIntermediateDirectories: true)
+            try? fm.createDirectory(atPath: "\(root)/\(path)/\(sub)", withIntermediateDirectories: true)
         }
         loadFolders(for: account)
         guard let server = hooks.mailServer(account) else { return }
+        // Every ancestor, shallowest first, then the leaf.
+        let components = path.split(separator: "/").map(String.init)
+        let ancestry = (1...components.count).map { components.prefix($0).joined(separator: "/") }
         Task {   // async + best-effort; the local folder already shows
             guard let auth = try? await hooks.smtpAuth(account, server) else { return }
-            do {
-                try await IMAPClient(server: server)
-                    .createMailbox(trimmed, username: account.username, auth: auth)
-            } catch {
-                DebugLog.log("createFolder: server-side create/subscribe failed (\(trimmed)): \(error.localizedDescription)")
+            let client = IMAPClient(server: server)
+            for mailbox in ancestry {
+                do {
+                    try await client.createMailbox(mailbox, username: account.username, auth: auth)
+                } catch {
+                    // An ancestor that already exists answers NO — expected and
+                    // harmless. Only a failure on the LEAF is worth reporting.
+                    if mailbox == path {
+                        DebugLog.log("createFolder: server-side create/subscribe failed (\(path)): \(error.localizedDescription)")
+                    }
+                }
             }
         }
     }
@@ -258,8 +344,26 @@ final class FolderStore: ObservableObject {
     /// folder's contents are tagged `spam`/`deleted`, and a plain folder count
     /// excludes those — it said "0 messages" over a Spam folder holding
     /// thousands, then emptied them all (2026-07-14).
-    func folderMessageCount(_ folder: MailFolder) async -> Int {
-        (try? await notmuch.count(.folderContents(folder.notmuchPath), lane: .background)) ?? 0
+    ///
+    /// `recursive` must match the verb the confirm is for — Empty acts on one
+    /// mailbox, Delete takes the subtree (see `unexcludedFolderSelector`). A
+    /// count that disagrees with the action is how "0 messages" emptied
+    /// thousands in the first place.
+    func folderMessageCount(_ folder: MailFolder, recursive: Bool = false) async -> Int {
+        let query: NotmuchQuery = recursive
+            ? .allOf([.path(folder.notmuchPath),
+                      .freeText("(tag:spam or not tag:spam)"),
+                      .freeText("(tag:deleted or not tag:deleted)")])
+            : .folderContents(folder.notmuchPath)
+        return (try? await notmuch.count(query, lane: .background)) ?? 0
+    }
+
+    /// How many subfolders live under `folder` — the Delete confirm has to say
+    /// so, because DELETE takes them with it.
+    func subfolderCount(_ folder: MailFolder, accountID: String) -> Int {
+        folders(forAccountID: accountID)
+            .filter { $0.relativePath.hasPrefix(folder.relativePath + "/") }
+            .count
     }
 
     /// Clear `unread` across every message in a folder.
@@ -282,17 +386,27 @@ final class FolderStore: ObservableObject {
     /// Rename a (custom) folder server-side AND on disk in lockstep — a one-sided
     /// rename would be undone by mbsync's `Create Both`. The new leaf keeps the
     /// folder's parent path. Reindexes so `folder:` queries pick up the new path.
+    /// `newName` is either a bare LEAF (keeps the current parent — the ordinary
+    /// rename) or a full path containing "/" (a RE-PARENT). IMAP's own RENAME
+    /// is overloaded exactly this way, and the server moves the whole subtree
+    /// either way.
     func renameFolder(_ folder: MailFolder, to newName: String) {
         let trimmed = newName.trimmingCharacters(in: .whitespaces)
-        guard !trimmed.isEmpty, !trimmed.contains("/"), folder.common == nil else { return }
-        let parent: String
-        if let slash = folder.relativePath.lastIndex(of: "/") {
-            parent = String(folder.relativePath[..<slash]) + "/"
+        guard folder.common == nil, let validated = Self.validatedFolderPath(trimmed) else { return }
+        let newRel: String
+        if validated.contains("/") {
+            newRel = validated               // re-parent: the caller gave a full path
+        } else if let slash = folder.relativePath.lastIndex(of: "/") {
+            newRel = String(folder.relativePath[..<slash]) + "/" + validated
         } else {
-            parent = ""
+            newRel = validated
         }
-        let newRel = parent + trimmed
         guard newRel != folder.relativePath else { return }
+        // Refuse to bury a folder inside itself ("Work" → "Work/Sub").
+        guard !newRel.hasPrefix(folder.relativePath + "/") else {
+            DebugLog.log("rename folder: refusing to nest \(folder.relativePath) inside itself")
+            return
+        }
         Task {
             guard let (account, server, auth) = await folderTarget(folder) else { return }
             do {
@@ -306,8 +420,23 @@ final class FolderStore: ObservableObject {
                     DebugLog.log("rename folder: local move failed (mbsync may recreate the old name): \(error)")
                 }
                 await hooks.reindex()
+                // Follow the rename through every store keyed by folder path —
+                // order, hidden/subscription state, role overrides, and parked
+                // retries — BEFORE the rescan, so the reloaded list is ordered
+                // by the new keys rather than falling back to alphabetical.
+                rekeyFolderPaths(accountID: account.id, accountMaildir: folder.accountMaildir,
+                                 from: folder.relativePath, to: newRel)
                 let renamed = MailFolder.classify(accountMaildir: folder.accountMaildir, relativePath: newRel)
                 hooks.remapSelection(folder.id, renamed.id)
+                // A DESCENDANT may have been selected — its id moved too.
+                for child in (accountFolders[account.id] ?? [])
+                where child.relativePath.hasPrefix(folder.relativePath + "/") {
+                    guard let movedPath = MailIntent.rekeyedPath(child.relativePath,
+                                                                 from: folder.relativePath, to: newRel)
+                    else { continue }
+                    hooks.remapSelection(child.id, MailFolder.classify(
+                        accountMaildir: folder.accountMaildir, relativePath: movedPath).id)
+                }
                 loadFolders(for: account)
                 hooks.bumpInboxVersion()
             } catch {
@@ -321,8 +450,49 @@ final class FolderStore: ObservableObject {
     /// must be able to name EVERY id physically in the folder, including when
     /// the folder itself IS Trash or Spam. Pure so it's unit-testable without
     /// any I/O.
-    nonisolated static func unexcludedFolderSelector(_ folder: MailFolder) -> String {
-        "path:\(folder.notmuchPath)/** and (tag:deleted or not tag:deleted) and (tag:spam or not tag:spam)"
+    ///
+    /// `recursive` decides whether subfolders come too, and the two callers
+    /// genuinely differ (0.0.74 — the mismatch was unreachable while folders
+    /// were flat, and became a real hazard the moment subfolders existed):
+    ///
+    ///  - **Delete Folder** is recursive. IMAP DELETE and the local
+    ///    `removeItem` both take the whole subtree, so the tombstones must too.
+    ///  - **Empty Folder** is NOT. `IMAPClient.emptyMailbox` expunges exactly
+    ///    one mailbox, so a recursive selector here would tombstone every
+    ///    message in every subfolder as permanently deleted — telling the
+    ///    Fallen reconcile the user destroyed mail that is still alive on the
+    ///    server and still in the subfolder.
+    nonisolated static func unexcludedFolderSelector(_ folder: MailFolder,
+                                                     recursive: Bool = true) -> String {
+        let scope = recursive ? "path:\(folder.notmuchPath)/**" : "folder:\"\(folder.notmuchPath)\""
+        return "\(scope) and (tag:deleted or not tag:deleted) and (tag:spam or not tag:spam)"
+    }
+
+    /// Why `folder` can't be deleted, or nil when it can.
+    ///
+    /// The old guard was `common == nil` — "never delete a system folder" —
+    /// which is right in spirit and too blunt in practice. An account can carry
+    /// SEVERAL folders for one role: a server's `Deleted Messages` beside its
+    /// `Trash`, a `Sent Messages` beside its `Sent` (the field cleanup
+    /// 2026-09-11 found ten such, all empty and all undeletable). What must be
+    /// protected is the folder the account actually RELIES on, not every folder
+    /// whose name happens to canonicalize.
+    ///
+    /// So a role folder may be deleted when another folder holds the same role
+    /// AND this one is empty. Pure, so the policy is testable without I/O.
+    nonisolated static func deletionRefusal(_ folder: MailFolder, in all: [MailFolder],
+                                            messageCount: Int) -> String? {
+        guard let role = folder.common else { return nil }   // a label is always deletable
+        let alternatives = all.filter {
+            $0.common == role && $0.relativePath != folder.relativePath
+        }
+        if alternatives.isEmpty {
+            return "“\(folder.display)” is this account's only \(role.rawValue) folder"
+        }
+        if messageCount > 0 {
+            return "“\(folder.display)” still holds \(messageCount) message(s) — empty it first"
+        }
+        return nil
     }
 
     /// Empty a folder: expunge every message server-side, then sync so mbsync's
@@ -335,8 +505,12 @@ final class FolderStore: ObservableObject {
             // the Fallen reconcile must already know this was intentional
             // by the time that fires — resolve every id in the folder now,
             // while the files still exist to be queried.
+            // NOT recursive: emptyMailbox expunges this one mailbox, so
+            // tombstoning subfolders would mark mail permanently deleted that
+            // is still alive on the server (see unexcludedFolderSelector).
             let ids = (try? await notmuch.messageIDs(
-                matching: Self.unexcludedFolderSelector(folder), lane: .background)) ?? []
+                matching: Self.unexcludedFolderSelector(folder, recursive: false),
+                lane: .background)) ?? []
             if !ids.isEmpty {
                 hooks.publishPurge(ids, "emptied folder “\(folder.display)”")
             }
@@ -354,8 +528,17 @@ final class FolderStore: ObservableObject {
     /// only the server copy would let mbsync's `Create Both` resurrect an empty
     /// folder. Jumps the selection away if the deleted folder was selected.
     func deleteFolder(_ folder: MailFolder) {
-        guard folder.common == nil else { return }   // never delete system folders
         Task {
+            // A redundant, EMPTY role folder is deletable; the one the account
+            // relies on is not (see `deletionRefusal`).
+            let all = hooks.accounts()
+                .first { $0.maildir == folder.accountMaildir }
+                .map { folders(forAccountID: $0.id) } ?? []
+            let count = await folderMessageCount(folder, recursive: true)
+            if let refusal = Self.deletionRefusal(folder, in: all, messageCount: count) {
+                DebugLog.log("delete folder refused: \(refusal)")
+                return
+            }
             guard let (account, server, auth) = await folderTarget(folder) else { return }
             // Same tombstone-before-delete discipline as emptyFolder (BACKUPS.md
             // §2.3) — the local `removeItem` below is itself the byte-removal
