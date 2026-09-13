@@ -32,9 +32,12 @@ final class UnreadCounter: ObservableObject {
 
     struct Hooks {
         var scope: @MainActor () -> Scope
-        /// The nest count's All Mail duplicate-copy exclusion (query knowledge
-        /// stays with the query layer).
-        var allMailExclusion: @MainActor (_ unlessQuery: String) -> String?
+        /// The all-mail scope clause for nest and Flock counts — live maildirs
+        /// minus Trash/Spam/Sent (query knowledge stays with the query layer;
+        /// see `QueryBuilder.allMailScopeClause`). Badges MUST narrow with the
+        /// same clause the list narrows rows with, or the pill lies about the
+        /// pane it opens.
+        var allMailScope: @MainActor (_ unlessQuery: String) -> String?
     }
 
     private let notmuch: NotmuchClient
@@ -78,19 +81,22 @@ final class UnreadCounter: ObservableObject {
                 if Task.isCancelled { return }
                 let scopeClause = nest.inboxOnly
                     ? " and tag:inbox"
-                    : (hooks.allMailExclusion(nest.query).map { " and \($0)" } ?? "")
+                    : (hooks.allMailScope(nest.query).map { " and \($0)" } ?? "")
                 nestOut[nest.name] = (try? await notmuch.count(.freeText("(\(nest.query))\(scopeClause) and tag:unread"), output: .threads, lane: .background)) ?? 0
             }
             guard !Task.isCancelled else { return }
             if savedSearchUnread != nestOut { savedSearchUnread = nestOut }
-            // Flocks badge like all-mail nests — unread per kind, Trash/Spam/Sent
-            // excluded. Skipped entirely when the assistant is off (no kind tags exist).
+            // Flocks badge like all-mail nests — unread per kind, scoped to live
+            // maildirs with Trash/Spam/Sent excluded. The live half is load-bearing
+            // here: a `kind/*` tag outlives the message's files, so counting the tag
+            // alone badges Vault ghosts (BACKUPS.md §2.1) over an empty inbox.
+            // Skipped entirely when the assistant is off (no kind tags exist).
             var kindOut: [String: Int] = [:]
             if scope.countKinds {
                 for kind in MailKind.flocks {
                     if Task.isCancelled { return }
                     let base = "tag:\(kind.tag)"
-                    let scopeClause = hooks.allMailExclusion(base).map { " and \($0)" } ?? ""
+                    let scopeClause = hooks.allMailScope(base).map { " and \($0)" } ?? ""
                     kindOut[kind.rawValue] = (try? await notmuch.count(.freeText("\(base)\(scopeClause) and tag:unread"), output: .threads, lane: .background)) ?? 0
                 }
             }

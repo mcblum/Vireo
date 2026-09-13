@@ -2,7 +2,7 @@ import Foundation
 
 /// Notmuch query mapping, extracted from AppState (decomposition cut #12a):
 /// sidebar item id → query, the effective-query assembly (search narrowing,
-/// quick filters, the all-mail nest folder exclusion), the spam/trash context
+/// quick filters, the all-mail scope clause), the spam/trash context
 /// tests, and the pure selector-clause builders the triage verbs feed on.
 ///
 /// A short-lived VALUE, rebuilt per read from explicit snapshots of store
@@ -187,21 +187,21 @@ struct QueryBuilder {
         if !listFilterTerms.isEmpty {
             q = q.and(.freeText(listFilterTerms.joined(separator: " and ")))
         }
-        // All-mail nests never surface the Trash/Spam FOLDERS unless the query
-        // names a folder explicitly. Tag exclusions already hide tagged mail;
-        // this closes the tag/folder-disagreement gap (a stranded move left a
-        // Trash file untagged and it haunted a nest as phantom unread).
+        // All-mail nests are scoped to live mail, minus the Trash/Spam FOLDERS,
+        // unless the query names a location explicitly — see `allMailScopeClause`
+        // for why both halves are needed.
         if let sel = sidebarSelection, sel.hasPrefix("saved:"),
            let saved = savedSearches.first(where: { $0.id == sel }),
            !saved.inboxOnly,
-           let exclusion = allMailFolderExclusion(unless: q.string) {
-            q = q.and(.freeText(exclusion))
+           let scope = allMailScopeClause(unless: q.string) {
+            q = q.and(.freeText(scope))
         }
-        // Flocks are all-mail nests too — exclude Trash/Spam/Sent so a kind never
-        // surfaces trashed/spam/sent mail (the same guard the saved-search nests use).
+        // Flocks are all-mail nests too, and the ONLY thing narrowing them is this
+        // guard — a `kind/*` tag survives the message's files, so without the live
+        // clause a Flock badges Vault ghosts over an empty inbox.
         if let sel = sidebarSelection, sel.hasPrefix("kind:"),
-           let exclusion = allMailFolderExclusion(unless: q.string) {
-            q = q.and(.freeText(exclusion))
+           let scope = allMailScopeClause(unless: q.string) {
+            q = q.and(.freeText(scope))
         }
         // A Nest-group union view is an all-mail view whenever any member is —
         // same guard (a member's stray Trash-folder copy must not haunt the
@@ -209,30 +209,63 @@ struct QueryBuilder {
         if let sel = sidebarSelection, sel.hasPrefix("nestgroup:") {
             let name = String(sel.dropFirst("nestgroup:".count))
             if savedSearches.contains(where: { $0.group == name && !$0.inboxOnly }),
-               let exclusion = allMailFolderExclusion(unless: q.string) {
-                q = q.and(.freeText(exclusion))
+               let scope = allMailScopeClause(unless: q.string) {
+                q = q.and(.freeText(scope))
             }
         }
         return q
     }
 
-    /// "not (folder:…Trash… or …Spam… or …Sent…)" over every trash/junk/sent-role
-    /// folder — nil when the query already targets folders explicitly (the user's
-    /// `folder:` beats the guard) or no such folders exist yet.
+    /// The scope every all-mail view (nests, Flocks, nest groups) narrows to —
+    /// nil when the query already targets locations explicitly (the user's
+    /// `folder:`/`path:` beats the guard) or there is nothing to narrow with.
     ///
-    /// Sent is excluded on purpose: nests are about mail you RECEIVE. Your own
-    /// sent messages match nest terms constantly (the screener tags you `known`,
-    /// your subjects match subject chips) — but a sent message still surfaces
-    /// through its THREAD whenever someone replies, because the inbound reply is
-    /// what matches the query. Standalone outbound mail stays in Sent.
-    func allMailFolderExclusion(unless query: String) -> String? {
+    /// Two halves, both required:
+    ///
+    /// 1. A POSITIVE live-maildir clause. The Vault (BACKUPS.md §2.1) hardlinks
+    ///    message files into `Vault/<account-maildir>/…` *inside the notmuch
+    ///    database root*, so a message whose live files were expunged lives on in
+    ///    the index — still tagged `unread`, still carrying its `kind/*` tag.
+    ///    Folder-scoped views (accounts, groups, mailboxes) never saw those
+    ///    ghosts because `Vault/x/INBOX` is not `x/INBOX`; tag-scoped views did,
+    ///    which is how a Flock could badge 3 unread over an empty inbox. Requiring
+    ///    a file under a live account maildir restores the symmetry.
+    ///    NOT expressible as `not path:"Vault/**"`: the Vault hardlinks nearly
+    ///    every message, so a negative clause would blank the whole mailbox.
+    /// 2. The Trash/Spam/Sent folder exclusion. Tag exclusions already hide tagged
+    ///    mail; this closes the tag/folder-disagreement gap (a stranded move left
+    ///    a Trash file untagged and it haunted a nest as phantom unread).
+    ///    Sent is excluded on purpose: nests are about mail you RECEIVE. Your own
+    ///    sent messages match nest terms constantly (the screener tags you `known`,
+    ///    your subjects match subject chips) — but a sent message still surfaces
+    ///    through its THREAD whenever someone replies, because the inbound reply is
+    ///    what matches the query. Standalone outbound mail stays in Sent.
+    func allMailScopeClause(unless query: String) -> String? {
         guard !query.contains("folder:"), !query.contains("path:") else { return nil }
-        let paths = trashPaths() + junkPaths() + sentPaths()
-        guard !paths.isEmpty else { return nil }
-        return "not (" + paths.map { "folder:\"\($0)\"" }.joined(separator: " or ") + ")"
+        return Self.allMailScopeClause(maildirs: accounts.map(\.maildir),
+                                       excluding: trashPaths() + junkPaths() + sentPaths())
     }
 
     // MARK: - Pure cores (nonisolated statics — tests pin these)
+
+    /// Pure core of `allMailScopeClause(unless:)`. `maildirs` = the configured
+    /// accounts' maildir names (the live trees under the notmuch root, siblings of
+    /// `Vault/`); `excluding` = their trash/junk/sent folder paths. Returns nil
+    /// when there is nothing to narrow with — an account-less first run must not
+    /// synthesize a clause that matches nothing and hides every message.
+    nonisolated static func allMailScopeClause(maildirs: [String], excluding paths: [String]) -> String? {
+        var clauses: [String] = []
+        // Sorted + de-duplicated so the clause is stable across launches: it lands
+        // in `reloadKey`, and a reordered query would churn the list for nothing.
+        let dirs = Set(maildirs.filter { !$0.isEmpty }).sorted()
+        if !dirs.isEmpty {
+            clauses.append("(" + dirs.map { "path:\"\($0)/**\"" }.joined(separator: " or ") + ")")
+        }
+        if !paths.isEmpty {
+            clauses.append("not (" + paths.map { "folder:\"\($0)\"" }.joined(separator: " or ") + ")")
+        }
+        return clauses.isEmpty ? nil : clauses.joined(separator: " and ")
+    }
 
     /// Pure core of `AppState.isSpamContext` (tests pin it): `junkPaths` = the
     /// accounts' junk-role folder paths.

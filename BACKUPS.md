@@ -178,6 +178,16 @@ Three layers, shipped in three phases:
   filename in the sidecar.
 - **Default ON.** The whole point is protection *before* the user knew they needed it,
   and the idle cost is ~0 bytes. Settings can turn it off (see §2.5).
+- **The Vault is indexed, so every query must be scoped.** Living under the notmuch
+  root is the point (§2.2 reconciles against the index), but it means a message whose
+  live files were expunged survives in the index with its tags intact — `unread`,
+  `kind/*`, everything. Folder-scoped views are immune for free (`Vault/x/INBOX` is
+  not `x/INBOX`); **tag-scoped views are not**, and shipped 0.0.74 badging Flock
+  unread counts made entirely of deleted mail over an empty inbox. Any all-mail view
+  must narrow through `QueryBuilder.allMailScopeClause`, which requires a file under
+  a live account maildir. It must stay a POSITIVE clause: `not path:"Vault/**"` looks
+  equivalent and is catastrophic, because the Vault hardlinks nearly every message
+  (109,907 of 109,941 in the maintainer's store) — the negation blanks the mailbox.
 
 ### 2.2 Reconcile → Purgatory
 

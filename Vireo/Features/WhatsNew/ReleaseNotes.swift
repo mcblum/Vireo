@@ -20,6 +20,14 @@ struct ReleaseNote: Identifiable {
 enum ReleaseNotes {
     static let all: [ReleaseNote] = [
         ReleaseNote(
+            version: "0.0.75",
+            date: "September 2026",
+            headline: "Flock counts stop counting mail you already deleted",
+            changes: [
+                "A Flock could show three unread over an inbox with nothing unread in it \u{2014} and every message behind that number was mail you had already thrown away. Vireo keeps a private copy of each message so a server that loses your mail can never take it with it, and the Flocks were quietly counting those copies alongside your real mail. They don\u{2019}t anymore: a Flock counts what is actually in your mailbox, the same as every other badge in the sidebar.",
+                "Nests that look beyond the inbox were reading the same ghosts, and are fixed with them \u{2014} as are Nest groups. Nothing was deleted to make this true, and nothing changed about what a Flock or a nest is for; the numbers just match the mail again.",
+            ]),
+        ReleaseNote(
             version: "0.0.74",
             date: "September 2026",
             headline: "One message, many folders \u{2014} and a folder list shaped like your mail",

@@ -1784,7 +1784,7 @@ final class AppState: ObservableObject {
                              accounts: self.accounts, nests: self.savedSearches,
                              countKinds: self.llm.isConfigured)
             },
-            allMailExclusion: { [weak self] in self?.allMailFolderExclusion(unless: $0) }))
+            allMailScope: { [weak self] in self?.allMailScopeClause(unless: $0) }))
     func refreshUnreadCounts() { unreadCounter.refresh() }
 
     /// Threads optimistically shown as read (the dot cleared the instant they're
@@ -2047,11 +2047,11 @@ final class AppState: ObservableObject {
     /// still passes through untouched). Assembly lives on QueryBuilder.
     var effectiveQuery: NotmuchQuery { queryBuilder.effectiveQuery }
 
-    /// The all-mail nest folder guard — see `QueryBuilder.allMailFolderExclusion`.
-    /// Forwarded for the unread counter's hook (its nest badges must narrow the
-    /// same way the list narrows rows).
-    func allMailFolderExclusion(unless query: String) -> String? {
-        queryBuilder.allMailFolderExclusion(unless: query)
+    /// The all-mail scope guard — see `QueryBuilder.allMailScopeClause`.
+    /// Forwarded for the unread counter's hook (its nest and Flock badges must
+    /// narrow the same way the list narrows rows).
+    func allMailScopeClause(unless query: String) -> String? {
+        queryBuilder.allMailScopeClause(unless: query)
     }
 
     // MARK: - Saved searches (smart mailboxes from the search bar)

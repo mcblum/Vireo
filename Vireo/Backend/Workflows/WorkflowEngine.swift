@@ -431,7 +431,8 @@ extension AppState {
     /// Trash: mail deleted by OTHER clients or server rules carries no notmuch
     /// `deleted` tag (the externally-deleted case), so the standard TAG
     /// exclusions never catch it — only its physical folder identifies it.
-    /// Same shape as `QueryBuilder.allMailFolderExclusion` (the nest guard) and
+    /// Same shape as `QueryBuilder.allMailScopeClause`'s exclusion half (the nest
+    /// guard) and
     /// TriageEngine's "must not resurrect" rule — but WITHOUT sentPaths: the
     /// messageSent trigger needs sent-role mail.
     ///
@@ -443,7 +444,7 @@ extension AppState {
     /// (nothing to exclude) — including the cold-cache window right after
     /// launch, before the async folder-cache warm lands: the guard is simply
     /// not appended for that tick, the same deliberate fail-open posture as
-    /// `QueryBuilder.allMailFolderExclusion` (not a bug).
+    /// `QueryBuilder.allMailScopeClause` (not a bug).
     nonisolated static func trashSpamExclusion(condition: String,
                                                trashPaths: [String],
                                                junkPaths: [String]) -> String? {
