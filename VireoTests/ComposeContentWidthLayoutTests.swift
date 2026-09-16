@@ -1,8 +1,10 @@
 import XCTest
 @testable import Vireo
 
-/// Editing-width cap (design review, 0.0.76: a fully maximized compose panel
-/// let a body paragraph run edge to edge). Pure width math, the
+/// Editing-width cap for the EDITOR BODY (design review, 0.0.76: a fully
+/// maximized compose panel let a body paragraph run edge to edge). The header
+/// fields are NOT capped — owner ruling 2026-09-16, they are fields and
+/// recipients need room to wrap. Pure width math, the
 /// `ComposeOriginalPaneLayout` precedent — plus a populated-draft fixture
 /// (several paragraphs, a quoted reply, two attachments) reasoned about
 /// structurally, since UI tests aren't run in this environment (TESTING.md /
@@ -28,21 +30,40 @@ final class ComposeContentWidthLayoutTests: XCTestCase {
                        Theme.composeContentMaxWidth)
     }
 
-    func test_centeringInset_zeroBelowTheCap() {
-        XCTAssertEqual(ComposeContentWidthLayout.centeringInset(available: 560), 0)
+    func test_trailingGutter_zeroBelowTheCap() {
+        XCTAssertEqual(ComposeContentWidthLayout.trailingGutter(available: 560), 0)
     }
 
-    func test_centeringInset_splitsTheRemainderEvenly() {
-        // 880 - 680 = 200 of slack, 100 on each side.
-        let inset = ComposeContentWidthLayout.centeringInset(available: 880)
-        XCTAssertEqual(inset, (880 - Theme.composeContentMaxWidth) / 2)
-        XCTAssertEqual(ComposeContentWidthLayout.contentWidth(available: 880) + 2 * inset, 880)
+    func test_trailingGutter_takesTheWholeRemainder() {
+        // 880 - 680 = 200 of slack, and ALL of it goes to the right: the
+        // column is flush left (owner ruling 2026-09-16), so the leading
+        // inset stays 0 at every width and the gutter absorbs the rest.
+        let gutter = ComposeContentWidthLayout.trailingGutter(available: 880)
+        XCTAssertEqual(gutter, 880 - Theme.composeContentMaxWidth)
+        XCTAssertEqual(ComposeContentWidthLayout.leadingInset
+                       + ComposeContentWidthLayout.contentWidth(available: 880)
+                       + gutter, 880)
     }
 
-    func test_centeringInset_neverNegative() {
+    func test_leadingInset_isZeroSoTheColumnIsNeverCentered() {
+        // The regression this pins: 0.0.76 split the slack evenly, which put
+        // To/Cc/Subject and the body on a different left margin from the
+        // full-width bands above and below them.
+        XCTAssertEqual(ComposeContentWidthLayout.leadingInset, 0)
+        // Only meaningful where there IS slack — at or below the cap both
+        // models agree on zero.
+        for available: CGFloat in [760, 880, 1200] {
+            let slack = available - ComposeContentWidthLayout.contentWidth(available: available)
+            XCTAssertEqual(ComposeContentWidthLayout.trailingGutter(available: available), slack)
+            XCTAssertNotEqual(ComposeContentWidthLayout.trailingGutter(available: available), slack / 2,
+                              "a gutter of half the slack means the column is centered again")
+        }
+    }
+
+    func test_trailingGutter_neverNegative() {
         // A surface narrower than the cap (a small pop-out) must not report a
-        // negative inset — nothing to center.
-        XCTAssertGreaterThanOrEqual(ComposeContentWidthLayout.centeringInset(available: 300), 0)
+        // negative gutter — the column already has the whole width.
+        XCTAssertGreaterThanOrEqual(ComposeContentWidthLayout.trailingGutter(available: 300), 0)
     }
 
     // MARK: - Populated draft fixture (several paragraphs, a quoted reply, two attachments)

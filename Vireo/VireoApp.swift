@@ -65,8 +65,30 @@ struct VireoApp: App {
                 // authoritatively on the window in WindowStatePersistence.
                 .frame(minWidth: WindowFloors.windowMinWidth,
                        minHeight: WindowFloors.windowMinHeight)
-                .onAppear { NotificationDelegate.state = state }
+                .onAppear {
+                    NotificationDelegate.state = state
+                    MailtoRouter.shared.handler = { state.openMailto($0) }
+                }
+                // mailto:, when Vireo is the default mail client. TWO receivers
+                // on purpose, both funnelling into the de-duplicating router:
+                // which one macOS actually calls depends on whether SwiftUI's
+                // scene machinery or the app delegate wins the URL, and that
+                // has moved between OS releases. The router drops the second
+                // copy, so one link is always one draft (MailtoRouter).
+                .onOpenURL { MailtoRouter.shared.open($0) }
+                // THIS is what stops the duplicate WINDOW — separate problem
+                // from who receives the URL. A WindowGroup answers an external
+                // event (a URL open) by instantiating ITSELF again; the window
+                // already on screen then showed the same shared-state draft,
+                // so one mail link gave two windows and one message (reported
+                // 2026-09-16). Declaring that an EXISTING window prefers/allows
+                // every external event makes SwiftUI route to that window
+                // instead of building a new one. Taking the URL in the app
+                // delegate alone did NOT fix this — the scene opens the window
+                // whether or not anything consumes the URL.
+                .handlesExternalEvents(preferring: ["*"], allowing: ["*"])
         }
+        .handlesExternalEvents(matching: ["*"])
         .windowStyle(.hiddenTitleBar)
         .commands {
             CommandGroup(replacing: .newItem) {
@@ -963,7 +985,6 @@ struct RootView: View {
             .onReceive(NotificationCenter.default.publisher(for: Telemetry.crashedLastRunNotification)) { _ in
                 showCrashFeedbackPrompt = true
             }
-            .onOpenURL { state.openMailto($0) }  // mailto: opens when Vireo is the default client
             .overlay(alignment: .bottomTrailing) { draftTray }
             // The assistant panel is NOT SwiftUI's `.inspector` — that GROWS the window on
             // open (adds its width to the right, shoving the leading columns off-canvas). It

@@ -707,13 +707,14 @@ struct ComposeView: View {
             .padding(.horizontal, 24).padding(.vertical, 11)
             .fieldRowHitArea { focusedField = .subject }
         }
-        // Readable-width cap (design review, 0.0.76 — see
-        // ComposeContentWidth.swift): matches the editor body below so the
-        // whole form reads as one centered column, not a narrow editor under
-        // full-width recipient fields. A ceiling, not a floor — a narrower
-        // surface still gets the whole width.
-        .frame(maxWidth: Theme.composeContentMaxWidth)
-        .frame(maxWidth: .infinity)
+        // FULL WIDTH — deliberately NOT capped (owner ruling, 2026-09-16).
+        // 0.0.76's design review put the header under the same readable-width
+        // cap as the body; that is a reading measure, and these are fields.
+        // Recipients wrap, so a long To list needs every point the panel has
+        // rather than stacking into extra rows beside empty space — and the
+        // cap left the row RULES capped too, so Subject's full-width rule (the
+        // chrome divider below) didn't line up with From's and To's. The cap
+        // now applies to the editor body alone; see ComposeContentWidth.swift.
     }
 
     private var editorArea: some View {
@@ -759,14 +760,17 @@ struct ComposeView: View {
         .onAppear { installPanelDropHandler() }
         .animation(.easeOut(duration: 0.15), value: draft.dragTargeted)
         .animation(.easeOut(duration: 0.12), value: draft.dragOverBody)
-        // Readable-width cap, matching headerFields above (design review,
-        // 0.0.76 — ComposeContentWidth.swift). Applied LAST, after the
+        // Readable-width cap — the editor body ONLY; the header fields above
+        // are full width (ComposeContentWidth.swift). Applied LAST, after the
         // drop-frame GeometryReader: `draft.editorFrame` then reports the
-        // actual (narrower, centered) editor bounds, so the panel's drop
+        // actual (narrower, flush-left) editor bounds, so the panel's drop
         // delegate and the text view's own drop-zone painting agree on where
         // "over the body" ends — no separate hit-test math to keep in sync.
-        .frame(maxWidth: Theme.composeContentMaxWidth)
-        .frame(maxWidth: .infinity)
+        // The alignment rides through that for free: the GeometryReader
+        // measures wherever the frame puts the editor, so moving the column
+        // from centered to leading needs no change to the drop math.
+        .frame(maxWidth: Theme.composeContentMaxWidth, alignment: .leading)
+        .frame(maxWidth: .infinity, alignment: .leading)
     }
 
     /// Routes a drop that the app-root target captured (slide-in panel case) back

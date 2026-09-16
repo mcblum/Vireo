@@ -20,6 +20,14 @@ struct ReleaseNote: Identifiable {
 enum ReleaseNotes {
     static let all: [ReleaseNote] = [
         ReleaseNote(
+            version: "0.0.77",
+            date: "September 2026",
+            headline: "One window per mail link \u{2014} and the composer lines up again",
+            changes: [
+                "Clicking a \u{201C}mail us\u{201D} link in your browser opened a second Vireo window beside the one you already had, both showing the same blank message. One link now fills the composer in the window you are already working in.",
+                "The composer\u{2019}s header lines up again. 0.0.76 narrowed To, Cc, Bcc and Subject to the same reading width as the message body and centred the result \u{2014} which floated the labels into the middle of the panel and left Subject\u{2019}s underline running out past the ones above it. Those fields are full width again, so a long list of recipients has the whole panel to wrap into, and the writing area keeps its comfortable line length sitting flush with the left edge.",
+            ]),
+        ReleaseNote(
             version: "0.0.76",
             date: "September 2026",
             headline: "Easier to read at a glance \u{2014} unread mail, selection, badges, and a calmer reader",

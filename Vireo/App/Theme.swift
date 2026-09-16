@@ -25,9 +25,11 @@ enum Theme {
     /// so their top dividers line up across columns.
     static let bottomBarHeight: CGFloat = 40
 
-    /// The composer's readable-width cap for the recipient/subject fields and
-    /// the editor body (design review, 0.0.76): an unconstrained line at the
-    /// panel's ~880pt max width ran well past a comfortable reading measure.
+    /// The composer's readable-width cap for the EDITOR BODY (design review,
+    /// 0.0.76): an unconstrained line at the panel's ~880pt max width ran well
+    /// past a comfortable reading measure. The recipient/subject fields were
+    /// capped too and no longer are — they are fields, not prose, and
+    /// recipients need the room to wrap (owner ruling 2026-09-16).
     /// ~72–80 characters at `Theme.body`. A MAX, never a forced width — a
     /// narrower surface (the 560pt floor) still gets the whole thing; see
     /// `ComposeContentWidthLayout`.

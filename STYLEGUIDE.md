@@ -515,14 +515,22 @@ ruling: label the existing pop-out clearly instead).
   scheduled, the footer's "Sends Tue 9:00 AM" text (`SendSchedulePreset.
   sendsLabel`) already carries that job, so the clock's label steps aside
   (`nil`) rather than saying the same thing twice.
-- **Editing width.** The header fields (To/Cc/Bcc/Subject) and the editor body
-  are capped at `Theme.composeContentMaxWidth` (680pt, centered) — a MAX, not
-  a forced width, so the 560pt editor floor still gets the whole surface. Math
-  in `ComposeContentWidthLayout` (`Features/Compose/ComposeContentWidth.swift`),
-  pinned by tests, following the `ComposeOriginalPaneLayout` precedent.
-  Deliberately NOT applied to the top bar, format bar, attachment/metadata
-  bands, or the footer — those are controls, not a line of prose the reader's
-  eye has to track, and stay full width.
+- **Editing width.** The **editor body** is capped at
+  `Theme.composeContentMaxWidth` (680pt) — a MAX, not a forced width, so the
+  560pt editor floor still gets the whole surface. The capped column sits
+  **flush left, never centered** (owner ruling 2026-09-16; 0.0.76 shipped it
+  centered and it read as two different left margins in one panel, since every
+  full-width band around it keeps the leading edge). All the leftover width
+  becomes a trailing gutter. Math in `ComposeContentWidthLayout`
+  (`Features/Compose/ComposeContentWidth.swift`), pinned by tests, following
+  the `ComposeOriginalPaneLayout` precedent.
+  **Nothing else is capped.** The header fields (To/Cc/Bcc/Subject) are full
+  width: a reading measure is for prose, and these are fields — recipients
+  wrap, so a long To list wants every point the panel has. (0.0.76 capped them
+  too; same ruling reverted it. Capping them also capped the rules between
+  rows, which then didn't meet the full-width chrome divider under Subject.)
+  The top bar, format bar, attachment/metadata bands and footer stay full
+  width for the same reason: controls, not a line of prose the eye tracks.
 
 ---
 

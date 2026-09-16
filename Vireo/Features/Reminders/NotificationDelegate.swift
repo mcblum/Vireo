@@ -62,6 +62,26 @@ final class NotificationDelegate: NSObject, NSApplicationDelegate, UNUserNotific
         if SmokeTest.isActive { SmokeTest.runAndExit() }
     }
 
+    /// `mailto:` links, when Vireo is the default mail client. Taken HERE, in
+    /// AppKit, rather than through SwiftUI's `.onOpenURL` — a `WindowGroup`
+    /// reacts to an incoming URL by opening ANOTHER copy of itself, and since
+    /// the composer lives on the shared AppState the window already on screen
+    /// opened the same draft alongside it: two windows, one message, both
+    /// showing it (reported 2026-09-16). The delegate route consumes the URL
+    /// before the scene machinery sees it, so the link fills the composer in
+    /// the window the user already has.
+    ///
+    /// Bring Vireo forward the way the old window-spawn used to implicitly:
+    /// clicking a mail link in a browser should put the composer in front. If
+    /// the user had closed the main window entirely, the draft is still set —
+    /// reopening Vireo from the Dock shows the composer already filled in.
+    func application(_ application: NSApplication, open urls: [URL]) {
+        MainActor.assumeIsolated {
+            NSApp.activate(ignoringOtherApps: true)
+            urls.forEach { MailtoRouter.shared.open($0) }
+        }
+    }
+
     /// Quit during an undo-send hold must not lose mail: defer the quit, fire
     /// every held send immediately (see `AppState.flushPendingSends`), then let
     /// the app go. A failed flush keeps the draft saved for next launch.
