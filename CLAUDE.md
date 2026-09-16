@@ -36,10 +36,15 @@ Local-green is NOT CI-green: the hosted runner has a smaller Swift type-check
 budget than local Xcode, and macOS-26-SDK-only symbols need compile-time
 guards (`#if compiler(>=6.2)` / `#if canImport`) — see TESTING.md ▸ CI.
 
-Never run `Packaging/make-release.sh` casually (notarization ≈ 20 min) — and
-never before the release commit is merged to `main` on starfish with GitHub
-Actions green on the synced mirror (merge → CI green → cut; the order is a
-rule, not a preference).
+Releases are cut by CI, not by hand: `Packaging/bump-version.sh` (moves BOTH
+version keys — Sparkle compares `CFBundleVersion`, and moving only the marketing
+string ships a release no installed copy is ever offered), add a `ReleaseNote`,
+merge to `main`, and the `release` job builds, signs, notarizes and publishes on
+the runner. Merging anything without a version bump releases nothing.
+If you must cut by hand (the runner VM is down), run
+`Packaging/preflight-release.sh` FIRST — it checks in ~2s what
+`make-release.sh` otherwise discovers after 20 minutes of notarization — and
+never cut from an unmerged or red tree.
 **New worktree checklist — two gitignored secrets must be hand-copied in
 before building or cutting from it** (from an established worktree, e.g.
 `~/Code/Vireo`): `Vireo/Resources/oauth-client.json` (the embedded Gmail

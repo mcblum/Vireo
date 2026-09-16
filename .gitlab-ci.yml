@@ -72,19 +72,64 @@ ui-smoke:
   script:
     - bash scripts/ui-smoke.sh
 
-# ── Release (manual, tag-only) ───────────────────────────────────────────────
-# Full notarized DMG + publish. Needs signing secrets available to the runner:
-#   VIREO_SIGN_ID       — e.g. "Developer ID Application: Matthew Blum (NLJAPE8842)"
-#   VIREO_NOTARY_PROFILE — notarytool keychain profile name ("Apple Developer")
-# plus the Developer ID cert in the keychain, the Sparkle EdDSA key, and the `vireo`
-# gitlab-token in the keychain. Until those are provisioned on the runner, keep cutting
-# releases locally (see Packaging/README.md). Tag a release commit `vX.Y.Z` to enable.
+# ── Release (automatic on main, when the version has moved) ──────────────────
+# The whole cut happens here: build, sign, notarize, staple, DMG, upload, and the
+# EdDSA-signed appcast that installed copies read. Merging a version bump to main
+# ships it; merging anything else does not.
+#
+# "Has this shipped?" is answered by the PUBLISHED APPCAST, not by git tags — the
+# repo carries none, Sparkle reads the appcast, and a tag can be force-pushed away
+# while a shipped version cannot be unshipped. scripts/ci/release-needed.sh makes
+# that call; the job exits green and silent when there is nothing to release, so
+# every ordinary merge passes through it untouched.
+#
+# Needs, as project CI/CD variables (Settings ▸ CI/CD ▸ Variables):
+#   VIREO_SIGN_ID        "Developer ID Application: Matthew Blum (NLJAPE8842)"
+#   VIREO_NOTARY_PROFILE notarytool keychain profile on the runner — "Vireo"
+#   VIREO_GITLAB_TOKEN   api scope, masked — package registry + appcast + Release
+#   GITLAB_UPLOAD_HOST   direct GitLab URL for the DMG upload (skips the proxy cap)
+#   VIREO_OAUTH_CLIENT   FILE variable — the gitignored Vireo/Resources/oauth-client.json
+# and, in the runner VM's keychain: the Developer ID identity, the notarytool
+# profile, and the Sparkle EdDSA key. Shrike provisioned all three into this same
+# VM; Packaging/preflight-release.sh reports the real state in about two seconds.
 release:
   stage: release
   rules:
-    - if: '$CI_COMMIT_TAG =~ /^v[0-9]/'
-      when: manual
+    - if: '$CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH'
     - when: never
+  needs: [clean-install-smoke]
+  # One release at a time: two cuts sharing the runner would fight over the
+  # keychain, the appcast branch and the DMG at the repo root.
+  resource_group: release
+  # A half-published release is worse than a slow one — never cancel this job
+  # because a newer pipeline started.
+  interruptible: false
+  timeout: 2h
   script:
+    # The gitignored OAuth client cannot come from git. Without it make-release.sh
+    # refuses (0.0.65 shipped without one and every Gmail account lost token
+    # refresh) — preflight says so in seconds rather than after the build.
+    - |
+      if [ -n "${VIREO_OAUTH_CLIENT:-}" ] && [ -f "$VIREO_OAUTH_CLIENT" ]; then
+        install -m 600 "$VIREO_OAUTH_CLIENT" Vireo/Resources/oauth-client.json
+      fi
+    - |
+      if scripts/ci/release-needed.sh; then
+        echo "==> cutting a release"
+      else
+        status=$?
+        if [ "$status" = 10 ]; then echo "==> nothing to release; done."; exit 0; fi
+        exit "$status"
+      fi
+    - bash Packaging/preflight-release.sh
+    # Notarization waits on Apple and can outlast the display sleep timer.
+    - caffeinate -dimsu -w $$ &
     - SIGN_ID="$VIREO_SIGN_ID" NOTARY_PROFILE="$VIREO_NOTARY_PROFILE" bash Packaging/make-release.sh
-    - bash Packaging/gitlab-release.sh "Vireo-${CI_COMMIT_TAG#v}.dmg"
+    - |
+      VERSION="$(sed -n 's/^ *MARKETING_VERSION: *"\([^"]*\)".*/\1/p' project.yml | head -1)"
+      bash Packaging/gitlab-release.sh "Vireo-${VERSION}.dmg"
+      echo "published $VERSION"
+  artifacts:
+    paths:
+      - "Vireo-*.dmg"
+    expire_in: 1 month

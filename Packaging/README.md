@@ -87,29 +87,63 @@ On launch with no accounts configured, the app:
 
 The user never sees a config file or a shell.
 
-## Scripted pipeline (done)
+## How a release happens
 
-The manual steps above are now wired into one-shot scripts. A full release is:
+CI cuts it. Merging a version bump to `main` builds, signs, notarizes, staples,
+uploads and publishes the appcast on the self-hosted macOS runner — the same
+`vireo-ci` Tart VM Shrike releases from. Merging anything else does not.
 
 ```bash
-# 1. bump MARKETING_VERSION + CURRENT_PROJECT_VERSION in project.yml, then:
-SIGN_ID="Developer ID Application: Matthew Blum (NLJAPE8842)" \
-  NOTARY_PROFILE="Apple Developer" bash Packaging/make-release.sh
-# → Vireo-<version>.dmg at the repo root (signed, notarized, stapled — app + DMG)
+Packaging/bump-version.sh          # patch bump (0.0.75 → 0.0.76)
+Packaging/bump-version.sh 0.1.0    # or explicit
+# add a ReleaseNote for the new version in Vireo/Features/WhatsNew/ReleaseNotes.swift
+# open the MR, get CI green, merge — the release job does the rest
+```
 
-# 2. publish to the public GitLab releases project + Sparkle appcast:
+`bump-version.sh` moves BOTH version keys. That is its whole reason to exist:
+`MARKETING_VERSION` is what people read, `CURRENT_PROJECT_VERSION`
+(CFBundleVersion) is what Sparkle compares, and a release that moves only the
+first is invisible to every installed copy. 0.0.34 shipped that way; 0.0.75
+nearly did, on two adjacent lines with the rule written in the comment between
+them.
+
+"Has this version shipped?" is answered by the published appcast, not by git
+tags — Sparkle reads the appcast, the repo carries no `v*` tags, and a tag can be
+force-pushed away while a shipped version cannot be unshipped.
+`scripts/ci/release-needed.sh` makes that call and is the reason an ordinary
+merge passes through the release job in a second.
+
+### Cutting by hand
+
+Still supported, and the fallback when the runner VM is down (app releases only
+happen while the Mac hosting it is awake):
+
+```bash
+Packaging/preflight-release.sh     # ~2s — every prerequisite, all failures at once
+SIGN_ID="Developer ID Application: Matthew Blum (NLJAPE8842)" \
+  NOTARY_PROFILE="Vireo" bash Packaging/make-release.sh
 bash Packaging/gitlab-release.sh Vireo-<version>.dmg
 ```
 
+Run the preflight first. Without it, a stale credential or an unbumped build
+number surfaces only after 20 minutes of building and waiting on Apple — which
+is exactly how 0.0.75 burned a full notarization pass.
+
+- `preflight-release.sh` — toolchain, signing identity, notary profile (telling a
+  missing keychain item apart from an Apple outage), Sparkle key, OAuth client,
+  upload host, GitLab token, and whether the version has actually moved.
 - `make-release.sh` — Release build → `build-helpers.sh` (bundle universal
   `mbsync`/`notmuch` + dylibbundler) → `sign-and-notarize.sh` (steps 3–4, inside-out
   sign + notarize + staple) → build/sign/notarize the DMG.
 - `gitlab-release.sh` — upload the DMG to the `vireo/releases` package registry,
   regenerate + EdDSA-sign `appcast.xml`, push it to the feed branch, create the Release.
-  Needs a GitLab api token in the keychain (`security … -s gitlab-token`) and the
-  cached Sparkle tools in `.sparkle-tools/`.
+  Token from `VIREO_GITLAB_TOKEN` (how CI supplies it) or the keychain
+  (`security … -s gitlab-token`); cached Sparkle tools in `.sparkle-tools/`.
+
+The notarytool keychain profile is named **`Vireo`** on both dev Macs and the
+runner VM. Earlier docs said `"Apple Developer"` — that profile exists but its
+credentials are stale, and following the old name gets a confusing 401.
 
 ### TODO
 
-- [ ] CI (GitHub Actions / local runner) to produce a release artifact on tag.
 - [ ] Universal (arm64 + x86_64) helper binaries — today's bundle is arm64-only.

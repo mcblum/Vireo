@@ -3,7 +3,7 @@
 # sign, notarize, staple the DMG. Output: Vireo-<version>.dmg at the repo root, ready
 # for publish-appcast.sh. Run in bash (not zsh: $status is read-only there). See README.
 #
-# Usage: SIGN_ID="Developer ID Application: … (TEAMID)" NOTARY_PROFILE="Apple Developer" \
+# Usage: SIGN_ID="Developer ID Application: … (TEAMID)" NOTARY_PROFILE="Vireo" \
 #        Packaging/make-release.sh
 set -euo pipefail
 : "${SIGN_ID:?set SIGN_ID to your Developer ID Application identity}"

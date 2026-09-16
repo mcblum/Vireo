@@ -4,10 +4,11 @@
 # appcast to the feed branch so installed apps detect the update. Run in bash.
 #
 # Pairs with make-release.sh — a full release is just:
-#   SIGN_ID=… NOTARY_PROFILE="Apple Developer" bash Packaging/make-release.sh
+#   SIGN_ID=… NOTARY_PROFILE="Vireo" bash Packaging/make-release.sh
 #   bash Packaging/gitlab-release.sh Vireo-<version>.dmg
 #
-# Needs a GitLab api-scoped token in the keychain:
+# Needs a GitLab api-scoped token — VIREO_GITLAB_TOKEN in the environment (how CI
+# supplies it), or in the keychain for local runs:
 #   security add-generic-password -a vireo -s gitlab-token -w 'glpat-…'
 set -euo pipefail
 DMG="${1:?usage: gitlab-release.sh Vireo-<version>.dmg}"
@@ -28,8 +29,11 @@ DOMAIN="${PUBLIC_HOST#https://}"; DOMAIN="${DOMAIN#http://}"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 TOOLS="$SCRIPT_DIR/.sparkle-tools/$SPARKLE_VERSION"
 
-TOKEN="$(security find-generic-password -a vireo -s gitlab-token -w 2>/dev/null || true)"
-[ -n "$TOKEN" ] || { echo "!! no GitLab token in keychain (security add-generic-password -a vireo -s gitlab-token -w 'glpat-…')"; exit 1; }
+# CI supplies the token as a masked variable; a local run falls back to the
+# keychain item this script has always used. Env first so the runner never needs
+# a credential planted in its keychain — rotating it is a GitLab UI edit.
+TOKEN="${VIREO_GITLAB_TOKEN:-${GITLAB_TOKEN:-$(security find-generic-password -a vireo -s gitlab-token -w 2>/dev/null || true)}}"
+[ -n "$TOKEN" ] || { echo "!! no GitLab token: set VIREO_GITLAB_TOKEN, or add the keychain item (security add-generic-password -a vireo -s gitlab-token -w 'glpat-…')"; exit 1; }
 
 VERSION="$(basename "$DMG" .dmg | sed 's/^Vireo-//')"
 FILE="$(basename "$DMG")"
