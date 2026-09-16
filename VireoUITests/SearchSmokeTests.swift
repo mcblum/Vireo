@@ -33,7 +33,7 @@ final class SearchSmokeTests: VireoUITestCase {
         clear.click()
         XCTAssertTrue(poll(timeout: 5) {
             let value = field.value as? String ?? ""
-            return value.isEmpty || value == "Search all mail"   // empty shows the placeholder
+            return value.isEmpty || value.hasPrefix("Search ")   // empty shows the "Search <scope>" placeholder
         }, "clear button did not empty the search field")
     }
 }

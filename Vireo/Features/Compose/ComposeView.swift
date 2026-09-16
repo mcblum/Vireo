@@ -255,6 +255,11 @@ struct ComposeView: View {
     @Environment(\.openWindow) private var openWindow
     @ObservedObject var draft: ComposeDraft
     @StateObject private var editor: RichTextController
+    /// Autosave-status caption in the top bar (design review, 0.0.76 — see
+    /// ComposeSaveStatus.swift). Constructed alongside `editor` in `init`
+    /// (same StateObject-from-init-param precedent); seeded honestly for a
+    /// resumed draft in `onAppear`, where AppState is reachable.
+    @StateObject private var saveStatus: ComposeSaveStatusModel
     @State private var status: String?
     // Typed-but-unchipped recipient text, one per field — owned here so Send
     // can fold a pasted address in without requiring a Return keypress.
@@ -281,7 +286,6 @@ struct ComposeView: View {
     @State private var fillBase = NSAttributedString()      // body at session start
     @State private var fillBaseSubject = ""
     @State private var confirmingPlaceholders = false
-    @State private var discardHover = false
     /// Compose assist (writing help): per-composer engine, like the editor
     /// controller — a rewrite in this window must not surface in another.
     @StateObject private var assist = ComposeAssistEngine()
@@ -322,6 +326,7 @@ struct ComposeView: View {
         self.windowed = windowed
         self.paneSliceWidth = paneSliceWidth
         _editor = StateObject(wrappedValue: RichTextController(draft: draft))
+        _saveStatus = StateObject(wrappedValue: ComposeSaveStatusModel(draft: draft))
     }
 
     var body: some View {
@@ -444,6 +449,14 @@ struct ComposeView: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(Color(nsColor: .windowBackgroundColor))
         .onAppear {
+            // Honest starting caption for a RESUMED draft (a reopened pill, a
+            // foreign/server draft this session was opened from) — it already
+            // has a copy somewhere, so "Not saved yet" would be a lie the
+            // instant the sheet appears. AppState is only reachable here
+            // (onAppear), not from ComposeSaveStatusModel's own init.
+            if draft.origin != nil || state.draftStore.exists(draft.id) {
+                saveStatus.markAlreadyOnDisk()
+            }
             // Start (or refresh) the sending account's writing-style sketch so
             // it's ready by the first sparkle — background lane, local only.
             if state.llm.isComposeConfigured {
@@ -477,9 +490,17 @@ struct ComposeView: View {
             editor.slashTemplateProvider = { [weak state] in
                 guard let state else { return [] }
                 return state.templates.map { tpl in
-                    SlashCommand(id: "template-\(tpl.id.uuidString)",
-                                 title: tpl.name, subtitle: "Template",
-                                 icon: "doc.text", keywords: tpl.slashKeywords,
+                    // The subtitle slot carries a body preview instead of the
+                    // literal word "Template" — the Templates group header
+                    // already says what these rows are (design review,
+                    // 0.0.76: preview longer templates; drop restated labels).
+                    // Every body read goes through templateBody(id:) — it's
+                    // the live in-session edit when the Templates pane is
+                    // open, else the loaded copy (AppState convention).
+                    let preview = TemplatePreview.preview(of: (state.templateBody(id: tpl.id) ?? tpl.body).string)
+                    return SlashCommand(id: "template-\(tpl.id.uuidString)",
+                                 title: tpl.name, subtitle: preview.isEmpty ? nil : preview,
+                                 icon: "doc.text", group: .templates, keywords: tpl.slashKeywords,
                                  run: { controller in
                                      insertTemplate(tpl, state: state, controller: controller)
                                  })
@@ -537,8 +558,19 @@ struct ComposeView: View {
                         .foregroundStyle(showOriginalPane ? Theme.accent : Color.secondary)
                 }
                 .help(showOriginalPane ? "Hide the original message" : "Show the original message")
+                .accessibilityLabel(showOriginalPane ? "Hide the original message" : "Show the original message")
             }
             Text(title).font(.headline)
+            // Draft-safety caption (design review, 0.0.76: "I don't see a
+            // Saved to Drafts state... users should feel confident leaving a
+            // half-written message"). Quiet secondary caption normally; the
+            // rare failed-save case gets the same amber the rest of the app
+            // uses for "worth a glance, not an error" (missingAttachmentBand).
+            Text(saveStatus.label())
+                .font(.caption)
+                .foregroundStyle(saveStatus.isFailed ? Theme.flag : Color.secondary)
+                .fixedSize()
+                .accessibilityIdentifier("compose.saveStatus")
             Spacer()
             if !windowed {
                 HoverIconButton(action: {
@@ -550,14 +582,25 @@ struct ComposeView: View {
                     Image(systemName: "arrow.up.forward.square").font(.body).foregroundStyle(.secondary)
                 }
                 .help("Open in separate window")
+                .accessibilityLabel("Open in separate window")
 
-                HoverIconButton(action: { state.minimizeCompose() }) {
-                    Image(systemName: "chevron.right").font(.body.weight(.semibold)).foregroundStyle(.secondary)
+                // The labeled close-and-keep control (design review, 0.0.76:
+                // "no obvious labeled way to close and keep the draft — the
+                // top-right arrow is ambiguous"). What it DOES is minimize to
+                // a pill (`AppState.minimizeCompose`, unchanged) — but what
+                // the user needs to see is that closing is safe, so the
+                // visible text says "Close" while the tooltip/a11y label name
+                // the actual mechanism. Saving-on-close is already guaranteed
+                // (`minimizeCompose` saves unconditionally before it clears
+                // `composeDraft`), so the adjacent caption above is never
+                // stale by the time this fires.
+                ChipActionButton(title: "Close", systemImage: "tray.and.arrow.down") {
+                    state.minimizeCompose()
                 }
-                .help("Minimize — keeps the draft (Esc)")
+                .help("Close — keeps this draft (Esc)")
+                .accessibilityLabel("Close and keep draft")
                 .keyboardShortcut(.cancelAction)
-                // UI-smoke hook (VireoUITests): a bare-symbol button with no
-                // stable label; Esc routing depends on field focus.
+                // UI-smoke hook (VireoUITests): Esc routing depends on field focus.
                 .accessibilityIdentifier("compose.minimize")
             }
         }
@@ -664,6 +707,13 @@ struct ComposeView: View {
             .padding(.horizontal, 24).padding(.vertical, 11)
             .fieldRowHitArea { focusedField = .subject }
         }
+        // Readable-width cap (design review, 0.0.76 — see
+        // ComposeContentWidth.swift): matches the editor body below so the
+        // whole form reads as one centered column, not a narrow editor under
+        // full-width recipient fields. A ceiling, not a floor — a narrower
+        // surface still gets the whole width.
+        .frame(maxWidth: Theme.composeContentMaxWidth)
+        .frame(maxWidth: .infinity)
     }
 
     private var editorArea: some View {
@@ -684,7 +734,10 @@ struct ComposeView: View {
             // a list…) is active the caret is styled/indented and the placeholder
             // would overlap it.
             if draft.body.length == 0 && editor.activeBlock == .body {
-                Text("Write your message…")
+                // Discovery cue (design review, 0.0.76): the slash menu has no
+                // other hint it exists — the empty state is the one moment
+                // every composer session passes through, so it carries the tip.
+                Text("Write your message… Type / for formatting and templates")
                     .foregroundStyle(.tertiary).font(Theme.body)
                     .padding(.horizontal, 25).padding(.vertical, 18)
                     .allowsHitTesting(false)
@@ -706,6 +759,14 @@ struct ComposeView: View {
         .onAppear { installPanelDropHandler() }
         .animation(.easeOut(duration: 0.15), value: draft.dragTargeted)
         .animation(.easeOut(duration: 0.12), value: draft.dragOverBody)
+        // Readable-width cap, matching headerFields above (design review,
+        // 0.0.76 — ComposeContentWidth.swift). Applied LAST, after the
+        // drop-frame GeometryReader: `draft.editorFrame` then reports the
+        // actual (narrower, centered) editor bounds, so the panel's drop
+        // delegate and the text view's own drop-zone painting agree on where
+        // "over the body" ends — no separate hit-test math to keep in sync.
+        .frame(maxWidth: Theme.composeContentMaxWidth)
+        .frame(maxWidth: .infinity)
     }
 
     /// Routes a drop that the app-root target captured (slide-in panel case) back
@@ -911,29 +972,17 @@ struct ComposeView: View {
 
     private var footer: some View {
         HStack {
-            Button(role: .destructive) {
+            // Demoted (design review, 0.0.76): red text + a persistent chip
+            // gave a destructive action the same visual weight as Send. Now a
+            // quiet secondary control, same chrome as the labeled Close
+            // button above — the RED is reserved for the confirmation
+            // dialog's actual destructive button below (CLAUDE.md rule 8:
+            // never delete without confirming; one `.alert`/confirmationDialog
+            // presenter per node — this one is its own).
+            ChipActionButton(title: "Discard", systemImage: "trash") {
                 if draft.isEmpty { state.discard(draft) } else { confirmingDiscard = true }
-            } label: {
-                Label("Discard", systemImage: "trash")
-                    .foregroundStyle(.red)
-                    .padding(.horizontal, 8).padding(.vertical, 4)
-                    .background(RoundedRectangle(cornerRadius: Theme.controlRadius)
-                        .fill(Color.red.opacity(discardHover ? 0.12 : 0)))
-                    .contentShape(RoundedRectangle(cornerRadius: Theme.controlRadius))
             }
-            .buttonStyle(.plain)
-            // onContinuousHover (not onHover): the Label's text re-asserts an
-            // I-beam on every mouse move, so we re-set the hand pointer each move.
-            .onContinuousHover { phase in
-                switch phase {
-                case .active:
-                    if !discardHover { withAnimation(.easeInOut(duration: 0.12)) { discardHover = true } }
-                    NSCursor.pointingHand.set()
-                case .ended:
-                    if discardHover { withAnimation(.easeInOut(duration: 0.12)) { discardHover = false } }
-                    NSCursor.arrow.set()
-                }
-            }
+            .foregroundStyle(.secondary)
             .confirmationDialog("Discard this draft?", isPresented: $confirmingDiscard, titleVisibility: .visible) {
                 Button("Discard Draft", role: .destructive) { state.discard(draft) }
                 Button("Keep Editing", role: .cancel) {}
@@ -959,8 +1008,11 @@ struct ComposeView: View {
             // A SCHEDULED draft (open without unscheduling — ruling
             // 2026-07-30): the footer says WHEN, offers the explicit outs.
             // Closing the composer just returns it to the Scheduled nest.
+            // Design review, 0.0.76: this text — "Sends Tue 9:00 AM" — IS the
+            // discoverable "scheduled sending" signal near Send once a draft
+            // is booked, so the clock beside it doesn't also need a label.
             if let fireDate = draft.scheduledAt {
-                Text("Scheduled — \(fireDate.formatted(date: .abbreviated, time: .shortened))")
+                Text("Sends \(SendSchedulePreset.sendsLabel(for: fireDate))")
                     .font(.callout).foregroundStyle(.secondary)
                 Button("Cancel Send") { state.unscheduleOpenDraft(draft) }
                     .help("Unschedule — keeps the draft open as an ordinary draft")
@@ -971,10 +1023,15 @@ struct ComposeView: View {
             // plus Custom… via the shared DateTimeForm (the Snooze/Remind
             // vocabulary). Local-only semantics stated where the choice is
             // made. On a scheduled draft it RESCHEDULES. Own node for the
-            // custom-date popover.
+            // custom-date popover. A "Schedule" text label rides beside the
+            // clock while nothing is booked yet (design review, 0.0.76: an
+            // icon-only clock beside Send is easy to miss if it means
+            // scheduled sending) — once a draft IS scheduled the "Sends …"
+            // text above already carries that job, so the label steps aside.
             TriageMenu(systemName: "clock",
                        help: draft.scheduledAt == nil ? "Send Later\u{2026}" : "Change send time\u{2026}",
-                       side: 28) {
+                       side: 28,
+                       label: draft.scheduledAt == nil ? "Schedule" : nil) {
                 ForEach(SendSchedulePreset.available(), id: \.preset) { option in
                     Button("\(option.preset.label)  —  \(SendSchedulePreset.detail(for: option.date))") {
                         schedule(at: option.date)
@@ -984,6 +1041,7 @@ struct ComposeView: View {
                 Divider()
                 Text("Sends while Vireo is running")
             }
+            .accessibilityLabel(draft.scheduledAt == nil ? "Schedule send" : "Change scheduled send time")
             .popover(isPresented: $showingCustomSchedule, arrowEdge: .bottom) {
                 DateTimeForm(
                     title: "Send at",

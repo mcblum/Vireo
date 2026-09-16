@@ -8,7 +8,7 @@ import Foundation
 /// single overflow menu and the quick-filter pills render icon-only. Sized so the
 /// FULL layout only renders when it actually fits: the labeled pill row + sort
 /// toggle need ~420pt, and the expanded search bar (field at its 140pt floor +
-/// three 22pt buttons + the refresh/summarize/compose siblings) ~400pt.
+/// three 22pt buttons + the refresh/compose siblings) ~400pt.
 enum ListColumnLayout {
     /// Column width below which the list header renders its compact layout.
     static let compactWidth: CGFloat = 440
@@ -24,8 +24,8 @@ enum ListColumnLayout {
     }
 
     /// Column width below which even the compact single-row header can't fit —
-    /// the search field at its 140pt floor plus the refresh/summarize/compose
-    /// buttons bled off the edge at the 320pt column minimum. Below this the
+    /// the search field at its 140pt floor plus the refresh/compose buttons
+    /// bled off the edge at the 320pt column minimum. Below this the
     /// header goes TWO rows: search bar on top, action buttons underneath.
     static let twoRowWidth: CGFloat = 390
 

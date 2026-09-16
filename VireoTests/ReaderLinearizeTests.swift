@@ -262,6 +262,42 @@ final class ReaderLinearizeTests: XCTestCase {
         XCTAssertEqual(HTMLSanitizer.sanitize(html).blockedRemoteImageCount, 1)
     }
 
+    // MARK: blocked-image placeholder sizing (BlockedImagePlaceholderTests
+    // pins the pure decision rule; these pin the SwiftSoup wiring — the
+    // placeholder actually carries the size, and the disallowed cases really
+    // emit no placeholder at all).
+
+    func test_blockedImage_withKnownSize_carriesItsExactSizeStyle() {
+        let out = HTMLSanitizer.sanitize(
+            #"<img src="https://cdn.example.com/hero.png" width="600" height="300">"#).html
+        XCTAssertTrue(out.contains("vireo-blocked-img--sized"))
+        XCTAssertTrue(out.contains("width:600px"), "the placeholder's box should match the source image's width")
+        XCTAssertTrue(out.contains("height:300px"), "and its height")
+    }
+
+    func test_blockedImage_withUnknownSize_getsTheCappedVariant_notTheOldSlab() {
+        let out = HTMLSanitizer.sanitize(#"<img src="https://cdn.example.com/hero.png">"#).html
+        XCTAssertTrue(out.contains("vireo-blocked-img--capped"))
+    }
+
+    func test_blockedTrackingPixel_getsNoPlaceholderAtAll() {
+        // removeSpacerImages only reads the width/height HTML ATTRIBUTE
+        // (≤3px) during linearize; a tracker sized via inline CSS instead
+        // survives that pass, so this exercises BlockedImagePlaceholder's own
+        // ≤2px rule on the style-declared size.
+        let out = HTMLSanitizer.sanitize(
+            #"<p>Real content.</p><img src="https://cdn.example.com/pixel.gif" style="width:1px;height:1px">"#).html
+        XCTAssertFalse(out.contains("vireo-blocked-img"), "a 1×1 tracker should draw nothing")
+        XCTAssertTrue(out.contains("Real content."))
+    }
+
+    func test_decorativeLinkIcon_noAltNoSize_getsNoPlaceholder() {
+        let out = HTMLSanitizer.sanitize(
+            #"<p>Unsubscribe</p><a href="https://x.example/fb"><img src="https://cdn.example.com/fb.png"></a>"#).html
+        XCTAssertFalse(out.contains("vireo-blocked-img"),
+                       "an alt-less, sizeless icon that's the whole link shouldn't draw a box")
+    }
+
     // MARK: no-content detection (the blank-page fallback)
 
     func test_hasVisibleContent_realText() {
@@ -307,6 +343,76 @@ final class ReaderLinearizeTests: XCTestCase {
         let loaded = HTMLSanitizer.sanitize(html, allowRemoteImages: true).html
         XCTAssertTrue(HTMLSanitizer.hasVisibleContent(loaded, allowRemoteImages: true),
                       "with images loading, the same mail has content")
+    }
+
+    // MARK: table scroll wrapper + cell fidelity (0.0.76 — design review:
+    // report tables read as cramped, labels running together, a wide
+    // "Project" column colliding with narrow numeric ones).
+
+    func test_survivingDataTableGetsScrollWrapper() {
+        let html = """
+        <html><body><table>
+        <tr><th>Project</th><th>Owner</th><th>Duration</th></tr>
+        <tr><td>API performance report</td><td>Infra</td><td>3h 12m</td></tr>
+        </table></body></html>
+        """
+        let out = HTMLSanitizer.sanitize(html).html
+        XCTAssertTrue(out.contains(#"class="vireo-table-scroll""#),
+                      "a real data table gets its own horizontal-scroll lane")
+        // The wrapper must actually CONTAIN the table, not just sit near it.
+        let wrapperRange = out.range(of: #"<div class="vireo-table-scroll">"#)!
+        let tableRange = out.range(of: "<table")!
+        XCTAssertLessThan(wrapperRange.lowerBound, tableRange.lowerBound)
+    }
+
+    func test_layoutTableFlattensAwayWithNoScrollWrapper() {
+        // Scaffolding tables are unwrapped to divs before the scroll-wrap
+        // pass runs — nothing named "table" survives to wrap.
+        let html = """
+        <html><body><table role="presentation"><tr><td>Logo</td></tr></table></body></html>
+        """
+        let out = HTMLSanitizer.sanitize(html).html
+        XCTAssertFalse(out.contains("<table"))
+        XCTAssertFalse(out.contains("vireo-table-scroll"))
+    }
+
+    func test_colspanAndRowspanSurvive() {
+        let html = """
+        <html><body><table>
+        <tr><th colspan="2">Summary</th></tr>
+        <tr><td rowspan="2">Region</td><td>North</td></tr>
+        </table></body></html>
+        """
+        let out = HTMLSanitizer.sanitize(html).html
+        XCTAssertTrue(out.contains(#"colspan="2""#))
+        XCTAssertTrue(out.contains(#"rowspan="2""#))
+    }
+
+    func test_tdWhiteSpaceNowrapSurvives_otherStylePropertiesStripped() {
+        // A real 2×2 grid (single-cell/single-row tables are treated as
+        // layout scaffolding and flattened away — see isLayoutTable).
+        let html = """
+        <html><body><table>
+        <tr><td>Region</td><td style="white-space:nowrap;color:red;font-weight:bold">3h 12m</td></tr>
+        <tr><td>North</td><td>1h 05m</td></tr>
+        </table></body></html>
+        """
+        let out = HTMLSanitizer.sanitize(html).html
+        XCTAssertTrue(out.contains("white-space:nowrap") || out.contains("white-space: nowrap"),
+                      "a sender's nowrap hint on a numeric cell should survive sanitization")
+        XCTAssertFalse(out.contains("color:red"), "only white-space is allowed through — not arbitrary styling")
+        XCTAssertFalse(out.contains("font-weight"))
+    }
+
+    func test_thWhiteSpaceNowrapSurvives() {
+        let html = """
+        <html><body><table>
+        <tr><th>Region</th><th style="white-space:nowrap">Duration</th></tr>
+        <tr><td>North</td><td>1h 05m</td></tr>
+        </table></body></html>
+        """
+        let out = HTMLSanitizer.sanitize(html).html
+        XCTAssertTrue(out.contains("white-space:nowrap") || out.contains("white-space: nowrap"))
     }
 
     // MARK: view-only — outgoing mail is untouched

@@ -304,7 +304,7 @@ struct SidebarView: View {
     /// section itself is being dragged.
     @ViewBuilder private func accountsSection(index: Int) -> some View {
         let ungrouped = state.ungroupedAccounts
-        collapsibleHeader("ACCOUNTS", section: "accounts")
+        collapsibleHeader("ACCOUNTS", section: "accounts", help: SidebarSectionCopy.accounts)
             .overlay { containerRing(.topLevel) }
             .modifier(ReorderGapVisuals(id: "section:accounts", container: .sections,
                                         index: index, drag: dragState))
@@ -513,7 +513,8 @@ struct SidebarView: View {
             || unreadCounter.snoozedCount > 0 || state.reminderCount > 0
             || state.scheduledSendCount > 0 || state.sidebarSelection == "scheduled"
             || unreadCounter.fallenCount > 0 || state.sidebarSelection == "fallen" {
-            collapsibleHeader("NESTS", section: "nests")
+            collapsibleHeader("NESTS", section: "nests", help: SidebarSectionCopy.nests,
+                              countCaption: SidebarCountKind.unread.sectionCaption)
                 .modifier(SavedSearchAlerts(
                     state: state, renamingSearch: $renamingSearch,
                     searchRenameText: $searchRenameText, deletingSearch: $deletingSearch))
@@ -859,9 +860,16 @@ struct SidebarView: View {
         hiddenFlocksCSV = set.sorted().joined(separator: ",")
     }
 
-    /// Header text + rotating chevron, one full-width hit target.
-    private func collapsibleHeader(_ title: String, section id: String) -> some View {
-        CollapsibleSectionHeader(title: title, collapsed: sectionCollapsed(id)) {
+    /// Header text + rotating chevron, one full-width hit target. `help` is a
+    /// one-line tooltip clarifying what the section actually is (0.0.76 — Nests
+    /// and Flocks read as decorative bird-wordplay names with no obvious
+    /// relationship; see `SidebarSectionCopy`). `countCaption` is the reviewer
+    /// refinement from the same pass: a "· unread" aside so the section's row
+    /// counts are self-explanatory without a hover (`SidebarCountKind.sectionCaption`).
+    private func collapsibleHeader(_ title: String, section id: String, help: String? = nil,
+                                    countCaption: String? = nil) -> some View {
+        CollapsibleSectionHeader(title: title, collapsed: sectionCollapsed(id), help: help,
+                                  countCaption: countCaption) {
             toggleSection(id)
         }
     }
@@ -874,7 +882,8 @@ struct SidebarView: View {
     /// hideable, with a Folders-style "Show N hidden" reveal to bring them back.
     @ViewBuilder private func flocksSection(index: Int) -> some View {
         if state.llm.isConfigured && showFlocks {
-            collapsibleHeader("FLOCKS", section: "flocks")
+            collapsibleHeader("FLOCKS", section: "flocks", help: SidebarSectionCopy.flocks,
+                              countCaption: SidebarCountKind.unread.sectionCaption)
                 .modifier(ReorderGapVisuals(id: "section:flocks", container: .sections,
                                             index: index, drag: dragState))
                 .onDrop(of: [.text], delegate: SectionHeaderDropDelegate(
@@ -1519,7 +1528,13 @@ private struct SidebarRow: View {
     var iconColor: Color? = nil      // custom tint (Nest icons); nil = the default grey
     let selected: Bool
     var softSelected: Bool = false   // active context (e.g. the group you're viewing) — subtle, not the full accent
-    var badge: Int? = nil            // unread count → trailing pill
+    var badge: Int? = nil            // trailing count pill
+    /// What `badge` counts — drives its visual treatment (0.0.76). Every call
+    /// site today passes unread counts, so this defaults to `.unread`.
+    var badgeKind: SidebarCountKind = .unread
+    /// Override for the count's `.help()` tooltip. nil uses
+    /// `badgeKind.defaultHelp(count:)`.
+    var badgeHelp: String? = nil
     var indent: CGFloat = 0
     var chevron: String? = nil
     /// Rotates the chevron 90° (expanded) with a quick spring — one glyph,
@@ -1557,7 +1572,7 @@ private struct SidebarRow: View {
             if hovering, let menu {
                 menu.foregroundStyle(.secondary)
             }
-            if let badge, badge > 0 { unreadPill(badge) }
+            if let badge, badge > 0 { countBadge(badge) }
         }
         .padding(.leading, 16 + indent).padding(.trailing, 10).padding(.vertical, 5)
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -1585,13 +1600,24 @@ private struct SidebarRow: View {
         return hovering ? Color.secondary.opacity(0.14) : .clear
     }
 
-    /// Unread-count pill — always accent-on-white; legible on every row fill now
-    /// that selection is grey.
-    private func unreadPill(_ count: Int) -> some View {
-        Text("\(count)").font(.caption2.weight(.semibold)).monospacedDigit()
-            .foregroundStyle(Color.white)
-            .padding(.horizontal, 6).padding(.vertical, 1)
-            .background(Capsule().fill(Theme.accent))
+    /// The trailing count. `.unread` is the accent-filled capsule (always
+    /// legible now that selection is a grey fill, never accent); `.total` is a
+    /// plain muted number, so the two meanings never look interchangeable
+    /// (0.0.76). Every count gets a `.help()` naming exactly what it counts.
+    @ViewBuilder private func countBadge(_ count: Int) -> some View {
+        Group {
+            switch badgeKind {
+            case .unread:
+                Text("\(count)").font(.caption2.weight(.semibold)).monospacedDigit()
+                    .foregroundStyle(Color.white)
+                    .padding(.horizontal, 6).padding(.vertical, 1)
+                    .background(Capsule().fill(Theme.accent))
+            case .total:
+                Text("\(count)").font(.caption2).monospacedDigit()
+                    .foregroundStyle(.secondary)
+            }
+        }
+        .help(badgeHelp ?? badgeKind.defaultHelp(count: count))
     }
 }
 
@@ -1602,13 +1628,44 @@ private struct SidebarRow: View {
 private struct CollapsibleSectionHeader: View {
     let title: String
     let collapsed: Bool
+    /// One-line explanation shown on hover (`SidebarSectionCopy`). nil = no
+    /// tooltip (an empty `.help` still draws a blank hover bubble, so this is
+    /// applied only when there's real text).
+    var help: String? = nil
+    /// See `SectionHeaderToggle.countCaption`.
+    var countCaption: String? = nil
     let toggle: () -> Void
 
     var body: some View {
-        SectionHeaderToggle(title: title, collapsed: collapsed, toggle: toggle)
-            .padding(.horizontal, 16).padding(.top, 12).padding(.bottom, 2)
-            .frame(maxWidth: .infinity, alignment: .leading)
+        Group {
+            if let help {
+                SectionHeaderToggle(title: title, collapsed: collapsed, countCaption: countCaption, toggle: toggle)
+                    .help(help)
+            } else {
+                SectionHeaderToggle(title: title, collapsed: collapsed, countCaption: countCaption, toggle: toggle)
+            }
+        }
+        .padding(.horizontal, 16).padding(.top, 12).padding(.bottom, 2)
+        .frame(maxWidth: .infinity, alignment: .leading)
     }
+}
+
+/// One crisp sentence per sidebar section — what it actually is and how it
+/// differs from its neighbors. Design pass (0.0.76): "Nests" and "Flocks" give
+/// the app personality, but a first-time reader can't tell from the names
+/// alone that a Nest is YOUR saved search and a Flock is the ASSISTANT's
+/// automatic sort — both land in the sidebar looking like siblings. Kept here,
+/// not duplicated per call site, so the section headers and any future
+/// onboarding copy describe them identically. See ReleaseNotes 0.0.58 ("Your
+/// inbox sorts itself into flocks") and 0.0.68 ("A Nest is a saved search,
+/// but it doesn't have to look like one") for the features' own introductions.
+enum SidebarSectionCopy {
+    static let accounts =
+        "Accounts — the mail accounts you've connected, each with its own Inbox, Sent, and folders."
+    static let nests =
+        "Nests — your own saved searches, pinned here so any of them is one click away."
+    static let flocks =
+        "Flocks — mail the AI assistant automatically sorts by kind (Personal, Receipts, Travel, …), pulled from every account and folder."
 }
 
 /// The bare title+chevron toggle — embeddable in composite headers (FOLDERS
@@ -1616,6 +1673,11 @@ private struct CollapsibleSectionHeader: View {
 private struct SectionHeaderToggle: View {
     let title: String
     let collapsed: Bool
+    /// A quiet "· unread" aside after the title, naming what every row's
+    /// trailing number in this section counts (0.0.76 reviewer refinement —
+    /// see `SidebarCountKind.sectionCaption`). nil = no aside (ACCOUNTS/
+    /// FOLDERS rows don't all share one badge kind today).
+    var countCaption: String? = nil
     let toggle: () -> Void
 
     @State private var hovering = false
@@ -1626,6 +1688,11 @@ private struct SectionHeaderToggle: View {
             HStack(spacing: 4) {
                 Text(title).font(.caption2.weight(.semibold))
                     .foregroundStyle(hovering ? .primary : .secondary)
+                if let countCaption {
+                    Text("· \(countCaption)")
+                        .font(.caption2)
+                        .foregroundStyle(.tertiary)
+                }
                 Image(systemName: "chevron.right")
                     .font(.system(size: 7, weight: .bold))
                     .rotationEffect(.degrees(collapsed ? 0 : 90))

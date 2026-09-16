@@ -1495,15 +1495,28 @@ final class AppState: ObservableObject {
     /// never generates IMAP traffic. The 15s timer remains the backstop for
     /// anything unobserved.
     private var draftAutosaves: [UUID: AnyCancellable] = [:]
-    private static let draftAutosaveDebounce: TimeInterval = 2
+    // 1.5s (design review, 0.0.76: the "Saving…" caption should promptly
+    // resolve to "Saved" rather than sit in an indeterminate state) — was 2s.
+    private static let draftAutosaveDebounce: TimeInterval = 1.5
 
     func observeDraftForAutosave(_ draft: ComposeDraft) {
         guard draftAutosaves[draft.id] == nil else { return }
         draftAutosaves[draft.id] = draft.objectWillChange
             .debounce(for: .seconds(Self.draftAutosaveDebounce), scheduler: DispatchQueue.main)
             .sink { [weak self, weak draft] _ in
-                guard let draft, !draft.isEmpty else { return }
-                self?.draftStore.save(draft)
+                guard let draft else { return }
+                // 0.0.76: the composer's "Saved to Drafts" caption
+                // (ComposeSaveStatusModel) is driven off this attempt, not a
+                // new AppState @Published — a plain notification, same
+                // shape as the Telemetry crash flag.
+                guard !draft.isEmpty else {
+                    NotificationCenter.default.post(name: .composeDraftDidSave, object: nil,
+                                                    userInfo: ["draftID": draft.id, "empty": true])
+                    return
+                }
+                let ok = self?.draftStore.save(draft) ?? false
+                NotificationCenter.default.post(name: .composeDraftDidSave, object: nil,
+                                                userInfo: ["draftID": draft.id, "success": ok, "date": Date()])
             }
     }
 

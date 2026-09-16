@@ -23,14 +23,28 @@ struct SearchBarView: View {
     @State private var namingMailbox = false
     @State private var mailboxName = ""
 
+    /// The mailbox/nest/flock the list is scoped to — computed WITHOUT the
+    /// search state on purpose: while a query is active the field shows the
+    /// query, not this placeholder, so "Search: …" would never be read here.
+    private var scopeTitle: String {
+        ListScopeTitle.title(sidebarSelection: state.sidebarSelection,
+                             isExplicitSearch: false,
+                             searchText: "",
+                             accounts: state.accounts,
+                             savedSearches: state.savedSearches,
+                             allAccountsLabel: AppState.allAccountsName)
+    }
+
     var body: some View {
         SearchEditorCore(
             text: $searchField.text,
             chips: state.searchChips,
             armedChip: $state.selectedSearchChip,
             // The placeholder only belongs in a truly empty bar — next to a
-            // chip it reads as leftover text.
-            placeholder: state.searchChips.isEmpty ? "Search all mail" : "",
+            // chip it reads as leftover text. It also names the scope (0.0.76):
+            // "Search Inbox · All Accounts" says what the list is showing AND
+            // what a search covers, without spending a pixel of toolbar height.
+            placeholder: state.searchChips.isEmpty ? "Search \(scopeTitle)" : "",
             // UI-smoke hook (VireoUITests): the placeholder — the only other
             // handle — disappears whenever chips are present.
             accessibilityID: "search.field",

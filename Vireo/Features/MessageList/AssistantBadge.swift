@@ -24,6 +24,11 @@ struct AssistantBadge: Equatable {
     /// its icon leads the summary line as a small glyph (the iOS type-icon idiom
     /// the whole feature grew from). nil = no glyph.
     var flockKind: MailKind? = nil
+    /// The raw From header ("Name <a@b>" or a bare address) — carried through
+    /// so the list pill's tooltip can share `VerdictWording`'s evidence-first
+    /// phrasing with the reader and Assistant panel (0.0.76). Empty for the
+    /// snippet/live-state initializers, which have no message header to hand.
+    var from: String = ""
 
     /// `isTrusted`: the sender is on the live allowlist — it supersedes any stale
     /// logged verdict, mirroring the activity pane's `effectivelyTrusted` (a sender
@@ -58,13 +63,19 @@ struct AssistantBadge: Equatable {
         }
         reason = a.reason ?? ""
         summary = a.summary ?? ""
+        from = a.from
     }
 
     var display: (text: String, color: Color) {
         switch kind {
         case .ok:        return ("OK", .green)
         case .trusted:   return ("Trusted", .blue)
-        case .wouldFlag:   return ("Flag?", .yellow)
+        // 0.0.76 — design review: "Flag?" read as ambiguous (a question about
+        // what, exactly?). ".wouldFlag" means the assistant's verdict was
+        // spam but NOT applied — the message stayed in the inbox awaiting a
+        // human call — so "Review" names the ask directly. The tooltip (see
+        // `AssistantPill.tooltip` / `VerdictWording`) carries the evidence.
+        case .wouldFlag:   return ("Review", .yellow)
         case .spam:        return ("Spam", .red)
         case .error:       return ("Error", .gray)
         case .summarized:  return ("Summary", .secondary)   // shown as a sparkles glyph (see `symbol`)
@@ -79,8 +90,11 @@ struct AssistantBadge: Equatable {
     /// `.working` uses the SAME mark so finishing is a fade, not a shape change.
     var symbol: String? { (kind == .summarized || kind == .working) ? "sparkles" : nil }
 
-    /// Whether this badge draws any mark at all beside the subject.
-    var hasMark: Bool { kind != .summaryOnly }
+    /// Whether this badge draws any mark at all beside the subject. Routine
+    /// outcomes (`.ok`/`.trusted`) are gated out by `BadgePolicy` — quiet by
+    /// default in the list; the full verdict stays visible on demand in the
+    /// reader's assistant strip and the Assistant panel. See `BadgePolicy`.
+    var hasMark: Bool { BadgePolicy.shouldShowInList(kind) }
 
     // MARK: - Row precedence
 
@@ -171,6 +185,19 @@ struct AssistantPill: View {
         .padding(.horizontal, 5).padding(.vertical, 1)
         .background(Capsule().fill(d.color.opacity(0.18)))
         .foregroundStyle(d.color)
-        .help(badge.reason.isEmpty ? "Assistant: \(d.text)" : badge.reason)
+        .help(tooltip)
+    }
+
+    /// Evidence-first tooltip, shared with the reader banner and Assistant
+    /// panel via `VerdictWording` — a "Spam" pill's hover text says the same
+    /// thing wherever it's shown. Falls back to the bare reason (or a generic
+    /// label) for the badge kinds that don't map onto `VerdictKind`.
+    private var tooltip: String {
+        guard let verdictKind = badge.kind.verdictKind else {
+            return badge.reason.isEmpty ? "Assistant: \(badge.display.text)" : badge.reason
+        }
+        let reason = badge.reason.isEmpty ? nil : badge.reason
+        return VerdictWording.evidence(for: verdictKind, from: badge.from, reason: reason)
+            ?? VerdictWording.explanation(for: verdictKind)
     }
 }

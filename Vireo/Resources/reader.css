@@ -33,10 +33,46 @@ body {
 }
 
 /* Keep wide content inside the column — senders' fixed pixel widths (e.g.
- * <table width="640">) are the usual cause of text running off the edge. */
-img, table, pre, video, iframe, figure, blockquote { max-width: 100% !important; }
-table { table-layout: fixed; border-collapse: collapse; }
-td, th { overflow-wrap: break-word; word-break: break-word; }
+ * <table width="640">) are the usual cause of text running off the edge.
+ * `table` is deliberately NOT in this list: a data table gets its own
+ * horizontal-scroll lane below instead of being force-capped. */
+img, pre, video, iframe, figure, blockquote { max-width: 100% !important; }
+/* HTMLSanitizer now lets `width`/`height` (ONLY) survive on a div's inline
+   style — the blocked-image placeholder's own sizing mechanism. A sender's
+   div could carry the same two properties now, so cap width the same way the
+   line above caps everything else — never height, harmless overshoot there. */
+div[style] { max-width: 100% !important; }
+
+/* Data tables (0.0.76 design review: "labels run together, project names
+ * collide with timing values" — a transactional report table read as
+ * cramped). HTMLSanitizer already flattens layout-scaffolding tables away
+ * (role=presentation, nested grids, image/heading cells), so what survives
+ * here is real tabular data and gets real breathing room:
+ *   - `table-layout: auto` (not `fixed`) sizes each column to its own
+ *     content instead of splitting the table evenly across columns
+ *     regardless of what's in them — the direct cause of a wide "Project"
+ *     column colliding with a narrow numeric one.
+ *   - `td, th` get real padding instead of touching edges.
+ *   - HTMLSanitizer wraps every surviving table in `.vireo-table-scroll`;
+ *     that wrapper (not the table) owns the width cap, with its own
+ *     `overflow-x: auto` — a table wider than the reading column scrolls
+ *     horizontally instead of being crushed to fit it. */
+table { table-layout: auto; border-collapse: collapse; max-width: 100%; }
+td, th { padding: 4px 10px; overflow-wrap: break-word; word-break: break-word; }
+/* A sender's own `white-space: nowrap` on a numeric/timing cell is allowed
+ * through sanitization (HTMLSanitizer permits only this one style property
+ * on td/th) — honor it instead of force-wrapping the value mid-number. */
+td[style*="nowrap"], th[style*="nowrap"] { overflow-wrap: normal; word-break: normal; }
+
+.vireo-table-scroll {
+  max-width: 100%;
+  overflow-x: auto;
+  margin: 1em 0;
+}
+.vireo-table-scroll table {
+  max-width: none !important;   /* the wrapper owns the width constraint now */
+  margin: 0;
+}
 
 /* The hammer: every element inherits our ink on a transparent canvas, so the
  * sender's color/background declarations can never render text invisible. */
@@ -71,14 +107,33 @@ pre  { background: var(--surface2, #f4f4f5) !important; padding: 12px; border-ra
 code { background: var(--surface2, #f4f4f5) !important; padding: 0.1em 0.3em; border-radius: 4px; }
 
 /* Blocked remote image placeholder (HTMLSanitizer substitutes these when
-   Load Images is off) — a zero-size blocked img told the user nothing. */
+   Load Images is off) — a zero-size blocked img told the user nothing.
+   Sized per BlockedImagePlaceholder (0.0.76): a MINIMAL inline marker, never
+   the old one-size-fits-all full-bleed slab. Tracking pixels and decorative
+   link icons get no placeholder at all — see the pure sizing rule. */
 .vireo-blocked-img {
-  padding: 14px 16px;
-  margin: 8px 0;
-  border: 1px dashed var(--line, #d4d4da);
-  border-radius: 6px;
+  display: inline-block;
+  vertical-align: middle;
+  background: var(--surface2, #f4f4f5);
+  border-radius: 4px;
+}
+/* Known declared size: an inline `style="width:…;height:…"` sets the exact
+   box — no padding, so it doesn't overshoot the image it stands in for. */
+.vireo-blocked-img--sized {
+  box-sizing: border-box;
+}
+/* Unknown size: a modest capped-height chip (never taller than
+   BlockedImagePlaceholder.cappedHeightRange) with a short label. */
+.vireo-blocked-img--capped {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  box-sizing: border-box;
+  max-width: 220px;
+  padding: 0 10px;
+  margin: 2px 0;
   color: var(--muted, #6b6b70);
-  font-size: 0.9em;
+  font-size: 0.78em;
 }
 
 /* Collapsed quoted message (0.0.70 E1, restyled 0.0.73): a small left-aligned

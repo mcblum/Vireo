@@ -107,7 +107,7 @@ struct VireoApp: App {
             // Show/Hide toggles) — mirrors of Settings ▸ Appearance via the
             // same @AppStorage keys, so the two stay in lockstep (ViewMenu.swift).
             CommandGroup(after: .sidebar) {
-                ViewMenuItems(state: state, selection: state.selection)
+                ViewMenuItems(state: state, selection: state.selection, assistant: state.assistant)
             }
             CommandGroup(after: .pasteboard) {
                 FindMenuCommands(state: state, selection: state.selection,
@@ -1313,12 +1313,18 @@ struct RootView: View {
     }
 
     /// Minimized drafts as pills at the bottom-right (hidden while the panel is open).
+    /// The tray is a window-level overlay, so with the assistant drawer open its
+    /// bottom-right corner is the DRAWER's corner — the pills sat on top of the
+    /// assistant's own controls (0.0.76 feedback). Shift the tray left by the
+    /// drawer's width (+ its 1pt separator) so the pills always float over the
+    /// reading pane, whatever the drawer is doing.
     @ViewBuilder private var draftTray: some View {
         if state.composeDraft == nil && !state.minimizedDrafts.isEmpty {
             HStack(spacing: 10) {
                 ForEach(state.minimizedDrafts) { DraftPill(draft: $0).environmentObject(state) }
             }
             .padding(20)
+            .padding(.trailing, state.showAssistantDrawer ? clampedInspectorWidth + 1 : 0)
             .transition(.move(edge: .bottom).combined(with: .opacity))
         }
     }

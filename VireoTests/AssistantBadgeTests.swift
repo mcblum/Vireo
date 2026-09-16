@@ -4,7 +4,8 @@ import XCTest
 /// Tests for `AssistantBadge(_ LLMActivity)` — the verdict→badge mapping that
 /// decides what (if anything) the list row shows. The distinction that bit us:
 /// a spam verdict that wasn't *applied* (confirm/preview modes) must read as
-/// "Flag?", not "Spam", and error verdicts must produce no badge at all.
+/// "Review" (0.0.76 — was "Flag?"), not "Spam", and error verdicts must
+/// produce no badge at all.
 final class AssistantBadgeTests: XCTestCase {
 
     private func activity(verdict: String, applied: Bool? = nil, reason: String? = "because",
@@ -40,7 +41,7 @@ final class AssistantBadgeTests: XCTestCase {
     }
 
     func test_spamWithNilAppliedIsWouldFlag() {
-        // Preview/confirm modes never set `applied`; that must read as "Flag?", not "Spam".
+        // Preview/confirm modes never set `applied`; that must read as "Review", not "Spam".
         XCTAssertEqual(AssistantBadge(activity(verdict: "spam", applied: nil))?.kind, .wouldFlag)
     }
 
@@ -108,7 +109,7 @@ final class AssistantBadgeTests: XCTestCase {
 
     func test_displayTextMatchesKind() {
         XCTAssertEqual(AssistantBadge(activity(verdict: "spam", applied: true))?.display.text, "Spam")
-        XCTAssertEqual(AssistantBadge(activity(verdict: "spam", applied: false))?.display.text, "Flag?")
+        XCTAssertEqual(AssistantBadge(activity(verdict: "spam", applied: false))?.display.text, "Review")
         XCTAssertEqual(AssistantBadge(activity(verdict: "ham"))?.display.text, "OK")
     }
 
@@ -296,7 +297,7 @@ final class AssistantBadgeTests: XCTestCase {
     func test_verdictKind_badgeLabels() {
         XCTAssertEqual(VerdictKind.ok.badge.label, "OK")
         XCTAssertEqual(VerdictKind.spam.badge.label, "Spam")
-        XCTAssertEqual(VerdictKind.wouldFlag.badge.label, "Would flag")
+        XCTAssertEqual(VerdictKind.wouldFlag.badge.label, "Review")
         XCTAssertEqual(VerdictKind.trusted.badge.label, "Trusted")
         XCTAssertEqual(VerdictKind.error.badge.label, "Error")
     }

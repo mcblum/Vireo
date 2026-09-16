@@ -64,13 +64,31 @@ enum HTMLSanitizer {
                     // The network layer hard-blocks these anyway — but a
                     // blocked img renders as a ZERO-SIZE box, so the user saw
                     // nothing and had no idea anything was missing. Substitute
-                    // a visible placeholder (styled by reader.css); Load
-                    // Images re-sanitizes with allowRemoteImages true.
+                    // a MINIMAL placeholder sized per `BlockedImagePlaceholder`
+                    // (0.0.76: the old placeholder was one full-bleed dashed
+                    // slab for every blocked image regardless of size — a
+                    // tracking pixel and a hero banner drew the same box).
+                    // Load Images re-sanitizes with allowRemoteImages true.
                     for img in remote {
-                        let ph = try parsed.createElement("div")
-                        try ph.addClass("vireo-blocked-img")
-                        try ph.text("Image blocked — use Load Images to show it")
-                        try img.replaceWith(ph)
+                        switch BlockedImagePlaceholder.decide(blockedImageInfo(for: img)) {
+                        case .none:
+                            try img.remove()
+                        case .sized(let w, let h):
+                            let ph = try parsed.createElement("div")
+                            try ph.addClass("vireo-blocked-img")
+                            try ph.addClass("vireo-blocked-img--sized")
+                            try ph.attr("style", "width:\(Int(w))px;height:\(Int(h))px")
+                            try ph.attr("title", "Image blocked — use Load Images to show it")
+                            try img.replaceWith(ph)
+                        case .capped(let h):
+                            let ph = try parsed.createElement("div")
+                            try ph.addClass("vireo-blocked-img")
+                            try ph.addClass("vireo-blocked-img--capped")
+                            try ph.attr("style", "height:\(Int(h))px")
+                            try ph.text("Image blocked")
+                            try ph.attr("title", "Use Load Images to show it")
+                            try img.replaceWith(ph)
+                        }
                     }
                 }
                 let source = (try? parsed.body()?.html()) ?? rawHTML
@@ -92,7 +110,23 @@ enum HTMLSanitizer {
                     .addAttributes("details", "class", "open")
                     .addAttributes("img", "src", "alt", "srcset", "sizes")
                     .addAttributes("source", "srcset", "sizes", "type", "media")
-                    .addAttributes("div", "class")
+                    .addAttributes("div", "class", "style", "title")
+                    // `style` on a div is otherwise always stripped (the file's
+                    // "OUR look, not the sender's" rule) — width/height ONLY,
+                    // so the blocked-image placeholder (BlockedImagePlaceholder)
+                    // can size its box to the source image's declared
+                    // dimensions. SwiftSoup sanitizes the VALUE too (rejects
+                    // url()/expression()/@import), so this can't smuggle
+                    // sender styling back in.
+                    .addCSSProperties("div", "width", "height")
+                    // A sender's `white-space: nowrap` on a report table's numeric/
+                    // timing cell is real information ("don't wrap this value") —
+                    // ONLY that one property survives (0.0.76 design review: report
+                    // tables read as cramped when numeric columns re-wrapped mid-value).
+                    .addAttributes("td", "style")
+                    .addAttributes("th", "style")
+                    .addCSSProperties("td", "white-space")
+                    .addCSSProperties("th", "white-space")
                     // relaxed() limits img src to http/https: data: carries the
                     // resolved inline (cid:) images ReaderHTML embeds, and bare
                     // cid: survives so an unresolvable part shows a broken
@@ -544,6 +578,28 @@ enum HTMLSanitizer {
         for el in try doc.select("table[width], td[width], th[width], col[width], colgroup[width]").array() {
             try? el.removeAttr("width")
         }
+        // Surviving tables are DATA tables (flattenLayoutTables already
+        // unwrapped scaffolding) — a report table (numeric columns + one wide
+        // text column) needs its own horizontal-scroll lane instead of being
+        // crushed to the reading column's width (design review, 0.0.76).
+        // reader.css keys off `.vireo-table-scroll`.
+        try wrapTablesForScroll(in: doc)
+    }
+
+    /// Wrap each surviving `<table>` in `<div class="vireo-table-scroll">` so
+    /// reader.css can give it its own `overflow-x: auto` lane, independent of
+    /// the page's own horizontal-scroll backstop. Skips a table that already
+    /// lost its parent (defensive — nothing currently removes a table after
+    /// `flattenLayoutTables` runs, but a future pass reorder shouldn't crash).
+    private static func wrapTablesForScroll(in doc: Document) throws {
+        for table in try doc.select("table").array() {
+            guard table.parent() != nil else { continue }
+            let wrapper = Element(try Tag.valueOf("div"), "")
+            try wrapper.addClass("vireo-table-scroll")
+            try table.before(wrapper)
+            try table.remove()
+            try wrapper.appendChild(table)
+        }
     }
 
     private static func removeHiddenElements(from doc: Document) throws {
@@ -611,6 +667,27 @@ enum HTMLSanitizer {
             let h = Int((try? img.attr("height")) ?? "")
             if (w != nil && w! <= 3) || (h != nil && h! <= 3) { try? img.remove() }
         }
+    }
+
+    /// Reads the size/alt/link-context `BlockedImagePlaceholder.decide` needs
+    /// off a blocked `<img>` — width/height from either the attribute or an
+    /// inline style (senders write both), plus whether it's the sole content
+    /// of its parent link (the social-icon-footer pattern).
+    private static func blockedImageInfo(for img: Element) -> BlockedImagePlaceholder.ImageInfo {
+        let style = try? img.attr("style")
+        let width = BlockedImagePlaceholder.declaredPixels(
+            attr: try? img.attr("width"), style: style, property: "width")
+        let height = BlockedImagePlaceholder.declaredPixels(
+            attr: try? img.attr("height"), style: style, property: "height")
+        let alt = try? img.attr("alt")
+        var isSoleLinkContent = false
+        if let parent = img.parent(), parent.tagName() == "a" {
+            let otherText = ((try? parent.text()) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            let siblingImages = ((try? parent.select("img").array().count) ?? 1)
+            isSoleLinkContent = otherText.isEmpty && siblingImages == 1
+        }
+        return BlockedImagePlaceholder.ImageInfo(width: width, height: height, alt: alt,
+                                                  isSoleLinkContent: isSoleLinkContent)
     }
 
     /// A table is SCAFFOLDING (not data) when it says so (role=presentation),

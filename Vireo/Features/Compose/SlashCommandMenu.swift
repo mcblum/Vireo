@@ -16,10 +16,18 @@ struct SlashCommandMenu: View {
                         .padding(.horizontal, 14).padding(.vertical, 10)
                 } else {
                     ForEach(Array(cmds.enumerated()), id: \.element.id) { idx, cmd in
-                        row(cmd, selected: idx == controller.slashSelection)
-                            .contentShape(Rectangle())
-                            .onTapGesture { controller.commitSlash(cmd) }
-                            .onHover { if $0 { controller.slashSelection = idx } }
+                        // A header precedes the first row of each group — cmds
+                        // is already grouped in display order (formatting,
+                        // then templates), so a group change only ever needs
+                        // to compare with the previous row (design review,
+                        // 0.0.76: "small group labels would make this easier
+                        // to predict").
+                        if idx == 0 || cmds[idx - 1].group != cmd.group {
+                            groupHeader(cmd.group)
+                        }
+                        SlashCommandRow(cmd: cmd, selected: idx == controller.slashSelection,
+                                       onCommit: { controller.commitSlash(cmd) },
+                                       onHoverSelect: { controller.slashSelection = idx })
                     }
                 }
             }
@@ -34,7 +42,28 @@ struct SlashCommandMenu: View {
         }
     }
 
-    private func row(_ cmd: SlashCommand, selected: Bool) -> some View {
+    private func groupHeader(_ group: SlashCommandGroup) -> some View {
+        Text(group.label)
+            .font(.caption2.weight(.semibold))
+            .foregroundStyle(.secondary)
+            .padding(.horizontal, 15)
+            .padding(.top, 6).padding(.bottom, 3)
+    }
+}
+
+/// One row. A `struct` (not a function returning `some View`) so it can own
+/// its own hover/cursor `@State` — Rule #0 (STYLEGUIDE): every clickable
+/// thing gets a hover background AND a pointing-hand cursor, same push/pop
+/// pattern as `HoverIconButton`.
+private struct SlashCommandRow: View {
+    let cmd: SlashCommand
+    let selected: Bool
+    let onCommit: () -> Void
+    let onHoverSelect: () -> Void
+
+    @State private var pushedCursor = false
+
+    var body: some View {
         HStack(spacing: 11) {
             Image(systemName: cmd.icon)
                 .font(.system(size: 13))
@@ -42,7 +71,15 @@ struct SlashCommandMenu: View {
                 .foregroundStyle(selected ? AnyShapeStyle(Theme.accent) : AnyShapeStyle(.secondary))
             VStack(alignment: .leading, spacing: 1) {
                 Text(cmd.title).font(.callout)
-                Text(cmd.subtitle).font(.caption2).foregroundStyle(.secondary)
+                // Omitted entirely when nil — a row whose title already says
+                // everything doesn't need a second line repeating it (design
+                // review, 0.0.76: "several subtitles merely restate the
+                // label"). A template row's subtitle is a short body preview,
+                // so it gets a few lines instead of one.
+                if let subtitle = cmd.subtitle {
+                    Text(subtitle).font(.caption2).foregroundStyle(.secondary)
+                        .lineLimit(cmd.group == .templates ? 3 : 1)
+                }
             }
             Spacer(minLength: 0)
         }
@@ -50,5 +87,16 @@ struct SlashCommandMenu: View {
         .background(RoundedRectangle(cornerRadius: Theme.controlRadius)
             .fill(selected ? Theme.accent.opacity(0.16) : Color.clear))
         .padding(.horizontal, 5)
+        .contentShape(Rectangle())
+        .onTapGesture(perform: onCommit)
+        .onHover { inside in
+            if inside {
+                onHoverSelect()
+                if !pushedCursor { NSCursor.pointingHand.push(); pushedCursor = true }
+            } else if pushedCursor {
+                NSCursor.pop(); pushedCursor = false
+            }
+        }
+        .onDisappear { if pushedCursor { NSCursor.pop(); pushedCursor = false } }
     }
 }

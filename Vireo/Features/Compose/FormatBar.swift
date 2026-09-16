@@ -13,7 +13,7 @@ struct FormatBar: View {
                 Button("Body")        { controller.setBlock(.body) }
                 Button("Heading 1")   { controller.setBlock(.heading1) }
                 Button("Heading 2")   { controller.setBlock(.heading2) }
-                Button("Quote")         { controller.setBlock(.quote) }
+                Button("Block quote")   { controller.setBlock(.quote) }
                 Button("Bullet List")   { controller.setBlock(.bulletList) }
                 Button("Numbered List") { controller.setBlock(.numberedList) }
                 Button("Code Block")    { controller.setBlock(.codeBlock) }
@@ -56,7 +56,7 @@ struct FormatBar: View {
         case .body:       return "Body"
         case .heading1:   return "Heading 1"
         case .heading2:   return "Heading 2"
-        case .quote:        return "Quote"
+        case .quote:        return "Block quote"
         case .bulletList:   return "Bullet List"
         case .numberedList: return "Numbered List"
         case .codeBlock:    return "Code Block"

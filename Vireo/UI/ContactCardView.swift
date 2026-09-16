@@ -6,14 +6,41 @@ import AppKit
 /// Reusable anywhere we show a person (reader metadata, and later compose).
 struct ContactChip: View {
     let person: EmailAddress
+    /// Show the raw address beneath the display name, always — not only on
+    /// hover or after opening the contact card. Sender-identity pass (0.0.76):
+    /// the reader's From chip showed ONLY the display name while a mismatch
+    /// warning right below it talked about the actual sending domain — the
+    /// evidence has to sit next to the assessment, not be a click away. Off by
+    /// default (a To/Cc row full of two-line chips would be noisy); the reader
+    /// turns it on for the From row only.
+    var showsAddress: Bool = false
     @EnvironmentObject var state: AppState
     @State private var hovering = false
     @State private var pushedCursor = false
     @State private var showCard = false
 
+    /// Whether there's a distinct display name to show separately from the
+    /// address — a bare `"a@b.com"` sender has nothing to disambiguate.
+    private var hasDistinctName: Bool {
+        guard let name = person.name, !name.isEmpty else { return false }
+        return name.caseInsensitiveCompare(person.address) != .orderedSame
+    }
+
     var body: some View {
-        Text(person.display)
-            .font(.caption)
+        Group {
+            if showsAddress, hasDistinctName {
+                chipChrome.help("\(person.display) — click for contact details")
+            } else {
+                chipChrome
+            }
+        }
+    }
+
+    /// Shared hover/click/menu chrome around `content` — split out so the
+    /// two-line sender variant can carry a `.help` tooltip the plain variant
+    /// doesn't need (an empty tooltip still draws a blank bubble on hover).
+    private var chipChrome: some View {
+        content
             .padding(.horizontal, 8).padding(.vertical, 3)
             .background(Capsule().fill(Color.secondary.opacity(hovering ? 0.22 : 0.12)))
             .overlay(Capsule().strokeBorder(Color.secondary.opacity(0.10)))
@@ -39,6 +66,28 @@ struct ContactChip: View {
                 Divider()
                 Button("Show Contact Card") { showCard = true }
             }
+    }
+
+    /// One line (`Text(person.display)`) for the common case; when
+    /// `showsAddress` is on AND the name differs from the address, the raw
+    /// address follows the name on the SAME line, muted, with a trailing
+    /// chevron making the click-for-more affordance explicit (STYLEGUIDE ▸
+    /// Rule #0 pairs a hover state with a discoverable cue for anything
+    /// expandable). It was a two-line stack first (0.0.76); Matt asked for one
+    /// line — the taller pill read as a block, not a chip, beside the To row.
+    @ViewBuilder private var content: some View {
+        if showsAddress, hasDistinctName {
+            HStack(alignment: .firstTextBaseline, spacing: 5) {
+                Text(person.display).font(.caption)
+                Text(person.address).font(.caption).foregroundStyle(.secondary)
+                    .lineLimit(1).truncationMode(.middle)
+                Image(systemName: "chevron.down")
+                    .font(.system(size: 8, weight: .semibold))
+                    .foregroundStyle(.tertiary)
+            }
+        } else {
+            Text(person.display).font(.caption)
+        }
     }
 }
 

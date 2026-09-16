@@ -1,12 +1,31 @@
 import AppKit
 
+/// The two sections the slash menu groups its rows into (design review,
+/// 0.0.76: "Separate Formatting and Templates... small group labels would
+/// make this easier to predict"). Order here is display order.
+enum SlashCommandGroup: String, CaseIterable {
+    case formatting
+    case templates
+
+    var label: String {
+        switch self {
+        case .formatting: return "Formatting"
+        case .templates: return "Templates"
+        }
+    }
+}
+
 /// One entry in the slash menu. The action runs against the controller after the
 /// typed "/query" has been removed, so block transforms land on a clean line.
+/// `subtitle` is nil when the title already says everything — a row shouldn't
+/// carry a description that just repeats the label (design review, 0.0.76:
+/// "several subtitles merely restate the label").
 struct SlashCommand: Identifiable {
     let id: String
     let title: String
-    let subtitle: String
+    let subtitle: String?
     let icon: String            // SF Symbol
+    let group: SlashCommandGroup
     let keywords: [String]      // lowercase; matched against the typed query
     let run: (RichTextController) -> Void
 }
@@ -14,48 +33,59 @@ struct SlashCommand: Identifiable {
 extension RichTextController {
 
     /// The v1 command set — block formatting only (plus inline code), each mapping
-    /// to an existing controller command.
+    /// to an existing controller command. Order is display order (design review,
+    /// 0.0.76: frequent email actions — lists, block quote — lead; Small, the
+    /// least-used row, moves last).
     static let slashCommands: [SlashCommand] = [
-        SlashCommand(id: "text", title: "Text", subtitle: "Plain paragraph",
-                     icon: "text.alignleft", keywords: ["text", "body", "paragraph", "plain"],
-                     run: { $0.setBlock(.body) }),
+        SlashCommand(id: "bullet", title: "Bulleted List", subtitle: nil,
+                     icon: "list.bullet", group: .formatting,
+                     keywords: ["bullet", "bullets", "list", "unordered", "ul", "dash"],
+                     run: { $0.setBlock(.bulletList) }),
+        SlashCommand(id: "numbered", title: "Numbered List", subtitle: nil,
+                     icon: "list.number", group: .formatting,
+                     keywords: ["numbered", "number", "ordered", "ol", "list", "steps"],
+                     run: { $0.setBlock(.numberedList) }),
+        // "Block quote", not "Quote" — the reader shows the original message
+        // under a "Quoting the original message" label; matching the noun here
+        // avoids two names for the same idea (design review, 0.0.76).
+        SlashCommand(id: "quote", title: "Block quote", subtitle: nil,
+                     icon: "text.quote", group: .formatting,
+                     keywords: ["quote", "blockquote", "citation", "cite"],
+                     run: { $0.setBlock(.quote) }),
         SlashCommand(id: "h1", title: "Heading 1", subtitle: "Large section heading",
-                     icon: "textformat.size.larger", keywords: ["h1", "heading 1", "heading", "title", "large"],
+                     icon: "textformat.size.larger", group: .formatting,
+                     keywords: ["h1", "heading 1", "heading", "title", "large"],
                      run: { $0.setBlock(.heading1) }),
         SlashCommand(id: "h2", title: "Heading 2", subtitle: "Smaller heading",
-                     icon: "textformat.size", keywords: ["h2", "heading 2", "heading", "subtitle", "small"],
+                     icon: "textformat.size", group: .formatting,
+                     keywords: ["h2", "heading 2", "heading", "subtitle", "sub"],
                      run: { $0.setBlock(.heading2) }),
-        SlashCommand(id: "quote", title: "Quote", subtitle: "Block quote",
-                     icon: "text.quote", keywords: ["quote", "blockquote", "citation"],
-                     run: { $0.setBlock(.quote) }),
-        SlashCommand(id: "bullet", title: "Bulleted List", subtitle: "Unordered list",
-                     icon: "list.bullet", keywords: ["bullet", "list", "unordered", "ul", "dash"],
-                     run: { $0.setBlock(.bulletList) }),
-        SlashCommand(id: "numbered", title: "Numbered List", subtitle: "Ordered list",
-                     icon: "list.number", keywords: ["numbered", "number", "ordered", "ol", "list"],
-                     run: { $0.setBlock(.numberedList) }),
-        SlashCommand(id: "code", title: "Code Block", subtitle: "Monospaced block",
-                     icon: "chevron.left.forwardslash.chevron.right", keywords: ["code", "block", "mono", "monospace", "pre"],
+        SlashCommand(id: "code", title: "Code Block", subtitle: nil,
+                     icon: "chevron.left.forwardslash.chevron.right", group: .formatting,
+                     keywords: ["code", "block", "mono", "monospace", "pre"],
                      run: { $0.setBlock(.codeBlock) }),
+        SlashCommand(id: "text", title: "Text", subtitle: "Plain paragraph",
+                     icon: "text.alignleft", group: .formatting,
+                     keywords: ["text", "body", "paragraph", "plain"],
+                     run: { $0.setBlock(.body) }),
         SlashCommand(id: "small", title: "Small", subtitle: "Fine print",
-                     icon: "textformat.size.smaller", keywords: ["small", "fine", "print", "tiny", "disclaimer"],
+                     icon: "textformat.size.smaller", group: .formatting,
+                     keywords: ["small", "fine", "print", "tiny", "disclaimer"],
                      run: { $0.setBlock(.small) }),
     ]
 
     /// The full menu: the static block commands plus any injected
     /// insert-content commands (compose templates — composer-only, via
-    /// `slashTemplateProvider`).
+    /// `slashTemplateProvider`), templates ordered after formatting.
     var allSlashCommands: [SlashCommand] {
         Self.slashCommands + (slashTemplateProvider?() ?? [])
     }
 
-    /// Commands matching the current query (prefix/substring on any keyword).
+    /// Commands matching the current query (prefix/substring on any keyword,
+    /// or a substring of the title) — delegates to the pure, tested
+    /// `SlashCommandFilter` so the matching rule has one home.
     var filteredSlashCommands: [SlashCommand] {
-        let q = slashQuery.lowercased()
-        guard !q.isEmpty else { return allSlashCommands }
-        return allSlashCommands.filter { cmd in
-            cmd.keywords.contains { $0.hasPrefix(q) } || cmd.title.lowercased().contains(q)
-        }
+        SlashCommandFilter.filter(allSlashCommands, query: slashQuery)
     }
 
     /// Insert a template body at the caret (0.0.55). Called from a template
@@ -200,8 +230,12 @@ extension RichTextController {
     // MARK: - Detection
 
     /// Recompute whether a slash menu should be open at the caret. Triggered on
-    /// every text change and selection change. The trigger is a "/" at the start of
-    /// a line or after whitespace, followed only by word characters up to the caret.
+    /// every text change and selection change. The trigger is a "/" at the
+    /// start of a block — line start, or after only whitespace so far on the
+    /// line — followed only by word characters up to the caret. Tightened
+    /// 0.0.76 (design review: "protect ordinary typing... URLs and paths
+    /// don't summon it") from "after any single space" to the whole line
+    /// prefix, via the pure `SlashTrigger.shouldOpen`.
     func updateSlashState() {
         guard let tv = textView else { dismissSlash(); return }
         let sel = tv.selectedRange()
@@ -213,8 +247,8 @@ extension RichTextController {
         func isWordChar(_ u: unichar) -> Bool {
             Unicode.Scalar(u).map { CharacterSet.alphanumerics.contains($0) } ?? false
         }
-        func isSpace(_ u: unichar) -> Bool {
-            Unicode.Scalar(u).map { CharacterSet.whitespacesAndNewlines.contains($0) } ?? false
+        func isLineBreak(_ u: unichar) -> Bool {
+            u == unichar(UInt8(ascii: "\n")) || u == unichar(0x2028)   // hard + soft (Shift+Return) breaks
         }
 
         // Walk back from the caret over word characters; the token must begin "/".
@@ -226,10 +260,15 @@ extension RichTextController {
         }
         let slashIdx = i - 1
         guard slashIdx >= 0, ns.character(at: slashIdx) == slash else { dismissSlash(); return }
-        // The "/" must start a line or follow whitespace (not e.g. "https://").
-        if slashIdx > 0 {
-            guard isSpace(ns.character(at: slashIdx - 1)) else { dismissSlash(); return }
+        // Walk back further to the start of the current line (a hard or soft
+        // break, or the start of the document) and hand everything between
+        // there and the "/" to the pure boundary rule.
+        var lineStart = slashIdx
+        while lineStart > 0, !isLineBreak(ns.character(at: lineStart - 1)) {
+            lineStart -= 1
         }
+        let textBeforeSlash = ns.substring(with: NSRange(location: lineStart, length: slashIdx - lineStart))
+        guard SlashTrigger.shouldOpen(textBefore: textBeforeSlash) else { dismissSlash(); return }
 
         let query = ns.substring(with: NSRange(location: i, length: caret - i))
         let wasVisible = slashVisible

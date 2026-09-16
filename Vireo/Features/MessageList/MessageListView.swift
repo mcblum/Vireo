@@ -260,6 +260,15 @@ struct MessageListView: View {
             // (Datadog-style) — complex queries need more room than the bar has.
             if !state.searchChips.isEmpty { SearchChipsStrip() }
             Divider()        // meets the reader's toolbar divider (search bar = toolbarHeight)
+            // BELOW that divider on purpose — it's the one that must land at
+            // exactly toolbarHeight to line up with the reader/assistant-panel
+            // dividers (the comment above); an always-on row ABOVE it would
+            // push it down and break that cross-column alignment every time
+            // (unlike the search-chips strip, which is occasional). The scope
+            // label used to be an always-on row here too — it moved INTO
+            // listBar (a caption above the search field, 0.0.76 — Matt wanted
+            // filter/sort as one clean line right under this divider) so
+            // filterBar is now the only thing between the divider and the list.
             filterBar
             Divider()
             // Bottom layout: the classic From | Subject | Date column header —
@@ -408,7 +417,6 @@ struct MessageListView: View {
     private var narrowToolbarRow: some View {
         HStack(spacing: 12) {
             refreshButton(compact: false)
-            summarizeButton(compact: false)
             Spacer(minLength: 0)
             composeButton(compact: false)
         }
@@ -433,7 +441,7 @@ struct MessageListView: View {
         // so the list's pill always agrees with the activity pane's "Trusted". The Task
         // defers past objectWillChange so we read the store AFTER the mutation lands.
         .onReceive(state.senderRules.objectWillChange) { Task { @MainActor in rebuildVerdicts() } }
-        // Narrow mode: refresh/summarize (leading) + compose (trailing) render
+        // Narrow mode: refresh (leading) + compose (trailing) render
         // in the titlebar strip above THIS column (macOS per-column toolbar
         // sections) — see listBar/narrowToolbarRow. Wide mode keeps them
         // inline beside search. sharedBackgroundVisibility(.hidden) strips
@@ -553,26 +561,30 @@ struct MessageListView: View {
     /// buttons underneath. The taller bar means the top divider no longer meets
     /// the reader toolbar's in two-row mode; acceptable at widths where the
     /// reader is squeezed anyway.
+    ///
+    /// **The scope label is the search field's placeholder** (0.0.76 —
+    /// "Search Inbox · All Accounts", see `SearchBarView`). It was briefly a
+    /// caption stacked above a slimmed field inside this bar, but 48pt is not
+    /// enough for two lines without the field touching the divider, and the
+    /// toolbar height is load-bearing for the cross-column divider alignment
+    /// (see `listColumnCore`). The placeholder carries the scope for free.
     @ViewBuilder private var listBar: some View {
         if isTwoRowColumn {
             // Narrow mode: the header keeps its standard height with ONLY the
             // search bar; the action buttons move UP into the titlebar strip
             // (the per-column .toolbar attached in `body`) — full-size controls
             // in space that was empty anyway, and nothing pushes down.
-            HStack {
-                SearchBarView(compact: true)
-                    .background(WindowXSpanReader { lo, hi in
-                        if abs(lo - searchSpanLo) > 0.5 { searchSpanLo = lo }
-                        if abs(hi - searchSpanHi) > 0.5 { searchSpanHi = hi }
-                    })
-            }
+            SearchBarView(compact: true)
+                .background(WindowXSpanReader { lo, hi in
+                    if abs(lo - searchSpanLo) > 0.5 { searchSpanLo = lo }
+                    if abs(hi - searchSpanHi) > 0.5 { searchSpanHi = hi }
+                })
                 .padding(.horizontal, 12)
                 .frame(height: Theme.toolbarHeight)
         } else {
             HStack(spacing: 12) {
                 SearchBarView(compact: isCompactColumn)
                 refreshButton(compact: false)
-                summarizeButton(compact: false)
                 composeButton(compact: false)
             }
             .padding(.horizontal, 12)
@@ -592,26 +604,6 @@ struct MessageListView: View {
             }
         }
         .help(syncHelp)
-    }
-
-    /// Summarize THIS view (nests and Snoozed included) — the newest 20
-    /// rows of whatever the list is showing, not a hardcoded inbox.
-    @ViewBuilder private func summarizeButton(compact: Bool) -> some View {
-        if state.llm.isConfigured && state.llm.summaries {
-            HoverIconButton(size: compact ? CGSize(width: 26, height: 20) : CGSize(width: 32, height: 32),
-                            disabled: assistant.llmSummarizing,
-                            action: {
-                let scope = state.effectiveQuery
-                Task { await assistant.summarizeRecent(count: 20, scope: scope) }
-            }) {
-                if assistant.llmSummarizing {
-                    ProgressView().controlSize(.mini)
-                } else {
-                    Image(systemName: "sparkles").font(compact ? .caption : .body)
-                }
-            }
-            .help("Summarize this view (newest 20)")
-        }
     }
 
     private func composeButton(compact: Bool) -> some View {
@@ -2172,9 +2164,13 @@ struct ThreadChildRow: View {
     private var compact: Bool { ReadingPaneLayout.from(readingPaneRaw) == .bottom }
     @AppStorage(CompactListColumns.senderKey) private var compactSenderStored = 0.0
     @AppStorage(CompactListColumns.dateKey) private var compactDateStored = 0.0
-    /// Mirrors the parent row's sender emphasis in dark mode (see senderColor).
+    /// Mirrors the parent row's sender emphasis in dark mode (see senderColor)
+    /// AND its read/unread step-back (`ListRowUnreadStyle`, 0.0.76).
     @Environment(\.colorScheme) private var colorScheme
-    private var senderColor: Color { colorScheme == .dark ? .white : .primary }
+    private var senderColor: Color {
+        let base: Color = colorScheme == .dark ? .white : .primary
+        return base.opacity(ListRowUnreadStyle.policy(isUnread: message.isUnread).textOpacity)
+    }
 
     var body: some View {
         Button(action: onOpen) {
@@ -2800,14 +2796,23 @@ private final class HostingCell: NSTableCellView {
 /// in place — no SwiftUI tree or context-menu rebuild (see HostingCell.backgroundStyle).
 final class RowEmphasis: ObservableObject { @Published var on = false }
 
-/// Draws the selected-row fill in the brand accent instead of the macOS system accent.
-/// Full-width fill (the table is `.plain`, intercellSpacing zero); dimmed when the table
-/// isn't the key view, matching AppKit's emphasized/unemphasized behavior.
+/// Draws the selected-row fill as a MUTED accent wash plus a solid accent bar on
+/// the leading edge (0.0.76 — a solid accent fill dominated the window and fought
+/// with every other pink control; see Theme's selection tokens). Full-width fill
+/// (the table is `.plain`, intercellSpacing zero); the wash strengthens when the
+/// table IS the key/first-responder view (`isEmphasized`) so a keyboard-focused
+/// selection stays visually distinct from a selected-but-unfocused row — the edge
+/// bar itself stays constant, it just means "selected".
 private final class BrandSelectionRowView: NSTableRowView {
     override func drawSelection(in dirtyRect: NSRect) {
         guard selectionHighlightStyle != .none, isSelected else { return }
-        (isEmphasized ? Theme.accentNSColor : Theme.accentNSColor.withAlphaComponent(0.5)).setFill()
+        let alpha = isEmphasized ? Theme.selectionFillAlphaFocused : Theme.selectionFillAlpha
+        Theme.accentNSColor.withAlphaComponent(alpha).setFill()
         bounds.fill()
+        var edge = bounds
+        edge.size.width = Theme.selectionEdgeBarWidth
+        Theme.accentNSColor.setFill()
+        edge.fill()
     }
 }
 
@@ -3158,20 +3163,33 @@ struct ThreadRow: View, Equatable {
             && a.labels == b.labels
     }
 
-    // White on an emphasized selection; normal otherwise. Unselected secondary is a
-    // deliberate primary-tint (darker than system `.secondary`) so the date/summary line
-    // is comfortably readable rather than washed out.
+    // Text no longer switches to white on selection (0.0.76): the selected-row
+    // fill is a muted accent wash now (BrandSelectionRowView), not an accent-FILLED
+    // surface, so STYLEGUIDE's "white only on an accent fill" rule no longer
+    // applies here. `selected` still gates the row's own hover fill below.
+    // `secondary` is a deliberate primary-tint (darker than system `.secondary`)
+    // so the date line stays comfortably readable rather than washed out;
+    // `previewColor` is MORE muted still — the design pass found the preview line
+    // competing with the subject for attention (STYLEGUIDE ▸ Rows, 0.0.76).
     private var selected: Bool { emphasis.on }
-    private var primary: Color { selected ? .white : .primary }
-    private var secondary: Color { selected ? .white.opacity(0.9) : .primary.opacity(0.72) }
+    private var primary: Color { .primary }
+    private var secondary: Color { .primary.opacity(0.72) }
+    private var previewColor: Color { .secondary }
+    /// Read/unread visual policy (weight + text opacity) — pure logic in
+    /// `ListRowUnreadStyle`, unit-tested there.
+    private var unreadStyle: ListRowUnreadStyle { .policy(isUnread: thread.isUnread) }
     /// The sender headline. Brighter than `.primary` (the ~85% label white) in
     /// dark mode, so the person's name is the most contrasty thing on the row and
     /// messages separate by eye. Light mode keeps the standard label color — pure
-    /// black would be heavier than the design wants — and selection stays white.
+    /// black would be heavier than the design wants. Read threads step back a
+    /// notch via `unreadStyle.textOpacity` so unread mail visually leads the list.
     private var senderColor: Color {
-        if selected { return .white }
-        return colorScheme == .dark ? .white : .primary
+        let base: Color = colorScheme == .dark ? .white : .primary
+        return base.opacity(unreadStyle.textOpacity)
     }
+    /// The subject: full-strength unread, stepped back read — same policy as
+    /// the sender, so the two move together (STYLEGUIDE ▸ Rows, 0.0.76).
+    private var subjectColor: Color { primary.opacity(unreadStyle.textOpacity) }
 
     var body: some View {
         HStack(spacing: Theme.listRowDotGap) {
@@ -3180,7 +3198,7 @@ struct ThreadRow: View, Equatable {
             // edge with the real breathing room on its trailing side (the gap to
             // the text), so it reads as a row marker, not crammed against the text.
             Circle()
-                .fill(thread.isUnread ? (selected ? Color.white : Theme.accent) : .clear)
+                .fill(thread.isUnread ? Theme.accent : .clear)
                 .frame(width: Theme.listRowDotWidth, height: Theme.listRowDotWidth)
 
             if compact { compactLine } else { cardLines }
@@ -3230,7 +3248,10 @@ struct ThreadRow: View, Equatable {
                 flagBellGlyphs
                 folderPills
                 Text(thread.subject.isEmpty ? "(no subject)" : thread.subject)
-                    .font(Theme.listBody(textSize)).foregroundStyle(selected ? primary : .primary).lineLimit(1)
+                    .font(Theme.listBody(textSize))
+                    .fontWeight(unreadStyle.weight)
+                    .foregroundStyle(subjectColor)
+                    .lineLimit(1)
                 statusGlyphs
                 threadCountCapsule
                 if badge?.hasMark == true || thread.isSuspectedSpam {
@@ -3249,7 +3270,7 @@ struct ThreadRow: View, Equatable {
             // exactly as before.
             (flockGlyphText + Text(badge?.summary ?? ""))
                 .font(Theme.listSummary(textSize))
-                .foregroundStyle(secondary)
+                .foregroundStyle(previewColor)
                 .lineLimit(2, reservesSpace: true)
                 .fixedSize(horizontal: false, vertical: true)
         }
@@ -3270,13 +3291,14 @@ struct ThreadRow: View, Equatable {
             (
                 Text(thread.subject.isEmpty ? "(no subject)" : thread.subject)
                     .font(Theme.listBody(textSize))
+                    .fontWeight(unreadStyle.weight)
                 + Text((badge?.summary ?? "").isEmpty ? "" : "  \u{2014}  ")
-                    .font(Theme.listSummary(textSize)).foregroundStyle(secondary)
+                    .font(Theme.listSummary(textSize)).foregroundStyle(previewColor)
                 + flockGlyphText
                 + Text(badge?.summary ?? "")
-                    .font(Theme.listSummary(textSize)).foregroundStyle(secondary)
+                    .font(Theme.listSummary(textSize)).foregroundStyle(previewColor)
             )
-            .foregroundStyle(selected ? primary : .primary)
+            .foregroundStyle(subjectColor)
             .lineLimit(1)
             .truncationMode(.tail)
             folderPills
@@ -3295,12 +3317,12 @@ struct ThreadRow: View, Equatable {
     /// The flag star + reminder bell (lead the subject in both layouts).
     @ViewBuilder private var flagBellGlyphs: some View {
         if flagOverride ?? thread.isFlagged {
-            Image(systemName: "star.fill").font(.caption2).foregroundStyle(selected ? Color.white : Theme.flag)
+            Image(systemName: "star.fill").font(.caption2).foregroundStyle(Theme.flag)
                 .iconPop(consume: { [id = thread.id, pops] in pops?.consumeFlag(id) ?? false })
         }
         if hasReminder {
             Image(systemName: "bell.fill").font(.caption2)
-                .foregroundStyle(selected ? Color.white : Theme.accent)
+                .foregroundStyle(Theme.accent)
                 .help("Reminder set")
                 .iconPop(consume: { [id = thread.topMessageID, pops] in pops?.consumeReminder(id) ?? false })
         }
@@ -3333,16 +3355,16 @@ struct ThreadRow: View, Equatable {
                 .font(.system(size: 9, weight: .semibold))
                 .lineLimit(1)
                 .padding(.horizontal, 5).padding(.vertical, 1)
-                // On a selected row the accent fill already owns the colour, so
-                // the pill goes white-on-white rather than fighting it.
-                .background(Capsule().fill(selected ? Color.white.opacity(0.28)
-                                                    : tint.opacity(0.22)))
-                .foregroundStyle(selected ? primary : tint)
+                // The selected fill is a muted wash now (0.0.76), not a solid
+                // accent surface, so the pill's own tint stays legible as-is —
+                // no more white-on-selected special case.
+                .background(Capsule().fill(tint.opacity(0.22)))
+                .foregroundStyle(tint)
         }
         if labels.count > 2 {
             Text("+\(labels.count - 2)")
                 .font(.system(size: 9, weight: .medium))
-                .foregroundStyle(selected ? primary : Color.secondary)
+                .foregroundStyle(Color.secondary)
                 .help(labels.dropFirst(2).joined(separator: ", "))
         }
     }

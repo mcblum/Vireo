@@ -63,16 +63,17 @@ struct AssistantMessageDetailView: View {
 
     private func detail(_ entry: LLMActivity) -> some View {
         VStack(alignment: .leading, spacing: 14) {
-            // Verdict line: badge + confidence, with the trusted note beside it.
+            // Verdict line: badge (spelled out — this is the "explain it fully"
+            // surface, so `.trusted`/`.ok` get their long form instead of the
+            // list's bare "Trusted"/"OK") + confidence. The badge's tooltip
+            // carries what produced it — no separate redundant label needed
+            // (a prior pass showed BOTH the "Trusted" pill and a second
+            // "Trusted sender" label here, saying the same thing twice).
             HStack(spacing: 8) {
                 badge(entry)
                 if let c = entry.confidence {
                     Text("\(Int((c * 100).rounded()))% confident")
                         .font(.caption).foregroundStyle(.secondary)
-                }
-                if isTrusted {
-                    Label("Trusted sender", systemImage: "checkmark.seal")
-                        .font(.caption).foregroundStyle(.blue)
                 }
             }
 
@@ -184,13 +185,20 @@ struct AssistantMessageDetailView: View {
         VerdictKind.from(verdict: entry.verdict, applied: entry.applied, trusted: isTrusted)
     }
 
+    /// Spelled-out label ("Trusted sender (on your allowlist)", "Assistant:
+    /// looks fine") via `VerdictWording.detailLabel` — this per-message view has
+    /// room a dense list row doesn't. The tooltip carries the "why" — what
+    /// actually produced the verdict — so the mechanism is always one hover
+    /// away even where the label itself stays short (Spam/Error/…).
     private func badge(_ entry: LLMActivity) -> some View {
-        let (label, color) = verdictKind(entry).badge
-        return Text(label)
+        let kind = verdictKind(entry)
+        let color = kind.badge.color
+        return Text(VerdictWording.detailLabel(for: kind))
             .font(.caption.weight(.semibold))
             .padding(.horizontal, 8).padding(.vertical, 3)
             .background(Capsule().fill(color.opacity(0.18)))
             .foregroundStyle(color)
+            .help(VerdictWording.explanation(for: kind))
     }
 
     private func section(_ title: String, @ViewBuilder content: () -> some View) -> some View {

@@ -306,6 +306,17 @@ struct ReaderView: View {
             // an empty ConversationView — the collapsed-pane / stray-scrollbar flash.
             if let active = activeMessage {
                 metadataBox(active, count: messages.count)
+                    // Summarize-on-answer (0.0.76): the summarize-on-view task
+                    // is keyed to the thread, so it runs ONCE per selection —
+                    // and bails while the Spam?/Not spam question is open.
+                    // Answering Not spam clears the gate on a thread that is
+                    // still selected, which left the strip at "No summary yet"
+                    // until the user left and came back. Watch the gate: the
+                    // moment it clears on the open thread, request the summary
+                    // — no 2s dwell, the user just acted on this message.
+                    // Hung HERE, not on the root chain — that chain is at the
+                    // type-checker's limit (one more modifier failed to build).
+                    .onChange(of: threadHoldsUndecidedSuspect) { summarizeOnAnswer(wasHeld: $0, isHeld: $1) }
                 summaryStrip()
                 reminderStrip()
                 calendarInviteStrip()
@@ -688,17 +699,23 @@ struct ReaderView: View {
 
     static func dateString(_ d: Date) -> String { d.formatted(date: .abbreviated, time: .shortened) }
 
-    /// Fixed action toolbar: reply / reply-all / forward on the left, triage on
-    /// the right. Stays mounted across message switches (it sits above the veil),
-    /// so its layout never re-flows — only the button state updates. Takes an
-    /// optional message so it can render (disabled) before the first load lands.
+    /// Fixed action toolbar: Reply / Reply All / Forward (the "respond" group)
+    /// and Flag / Read-Unread / Archive / Trash / Spam (the "file" group,
+    /// STYLEGUIDE's top-frequency verbs — `ShortcutCatalog` ▸ Triage) sit
+    /// close together on the left; the labeled **More** menu (occasional
+    /// actions) and the Inspector toggle sit at the trailing edge (0.0.76
+    /// decluttering pass). Stays mounted across message switches (it sits
+    /// above the veil), so its layout never re-flows — only the button state
+    /// updates. Takes an optional message so it can render (disabled) before
+    /// the first load lands.
     /// Toolbar folding rides the READER COLUMN's measured width (the toolbar
     /// lays out at the true pane width, above the squeeze scroller — never
     /// the window), through the pure thresholds in `ReaderColumnLayout`
     /// (ListColumnLayout's pattern; tests pin the stages + no-dead-zone
     /// arithmetic). Stage 1 (compact): the labeled Reply / Reply All /
     /// Forward buttons and the Load Images pill go icon-only with .help.
-    /// Stage 2 (overflow): the triage cluster folds into one "…" menu.
+    /// Stage 2 (overflow): the file cluster folds into the SAME More menu
+    /// (`moreMenuContent`'s `includeFrequent`) rather than a second "…".
     /// Everything label-bearing is `.fixedSize()` — the toolbar folds
     /// earlier rather than EVER wrapping a button onto two lines or
     /// truncating a label (field screenshot, 2026-07-19).
@@ -760,36 +777,52 @@ struct ReaderView: View {
                 .font(.callout)
                 .disabled(m == nil)   // action buttons need a message; the Assistant toggle below doesn't
             }
-            Spacer()
-            // NARROW pane (overflowActions): the middle icon block — open-in-window,
-            // flag/unread/snooze/move/archive/trash/spam — collapses into ONE
-            // triage-style "…" menu with the same operations by name (the menu
-            // also carries Unsubscribe, a menus-only verb — no cluster icon).
-            // Reply/Reply All/Forward ALWAYS stay left-justified above; Load Images
-            // and the Inspector toggle ALWAYS keep their spots to the right (field
-            // spec, 2026-07-15). Drafts keep their two named buttons (they fit).
-            if let m, !m.isDraft, overflowActions {
-                overflowTriageMenu(m)
-            } else {
-                if !isWindow, let m {
-                    // Acting-message semantics, like every other toolbar verb: a
-                    // selected conversation block (or collapsed sub-message focus)
-                    // opens THAT message solo; otherwise the whole thread.
-                    TriageButton(systemName: "macwindow.on.rectangle",
-                                 help: actsOnSingleMessage ? "Open Message in New Window"
-                                                           : "Open Thread in New Window") {
-                        state.openMessageWindow?(MessageWindowRequest(messageID: m.id, solo: actsOnSingleMessage))
+            // Respond (Reply/Reply All/Forward, above) and File (flag/unread/
+            // archive/trash/spam, right below) sit close together as ONE
+            // primary-action cluster (0.0.76 decluttering pass: a design
+            // review of 0.0.75 found "the long sequence of small icons on the
+            // right… much harder to scan" than Reply/Reply All/Forward) — the
+            // small gap between them is just this HStack's own 14pt spacing,
+            // not a Spacer. Occasional actions (open in window, translate,
+            // snooze, move, labels, save as, view source, print, unsubscribe,
+            // report) live in the labeled More menu instead of a cluster icon
+            // each. Drafts keep their two named buttons above (they fit; no
+            // file/More cluster for a draft).
+            if let m, !m.isDraft {
+                let actions = state.messageActions(for: m)
+                // The pure partitioning rule (ReaderToolbarPartitionTests
+                // pins it) decides what shows where — the view just follows.
+                switch ReaderToolbarPartition.decide(isDraft: false, isFallen: actions.isFallen,
+                                                     columnWidth: toolbarWidth) {
+                case .draftOnly:
+                    EmptyView()   // unreachable here (guarded by !m.isDraft above)
+                case .fallen(let overflowed):
+                    if overflowed {
+                        fallenOverflowMenu(m)
+                    } else {
+                        if !isWindow {
+                            // Acting-message semantics, like every other toolbar
+                            // verb: a selected conversation block (or collapsed
+                            // sub-message focus) opens THAT message solo;
+                            // otherwise the whole thread.
+                            TriageButton(systemName: "macwindow.on.rectangle",
+                                         help: actsOnSingleMessage ? "Open Message in New Window"
+                                                                   : "Open Thread in New Window") {
+                                state.openMessageWindow?(MessageWindowRequest(messageID: m.id, solo: actsOnSingleMessage))
+                            }
+                        }
+                        triageBar(m)
                     }
+                case .standard(let fileClusterVisible):
+                    // NARROW pane: the file cluster folds into the SAME labeled
+                    // More menu (which then also carries open-in-window, flag,
+                    // and read/unread) rather than a second "…" — one
+                    // occasional-actions destination, not two.
+                    if fileClusterVisible { triageBar(m) }
+                    moreActionsMenu(m, focused: actsOnSingleMessage, includeFrequent: !fileClusterVisible)
                 }
-                // Triage (flag/unread/snooze/move/archive/trash) is for RECEIVED
-                // mail — on a draft the surface is Edit / Open in New Window /
-                // Discard only (trash folds into Discard, which also cleans up the
-                // server copy).
-                if let m, !m.isDraft { triageBar(m) }
-                // No Unsubscribe icon in the cluster (owner ruling 2026-07-19:
-                // it broke the cluster's spacing) — the header link and the
-                // menus carry the verb.
             }
+            Spacer()
             // Load Images moved OUT of this bar and next to the Reader/Original
             // picker (owner ruling 2026-07-29): the three controls all govern
             // how the message is rendered, and the triage bar was crowded.
@@ -864,7 +897,7 @@ struct ReaderView: View {
                     // the pill used to show for every message while remote
                     // loading was off, conveying nothing (2026-08-03 audit).
                     if !loadRemote, Self.hasRemoteImages(m) {
-                        loadImagesButton(iconOnly: false)
+                        loadImagesButton()
                     }
                     CapsulePicker(selection: $mode, options: Mode.allCases) {
                         Text($0.rawValue)
@@ -879,7 +912,7 @@ struct ReaderView: View {
                     // sender chip (owner's placement) — the LINK styling, not
                     // position, is what keeps it from reading as a second
                     // sender chip. Same oracle + engine flow as the menus.
-                    RecipientRow(label: "From", people: [m.from]) {
+                    RecipientRow(label: "From", people: [m.from], showsAddress: true) {
                         ReaderUnsubscribeAffordance(state: state,
                                                     subscriptions: state.subscriptions,
                                                     engine: state.unsubscribeEngine, message: m)
@@ -1059,55 +1092,31 @@ struct ReaderView: View {
                             options: [.regularExpression, .caseInsensitive]) != nil
     }
 
-    private func loadImagesButton(iconOnly: Bool) -> some View {
-        // Capsule pill matching the CapsulePicker beside it (owner request
-        // 2026-08-03): same silhouette/height as a picker segment on its
-        // track, but accent-filled — it's the cluster's one primary action.
-        CapsuleActionButton(title: iconOnly ? nil : "Load Images",
-                            systemImage: "photo", help: "Load Images") {
+    /// 0.0.76 — "pink's roles" review: Load Images used to be the ONE
+    /// accent-filled capsule in this cluster, which made it read as the
+    /// primary action beside Reply/Reply All/Forward rather than the quiet,
+    /// occasional escape hatch it actually is (most mail never needs it).
+    /// A neutral `TextPillButton` — same shape STYLEGUIDE already uses for
+    /// every other quiet capsule action — replaces the old accent-filled
+    /// `CapsuleActionButton`. Accent stays reserved for Reply and selection.
+    private func loadImagesButton() -> some View {
+        TextPillButton(title: "Load Images", tint: .secondary, filled: true) {
             loadRemote = true; rememberViewChoice()
         }
+        .help("Load remote images in this message")
     }
 
-    /// The middle icon block by NAME behind one triage-style "…" — shown only
-    /// in the narrow reader (overflowActions). Contains what it replaces —
-    /// open-in-window, flag, read/unread, snooze/remind, move, archive, trash,
-    /// spam — plus Unsubscribe, which is a MENUS-ONLY verb (no cluster icon;
-    /// owner spacing ruling 2026-07-19). Reply verbs stay left; Load Images
-    /// and the Inspector toggle keep their own spots (field spec).
-    @ViewBuilder private func overflowTriageMenu(_ m: ParsedMessage) -> some View {
+    /// Fallen mail's overflow menu (narrow reader column, `overflowActions`):
+    /// the same 3 verbs `triageBar`'s fallen branch shows as icons, folded
+    /// into one "…" pulldown so the toolbar still fits the pane's 380pt
+    /// floor. "Open in New Window" stays — reading isn't an action that
+    /// assumes a live server copy. Unlike the standard path below, Fallen
+    /// mail's action surface is already minimal (`MessageActions.showsTriage`
+    /// collapses it to Restore/Delete Forever), so it keeps its own small
+    /// icon-only menu rather than folding into the labeled More menu.
+    @ViewBuilder private func fallenOverflowMenu(_ m: ParsedMessage) -> some View {
         let focused = actsOnSingleMessage
         let actions = state.messageActions(for: m)
-        if actions.isFallen {
-            // Fallen collapses this menu to Restore/Delete Forever too —
-            // see `MessageActions.showsTriage`. "Open in New Window" stays:
-            // it's reading, not an action that assumes a live server copy.
-            TriageMenu(systemName: "ellipsis.circle", help: "More actions") {
-                if !isWindow {
-                    Button(focused ? "Open Message in New Window" : "Open Thread in New Window") {
-                        state.openMessageWindow?(MessageWindowRequest(messageID: m.id, solo: focused))
-                    }
-                    Divider()
-                }
-                Button(actions.restoreFallenLabel) {
-                    state.restoreFromFallen(messageID: m.id)
-                    advancePastCurrent()
-                }
-                Button(actions.restoreOriginalLabel) {
-                    state.restoreFromFallenToOriginal(messageID: m.id)
-                    advancePastCurrent()
-                }
-                Button(actions.deleteForeverLabel, role: .destructive) {
-                    deleteForeverTarget = [m.id]
-                }
-            }
-        } else {
-            overflowTriageMenuStandard(m, focused: focused)
-        }
-    }
-
-    @ViewBuilder private func overflowTriageMenuStandard(_ m: ParsedMessage, focused: Bool) -> some View {
-        let inSpam = state.isSpamContext(state.sidebarSelection)
         TriageMenu(systemName: "ellipsis.circle", help: "More actions") {
             if !isWindow {
                 Button(focused ? "Open Message in New Window" : "Open Thread in New Window") {
@@ -1115,81 +1124,149 @@ struct ReaderView: View {
                 }
                 Divider()
             }
-            Button(flagged ? "Unflag" : "Flag") {
+            Button(actions.restoreFallenLabel) {
+                state.restoreFromFallen(messageID: m.id)
+                advancePastCurrent()
+            }
+            Button(actions.restoreOriginalLabel) {
+                state.restoreFromFallenToOriginal(messageID: m.id)
+                advancePastCurrent()
+            }
+            Button(actions.deleteForeverLabel, role: .destructive) {
+                deleteForeverTarget = [m.id]
+            }
+        }
+    }
+
+    /// The reader toolbar's labeled **"More"** menu (0.0.76 decluttering pass
+    /// — a design review of 0.0.75's toolbar found "the long sequence of
+    /// small icons on the right… much harder to scan" than Reply/Reply All/
+    /// Forward). Everything that ISN'T a top-frequency verb — open in new
+    /// window, translate, snooze/remind, move, labels, change flock, save as
+    /// .eml, view raw source, print, unsubscribe, report abuse — lives here
+    /// instead of its own toolbar icon, built from the `MessageActions`
+    /// oracle so labels/availability never drift from the right-click menu's
+    /// (`MessageMenuItems`, the same shape at message-block zoom). Every
+    /// shortcut these carry (⌘P, ⇧⌘S) fires from the global `.commands` menu,
+    /// not this button, so folding the action in here never breaks it.
+    ///
+    /// `includeFrequent` additionally folds the visible flag/read/archive/
+    /// trash/spam cluster in here too — the narrow reader column
+    /// (`ReaderColumnLayout.isOverflow`) has no room to show them separately,
+    /// so this ONE menu becomes the toolbar's entire action surface there.
+    @ViewBuilder private func moreMenuContent(_ m: ParsedMessage, focused: Bool,
+                                              includeFrequent: Bool) -> some View {
+        let inSpam = state.isSpamContext(state.sidebarSelection)
+        if !isWindow {
+            Button(focused ? "Open Message in New Window" : "Open Thread in New Window") {
+                state.openMessageWindow?(MessageWindowRequest(messageID: m.id, solo: focused))
+            }
+            Divider()
+        }
+        if includeFrequent {
+            let actions = state.messageActions(for: m)
+            Button(actions.flagToggle.label) {
                 flagged.toggle(); if flagged { flagPop += 1 }
                 state.setFlag(flagged, messageID: m.id)
             }
-            Button(unread ? "Mark as Read" : "Mark as Unread") {
+            Button(actions.readToggle.label) {
                 unread.toggle(); state.setUnread(unread, messageID: m.id)
             }
-            Menu("Snooze or Remind") {
-                Section("Snooze") {
-                    SnoozeMenuItems { date in
-                        state.snoozeThread(messageID: m.id, until: date,
-                                           subject: m.subject, sender: m.from.display)
-                        advancePastCurrent()
-                    } custom: {
-                        state.customSnoozeRequest = CustomSnoozeRequest(kind: .snooze) { [weak state] date in
-                            state?.snoozeThread(messageID: m.id, until: date,
-                                                subject: m.subject, sender: m.from.display)
-                        }
-                    }
-                }
-                Section("Remind Me") {
-                    SnoozeMenuItems { date in
-                        state.remindThread(messageID: m.id, at: date,
-                                           subject: m.subject, sender: m.from.display)
-                    } custom: {
-                        state.customSnoozeRequest = CustomSnoozeRequest(kind: .reminder) { [weak state] date in
-                            state?.remindThread(messageID: m.id, at: date,
-                                                subject: m.subject, sender: m.from.display)
-                        }
-                    }
+        }
+        // Translate the open message through the translate-assigned engine;
+        // results are stored per (message, language) in assist.sqlite, so a
+        // revisit shows the same translation with no new call. The band
+        // above the conversation displays it.
+        if state.llm.isTranslateConfigured {
+            Menu("Translate") {
+                ForEach(ComposeAssistEngine.translationLanguages, id: \.self) { language in
+                    Button(language) { translator.translate(m, into: language, config: state.llm) }
                 }
             }
-            Menu(focused ? "Move Message to Folder" : "Move Thread to Folder") {
-                MoveToFolderItems(state: state) { folder in
-                    if focused { state.move(messageID: m.id, to: folder) }
-                    else { state.moveThread(messageID: m.id, to: folder) }
-                    advancePastCurrent()
+        }
+        // Snooze / Remind Me — always thread-level (a return ticket for the
+        // conversation); the system banner brings it back. Same two-item
+        // shape as the right-click menu (MessageMenuItems), not the single
+        // combined "Snooze or Remind" the old icon-cluster pulldown used.
+        Menu("Snooze") {
+            SnoozeMenuItems { date in
+                state.snoozeThread(messageID: m.id, until: date,
+                                   subject: m.subject, sender: m.from.display)
+                advancePastCurrent()
+            } custom: {
+                state.customSnoozeRequest = CustomSnoozeRequest(kind: .snooze) { [weak state] date in
+                    state?.snoozeThread(messageID: m.id, until: date,
+                                        subject: m.subject, sender: m.from.display)
                 }
             }
-            // The reader is where REMOVAL lives: it holds the real message, so
-            // its files can answer the last-copy question the list can't.
-            // Labelling never advances past the message — the mail didn't go
-            // anywhere, and jumping away would misreport what just happened.
-            let labelActions = state.messageActions(for: m)
-            if labelActions.showsAddToFolder {
-                Menu(focused ? "Add Message to Folder" : "Add Thread to Folder") {
-                    AddToFolderItems(state: state,
-                               accountMaildirs: MessageFolders.locations(files: m.filenames).map(\.accountMaildir),
-                               current: Set(labelActions.currentFolders)) { folder in
-                        if focused { state.addToFolder(messageID: m.id, folder: folder) }
-                        else { state.addToFolderForThread(messageID: m.id, folder: folder) }
-                    } onRemove: { folder in
-                        if focused { state.removeFromFolder(messageID: m.id, folder: folder) }
-                        else { state.removeFromFolderForThread(messageID: m.id, folder: folder) }
-                    }
+        }
+        Menu("Remind Me") {
+            SnoozeMenuItems { date in
+                state.remindThread(messageID: m.id, at: date,
+                                   subject: m.subject, sender: m.from.display)
+            } custom: {
+                state.customSnoozeRequest = CustomSnoozeRequest(kind: .reminder) { [weak state] date in
+                    state?.remindThread(messageID: m.id, at: date,
+                                        subject: m.subject, sender: m.from.display)
                 }
             }
-            // Change Flock — correct the assistant's mail-kind for this message; the
-            // nested "Always File … Here" pins the sender. Assistant-only.
-            let flockActions = state.messageActions(for: m)
-            if flockActions.showsChangeFlock {
-                Menu("Change Flock") {
-                    ChangeFlockItems(current: flockActions.currentKind, senderLabel: m.from.address) { kind, remember in
-                        state.setMessageKind(messageID: m.id, kind: kind,
-                                             sender: remember ? m.from.address : nil, remember: remember)
-                    }
+        }
+        // Move to a folder — whole thread (conversation) or just the focused
+        // message, mirroring archive/trash. Leaves the current view afterward.
+        Menu(focused ? "Move Message to Folder" : "Move Thread to Folder") {
+            MoveToFolderItems(state: state) { folder in
+                if focused { state.move(messageID: m.id, to: folder) }
+                else { state.moveThread(messageID: m.id, to: folder) }
+                advancePastCurrent()
+            }
+        }
+        // The reader is where REMOVAL lives: it holds the real message, so
+        // its files can answer the last-copy question the list can't.
+        // Labelling never advances past the message — the mail didn't go
+        // anywhere, and jumping away would misreport what just happened.
+        let labelActions = state.messageActions(for: m)
+        if labelActions.showsAddToFolder {
+            Menu(focused ? "Add Message to Folder" : "Add Thread to Folder") {
+                AddToFolderItems(state: state,
+                           accountMaildirs: MessageFolders.locations(files: m.filenames).map(\.accountMaildir),
+                           current: Set(labelActions.currentFolders)) { folder in
+                    if focused { state.addToFolder(messageID: m.id, folder: folder) }
+                    else { state.addToFolderForThread(messageID: m.id, folder: folder) }
+                } onRemove: { folder in
+                    if focused { state.removeFromFolder(messageID: m.id, folder: folder) }
+                    else { state.removeFromFolderForThread(messageID: m.id, folder: folder) }
                 }
             }
+        }
+        // Change Flock — correct the assistant's mail-kind for this message; the
+        // nested "Always File … Here" pins the sender. Assistant-only.
+        let flockActions = state.messageActions(for: m)
+        if flockActions.showsChangeFlock {
+            Menu("Change Flock") {
+                ChangeFlockItems(current: flockActions.currentKind, senderLabel: m.from.address) { kind, remember in
+                    state.setMessageKind(messageID: m.id, kind: kind,
+                                         sender: remember ? m.from.address : nil, remember: remember)
+                }
+            }
+        }
+        Divider()
+        // Inspection verbs (0.0.76: pulled in from the toolbar's right-click
+        // sibling, MessageMenuItems, for discoverability without a dedicated
+        // icon) — each already has its own global shortcut (⇧⌘S, ⌘P), which
+        // fires independently of this menu ever being opened.
+        Button("Save As…") { state.exportMessage(m) }
+        Button("View Raw Source") {
+            state.openRawSourceWindow?(RawSourceRequest(messageID: m.id, subject: m.subject))
+        }
+        Button("Print…") { MessagePrinter.printCurrentMessage() }
+        if includeFrequent {
             Divider()
             Button(focused || messages.count == 1 ? "Archive Message" : "Archive Thread") {
                 if focused { state.archive(messageID: m.id) } else { state.archiveThread(messageID: m.id) }
                 advancePastCurrent()
             }
-            // isFallen never reaches here — `overflowTriageMenu` branches
-            // to its own collapsed menu before this function is ever called.
+            // isFallen never reaches here — the toolbar branches to
+            // `fallenOverflowMenu` before this function is ever called.
             if state.messageActions(for: m).isTrashed {
                 Button("Restore to Inbox") {
                     state.restore(messageID: m.id)
@@ -1205,13 +1282,26 @@ struct ReaderView: View {
                 if inSpam { state.markNotSpam(messageID: m.id) } else { state.markSpam(messageID: m.id) }
                 advancePastCurrent()
             }
-            // Same oracle-driven Unsubscribe as the expanded triage cluster —
-            // resolved when the menu opens (menu content builds lazily).
-            let actions = state.messageActions(for: m)
-            if actions.showsUnsubscribe, let sub = state.knownSubscription(for: m) {
-                Divider()
-                Button(actions.unsubscribeAction.label) { state.unsubscribe(sub) }
-            }
+        }
+        // Same oracle-driven Unsubscribe/Report as the right-click menu —
+        // resolved when the menu opens (menu content builds lazily).
+        let actions = state.messageActions(for: m)
+        if actions.showsUnsubscribe, let sub = state.knownSubscription(for: m) {
+            Divider()
+            Button(actions.unsubscribeAction.label) { state.unsubscribe(sub) }
+        }
+        if actions.showsReportAbuse {
+            if !actions.showsUnsubscribe { Divider() }
+            Button(actions.reportAbuseAction.label) { state.reportAbuse(messageID: m.id) }
+                .disabled(!actions.reportAbuseEnabled)
+        }
+    }
+
+    /// The toolbar's labeled "More" pulldown — `MoreActionsChip` wraps
+    /// `moreMenuContent` in the hover-chip contract (STYLEGUIDE Rule #0).
+    private func moreActionsMenu(_ m: ParsedMessage, focused: Bool, includeFrequent: Bool) -> some View {
+        MoreActionsChip(iconOnly: compactActions) {
+            moreMenuContent(m, focused: focused, includeFrequent: includeFrequent)
         }
     }
 
@@ -1241,21 +1331,16 @@ struct ReaderView: View {
         }
     }
 
+    /// The always-visible "file" cluster (0.0.76 decluttering pass): just the
+    /// top-frequency verbs — the single-key, no-modifier triage shortcuts
+    /// (`ShortcutCatalog` ▸ Triage: E/#/!/S/U) — grouped a small gap after the
+    /// Reply / Reply All / Forward "respond" cluster. Everything else
+    /// (translate, snooze/remind, move, labels, change flock…) moved into the
+    /// labeled `moreMenuContent` — STYLEGUIDE ▸ Button taxonomy.
     private func triageBarStandard(_ m: ParsedMessage, focused: Bool) -> some View {
         HStack(spacing: 2) {
-            // Translate the open message through the translate-assigned
-            // engine; results are stored per (message, language) in
-            // assist.sqlite, so a revisit shows the same translation with no
-            // new call. The band above the conversation displays it.
-            if state.llm.isTranslateConfigured {
-                TriageMenu(systemName: "translate", help: "Translate message") {
-                    ForEach(ComposeAssistEngine.translationLanguages, id: \.self) { language in
-                        Button(language) { translator.translate(m, into: language, config: state.llm) }
-                    }
-                }
-            }
-            // `pop` increments only in the gesture closures (here + the … menu)
-            // and only when flagging ON — the selection-change reseeds of
+            // `pop` increments only in the gesture closures (here + the More
+            // menu) and only when flagging ON — the selection-change reseeds of
             // `flagged` can never replay it (STYLEGUIDE ▸ Motion).
             TriageButton(systemName: flagged ? "star.fill" : "star",
                          help: flagged ? "Unflag" : "Flag", active: flagged, activeTint: Theme.flag,
@@ -1268,60 +1353,6 @@ struct ReaderView: View {
             TriageButton(systemName: unread ? "envelope.open" : "envelope",
                          help: unread ? "Mark as Read" : "Mark as Unread") {
                 unread.toggle(); state.setUnread(unread, messageID: m.id)
-            }
-            // Snooze / Remind Me — always thread-level (a return ticket for the
-            // conversation); the system banner brings it back.
-            TriageMenu(systemName: "clock", help: "Snooze or remind") {
-                Section("Snooze") {
-                    SnoozeMenuItems { date in
-                        state.snoozeThread(messageID: m.id, until: date,
-                                           subject: m.subject, sender: m.from.display)
-                        advancePastCurrent()
-                    } custom: {
-                        state.customSnoozeRequest = CustomSnoozeRequest(kind: .snooze) { [weak state] date in
-                            state?.snoozeThread(messageID: m.id, until: date,
-                                                subject: m.subject, sender: m.from.display)
-                        }
-                    }
-                }
-                Section("Remind Me") {
-                    SnoozeMenuItems { date in
-                        state.remindThread(messageID: m.id, at: date,
-                                           subject: m.subject, sender: m.from.display)
-                    } custom: {
-                        state.customSnoozeRequest = CustomSnoozeRequest(kind: .reminder) { [weak state] date in
-                            state?.remindThread(messageID: m.id, at: date,
-                                                subject: m.subject, sender: m.from.display)
-                        }
-                    }
-                }
-            }
-            // Move to a folder — whole thread (conversation) or just the focused
-            // message, mirroring archive/trash. Leaves the current view afterward.
-            TriageMenu(systemName: "folder",
-                       help: focused ? "Move message to folder" : "Move thread to folder") {
-                MoveToFolderItems(state: state) { folder in
-                    if focused { state.move(messageID: m.id, to: folder) }
-                    else { state.moveThread(messageID: m.id, to: folder) }
-                    advancePastCurrent()
-                }
-            }
-            // Beside Move, and deliberately NOT followed by advancePastCurrent:
-            // a labelled message stays exactly where it is.
-            let toolbarLabels = state.messageActions(for: m)
-            if toolbarLabels.showsAddToFolder {
-                TriageMenu(systemName: "tag",
-                           help: focused ? "Add message to a folder" : "Add thread to a folder") {
-                    AddToFolderItems(state: state,
-                               accountMaildirs: MessageFolders.locations(files: m.filenames).map(\.accountMaildir),
-                               current: Set(toolbarLabels.currentFolders)) { folder in
-                        if focused { state.addToFolder(messageID: m.id, folder: folder) }
-                        else { state.addToFolderForThread(messageID: m.id, folder: folder) }
-                    } onRemove: { folder in
-                        if focused { state.removeFromFolder(messageID: m.id, folder: folder) }
-                        else { state.removeFromFolderForThread(messageID: m.id, folder: folder) }
-                    }
-                }
             }
             // Conversation view → act on the whole thread; a focused sub-message →
             // act on just that message.
@@ -1387,52 +1418,153 @@ struct ReaderView: View {
                                suspectedSpam: threadHoldsUndecidedSuspect)
     }
 
+    /// The one-line headline a COMPLETED summary collapses to (0.0.76 —
+    /// design review: the strip stayed a permanent full sentence, pushing
+    /// reading down the page) — the summary's first sentence, or the whole
+    /// trimmed string when it has none (the view's own `lineLimit(1)`
+    /// truncates a still-too-long headline visually; this only prefers a
+    /// clean sentence break over an arbitrary mid-word cut). PURE — pin for
+    /// `ReaderSummaryStripTests`.
+    nonisolated static func summaryHeadline(_ summary: String) -> String {
+        let trimmed = summary.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let range = trimmed.range(of: #"[.!?](\s|$)"#, options: .regularExpression) else {
+            return trimmed
+        }
+        return String(trimmed[..<trimmed.index(after: range.lowerBound)])
+    }
+
+    /// Per-message expand/collapse choice for the summary strip — SESSION
+    /// state, kept in the view (DESIGN.md ▸ "AppState stays spare": this is
+    /// pure UI-visit-scoped state, not a persisted preference or anything a
+    /// second window needs to see). Collapsed (not in the set) is the
+    /// default for a completed summary; the toggle remembers per message ID
+    /// for as long as the app stays open.
+    @State private var expandedSummaryIDs: Set<String> = []
+
     /// An undecided suspect anywhere in the loaded thread suppresses ALL
     /// summarization UI and triggers: the 0.0.63 posture is that nothing is
     /// summarized until the user answers the Spam?/Not Spam question — so no
     /// strip, no "Summarizing…", no summarize-on-view. Clears the moment the
     /// tag does (Not Spam removes `suspected-spam`; Mark as Spam files it).
+    ///
+    /// 0.0.76: the ASSISTANT's own unanswered "Review" verdict (`verdict ==
+    /// "spam"`, not applied, not resolved — exactly what `assistantBanner`
+    /// shows Mark as Spam / Not spam for) counts the same way. Matt saw the
+    /// spam question and a "Summarizing…" bar stacked on one message; the
+    /// question comes first, and answering Not spam resolves the entry so the
+    /// summary strip takes the banner's place.
     private var threadHoldsUndecidedSuspect: Bool {
-        messages.contains { $0.tags.contains("suspected-spam") }
+        messages.contains { m in
+            if m.tags.contains("suspected-spam") { return true }
+            if let v = activity.byMessage[m.id], v.verdict == "spam", v.applied != true, v.resolved != true {
+                return true
+            }
+            return false
+        }
     }
 
     @ViewBuilder private func summaryStrip() -> some View {
         if summaryStripVisible, let id = loadedID {
             let summary = activity.byMessage[id]?.summary
             let working = activity.summarizing.contains(id)
-            // CONSTANT height, whatever the content: a wrapping summary made the
-            // strip taller than "No summary yet", so every selection change
-            // shoved the message body up/down in sync with the click. One line,
-            // truncated, full text on hover.
-            HStack(spacing: 8) {
-                Image(systemName: "sparkles")
-                    .font(.caption)
-                    .foregroundStyle(Theme.accent)
-                if let summary, !summary.isEmpty {
-                    Text(summary)
+            let trimmedSummary = summary?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let hasSummary = !(trimmedSummary?.isEmpty ?? true)
+            let headline = trimmedSummary.map(Self.summaryHeadline)
+            // Only a MULTI-sentence summary has anything to disclose — a
+            // one-liner already IS its own headline, so no chevron for it.
+            let hasMore = hasSummary && headline != trimmedSummary
+            let expanded = hasMore && expandedSummaryIDs.contains(id)
+            // 0.0.76 — design review: "API performance report for Tuesday,
+            // September 15 2026" largely repeated a subject that already said
+            // as much. SummaryRelevance is the pure rule; when the headline
+            // adds nothing beyond the subject, the row below drops it in
+            // favor of a tiny "Summary" label + chevron only — never a muted
+            // sentence explaining that there's nothing to say (still a whole
+            // line to read).
+            let subject = (messages.first(where: { $0.id == id }) ?? activeMessage)?.subject ?? ""
+            let isRedundant = hasSummary && (headline.map {
+                SummaryRelevance.isRedundant(headline: $0, subject: subject)
+            } ?? false)
+            VStack(alignment: .leading, spacing: expanded ? 4 : 0) {
+                // CONSTANT height, whatever the content: a wrapping summary
+                // used to make the strip taller than "No summary yet", so
+                // every selection change shoved the message body up/down in
+                // sync with the click (0.0.76: completed summaries now
+                // collapse to their headline — first sentence — one line,
+                // with a chevron to disclose the rest on demand instead of
+                // the strip always paying for its tallest possible content).
+                HStack(spacing: 8) {
+                    Image(systemName: "sparkles")
+                        .font(.caption)
+                        .foregroundStyle(Theme.accent)
+                    if hasSummary, isRedundant {
+                        // Minimal form: the summary doesn't say anything the
+                        // subject didn't already say, so no headline text —
+                        // just a tiny caption label, one caption-height line.
+                        // The chevron (when there IS more than one sentence)
+                        // still discloses the full text on demand; nothing
+                        // stored or deleted, just de-emphasized.
+                        Text("Summary")
+                            .font(.caption)
+                            .foregroundStyle(.tertiary)
+                        if hasMore {
+                            HoverIconButton(size: CGSize(width: 18, height: 18), action: {
+                                if expanded { expandedSummaryIDs.remove(id) } else { expandedSummaryIDs.insert(id) }
+                            }) {
+                                Image(systemName: expanded ? "chevron.up" : "chevron.down")
+                                    .font(.system(size: 9, weight: .semibold))
+                                    .foregroundStyle(Color.secondary)
+                            }
+                            .help(expanded ? "Show less" : "Show full summary")
+                            .accessibilityLabel(expanded ? "Collapse summary" : "Expand summary")
+                        }
+                    } else if hasSummary, let headline {
+                        Text(headline)
+                            .font(.callout)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+                            .textSelection(.enabled)
+                            .help(trimmedSummary ?? "")
+                        if hasMore {
+                            HoverIconButton(size: CGSize(width: 18, height: 18), action: {
+                                if expanded { expandedSummaryIDs.remove(id) } else { expandedSummaryIDs.insert(id) }
+                            }) {
+                                Image(systemName: expanded ? "chevron.up" : "chevron.down")
+                                    .font(.system(size: 9, weight: .semibold))
+                                    .foregroundStyle(Color.secondary)
+                            }
+                            .help(expanded ? "Show less" : "Show full summary")
+                            .accessibilityLabel(expanded ? "Collapse summary" : "Expand summary")
+                        }
+                    } else {
+                        Text(working ? "Summarizing…" : "No summary yet")
+                            .font(.callout).foregroundStyle(.tertiary)
+                    }
+                    Spacer(minLength: 8)
+                    if working {
+                        ProgressView().controlSize(.small)
+                    } else {
+                        HoverIconButton(size: CGSize(width: 22, height: 22), action: { resummarize(id) }) {
+                            Image(systemName: "arrow.clockwise")
+                                .font(.caption2)
+                                .foregroundStyle(Color.secondary)
+                        }
+                        .help(summary == nil ? "Summarize this conversation" : "Re-summarize")
+                    }
+                }
+                .frame(height: 24)
+                // The full summary, wrapped, only while expanded — the strip
+                // costs one extra line only for a summary someone actually asked
+                // to see in full.
+                if expanded, let trimmedSummary {
+                    Text(trimmedSummary)
                         .font(.callout)
                         .foregroundStyle(.secondary)
-                        .lineLimit(1)
-                        .truncationMode(.tail)
                         .textSelection(.enabled)
-                        .help(summary)
-                } else {
-                    Text(working ? "Summarizing…" : "No summary yet")
-                        .font(.callout).foregroundStyle(.tertiary)
-                }
-                Spacer(minLength: 8)
-                if working {
-                    ProgressView().controlSize(.small)
-                } else {
-                    HoverIconButton(size: CGSize(width: 22, height: 22), action: { resummarize(id) }) {
-                        Image(systemName: "arrow.clockwise")
-                            .font(.caption2)
-                            .foregroundStyle(Color.secondary)
-                    }
-                    .help(summary == nil ? "Summarize this conversation" : "Re-summarize")
+                        .fixedSize(horizontal: false, vertical: true)
                 }
             }
-            .frame(height: 24)
             .padding(.horizontal, Theme.gutter).padding(.vertical, 4)
             .background(Theme.accent.opacity(0.05))
         }
@@ -1520,6 +1652,18 @@ struct ReaderView: View {
                            subject: pending.subject, sender: pending.sender)
     }
 
+    /// The summarize-on-answer body (see the `.onChange` in `body`): the
+    /// Spam?/Not spam gate just cleared on the thread that is still open —
+    /// request its summary now if it has none and none is in flight.
+    private func summarizeOnAnswer(wasHeld: Bool, isHeld: Bool) {
+        guard wasHeld, !isHeld,
+              state.llm.isConfigured, state.llm.summaries,
+              let id = sourceID, loadedID != nil,
+              activity.byMessage[id]?.summary == nil,
+              !activity.summarizing.contains(id) else { return }
+        resummarize(id)
+    }
+
     private func resummarize(_ id: String) {
         let top = messages.first { $0.id == id } ?? activeMessage
         assistant.resummarize(messageID: id, from: top?.from.display ?? "",
@@ -1531,6 +1675,14 @@ struct ReaderView: View {
     /// doesn't refresh in place, unlike the assistant banner's live activity log).
     @State private var answeredSuspects: Set<String> = []
 
+    /// Per-message expand choice for the warning strips below (0.0.76: one
+    /// line + a "Details" disclosure, rather than a permanent two-line band)
+    /// — SESSION state kept in the view, the same pattern as
+    /// `expandedSummaryIDs` (DESIGN.md ▸ "AppState stays spare"). Shared by
+    /// `suspectedSpamBanner` and `assistantBanner` since only one of the two
+    /// is ever visible for a given message at once.
+    @State private var expandedWarningIDs: Set<String> = []
+
     /// The deterministic twin of `assistantBanner`: a heuristic spam layer
     /// (rules/bogofilter) suspects this message. Heuristics mark, never file
     /// (the 0.0.63 posture — SpamPipeline.classificationTagPlan), so the mail
@@ -1541,12 +1693,20 @@ struct ReaderView: View {
             $0.verdict == "spam" && $0.applied != true && $0.resolved != true
         } ?? false
         if m.tags.contains("suspected-spam"), !answeredSuspects.contains(m.id), !assistantAsking {
+            let expanded = expandedWarningIDs.contains(m.id)
             HStack(spacing: 10) {
                 Image(systemName: "questionmark.diamond").foregroundStyle(.orange)
                 VStack(alignment: .leading, spacing: 1) {
-                    Text("Vireo thinks this might be spam").font(.callout.weight(.medium))
-                    Text("It stays in your inbox until you decide \u{2014} your mail server hasn\u{2019}t flagged it.")
-                        .font(.caption).foregroundStyle(.secondary).lineLimit(2)
+                    HStack(spacing: 6) {
+                        Text("Vireo thinks this might be spam").font(.callout.weight(.medium)).lineLimit(1)
+                        HoverLinkText(text: expanded ? "Hide" : "Details", font: .caption2, tint: .secondary) {
+                            if expanded { expandedWarningIDs.remove(m.id) } else { expandedWarningIDs.insert(m.id) }
+                        }
+                    }
+                    if expanded {
+                        Text("It stays in your inbox until you decide \u{2014} your mail server hasn\u{2019}t flagged it.")
+                            .font(.caption).foregroundStyle(.secondary).lineLimit(2)
+                    }
                 }
                 Spacer(minLength: 8)
                 TextPillButton(title: "Mark as Spam", tint: .orange, filled: true) {
@@ -1568,12 +1728,31 @@ struct ReaderView: View {
 
     @ViewBuilder private func assistantBanner(_ m: ParsedMessage) -> some View {
         if let v = activity.byMessage[m.id], v.verdict == "spam", v.applied != true, v.resolved != true {
+            // Evidence-first wording (0.0.76): "Assistant flagged this as spam" read as a
+            // conclusion the reason line then undercut with hedged, mismatch-shaped
+            // language. VerdictWording is the one place list/reader/assistant agree on
+            // how to phrase a verdict — see its header comment. The banner is one line
+            // by default; the evidence sits behind a Details disclosure so the stack
+            // above the message stays short.
+            let vk = VerdictKind.from(verdict: v.verdict, applied: v.applied, trusted: false)
+            let rawFrom = m.from.name.map { "\($0) <\(m.from.address)>" } ?? m.from.address
+            let evidence = VerdictWording.evidence(for: vk, from: rawFrom, reason: v.reason)
+            let hasEvidence = !(evidence?.isEmpty ?? true)
+            let expanded = hasEvidence && expandedWarningIDs.contains(m.id)
             HStack(spacing: 10) {
                 Image(systemName: "sparkles").foregroundStyle(.yellow)
                 VStack(alignment: .leading, spacing: 1) {
-                    Text("Assistant flagged this as spam").font(.callout.weight(.medium))
-                    if let reason = v.reason, !reason.isEmpty {
-                        Text(reason).font(.caption).foregroundStyle(.secondary).lineLimit(2)
+                    HStack(spacing: 6) {
+                        Text(VerdictWording.title(for: vk, from: rawFrom, reason: v.reason))
+                            .font(.callout.weight(.medium)).lineLimit(1)
+                        if hasEvidence {
+                            HoverLinkText(text: expanded ? "Hide" : "Details", font: .caption2, tint: .secondary) {
+                                if expanded { expandedWarningIDs.remove(m.id) } else { expandedWarningIDs.insert(m.id) }
+                            }
+                        }
+                    }
+                    if expanded, let evidence {
+                        Text(evidence).font(.caption).foregroundStyle(.secondary).lineLimit(2)
                     }
                 }
                 Spacer(minLength: 8)
@@ -1767,6 +1946,10 @@ private struct ReaderUnsubscribeAffordance: View {
 private struct RecipientRow<Trailing: View>: View {
     let label: String
     let people: [EmailAddress]
+    /// Show each chip's raw address beneath its display name — the From row's
+    /// sender-identity pass (0.0.76). Off by default for To/Cc, which can carry
+    /// many chips.
+    var showsAddress: Bool = false
     /// Optional affordance flowed IMMEDIATELY AFTER the recipients (the From
     /// row's Unsubscribe link) — adjacent to the sender by owner's ruling;
     /// the LINK styling (plain text, no fill) is what keeps it from reading
@@ -1775,15 +1958,18 @@ private struct RecipientRow<Trailing: View>: View {
     @State private var expanded = false
     private let cap = 10
 
-    init(label: String, people: [EmailAddress]) where Trailing == EmptyView {
+    init(label: String, people: [EmailAddress], showsAddress: Bool = false) where Trailing == EmptyView {
         self.label = label
         self.people = people
+        self.showsAddress = showsAddress
         self.trailing = EmptyView()
     }
 
-    init(label: String, people: [EmailAddress], @ViewBuilder trailing: () -> Trailing) {
+    init(label: String, people: [EmailAddress], showsAddress: Bool = false,
+         @ViewBuilder trailing: () -> Trailing) {
         self.label = label
         self.people = people
+        self.showsAddress = showsAddress
         self.trailing = trailing()
     }
 
@@ -1796,7 +1982,7 @@ private struct RecipientRow<Trailing: View>: View {
                 .frame(width: 34, alignment: .leading).padding(.top, 3)
             FlowLayout(spacing: 5) {
                 ForEach(Array(shown.enumerated()), id: \.offset) { _, person in
-                    ContactChip(person: person)
+                    ContactChip(person: person, showsAddress: showsAddress)
                 }
                 if overflow > 0 {
                     Button { expanded = true } label: {
@@ -2143,6 +2329,67 @@ private struct HoverChipButton: View {
                 NSCursor.pop(); pushedCursor = false
             }
         }
+        .onDisappear { if pushedCursor { NSCursor.pop(); pushedCursor = false } }
+    }
+}
+
+/// A LABELED pulldown ("More ⌄") with `TriageMenu`'s hover contract — the
+/// reader toolbar's one destination for occasional message actions (0.0.76
+/// decluttering pass — STYLEGUIDE ▸ Button taxonomy). Deliberately a text
+/// label + chevron, not another anonymous icon: a design review called out
+/// the old icon-only "…" as carrying its whole meaning in a tooltip. Sized by
+/// its content like `HoverChipButton`, not the fixed square `HoverIconMenu`/
+/// `TriageMenu` use — "More" needs more room than a single glyph.
+/// `iconOnly` (the reader's compact stage, `ReaderColumnLayout`) falls back
+/// to a bare "…" glyph — the one place this control goes icon-only, since
+/// there's no room for the word at all.
+private struct MoreActionsChip<Content: View>: View {
+    var iconOnly = false
+    @ViewBuilder var content: () -> Content
+
+    @State private var hovering = false
+    @State private var pushedCursor = false
+
+    var body: some View {
+        Menu {
+            content()
+        } label: {
+            Group {
+                if iconOnly {
+                    Image(systemName: "ellipsis.circle")
+                        .font(.system(size: 12, weight: .medium))
+                        .frame(width: 24, height: 24)
+                } else {
+                    HStack(spacing: 3) {
+                        Text("More").font(.callout)
+                        Image(systemName: "chevron.down").font(.system(size: 9, weight: .semibold))
+                    }
+                    .padding(.horizontal, 8)
+                    .frame(height: 24)
+                }
+            }
+            .foregroundStyle(Color.secondary)
+            .background(RoundedRectangle(cornerRadius: Theme.controlRadius)
+                .fill(hovering ? Color.secondary.opacity(0.18) : Color.secondary.opacity(0.06)))
+            .contentShape(Rectangle())
+        }
+        // .borderlessButton + explicit tint: the same combination TriageMenu
+        // uses so the menu's OWN chrome (not a bordered-button pill) shows —
+        // .button would substitute a system pill around our chip.
+        .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
+        .tint(Color.secondary)
+        .help("More actions")
+        .accessibilityLabel("More actions")
+        // `.onHover` doesn't fire on a Menu label — AppKit tracking area
+        // instead (same workaround as TriageMenu/HoverIconMenu).
+        .background(HoverTracking { inside in
+            withAnimation(.easeInOut(duration: 0.12)) { hovering = inside }
+            if inside {
+                if !pushedCursor { NSCursor.pointingHand.push(); pushedCursor = true }
+            } else if pushedCursor {
+                NSCursor.pop(); pushedCursor = false
+            }
+        })
         .onDisappear { if pushedCursor { NSCursor.pop(); pushedCursor = false } }
     }
 }

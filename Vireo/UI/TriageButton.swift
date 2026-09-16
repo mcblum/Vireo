@@ -77,6 +77,11 @@ struct TriageMenu<Content: View>: View {
     /// (the reader's pin; owner request 2026-08-09: beside the tall capsules
     /// the faint square read as having no hitbox at all).
     var capsuleTrack = false
+    /// Optional visible text beside the icon — for a menu that needs to be
+    /// discoverable without a hover (the compose footer's "Schedule" beside
+    /// the clock, 0.0.76: an icon-only clock beside Send read as easy to miss
+    /// if it means scheduled sending). nil = the plain icon-only chip.
+    var label: String? = nil
     @ViewBuilder var content: () -> Content
 
     @State private var hovering = false
@@ -86,10 +91,12 @@ struct TriageMenu<Content: View>: View {
         Menu {
             content()
         } label: {
-            Image(systemName: systemName)
-                .font(iconFont)
-                .frame(width: capsuleTrack ? nil : side, height: side)
-                .padding(.horizontal, capsuleTrack ? 11 : 0)
+            HStack(spacing: 4) {
+                Image(systemName: systemName).font(iconFont)
+                if let label { Text(label).font(.callout) }
+            }
+                .frame(width: label == nil && !capsuleTrack ? side : nil, height: side)
+                .padding(.horizontal, label != nil ? 8 : (capsuleTrack ? 11 : 0))
                 .foregroundStyle(activeTint ?? Color.secondary)
                 .background {
                     if capsuleTrack {

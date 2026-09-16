@@ -56,4 +56,29 @@ enum SendSchedulePreset: CaseIterable {
     static func detail(for date: Date, calendar: Calendar = .current) -> String {
         date.formatted(date: .omitted, time: .shortened)
     }
+
+    /// A concise "will send" phrase for the space beside Send once a draft is
+    /// booked ("Tue 9:00 AM") — design review, 0.0.76: make a scheduled send
+    /// visible as TEXT near the primary action, not just a footer sentence a
+    /// user has to notice on its own. "Today"/"Tomorrow" read faster than a
+    /// weekday letter for the two dates people actually misjudge.
+    static func sendsLabel(for date: Date, now: Date = Date(), calendar: Calendar = .current) -> String {
+        let day: String
+        if calendar.isDate(date, inSameDayAs: now) {
+            day = "Today"
+        } else if let tomorrow = calendar.date(byAdding: .day, value: 1, to: now),
+                  calendar.isDate(date, inSameDayAs: tomorrow) {
+            day = "Tomorrow"
+        } else {
+            // Pinned locale/format (the CalendarInvite.whenText precedent) —
+            // a deterministic 3-letter English abbreviation regardless of the
+            // system locale, not `.current`/`setLocalizedDateFormatFromTemplate`.
+            let formatter = DateFormatter()
+            formatter.locale = Locale(identifier: "en_US_POSIX")
+            formatter.calendar = calendar
+            formatter.dateFormat = "EEE"
+            day = formatter.string(from: date)
+        }
+        return "\(day) \(detail(for: date, calendar: calendar))"
+    }
 }

@@ -25,6 +25,14 @@ enum Theme {
     /// so their top dividers line up across columns.
     static let bottomBarHeight: CGFloat = 40
 
+    /// The composer's readable-width cap for the recipient/subject fields and
+    /// the editor body (design review, 0.0.76): an unconstrained line at the
+    /// panel's ~880pt max width ran well past a comfortable reading measure.
+    /// ~72–80 characters at `Theme.body`. A MAX, never a forced width — a
+    /// narrower surface (the 560pt floor) still gets the whole thing; see
+    /// `ComposeContentWidthLayout`.
+    static let composeContentMaxWidth: CGFloat = 680
+
     // Motion tokens (STYLEGUIDE ▸ Motion). Reference these, never inline
     // curves: motion is only ever a response to the user's own action.
     /// The micro-interaction spring — same curve as `SidebarDnD.spring` (the
@@ -187,4 +195,28 @@ enum Theme {
             ? NSColor(srgbRed: 0xF8 / 255, green: 0xB5 / 255, blue: 0x5F / 255, alpha: 1)
             : NSColor(srgbRed: 0xD9 / 255, green: 0x91 / 255, blue: 0x2F / 255, alpha: 1)
     })
+
+    // MARK: - Message-list selection (0.0.76)
+    //
+    // The list's selected-row fill moved from a SOLID `accentNSColor` wash (it
+    // dominated the whole window and fought with every other pink control —
+    // design pass, 0.0.75 screenshots) to a muted accent wash + a solid accent
+    // bar on the row's leading edge — see `BrandSelectionRowView.drawSelection`.
+    // Text on a selected row no longer switches to white: the fill is a wash
+    // now, not an accent-FILLED surface, so the "white only on an accent fill"
+    // rule (STYLEGUIDE ▸ Typography & color) no longer applies to it.
+
+    /// Selected-row fill alpha when the table is NOT the key/first-responder
+    /// view (`!isEmphasized`) — a selection that exists but doesn't currently
+    /// have keyboard focus.
+    static let selectionFillAlpha: CGFloat = 0.12
+    /// Selected-row fill alpha when the table IS emphasized (key window, first
+    /// responder) — deliberately stronger than `selectionFillAlpha` so a
+    /// keyboard-focused selection stays visually distinct from a
+    /// selected-but-unfocused row (e.g. after clicking into the reader).
+    static let selectionFillAlphaFocused: CGFloat = 0.18
+    /// Width of the solid accent bar on a selected row's leading edge — the
+    /// "stronger edge indicator" the muted fill needs to still read clearly as
+    /// selection at a glance.
+    static let selectionEdgeBarWidth: CGFloat = 3
 }

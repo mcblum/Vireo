@@ -406,19 +406,36 @@ Constrained, Notion/Obsidian-style: a small format vocabulary
 `BlockStyle`, we don't offer it. Output is minimal semantic HTML.
 
 **Input methods, all routed through the same `BlockStyle`/`InlineStyle` commands:**
-- **Slash menu** — `/` at a line start or after a space opens a caret-anchored palette
-  (`Editor/SlashCommands.swift`, `SlashCommandMenu.swift`). Keys handled in the editor's
-  `doCommandBy` (↑↓/Return/Tab/Esc). Slash commands come in exactly TWO
-  classes (amended 0.0.55, owner ruling): **block transforms** bound to
-  `setBlock`/`toggle`, and **insert-content commands** that splice a rich body
-  authored in this same editor at the caret (compose templates via
-  `insertTemplate` — the only current member). Insert-content commands are
-  injected per-surface through `slashTemplateProvider` (composer-only; the
-  Signature/Template editors leave it nil so a template can't insert into a
-  template), and their bodies ride verbatim like signatures. The body splice
-  itself stays body-only; a template insert may additionally prefill
-  subject/To/Cc — but only into fields still EMPTY at insertion, never
-  overwriting what the user typed.
+- **Slash menu** — `/` opens a caret-anchored palette
+  (`Editor/SlashCommands.swift`, `SlashCommandFilter.swift`,
+  `SlashCommandMenu.swift`). Keys handled in the editor's `doCommandBy`
+  (↑↓/Return/Tab/Esc). Slash commands come in exactly TWO classes (amended
+  0.0.55, owner ruling): **block transforms** bound to `setBlock`/`toggle`,
+  and **insert-content commands** that splice a rich body authored in this
+  same editor at the caret (compose templates via `insertTemplate` — the only
+  current member). Insert-content commands are injected per-surface through
+  `slashTemplateProvider` (composer-only; the Signature/Template editors leave
+  it nil so a template can't insert into a template), and their bodies ride
+  verbatim like signatures. The body splice itself stays body-only; a
+  template insert may additionally prefill subject/To/Cc — but only into
+  fields still EMPTY at insertion, never overwriting what the user typed.
+  - **Trigger boundary** (tightened 0.0.76, design review — "protect ordinary
+    typing... URLs and paths don't summon it"): `/` only opens the menu at
+    the start of a block — the true start of a line, or a line so far made of
+    nothing but whitespace — never mid-sentence after a single space (so
+    "cd /usr/local" or "see notes /projectname" stays plain text). Pure rule:
+    `SlashTrigger.shouldOpen(textBefore:)`.
+  - **Grouping + search** (0.0.76): every command carries a
+    `SlashCommandGroup` (`.formatting`, `.templates` — display order, with a
+    small section header per group) and a `keywords` list covering common
+    synonyms ("bullet" also matches "bullets"/"ul"/"list"; "quote" also
+    matches "blockquote"/"cite"; a template's keywords derive from its name +
+    optional `trigger` alias). Typing after `/` filters by keyword-prefix or
+    title-substring, case-insensitive, via the pure `SlashCommandFilter`; the
+    first match is highlighted automatically. A command's `subtitle` is `nil`
+    when the title already says everything (no "Bulleted List / Unordered
+    list" restatements) — a template row's subtitle instead carries a short
+    body preview (`TemplatePreview`, first ~3 lines).
 - **⌘K** → link the selection (or insert the URL), `LinkEntryField.swift`. Links use the
   **brand accent** (`#7c4585` in outbound HTML), never system blue.
 - **Markdown shortcuts** (`# `, `## `, `> `, `- `, `1. `, ``` `code` ```) still fire on input.

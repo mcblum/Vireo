@@ -15,6 +15,10 @@ struct ViewMenuItems: View {
     /// Enables the message-inspection items (View Raw Source) — observed so
     /// enable/disable tracks the selection live.
     @ObservedObject var selection: SelectionModel
+    /// Drives "Summarize This View"'s busy state (0.0.76 — this menu item is
+    /// the capability's new home now that the list bar's sparkle button is
+    /// gone; see the item itself below).
+    @ObservedObject var assistant: AssistantEngine
     @Environment(\.openWindow) private var openWindow
     @AppStorage(ReadingPaneLayout.storageKey) private var readingPaneRaw = ReadingPaneLayout.right.rawValue
     @AppStorage(TextSize.storageKey) private var textSizeRaw = TextSize.standard.rawValue
@@ -63,6 +67,19 @@ struct ViewMenuItems: View {
                 Text("Message Summary").tag("summary")
                 Text("Message Text").tag("body")
             }
+            // Summarize the newest 20 rows of whatever the list is CURRENTLY
+            // showing (Snoozed/Nests included) — was a sparkle button beside
+            // the search box; Matt (0.0.76 dev build): "that's a prime spot
+            // used for something that doesn't get used that often." The
+            // capability itself didn't go away, just its prominence — this is
+            // its new home. Settings ▸ Assistant's "Summarize 20 most recent"
+            // is a DIFFERENT scope (the whole mailbox, not the current view),
+            // so this isn't a duplicate.
+            Button("Summarize This View") {
+                let scope = state.effectiveQuery
+                Task { await assistant.summarizeRecent(count: 20, scope: scope) }
+            }
+            .disabled(assistant.llmSummarizing)
         }
         if summariesAvailable || state.llm.isConfigured {
             Divider()

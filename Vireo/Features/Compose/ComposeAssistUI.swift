@@ -54,6 +54,7 @@ struct ComposeAssistMenu: View {
                 Button("Custom…") { onPrompted(.custom) }
             }
         }
+        .accessibilityLabel("Writing help")
     }
 }
 

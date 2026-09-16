@@ -76,7 +76,13 @@ struct DraftStore {
         dir.appendingPathComponent("\(id.uuidString)-attachments", isDirectory: true)
     }
 
-    func save(_ draft: ComposeDraft) {
+    /// Returns whether the write actually succeeded — driven by
+    /// `ComposeSaveStatusModel` so the composer's "Saved to Drafts" caption
+    /// is never a guess. `@discardableResult`: every pre-existing call site
+    /// (minimize, pop-out, window-close, `saveAllDrafts`, …) fires-and-forgets
+    /// exactly as before.
+    @discardableResult
+    func save(_ draft: ComposeDraft) -> Bool {
         let rec = Record(id: draft.id, to: draft.to, cc: draft.cc, bcc: draft.bcc,
                          toLists: draft.toLists.isEmpty ? nil : draft.toLists,
                          ccLists: draft.ccLists.isEmpty ? nil : draft.ccLists,
@@ -91,9 +97,21 @@ struct DraftStore {
                          scheduledFor: draft.scheduledAt,
                          sendFailure: draft.sendError,
                          attachments: saveAttachmentSidecars(draft))
-        if let data = try? JSONEncoder().encode(rec) {
-            try? data.write(to: url(draft.id), options: .atomic)
+        guard let data = try? JSONEncoder().encode(rec) else { return false }
+        do {
+            try data.write(to: url(draft.id), options: .atomic)
+            return true
+        } catch {
+            return false
         }
+    }
+
+    /// Whether a saved snapshot already exists for `id` — used once, at
+    /// composer appearance, to seed `ComposeSaveStatusModel` honestly for a
+    /// resumed draft (a reopened pill, a synced-down server draft) instead of
+    /// claiming "Not saved yet" for something that already has a copy.
+    func exists(_ id: UUID) -> Bool {
+        FileManager.default.fileExists(atPath: url(id).path)
     }
 
     /// Write each staged attachment's bytes beside the record and prune

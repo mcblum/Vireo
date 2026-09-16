@@ -90,8 +90,6 @@ struct CapsulePicker<T: Hashable, SegLabel: View>: View {
 
     /// One segment: its own hover state + cursor push (the TextPillButton
     /// contract). The sliding thumb lives on the container, not here.
-    // (CapsuleActionButton below shares this file: one capsule family,
-    // one place to tune the silhouette.)
     private struct Segment<Content: View>: View {
         let isSelected: Bool
         let font: Font
@@ -150,46 +148,3 @@ struct LabeledCapsulePicker<T: Hashable, SegLabel: View>: View {
     }
 }
 
-/// The `CapsulePicker` silhouette as a single ACTION button (STYLEGUIDE ▸
-/// Inputs): accent-filled capsule, white label, hover deepen + hand cursor
-/// (Rule #0). For the one primary action sitting flush beside a picker in a
-/// control cluster (the reader's Load Images). `title: nil` = icon-only.
-struct CapsuleActionButton: View {
-    let title: String?
-    let systemImage: String
-    var help: String = ""
-    let action: () -> Void
-
-    @Environment(\.controlSize) private var controlSize
-    @State private var hovering = false
-    @State private var pushedCursor = false
-
-    var body: some View {
-        Button(action: action) {
-            HStack(spacing: 4) {
-                Image(systemName: systemImage)
-                if let title { Text(title) }
-            }
-            .font((controlSize == .small ? Font.caption : .callout).weight(.medium))
-            .foregroundStyle(.white)
-            .padding(.horizontal, controlSize == .small ? 10 : 12)
-            .padding(.vertical, controlSize == .small ? 4 : 5)
-            .background(
-                Capsule(style: .continuous)
-                    .fill(Theme.accent)
-                    .brightness(hovering ? 0.08 : 0)
-            )
-            .contentShape(Capsule(style: .continuous))
-        }
-        .buttonStyle(.plain)
-        .fixedSize()
-        .help(help)
-        .onHover { inside in
-            withAnimation(.easeInOut(duration: 0.12)) { hovering = inside }
-            if inside {
-                if !pushedCursor { NSCursor.pointingHand.push(); pushedCursor = true }
-            } else if pushedCursor { NSCursor.pop(); pushedCursor = false }
-        }
-        .onDisappear { if pushedCursor { NSCursor.pop(); pushedCursor = false } }
-    }
-}

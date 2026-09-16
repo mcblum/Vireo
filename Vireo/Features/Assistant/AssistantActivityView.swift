@@ -578,13 +578,18 @@ enum VerdictKind: Equatable {
         }
     }
 
-    /// Fixed-width badge label + tint. Severity gradient for spam: yellow "Would
-    /// flag" (not yet moved) → red "Spam" (actually filed).
+    /// Fixed-width badge label + tint. Severity gradient for spam: yellow
+    /// "Review" (not yet moved — a human call is needed) → red "Spam"
+    /// (actually filed). "Review" replaces the old "Flag?"/"Would flag"
+    /// wording (0.0.76 design review: neither named what the badge was
+    /// asking for); `VerdictWording.detailLabel` carries the spelled-out
+    /// form ("Needs review — assistant thinks this may be spam") for
+    /// surfaces with room to say more.
     var badge: (label: String, color: Color) {
         switch self {
         case .trusted:   return ("Trusted", .blue)
         case .ok:        return ("OK", .green)
-        case .wouldFlag: return ("Would flag", .yellow)
+        case .wouldFlag: return ("Review", .yellow)
         case .spam:      return ("Spam", .red)
         case .summary:   return ("Summary", .secondary)
         case .abstain:   return ("Skipped", .secondary)
@@ -787,6 +792,10 @@ private struct ActivityRow: View {
             .background(Capsule().fill(color.opacity(0.18)))
             .foregroundStyle(color)
             .frame(width: 78, alignment: .leading)   // fixed column so subjects align
+            // Short label stays (this is a dense feed — 78pt is fixed for
+            // alignment), but the full "why" is a hover away, same wording the
+            // reader banner and the per-message detail use (VerdictWording).
+            .help(VerdictWording.explanation(for: verdictKind))
     }
 }
 

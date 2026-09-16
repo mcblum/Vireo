@@ -225,4 +225,37 @@ final class SendSchedulePresetTests: XCTestCase {
             }
         }
     }
+
+    // MARK: - sendsLabel (the composer footer's "Sends …" text, 0.0.76)
+    //
+    // The trailing time-of-day comes from the existing `detail(for:)` (system
+    // locale/12-24h setting, unchanged) — assertions compute it the SAME way
+    // rather than hardcoding "6:00 PM", so these pin only the NEW day-word
+    // logic (Today / Tomorrow / weekday) and stay locale-agnostic on CI.
+
+    func testSendsLabel_sameDayReadsToday() {
+        let fireDate = calendar.date(bySettingHour: 18, minute: 0, second: 0, of: wednesdayMorning)!
+        let expected = "Today \(SendSchedulePreset.detail(for: fireDate, calendar: calendar))"
+        XCTAssertEqual(SendSchedulePreset.sendsLabel(for: fireDate, now: wednesdayMorning, calendar: calendar),
+                       expected)
+    }
+
+    func testSendsLabel_nextDayReadsTomorrow() {
+        let tomorrow = calendar.date(byAdding: .day, value: 1, to: wednesdayMorning)!
+        let fireDate = calendar.date(bySettingHour: 9, minute: 0, second: 0, of: tomorrow)!
+        let expected = "Tomorrow \(SendSchedulePreset.detail(for: fireDate, calendar: calendar))"
+        XCTAssertEqual(SendSchedulePreset.sendsLabel(for: fireDate, now: wednesdayMorning, calendar: calendar),
+                       expected)
+    }
+
+    func testSendsLabel_furtherOutReadsTheWeekdayAbbreviation() {
+        // Wed Jul 8 → the following Monday, Jul 13 — far enough out that
+        // neither "Today" nor "Tomorrow" applies. The weekday abbreviation is
+        // pinned to en_US_POSIX in the implementation, so "Mon" is
+        // deterministic regardless of the runner's locale.
+        let monday = calendar.date(from: DateComponents(year: 2026, month: 7, day: 13, hour: 9, minute: 0))!
+        let expected = "Mon \(SendSchedulePreset.detail(for: monday, calendar: calendar))"
+        XCTAssertEqual(SendSchedulePreset.sendsLabel(for: monday, now: wednesdayMorning, calendar: calendar),
+                       expected)
+    }
 }

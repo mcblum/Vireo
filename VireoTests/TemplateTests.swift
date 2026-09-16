@@ -166,7 +166,7 @@ final class TemplateSlashMenuTests: XCTestCase {
         controller.slashTemplateProvider = {
             templates.map { tpl in
                 SlashCommand(id: "template-\(tpl.id.uuidString)", title: tpl.name,
-                             subtitle: "Template", icon: "doc.text",
+                             subtitle: nil, icon: "doc.text", group: .templates,
                              keywords: tpl.slashKeywords, run: { _ in })
             }
         }
