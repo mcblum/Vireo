@@ -100,9 +100,12 @@ commit bodies are load-bearing; and a branch behind `main` must be rebased
 before it can merge (GitLab's Rebase button does it in-place).
 
 **CI is the merge gate and the release gate.** An MR merges only after its
-pipeline is green. Releases are cut only AFTER the release commit is merged to
-starfish `main` with the pipeline green: merge → CI green → then
-`Packaging/make-release.sh`. Never cut from an unmerged or red tree.
+pipeline is green. Releases are cut BY the pipeline: merge the release commit
+(both version keys bumped + a `ReleaseNote`) to starfish `main`, and the
+`release` job cuts and publishes on the runner once unit-tests and the
+clean-install smoke pass — `scripts/ci/release-needed.sh` makes an unbumped
+merge a no-op. Cutting by hand is the runner-is-down fallback only; never from
+an unmerged or red tree.
 
 **Runner traps — local-green is NOT CI-green:**
 
