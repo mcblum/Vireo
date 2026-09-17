@@ -109,6 +109,48 @@ final class IdleEngineTests: XCTestCase {
         XCTAssertNotEqual(IdleEngine.fingerprint(account: oauth, server: server), base)
     }
 
+    /// 0.0.79: supplying or changing the Google OAuth client MUST restart the
+    /// live session. `sessionLoop` captures its server by value and re-auths on
+    /// every reconnect, so before this the client was invisible to the
+    /// fingerprint and pasting one into Settings ▸ Servers ▸ Gmail changed
+    /// nothing until the app was relaunched — the running loop kept retrying a
+    /// launch-time copy with no credentials.
+    func test_fingerprint_changesWhenTheOAuthClientIsSuppliedOrChanged() {
+        let account = Account(displayName: "G", address: "a@gmail.com", username: "a@gmail.com",
+                              server: "Gmail", maildir: "g", keychainService: "k")
+        let bare = MailServer(name: "Gmail", imapHost: "imap.gmail.com", imapPort: 993,
+                              smtpHost: "smtp.gmail.com", smtpPort: 465)
+        let base = IdleEngine.fingerprint(account: account, server: bare)
+
+        var supplied = bare
+        supplied.oauthClientID = "x.apps.googleusercontent.com"
+        supplied.oauthClientSecret = "s3cret"
+        XCTAssertNotEqual(IdleEngine.fingerprint(account: account, server: supplied), base,
+                          "pasting a client must tear the stale session down")
+
+        var rotatedID = supplied
+        rotatedID.oauthClientID = "y.apps.googleusercontent.com"
+        XCTAssertNotEqual(IdleEngine.fingerprint(account: account, server: rotatedID),
+                          IdleEngine.fingerprint(account: account, server: supplied))
+
+        var rotatedSecret = supplied
+        rotatedSecret.oauthClientSecret = "different"
+        XCTAssertNotEqual(IdleEngine.fingerprint(account: account, server: rotatedSecret),
+                          IdleEngine.fingerprint(account: account, server: supplied))
+    }
+
+    func test_fingerprint_neverCarriesTheSecretVerbatim() {
+        let account = Account(displayName: "G", address: "a@gmail.com", username: "a@gmail.com",
+                              server: "Gmail", maildir: "g", keychainService: "k")
+        var server = MailServer(name: "Gmail", imapHost: "imap.gmail.com", imapPort: 993,
+                                smtpHost: "smtp.gmail.com", smtpPort: 465)
+        server.oauthClientID = "x.apps.googleusercontent.com"
+        server.oauthClientSecret = "GOCSPX-super-secret-value"
+        XCTAssertFalse(IdleEngine.fingerprint(account: account, server: server)
+                        .contains("GOCSPX-super-secret-value"),
+                       "a fingerprint is an equality key, not a place to carry a credential")
+    }
+
     // MARK: - Coalescing → scoped requests
 
     func test_pushBurst_coalescesIntoScopedRequests_perRingingAccount() async throws {

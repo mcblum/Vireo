@@ -20,6 +20,14 @@ struct ReleaseNote: Identifiable {
 enum ReleaseNotes {
     static let all: [ReleaseNote] = [
         ReleaseNote(
+            version: "0.0.79",
+            date: "September 2026",
+            headline: "Your Google sign-in details take effect right away \u{2014} and a calmer status line",
+            changes: [
+                "If you added your own Google sign-in details after 0.0.78 and Gmail still wouldn\u{2019}t connect, that is fixed. Vireo went on using the settings it had read when it started up, so pasting in a client ID and secret looked like it did nothing \u{2014} the only way through was to quit and reopen. Now the connection picks them up the moment you save, which also means the advice in the error message actually works.",
+                "The status line at the bottom of the message list shows one thing at a time. A background pass \u{2014} screening senders, updating contacts \u{2014} used to appear beside \u{201C}Last synced 2 minutes ago\u{201D} with a spinner of its own, and clicking \u{201C}Load all\u{201D} could add a third from the other end of the same row. There is now a single line, and only its words change.",
+            ]),
+        ReleaseNote(
             version: "0.0.78",
             date: "September 2026",
             headline: "Gmail sign-in is now your own \u{2014} and Vireo\u{2019}s source is public",

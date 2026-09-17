@@ -156,9 +156,25 @@ final class IdleEngine {
     /// The connection-relevant slice of an account's config. A change here =
     /// tear down + reconnect; anything else (display name, icon, groups)
     /// leaves the live session alone. Pure — pinned in tests.
+    ///
+    /// The OAuth client belongs in here. A Gmail account signing in with Google
+    /// authenticates with it on EVERY reconnect (`sessionLoop` calls
+    /// `hooks.auth` each pass), and `sessionLoop` captures its `server` BY
+    /// VALUE when the task starts. Before 0.0.79 the client was absent from the
+    /// fingerprint, so pasting one into Settings ▸ Servers ▸ Gmail left the
+    /// live session reconnecting against its launch-time copy forever: the
+    /// remedy the "no Google OAuth client" error names did nothing at all until
+    /// the app was relaunched.
+    ///
+    /// The secret enters as a hash, never verbatim — a fingerprint is an
+    /// equality key, and one should not become a way to leak a credential if it
+    /// is ever logged. Per-process seeding is fine: fingerprints are only ever
+    /// compared against live sessions inside the same run.
     nonisolated static func fingerprint(account: Account, server: MailServer) -> String {
         [account.address, account.username, account.auth.rawValue,
-         server.imapHost, String(server.imapPort), server.imapTLSType ?? "IMAPS"]
+         server.imapHost, String(server.imapPort), server.imapTLSType ?? "IMAPS",
+         server.oauthClientID ?? "",
+         String((server.oauthClientSecret ?? "").hashValue)]
             .joined(separator: "|")
     }
 
