@@ -1940,6 +1940,39 @@ struct SyncFooter: View {
     /// takes over the row.
     private static let restoreProgressThreshold = 25
 
+    /// What the footer's status slot leads with. The slot holds exactly ONE
+    /// thing: before 0.0.79 a background pass rendered *beside* the sync line,
+    /// so an idle mailbox showed "Last synced 2 minutes ago" and a second
+    /// spinner reading "Screening senders…" side by side — two status items
+    /// competing in a caption-sized row.
+    ///
+    /// Precedence: a bulk restore is the longest, user-initiated job and always
+    /// wins. An active sync outranks a background pass — the pass is the
+    /// quieter, longer-running one and reads fine as "later". Otherwise a
+    /// background pass REPLACES the sync line rather than crowding in beside it.
+    /// Pure, so FooterStatusLeadTests can pin it.
+    enum StatusLead: Equatable { case restore, loadingAll, backgroundWork, sync }
+
+    nonisolated static func statusLead(restoring: Bool, loadingAll: Bool,
+                                       syncing: Bool, backgroundWork: Bool) -> StatusLead {
+        if restoring { return .restore }
+        // User-initiated and immediate: they just clicked "Load all" and need
+        // to see the click land.
+        if loadingAll { return .loadingAll }
+        if backgroundWork && !syncing { return .backgroundWork }
+        return .sync
+    }
+
+    /// The footer's one spinner: a mini ProgressView and a line of text. Every
+    /// transient state reuses it and only the words change.
+    private func spinnerLine(_ text: String) -> some View {
+        HStack(spacing: 5) {
+            ProgressView().controlSize(.mini)
+            Text(text)
+        }
+        .foregroundStyle(.secondary)
+    }
+
     /// A bulk restore big enough to show, if one is running.
     private var activeRestore: SyncActivity.Restore? {
         guard let r = syncActivity.restore, r.total >= Self.restoreProgressThreshold else { return nil }
@@ -1958,17 +1991,18 @@ struct SyncFooter: View {
                     .progressViewStyle(.linear)
             }
             HStack(spacing: 8) {
-                if let r = activeRestore {
-                    restoreStatusLine(r)
-                } else {
+                switch Self.statusLead(restoring: activeRestore != nil,
+                                       loadingAll: isLoadingAll,
+                                       syncing: syncEngine.status == .syncing,
+                                       backgroundWork: syncActivity.backgroundWork != nil) {
+                case .restore:
+                    if let r = activeRestore { restoreStatusLine(r) }
+                case .loadingAll:
+                    spinnerLine("Loading all messages…")
+                case .backgroundWork:
+                    if let work = syncActivity.backgroundWork { spinnerLine(work) }
+                case .sync:
                     syncStatusLine
-                    if syncEngine.status != .syncing, let work = syncActivity.backgroundWork {
-                        HStack(spacing: 5) {
-                            ProgressView().controlSize(.mini)
-                            Text(work)
-                        }
-                        .foregroundStyle(.secondary)
-                    }
                 }
                 Spacer(minLength: 8)
                 // Hide the count while syncing or restoring — that line owns this
@@ -1980,15 +2014,6 @@ struct SyncFooter: View {
                 // (e.g. after clearing a search). Right-justified pill, only when capped.
                 if isCapped, syncEngine.status != .syncing {
                     TextPillButton(title: "Load all", tint: Theme.accent, filled: true) { loadAll = true }
-                }
-                // While the uncapped re-query runs, the pill's spot spins instead of
-                // going blank — big mailboxes take a beat and the click needs feedback.
-                if isLoadingAll {
-                    HStack(spacing: 5) {
-                        ProgressView().controlSize(.mini)
-                        Text("Loading all messages…")
-                    }
-                    .foregroundStyle(.secondary)
                 }
             }
             .font(.caption2).foregroundStyle(.secondary)
