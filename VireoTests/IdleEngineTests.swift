@@ -145,9 +145,9 @@ final class IdleEngineTests: XCTestCase {
         var server = MailServer(name: "Gmail", imapHost: "imap.gmail.com", imapPort: 993,
                                 smtpHost: "smtp.gmail.com", smtpPort: 465)
         server.oauthClientID = "x.apps.googleusercontent.com"
-        server.oauthClientSecret = "GOCSPX-super-secret-value"
+        server.oauthClientSecret = "fixture-not-a-real-secret"
         XCTAssertFalse(IdleEngine.fingerprint(account: account, server: server)
-                        .contains("GOCSPX-super-secret-value"),
+                        .contains("fixture-not-a-real-secret"),
                        "a fingerprint is an equality key, not a place to carry a credential")
     }
 
