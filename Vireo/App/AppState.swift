@@ -1116,8 +1116,16 @@ final class AppState: ObservableObject {
         let existed = FileManager.default.fileExists(atPath: ConfigFile.url.path)
         let cfg = ConfigFile.load()
         let hadBuiltinServer = cfg.servers.contains { MailServer.isBuiltinName($0.name) }
-        servers = cfg.servers.filter { !MailServer.isBuiltinName($0.name) }   // Gmail/iCloud are implicit built-ins
+        servers = cfg.servers.filter { !MailServer.isBuiltinName($0.name) }   // iCloud/Yahoo/AOL are implicit built-ins
         accounts = cfg.accounts
+        // Gmail stopped being an implicit built-in once Vireo stopped shipping a
+        // Google OAuth client: the client a user registers themselves has to
+        // persist somewhere editable. Accounts written before that cite "Gmail"
+        // with nothing stored, so materialize the prefill for them — sync keeps
+        // resolving and the server shows up in Settings ▸ Servers ready to take
+        // their credentials. Never overwrites an already-stored Gmail (that one
+        // carries the credentials).
+        let gmailMigrated = Self.materializedGmailServer(into: &servers, accounts: accounts)
         groups = cfg.groups
         savedSearches = cfg.savedSearches
         // Adopt orphan memberships (a hand-edited nest naming a group with no
@@ -1160,7 +1168,7 @@ final class AppState: ObservableObject {
         // Pre-uuid configs mint nest identities at decode — persist them now,
         // or the sidebar ids (and any persisted selection) change every launch.
         let mintedNestUUIDs = savedSearches.contains(where: \.uuidWasMinted)
-        if !existed || hadBuiltinServer || migration.changed || pipelineMigration.changed || mintedNestUUIDs { saveConfig() }   // materialize seed / drop stored built-ins / drop legacy signatures / fold pipelines into workflows / persist minted nest uuids
+        if !existed || hadBuiltinServer || gmailMigrated || migration.changed || pipelineMigration.changed || mintedNestUUIDs { saveConfig() }   // materialize seed / drop stored built-ins / materialize Gmail / drop legacy signatures / fold pipelines into workflows / persist minted nest uuids
         // A restored nest selection must re-activate: the property initializer
         // (UserDefaults) doesn't fire didSet, and the nests weren't loaded yet
         // anyway. A selection stored by a pre-uuid Vireo is name-keyed
@@ -1698,9 +1706,10 @@ final class AppState: ObservableObject {
     }
 
     /// The persisted servers PLUS any built-in presets an account references (the
-    /// Gmail/iCloud servers are implicit and never stored). The sync + credential-file
-    /// paths look up servers by name in this list, so without folding the presets back
-    /// in, a built-in account is silently skipped — no channel, no token, no mail.
+    /// iCloud/Yahoo/AOL servers are implicit and never stored; Gmail is stored).
+    /// The sync + credential-file paths look up servers by name in this list, so
+    /// without folding the presets back in, a built-in account is silently
+    /// skipped — no channel, no token, no mail.
     /// A user-defined server that shares a preset's name (only reachable via the JSON
     /// editor; the load filter clears it next launch) suppresses the fold — never a
     /// duplicate name in the list.
@@ -1723,10 +1732,28 @@ final class AppState: ObservableObject {
         saveConfig()
     }
 
-    /// The server an account cites (Gmail/iCloud are the implicit built-in presets).
+    /// The server an account cites. A built-in preset (iCloud/Yahoo/AOL) wins
+    /// the name, so a hand-edited config can't shadow one with a bogus server —
+    /// the load filter clears such an entry next launch anyway. Gmail is NOT a
+    /// built-in any more, so it resolves from the stored list; the final
+    /// fallback is belt-and-braces for a config the migration hasn't touched
+    /// yet, because a Gmail account must never resolve to nothing and silently
+    /// stop syncing.
     func mailServer(for account: Account) -> MailServer? {
         if let builtin = MailServer.builtin(named: account.server) { return builtin }   // implicit, not user-managed
-        return servers.first { $0.name == account.server }
+        if let stored = servers.first(where: { $0.name == account.server }) { return stored }
+        return account.server == MailServer.gmailName ? .gmail : nil
+    }
+
+    /// Append the Gmail prefill to `servers` when an account cites Gmail and
+    /// none is stored. Returns true when it changed anything (the caller
+    /// persists). Pure over its inputs so `GmailServerTests` can pin it.
+    static func materializedGmailServer(into servers: inout [MailServer], accounts: [Account]) -> Bool {
+        let cited = accounts.contains { $0.server == MailServer.gmailName }
+        let stored = servers.contains { $0.name == MailServer.gmailName }
+        guard cited && !stored else { return false }
+        servers.append(.gmail)
+        return true
     }
 
     // MARK: - Sending / auth resolution (forwarded — OutboxEngine owns them)

@@ -47,10 +47,12 @@ final class ICloudServerTests: XCTestCase {
         XCTAssertEqual(IMAPClient.security(for: s), .implicitTLS)
     }
 
-    func test_builtins_areGmailICloudYahooAOL() {
-        XCTAssertEqual(MailServer.builtins.map(\.name), ["Gmail", "iCloud", "Yahoo", "AOL"])
+    func test_builtins_areICloudYahooAOL() {
+        // Gmail left the built-ins when Vireo stopped shipping a Google OAuth
+        // client — it is a stored, user-managed server now (GmailServerTests).
+        XCTAssertEqual(MailServer.builtins.map(\.name), ["iCloud", "Yahoo", "AOL"])
         XCTAssertEqual(MailServer.builtin(named: "iCloud")?.imapHost, "imap.mail.me.com")
-        XCTAssertEqual(MailServer.builtin(named: "Gmail")?.imapHost, "imap.gmail.com")
+        XCTAssertNil(MailServer.builtin(named: "Gmail"))
         XCTAssertNil(MailServer.builtin(named: "Fastmail"))
         XCTAssertTrue(MailServer.isBuiltinName("iCloud"))
         XCTAssertFalse(MailServer.isBuiltinName("icloud"),
@@ -60,12 +62,14 @@ final class ICloudServerTests: XCTestCase {
     // MARK: - Implicit mechanics (the Gmail contract, mirrored)
 
     func test_storedBuiltinServers_droppedOnLoad_andConfigRewritten() throws {
+        // A stored "Gmail" is deliberately NOT in this fixture — it survives
+        // now (GmailServerTests). Only the app-password built-ins are dropped.
         try writeConfig("""
         {"servers": [
             {"name":"iCloud","imapHost":"imap.mail.me.com","imapPort":993,
              "smtpHost":"smtp.mail.me.com","smtpPort":587,"smtpTLSType":"STARTTLS"},
-            {"name":"Gmail","imapHost":"imap.gmail.com","imapPort":993,
-             "smtpHost":"smtp.gmail.com","smtpPort":465},
+            {"name":"Yahoo","imapHost":"imap.mail.yahoo.com","imapPort":993,
+             "smtpHost":"smtp.mail.yahoo.com","smtpPort":465},
             {"name":"MiaB","imapHost":"box.example.com","imapPort":993,
              "smtpHost":"box.example.com","smtpPort":465}
          ], "accounts": []}
@@ -92,7 +96,10 @@ final class ICloudServerTests: XCTestCase {
         XCTAssertTrue(ConfigFile.load().servers.isEmpty, "the preset is never persisted")
     }
 
-    func test_gmailAndICloudAccounts_bothFoldIn() throws {
+    /// Gmail now reaches `resolvedServers` by being materialized into the
+    /// stored list (the migration), iCloud by being folded in as a preset —
+    /// different mechanics, same requirement: the sync path must see both.
+    func test_gmailAndICloudAccounts_bothResolve() throws {
         try writeConfig("""
         {"servers": [], "accounts": [
             {"displayName":"G","address":"me@gmail.com","username":"me@gmail.com",

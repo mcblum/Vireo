@@ -19,7 +19,11 @@ final class OutboxEngine {
             switch self {
             case .noServer: return "No server configured for this account."
             case .noCredential(let u): return "No app password in Keychain for \(u)."
-            case .noOAuthClient(let s): return "Server \(s) has no OAuth client ID/secret."
+            // Since 0.0.78 this is an expected state, not a defect: public
+            // builds embed no Google client, so an upgrading Gmail account
+            // lands here until the user supplies one. Say what to do.
+            case .noOAuthClient(let s):
+                return "\(s) has no Google OAuth client. Add your client ID and secret in Settings ▸ Servers ▸ \(s), or switch this account to an app password."
             }
         }
     }

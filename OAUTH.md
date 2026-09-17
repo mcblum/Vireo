@@ -1,15 +1,21 @@
 # OAuth (Gmail XOAUTH2)
 
-Vireo can authenticate Gmail with OAuth instead of an app password. This doc
-covers how to set it up for your own build and what a public release would need.
+Vireo can authenticate Gmail with OAuth instead of an app password. **Vireo
+ships no Google OAuth client of its own**, so OAuth means registering your own
+client (free, a few minutes) and pasting it into Vireo. This doc covers that,
+and what shipping a client with the app would instead require.
 
 ## How auth resolves
 
 Each account has an **auth method** (`password` or `oauth`). For OAuth, the
 client credentials are resolved in this order:
 
-1. The account's **server** (`Settings → Servers → OAuth Client ID/Secret`), if set.
-2. Otherwise the **embedded default** in `Vireo/Resources/oauth-client.json`.
+1. The **Gmail server**'s client (`Settings → Servers → Gmail → Client ID /
+   Client secret`), if set. One Gmail server, shared by every Gmail account.
+2. Otherwise an **embedded default** bundled at `Vireo/Resources/oauth-client.json`
+   — gitignored, and absent from source builds *and* from the public releases
+   (since 0.0.78; `make-release.sh` refuses to package one). It exists only for
+   someone distributing their own builds.
 
 The OAuth flow itself is Authorization Code + **PKCE** with a loopback redirect
 (`OAuthService.swift`) — the redirect listener binds 127.0.0.1 only, and the
@@ -18,7 +24,7 @@ defense). The refresh token is stored in Keychain
 (`Vireo-oauth-refresh`); access tokens are minted on demand for SMTP and
 written to a token file mbsync reads before each sync.
 
-## Set up your own build
+## Set up your own client
 
 1. **Create a Google OAuth client** (one-time):
    - console.cloud.google.com → new project.
@@ -33,18 +39,30 @@ written to a token file mbsync reads before each sync.
    - **Credentials → Create OAuth client ID → Desktop app** → copy the
      **Client ID** and **Client Secret**.
 
-2. **Embed it (gitignored, never committed):**
-   ```bash
-   cp Vireo/Resources/oauth-client.example.json Vireo/Resources/oauth-client.json
-   # edit oauth-client.json — paste your clientID + clientSecret
-   xcodegen generate    # so the new resource is bundled
-   ```
-   (`oauth-client.json` is in `.gitignore`. Leaving it absent/placeholder simply
-   disables the embedded default; per-server config still works.)
+2. **Paste it into Vireo.** Adding a Gmail account with **Sign in with Google**
+   selected shows *Client ID* and *Client secret* fields — fill them in there.
+   They are saved on the **Gmail server**, so later accounts just pick the
+   sign-in method, and you can edit them any time in
+   `Settings → Servers → Gmail`.
 
-3. **Use it:** `Settings → Accounts → <account> → Authentication: OAuth →
-   Sign in with Google…`. Approve the consent (you'll see an "unverified app"
-   warning — that's expected for a personal testing-mode app; Advanced → proceed).
+3. **Save.** There is no separate sign-in button: saving the account opens your
+   browser for Google's consent screen, then verifies IMAP and SMTP with a real
+   XOAUTH2 token. You'll see an "unverified app" warning — expected for your own
+   client (Advanced → proceed). If sign-in fails the account form stays open
+   with the reason, and nothing is saved.
+
+### Embedding a client at build time instead
+
+Only useful if you distribute your own builds to other people:
+
+```bash
+cp Vireo/Resources/oauth-client.example.json Vireo/Resources/oauth-client.json
+# edit oauth-client.json — paste your clientID + clientSecret
+xcodegen generate    # so the new resource is bundled
+```
+
+`oauth-client.json` is gitignored and has never been committed. Leaving it
+absent (the normal case) simply means every user brings their own client.
 
 ## Notes & limits
 
@@ -97,5 +115,6 @@ public release that lets *anyone* (not just test users) sign in requires:
 Open-source-friendly alternatives that skip the toll:
 
 - **Bring-your-own credentials** — each user creates their own Google client and
-  pastes it in `Settings → Servers` (or their own `oauth-client.json`).
+  pastes it into `Settings → Servers → Gmail` (or bundles their own
+  `oauth-client.json`). **This is what Vireo does.**
 - **App passwords** — no OAuth at all; works today with 2FA enabled.

@@ -4,12 +4,12 @@
 cut 61b5d2b, notarized + appcast live). Phase B **COMPLETE as of 0.0.55** — §2.4's
 chunked/resumable DR-scale restore and restore-to-original-folder shipped in 0.0.53;
 §2.5's retention pruning + picker shipped in 0.0.55 (see the deviations below).
-Phase C not started; its worklist is tracked in BACKUPS-IMPL.md.
+Phase C not started; its worklist is tracked in the maintainer's implementation log.
 
 ### Phase A as-built deviations
 
 Phase A shipped exactly as designed except for the following, all intentional and
-all deferred to a later phase per BACKUPS-IMPL.md's stage logs:
+all deferred to a later phase per the implementation log's stage notes:
 
 - **Retention picker deferred to Phase B.** §2.5's "keep forever / prune after N
   years" control was left out of the Settings ▸ Backups pane — nothing implemented a

@@ -24,9 +24,12 @@ Installed copies auto-update via Sparkle.
   credentials are only ever sent over TLS, see [SECURITY.md](SECURITY.md)).
   iCloud works out of the box: pick “iCloud” when adding the account and sign
   in with an [app-specific password](https://support.apple.com/102654).
-  Gmail works today via
-  [app passwords](https://support.google.com/accounts/answer/185833); native
-  Google sign-in ships when Google's verification of the app completes.
+  Gmail works via
+  [app passwords](https://support.google.com/accounts/answer/185833), or with
+  OAuth if you register your own Google client — Vireo ships none, so you
+  paste yours in when you add the account (it's kept on the Gmail server, in
+  Settings ▸ Servers). The flow is Authorization Code + PKCE on a loopback
+  redirect; [OAUTH.md](OAUTH.md) walks through it.
 - Vireo is in **beta**. It's the daily driver for its author, but expect rough
   edges — [reports welcome](#feedback--support).
 
@@ -115,9 +118,10 @@ Full instructions — prerequisites, the signing override explained, testing
 against a throwaway mail store, and the four test layers — are in
 [CONTRIBUTING.md](CONTRIBUTING.md).
 
-Source builds don't include a Google OAuth client ID (the verified one is
-injected into official builds only): use app-password auth, or bring your own
-client ID — both documented in [OAUTH.md](OAUTH.md).
+Vireo ships no Google OAuth client ID — not in source builds and not in the
+released binaries. Use app-password auth, or register your own Google client
+and paste it into Settings ▸ Servers ▸ Gmail; both are documented in
+[OAUTH.md](OAUTH.md).
 
 ## Code layout
 
@@ -164,8 +168,9 @@ See [CONTRIBUTING.md](CONTRIBUTING.md). [DESIGN.md](DESIGN.md) and
 operations, sync, or performance. Good first contributions are listed at the
 end of CONTRIBUTING.md.
 
-Maintainer-only docs (release pipeline, internal status): `Packaging/README.md`,
-`RELEASE_CHECKLIST.md`, `HANDOFF.md`, `BETA.md`.
+Maintainer-only docs (release pipeline, internal status) live outside this
+repository; `Packaging/README.md` covers the parts you need to build and
+package Vireo yourself.
 
 ## License
 

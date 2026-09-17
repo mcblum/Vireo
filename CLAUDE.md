@@ -14,8 +14,8 @@ docs for your task.
 | [SECURITY.md](SECURITY.md) | Anything that sends bytes off-machine or touches credentials. The egress table must stay truthful. |
 | [WORKFLOWS.md](WORKFLOWS.md) | Workflow engine, triggers, actions, templates. |
 | [TESTING.md](TESTING.md) | Writing/running tests. Isolation seams + traps (a bare `AppState()` loads the maintainer's REAL config — always use `supportDirectoryOverride`). |
-| [ROADMAP.md](ROADMAP.md) | Planning/prioritizing. The current 3-month plan. |
-| [HANDOFF.md](HANDOFF.md) | Session start. Current-release state + hard-won gotchas. |
+| `internal/ROADMAP.md` | Planning/prioritizing. The current 3-month plan. **Maintainer-only — not in the public tree.** |
+| `internal/HANDOFF.md` | Session start. Current-release state + hard-won gotchas. **Maintainer-only — not in the public tree.** |
 
 **Ground truth for what has shipped:** `Vireo/Features/WhatsNew/ReleaseNotes.swift`
 (one entry per version, newest first).

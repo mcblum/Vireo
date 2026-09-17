@@ -37,15 +37,24 @@ security find-identity -v -p codesigning | grep -qF "$SIGN_ID" || {
   echo "ERROR: signing identity not found in keychain: $SIGN_ID" >&2
   exit 1
 }
-# The Google OAuth client is gitignored (Vireo/Resources/oauth-client.json) and
-# must be hand-placed in each release worktree. 0.0.65 shipped WITHOUT it —
-# every Gmail account lost token refresh ("Server Gmail has no OAuth client
-# ID/secret", 2026-08-15). A release without a real client never ships again.
+# Since 0.0.78 the public build ships NO Google OAuth client: users register
+# their own (Settings ▸ Servers ▸ Gmail — see OAUTH.md). An unverified client
+# carries a 100-user LIFETIME cap that never resets, so shipping the
+# maintainer's inside a public DMG would burn it permanently on strangers.
+# This gate is therefore the inverse of the pre-0.0.78 one: a client present in
+# a release worktree is an accident, and must not be packaged. Set
+# VIREO_ALLOW_EMBEDDED_CLIENT=1 to cut a deliberately private build with one.
 OAUTH_CLIENT="Vireo/Resources/oauth-client.json"
-if [ ! -f "$OAUTH_CLIENT" ] || grep -q "YOUR_" "$OAUTH_CLIENT"; then
-  echo "ERROR: $OAUTH_CLIENT is missing or still a placeholder — Gmail OAuth would ship broken." >&2
-  echo "Copy the real client json from another worktree (e.g. ~/Code/Vireo/$OAUTH_CLIENT)." >&2
-  exit 1
+if [ -s "$OAUTH_CLIENT" ] && ! grep -q "YOUR_" "$OAUTH_CLIENT"; then
+  if [ "${VIREO_ALLOW_EMBEDDED_CLIENT:-0}" = "1" ]; then
+    echo "WARN: packaging the embedded Google client (VIREO_ALLOW_EMBEDDED_CLIENT=1) — do not publish this DMG." >&2
+  else
+    echo "ERROR: $OAUTH_CLIENT is present — a public release must not embed a Google OAuth client." >&2
+    echo "Move it aside for the cut (it is gitignored, so this worktree keeps it):" >&2
+    echo "    mv $OAUTH_CLIENT $OAUTH_CLIENT.local" >&2
+    echo "Or set VIREO_ALLOW_EMBEDDED_CLIENT=1 for a private build. See OAUTH.md." >&2
+    exit 1
+  fi
 fi
 
 # GlitchTip's uploads volume filling up kills the dSYM upload at the END of the

@@ -57,15 +57,16 @@ else
   bad "Sparkle EdDSA signing key" "import the private key so generate_appcast can sign the appcast"
 fi
 
-# The Google OAuth client is gitignored and must reach the runner some other way
-# (a CI file variable). 0.0.65 shipped without it and every Gmail account lost
-# token refresh; make-release.sh refuses too, but not until after the build.
+# Since 0.0.78 a public release ships NO Google OAuth client (users bring their
+# own; an unverified client has a 100-user lifetime cap). Absent is the healthy
+# state here — a client present in a release worktree would be packaged, so
+# make-release.sh refuses, and this says so in seconds rather than after a build.
 OAUTH="Vireo/Resources/oauth-client.json"
 if [ -s "$OAUTH" ] && ! grep -q "YOUR_" "$OAUTH"; then
-  ok "Gmail OAuth client ($OAUTH)"
+  bad "Gmail OAuth client present ($OAUTH)" \
+      "a public build must not embed one — mv it aside for the cut, or set VIREO_ALLOW_EMBEDDED_CLIENT=1"
 else
-  bad "Gmail OAuth client: $OAUTH" \
-      "absent or still a placeholder — supply it as the VIREO_OAUTH_CLIENT file variable"
+  ok "no embedded Gmail OAuth client (users bring their own)"
 fi
 
 if [ -n "${GITLAB_UPLOAD_HOST:-}" ]; then

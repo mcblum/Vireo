@@ -130,3 +130,18 @@ extension Binding where Value == Int {
         )
     }
 }
+
+extension Binding where Value == String? {
+    /// Non-optional proxy so an optional String can drive a LabeledField.
+    /// Writing whitespace-only text stores nil, so a field the user cleared
+    /// reads back as "unset" rather than as an empty-but-present value.
+    var orEmpty: Binding<String> {
+        Binding<String>(
+            get: { wrappedValue ?? "" },
+            set: {
+                let trimmed = $0.trimmingCharacters(in: .whitespacesAndNewlines)
+                wrappedValue = trimmed.isEmpty ? nil : $0
+            }
+        )
+    }
+}

@@ -1018,22 +1018,69 @@ private struct ServerForm: View {
 
     private var busy: Bool { checking?.kind == .running }
 
+    /// Gmail's pane is the OAuth client and nothing else. Its endpoints are
+    /// fixed (imap.gmail.com:993 / smtp.gmail.com:465) so host/port/TLS rows
+    /// would be noise, and its name is reserved — renaming it would orphan
+    /// every account citing "Gmail". Gated on `original.name` rather than the
+    /// draft so hand-typing "Gmail" into a new server can't swap the form out
+    /// from under you mid-keystroke.
+    private var isGmailServer: Bool { !isNew && original.name == MailServer.gmailName }
+
+    /// The Gmail pane: the client the user registered, over a read-only
+    /// reminder of the endpoints it will be used against.
+    @ViewBuilder private var gmailFields: some View {
+        HStack {
+            Spacer()
+            Text("IMAP \(draft.imapHost):\(draft.imapPort)  ·  SMTP \(draft.smtpHost):\(draft.smtpPort)")
+                .font(.caption2).foregroundStyle(.secondary)
+        }
+        LabeledField(label: "Client ID", text: $draft.oauthClientID.orEmpty,
+                     placeholder: "…apps.googleusercontent.com",
+                     help: "The Google OAuth client you registered yourself (Cloud Console → Credentials → Desktop app). Vireo ships none of its own. Shared by every Gmail account. Leave both empty to use a Gmail app password instead — see OAUTH.md.")
+        LabeledField(label: "Client secret", text: $draft.oauthClientSecret.orEmpty, secure: true)
+        gmailClientNote
+    }
+
+    /// Every other server: the connection itself, which the user owns.
+    @ViewBuilder private var endpointFields: some View {
+        LabeledField(label: "Name", text: $draft.name)
+        LabeledField(label: "IMAP host", text: $draft.imapHost)
+        LabeledField(label: "IMAP port", text: $draft.imapPort.asText)
+        TLSModePicker(label: "IMAP security",
+                      help: "TLS connects encrypted from the first byte (port 993, most providers). STARTTLS connects in plain text and upgrades to TLS before signing in (port 143) — either way Vireo never sends credentials unencrypted.",
+                      mode: draft.imapTLSMode) { draft = draft.changingIMAPTLSMode(to: $0) }
+        LabeledField(label: "SMTP host", text: $draft.smtpHost)
+        LabeledField(label: "SMTP port", text: $draft.smtpPort.asText)
+        TLSModePicker(label: "SMTP security",
+                      help: "TLS connects encrypted from the first byte (port 465). STARTTLS connects in plain text and upgrades to TLS before signing in (port 587) — what iCloud and Proton Mail Bridge use. Either way Vireo never sends credentials unencrypted.",
+                      mode: draft.smtpTLSMode) { draft = draft.changingSMTPTLSMode(to: $0) }
+    }
+
+    /// Why the Gmail client fields can legitimately sit empty. A build that
+    /// bundles a Google client (the official releases do) signs in fine without
+    /// them, and an account using a Gmail app password never needs them either
+    /// — so two blank required-looking fields would read as something missing.
+    @ViewBuilder private var gmailClientNote: some View {
+        if !draft.hasOAuthClient {
+            HStack {
+                Spacer()
+                Text(OAuthClient.embedded != nil
+                     ? "Empty is fine — this build bundles a Google client. Fill these in only to use your own."
+                     : "Needed for “Sign in with Google”. Leave empty to use a Gmail app password instead.")
+                    .font(.caption2).foregroundStyle(.secondary)
+                    .multilineTextAlignment(.trailing)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
-            Text(isNew ? "Add Server" : "Edit Server").font(.title3.weight(.semibold)).padding()
+            Text(isGmailServer ? "Gmail" : (isNew ? "Add Server" : "Edit Server"))
+                .font(.title3.weight(.semibold)).padding()
             Divider()
             VStack(spacing: 12) {
-                LabeledField(label: "Name", text: $draft.name)
-                LabeledField(label: "IMAP host", text: $draft.imapHost)
-                LabeledField(label: "IMAP port", text: $draft.imapPort.asText)
-                TLSModePicker(label: "IMAP security",
-                              help: "TLS connects encrypted from the first byte (port 993, most providers). STARTTLS connects in plain text and upgrades to TLS before signing in (port 143) — either way Vireo never sends credentials unencrypted.",
-                              mode: draft.imapTLSMode) { draft = draft.changingIMAPTLSMode(to: $0) }
-                LabeledField(label: "SMTP host", text: $draft.smtpHost)
-                LabeledField(label: "SMTP port", text: $draft.smtpPort.asText)
-                TLSModePicker(label: "SMTP security",
-                              help: "TLS connects encrypted from the first byte (port 465). STARTTLS connects in plain text and upgrades to TLS before signing in (port 587) — what iCloud and Proton Mail Bridge use. Either way Vireo never sends credentials unencrypted.",
-                              mode: draft.smtpTLSMode) { draft = draft.changingSMTPTLSMode(to: $0) }
+                if isGmailServer { gmailFields } else { endpointFields }
             }
             .padding(20)
             Divider()

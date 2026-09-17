@@ -36,7 +36,6 @@ struct AccountForm: View {
     @State private var draft: Account
     @State private var password = ""
     @State private var authMethod: AuthMethod
-    @State private var oauthStatus: String?
     @State private var accountType: AccountType
     @State private var serverChoice: String
     @State private var newServer = MailServer(name: "", imapHost: "", imapPort: 993,
@@ -46,6 +45,12 @@ struct AccountForm: View {
     /// exists, after which the stored server is cited like any other.
     @State private var protonServer = MailServer.protonBridgeDefaults(
         certificateFile: MailServer.protonBridgeCertificate())
+    /// The Gmail segment's prefill. Vireo ships no Google OAuth client, so a
+    /// user who wants OAuth registers their own and it lives on this server —
+    /// seeded from the stored Gmail server when there is one, so editing shows
+    /// what is already set. There is only ever one Gmail server (the name is
+    /// forced in `finalize`), shared by every Gmail account.
+    @State private var gmailServer = MailServer.gmail
     @State private var checking: StatusInfo?
     @State private var failConfirm = false
 
@@ -97,6 +102,11 @@ struct AccountForm: View {
         } message: {
             Text((checking?.message ?? "Connection failed.") + " Save the account anyway?")
         }
+        // Seed the Gmail prefill from the stored server so editing shows what
+        // is set, and so `finalize` compares against the real thing. Lives here
+        // rather than on the OAuth section, which renders nothing at all when a
+        // client already resolves.
+        .onAppear { if let s = storedGmailServer { gmailServer = s } }
     }
 
     private var form: some View {
@@ -357,6 +367,19 @@ struct AccountForm: View {
         }
     }
 
+    /// The stored Gmail server, if the user has one yet.
+    private var storedGmailServer: MailServer? {
+        state.servers.first { $0.name == MailServer.gmailName }
+    }
+
+    /// Whether Google sign-in can even be attempted: a client on the form, on
+    /// the stored server, or an embedded one (only official builds ship that).
+    private var canUseGoogleOAuth: Bool {
+        gmailServer.hasOAuthClient
+            || storedGmailServer?.hasOAuthClient == true
+            || OAuthClient.embedded != nil
+    }
+
     /// True once a "Proton Bridge" server has been saved — from then on the
     /// Proton segment cites it (edit it in Settings ▸ Servers) instead of
     /// offering the prefill fields.
@@ -391,7 +414,7 @@ struct AccountForm: View {
                 Text("App password").tag(AuthMethod.password)
             }
             if authMethod == .oauth {
-                googleSignInRow
+                gmailOAuthSection
             } else {
                 LabeledField(label: "App password", text: $password, secure: true)
                 gmailAppPasswordHelper
@@ -418,31 +441,54 @@ struct AccountForm: View {
         } else {
             LabeledField(label: "Password", text: $password, secure: true)
         }
-        Text("Credentials are stored in Keychain, never in config.json.")
-            .font(.caption2).foregroundStyle(.secondary)
-            .frame(maxWidth: .infinity, alignment: .trailing)
+        // Gmail + OAuth types no credential here, so the line has nothing to
+        // describe — and the blanket "never in config.json" would be untrue
+        // there anyway, since the OAuth client is stored on the server
+        // (SECURITY.md §3 spells that out). Everywhere else it still holds.
+        if !(accountType == .gmail && authMethod == .oauth) {
+            Text("Credentials are stored in Keychain, never in config.json.")
+                .font(.caption2).foregroundStyle(.secondary)
+                .frame(maxWidth: .infinity, alignment: .trailing)
+        }
     }
 
-    /// OAuth: one button that runs the whole browser consent flow (PKCE +
-    /// loopback — see OAuthService). Save then verifies IMAP/SMTP with a real
-    /// XOAUTH2 token, and mbsync syncs via the bundled SASL plugin.
-    private var googleSignInRow: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            HStack {
-                Button { signIn() } label: {
-                    Label("Sign in with Google", systemImage: "person.badge.key")
-                }
-                .disabled(busy || draft.address.isEmpty)
-                Spacer()
-                if let oauthStatus {
-                    Text(oauthStatus).font(.caption).foregroundStyle(.secondary)
-                }
-            }
-            Text(draft.address.isEmpty
-                 ? "Enter your email address first, then sign in — your browser opens for Google's consent screen."
-                 : "Your browser opens for Google's consent screen; Vireo never sees your password.")
-                .font(.caption2).foregroundStyle(.secondary)
+    /// OAuth: Vireo ships no Google client, so this is where the user's own
+    /// one is entered. Once a Gmail server holds a client the fields give way
+    /// to a summary (edit it in Settings ▸ Servers, like any other server).
+    /// There is no sign-in button — Save runs the browser consent flow, and a
+    /// failure leaves this form open with the reason (see `save`).
+    @ViewBuilder private var gmailOAuthSection: some View {
+        // A client already resolves (the user's own, or one bundled into this
+        // build) — nothing to ask for, and nothing worth explaining.
+        if !canUseGoogleOAuth {
+            LabeledField(label: "Client ID", text: $gmailServer.oauthClientID.orEmpty,
+                         placeholder: "…apps.googleusercontent.com",
+                         help: "The OAuth client you registered in Google Cloud Console. Vireo ships no client of its own, so Google sign-in needs yours. It is saved on the Gmail server and shared by every Gmail account.")
+            LabeledField(label: "Client secret", text: $gmailServer.oauthClientSecret.orEmpty,
+                         secure: true)
+            gmailOAuthHelper
         }
+    }
+
+    /// Google's OAuth client console.
+    private static let googleCredentialsURL = URL(string: "https://console.cloud.google.com/apis/credentials")!
+
+    /// In-app guidance for registering a Google OAuth client. The
+    /// "In production (unverified)" step is the load-bearing one — an external
+    /// app left in Testing gets refresh tokens that expire every 7 days with
+    /// Gmail scopes, which looks exactly like a Vireo sync bug (see OAUTH.md).
+    private var gmailOAuthHelper: some View {
+        providerHelpBox(
+            headline: "Vireo has no Google client of its own — register one (it's free, and takes a few minutes).",
+            steps: """
+            1.  In Google Cloud Console, create a project.
+            2.  OAuth consent screen → External, add the scope https://mail.google.com/.
+            3.  Set publishing status to “In production” — leaving it in Testing expires your sign-in every 7 days.
+            4.  Credentials → Create OAuth client ID → Desktop app, then paste the ID and secret above.
+            """,
+            linkText: "Open Google Cloud credentials",
+            linkHelp: "Opens console.cloud.google.com in your browser",
+            url: Self.googleCredentialsURL)
     }
 
     /// In-app guidance for creating a Gmail app password — the only Gmail auth that works
@@ -606,6 +652,23 @@ struct AccountForm: View {
             do { target = try resolveTarget() }
             catch { checking = .failure(error.localizedDescription); return }
 
+            // Gmail + OAuth: run Google's consent flow now, as part of Save.
+            // A failure returns to this still-open form with the reason rather
+            // than saving an account that cannot authenticate.
+            if accountType == .gmail && authMethod == .oauth {
+                guard canUseGoogleOAuth else {
+                    checking = .failure("Add your Google client ID and secret above, or switch to an app password.")
+                    return
+                }
+                checking = .running("Waiting for Google…")
+                do { try await performGoogleSignIn(server: target.server) }
+                catch {
+                    checking = .failure("Google sign-in failed: \(error.localizedDescription)")
+                    return
+                }
+                checking = .running(force ? "Saving…" : "Checking connectivity…")
+            }
+
             let (account, inlineServer) = finalize()
             let credential = Self.normalizedCredential(password, type: accountType)
             let pw = account.authMethod == .password ? credential : nil
@@ -635,7 +698,18 @@ struct AccountForm: View {
         var inlineServer: MailServer?
         switch accountType {
         case .gmail:
-            a.server = "Gmail"          // implicit built-in server; not stored
+            // One Gmail server, always under the reserved name, shared by every
+            // Gmail account. Store it on first use; afterwards only write it
+            // back when this form actually carries a client — never clobber
+            // stored credentials with the empty prefill.
+            var server = gmailServer
+            server.name = MailServer.gmailName
+            if storedGmailServer == nil {
+                inlineServer = server
+            } else if server.hasOAuthClient, server != storedGmailServer {
+                inlineServer = server
+            }
+            a.server = MailServer.gmailName
             a.authMethod = authMethod
         case .icloud:
             a.server = "iCloud"         // implicit built-in server; not stored
@@ -682,7 +756,10 @@ struct AccountForm: View {
         let username = draft.username.isEmpty ? draft.address : draft.username
         switch accountType {
         case .gmail:
-            return Target(server: .gmail, username: username)
+            // Prefer a client typed into this form, else the stored server,
+            // else the bare prefill (app-password accounts need no client).
+            let server = gmailServer.hasOAuthClient ? gmailServer : (storedGmailServer ?? gmailServer)
+            return Target(server: server, username: username)
         case .icloud:
             // iCloud signs in with the FULL email address as the username —
             // that holds for @icloud.com/@me.com/@mac.com and for iCloud+
@@ -748,20 +825,16 @@ struct AccountForm: View {
         return s.isEmpty ? "account" : s
     }
 
-    private func signIn() {
-        // Gmail OAuth uses the embedded client (oauth-client.json).
-        guard let creds = state.oauthClient(for: .gmail) else {
-            oauthStatus = "No OAuth client — add oauth-client.json (see OAUTH.md)."
-            return
+    /// Run Google's browser consent flow (PKCE + loopback — see OAuthService)
+    /// against whichever client resolves for `server`: the user's own on the
+    /// Gmail server, or an embedded one in an official build. Throws so `save`
+    /// can surface the reason and keep the form open.
+    private func performGoogleSignIn(server: MailServer) async throws {
+        guard let creds = state.oauthClient(for: server) else {
+            throw NSError(domain: "Vireo", code: 4, userInfo: [NSLocalizedDescriptionKey:
+                "No Google OAuth client. Add a client ID and secret, or use an app password."])
         }
-        oauthStatus = "Opening browser…"
-        Task {
-            do {
-                _ = try await state.oauth.signIn(email: draft.address, clientID: creds.id, clientSecret: creds.secret)
-                oauthStatus = "Signed in ✓"
-            } catch {
-                oauthStatus = "Sign-in failed: \(error.localizedDescription)"
-            }
-        }
+        _ = try await state.oauth.signIn(email: draft.address,
+                                         clientID: creds.id, clientSecret: creds.secret)
     }
 }

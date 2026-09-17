@@ -20,6 +20,16 @@ struct ReleaseNote: Identifiable {
 enum ReleaseNotes {
     static let all: [ReleaseNote] = [
         ReleaseNote(
+            version: "0.0.78",
+            date: "September 2026",
+            headline: "Gmail sign-in is now your own \u{2014} and Vireo\u{2019}s source is public",
+            changes: [
+                "If you sign in to Gmail with Google, please read this one. Vireo no longer carries Google sign-in credentials of its own. Google caps an unverified app at 100 users \u{2014} for the lifetime of the app, a number that never resets \u{2014} so a shared credential inside a public download would quietly run out and strand everyone who came later. Instead each person registers their own, which takes a few minutes and is free: Settings \u{25b8} Servers \u{25b8} Gmail now has a Client ID and Client secret to paste into, and the Add Account screen walks you through creating them. Until you do, a Gmail account set to \u{201C}Sign in with Google\u{201D} will stop fetching new mail and say so. Gmail app passwords are unaffected \u{2014} if that is how your Gmail account signs in, nothing changes for you.",
+                "Gmail is a server you can actually see now. It used to be invisible plumbing; it sits in Settings \u{25b8} Servers like any other, showing its Google sign-in credentials and the addresses it connects to. Your existing Gmail accounts move over on their own the first time you open this version \u{2014} nothing to set up, and every Gmail account shares the one entry.",
+                "Adding a Gmail account is one step instead of two. The separate \u{201C}Sign in with Google\u{201D} button is gone: you fill in the account and press Save, and your browser opens for Google\u{2019}s consent screen at that point. If the sign-in doesn\u{2019}t go through, you land back on the form you were filling in with the reason on screen, and nothing half-finished is saved \u{2014} where before it was possible to save an account that could never actually connect.",
+                "Vireo\u{2019}s source code is public. You can read every line, build it yourself, and see exactly what it does with your mail \u{2014} which for a program that holds your entire archive seems like the least it can offer.",
+            ]),
+        ReleaseNote(
             version: "0.0.77",
             date: "September 2026",
             headline: "One window per mail link \u{2014} and the composer lines up again",

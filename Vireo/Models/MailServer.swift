@@ -94,6 +94,16 @@ struct MailServer: Identifiable, Codable, Hashable {
         return copy
     }
 
+    /// True when both halves of an OAuth client are present. The account form
+    /// gates Google sign-in on this: one half filled in is not a usable client,
+    /// and `OutboxEngine.oauthClient(for:)` falls through to the embedded
+    /// default in exactly the same cases.
+    var hasOAuthClient: Bool {
+        guard let id = oauthClientID, !id.isEmpty,
+              let secret = oauthClientSecret, !secret.isEmpty else { return false }
+        return true
+    }
+
     /// Copy with the SMTP TLS mode changed (port default swap 465↔587).
     func changingSMTPTLSMode(to mode: TLSMode) -> MailServer {
         var copy = self
@@ -103,8 +113,21 @@ struct MailServer: Identifiable, Codable, Hashable {
         return copy
     }
 
+    // MARK: - Gmail (prefilled default — NOT an implicit built-in)
+
+    /// The fixed name of the Gmail server. Accounts cite it; the account form
+    /// saves under it, so there is exactly one Gmail server in a config.
+    static let gmailName = "Gmail"
+
+    /// Gmail's endpoints, prefilled. Unlike iCloud/Yahoo/AOL this is **not** a
+    /// built-in: Vireo ships no Google OAuth client, so a user who wants OAuth
+    /// registers their own and its client ID/secret have to live somewhere
+    /// persistent and editable. That makes Gmail a stored, user-managed server
+    /// on the Proton Bridge pattern (Settings ▸ Servers), carrying the
+    /// credentials on `oauthClientID`/`oauthClientSecret`. App-password Gmail
+    /// accounts use the same server with those fields left empty.
     static let gmail = MailServer(
-        name: "Gmail",
+        name: gmailName,
         imapHost: "imap.gmail.com", imapPort: 993,
         smtpHost: "smtp.gmail.com", smtpPort: 465)
 
@@ -179,10 +202,13 @@ struct MailServer: Identifiable, Codable, Hashable {
     /// server picker — both render the user-managed `servers` list, which the
     /// load filter keeps builtin-free. `AppState.resolvedServers` folds a
     /// preset back in only while an account references it.
-    static let builtins: [MailServer] = [.gmail, .icloud, .yahoo, .aol]
+    ///
+    /// These are the app-password-only providers: nothing about them is
+    /// user-configurable, so nothing needs storing. **Gmail is deliberately
+    /// absent** — see `gmail` above.
+    static let builtins: [MailServer] = [.icloud, .yahoo, .aol]
 
-    /// The built-in preset for `name`, if it is one ("Gmail" / "iCloud" /
-    /// "Yahoo" / "AOL").
+    /// The built-in preset for `name`, if it is one ("iCloud" / "Yahoo" / "AOL").
     static func builtin(named name: String) -> MailServer? {
         builtins.first { $0.name == name }
     }

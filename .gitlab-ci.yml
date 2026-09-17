@@ -87,8 +87,9 @@ ui-smoke:
 #   VIREO_SIGN_ID        "Developer ID Application: Matthew Blum (NLJAPE8842)"
 #   VIREO_NOTARY_PROFILE notarytool keychain profile on the runner — "Vireo"
 #   VIREO_GITLAB_TOKEN   api scope, masked — package registry + appcast + Release
+#   VIREO_GITHUB_TOKEN   contents:write on mcblum/Vireo, masked — the GitHub
+#                        release mirror. Optional: absent, that step skips.
 #   GITLAB_UPLOAD_HOST   direct GitLab URL for the DMG upload (skips the proxy cap)
-#   VIREO_OAUTH_CLIENT   FILE variable — the gitignored Vireo/Resources/oauth-client.json
 # and, in the runner VM's keychain: the Developer ID identity, the notarytool
 # profile, and the Sparkle EdDSA key. Shrike provisioned all three into this same
 # VM; Packaging/preflight-release.sh reports the real state in about two seconds.
@@ -106,13 +107,9 @@ release:
   interruptible: false
   timeout: 2h
   script:
-    # The gitignored OAuth client cannot come from git. Without it make-release.sh
-    # refuses (0.0.65 shipped without one and every Gmail account lost token
-    # refresh) — preflight says so in seconds rather than after the build.
-    - |
-      if [ -n "${VIREO_OAUTH_CLIENT:-}" ] && [ -f "$VIREO_OAUTH_CLIENT" ]; then
-        install -m 600 "$VIREO_OAUTH_CLIENT" Vireo/Resources/oauth-client.json
-      fi
+    # Since 0.0.78 no Google OAuth client is injected: public builds embed none
+    # (users bring their own — an unverified client has a 100-user lifetime
+    # cap), and make-release.sh now refuses to package one it finds.
     - |
       if scripts/ci/release-needed.sh; then
         echo "==> cutting a release"
@@ -127,7 +124,13 @@ release:
     - SIGN_ID="$VIREO_SIGN_ID" NOTARY_PROFILE="$VIREO_NOTARY_PROFILE" bash Packaging/make-release.sh
     - |
       VERSION="$(sed -n 's/^ *MARKETING_VERSION: *"\([^"]*\)".*/\1/p' project.yml | head -1)"
+      # GitLab first and always: the appcast lives there and every installed
+      # copy polls it, so this is the publish that actually ships an update.
       bash Packaging/gitlab-release.sh "Vireo-${VERSION}.dmg"
+      # GitHub second, as a mirror of the download. Skips with a warning when
+      # VIREO_GITHUB_TOKEN is unset, so a missing token can never fail a cut
+      # that has already shipped.
+      bash Packaging/github-release.sh "Vireo-${VERSION}.dmg"
       echo "published $VERSION"
   artifacts:
     paths:

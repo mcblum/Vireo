@@ -187,7 +187,7 @@ Small, verifiable, and inside the existing architecture:
 - A starter-sized wishlist item (e.g. numbered lists in compose, contact
   frequency ranking, `tag:attachment` wiring) — or anything labeled
   "good first issue" on GitHub.
-- Porting a manual step from `RELEASE_CHECKLIST.md` onto the Dovecot fixture
+- Porting a manual step from the maintainer release checklist onto the Dovecot fixture
   (`scripts/integration-test.sh`) — explicitly wanted.
 - Docs fixes where these instructions didn't match reality.
 
