@@ -447,7 +447,30 @@ def build_corpus(now):
               ("Lunch menu — week of September 8", 0, 8,
                "Monday: tomato soup + grilled cheese\nTuesday: chicken and rice bowls\n"
                "Wednesday: pasta day\nThursday: tacos\nFriday: pizza (of course)\n\n"
-               "The Northfield Kitchen")]
+               "The Northfield Kitchen"),
+              # A taller capture window needs a fuller nest — the School list is
+              # the saved-search screenshot in the README, and five rows left
+              # dead space below the fold at higher resolutions.
+              ("Early release this Wednesday — 1:15 dismissal", 1, 10,
+               "A reminder that Wednesday the 17th is an early release day for staff "
+               "development. Dismissal is at 1:15; aftercare runs as usual for families "
+               "already enrolled.\n\nThe Northfield Office"),
+              ("Volunteers needed: the fall book fair", 4, 13,
+               "The book fair returns the week of the 29th and we need helpers for setup, "
+               "the morning shifts, and the family night on Thursday. Two hours makes a "
+               "real difference.\n\nThe Northfield Office"),
+              ("Bus route 4 changes Monday", 6, 7,
+               "Route 4 picks up eight minutes earlier starting Monday to ease the "
+               "construction backup on Willow. Families on the route will get a card home "
+               "this week with the new stop times.\n\nNorthfield Transportation"),
+              ("Flu clinic consent forms due Friday", 8, 15,
+               "The school flu clinic is Tuesday the 23rd. If you would like your child "
+               "included, the consent form needs to be back by Friday — paper copies are in "
+               "the office and the portal.\n\nThe Northfield Health Office"),
+              ("September newsletter: what we are reading", 10, 11,
+               "This month's newsletter is in the portal: the new library corner, a note "
+               "from Mr. Okafor about the science wing, and the full calendar through "
+               "October.\n\nWarmly,\nThe Northfield Office")]
     for i, (subj, days, hour, body) in enumerate(school):
         add(P, "INBOX", "Northfield School", "office@northfieldschool.org",
             subj, days, hour, "notification", body=body, read=days > 1, flagged=True)

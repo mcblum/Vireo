@@ -6,6 +6,30 @@ import SwiftUI
 struct SlashCommandMenu: View {
     @ObservedObject var controller: RichTextController
 
+    /// Our own measured height, filled in on the first layout pass.
+    @State private var height: CGFloat = 0
+
+    /// Where the palette sits relative to the caret. Below by default; above
+    /// only when it will not fit below; never ON the caret, and never outside
+    /// the editor's visible area — escaping upward is how it ended up drawn
+    /// over the To and Subject rows (owner report, 2026-09-18). A caret
+    /// scrolled out of view converts to a negative y, which is what made the
+    /// unclamped version escape.
+    ///
+    /// Pure, so SlashCommandPlacementTests can pin it.
+    nonisolated static func originY(caretMinY: CGFloat, caretMaxY: CGFloat,
+                                    menuHeight: CGFloat, available: CGFloat,
+                                    gap: CGFloat = 6) -> CGFloat {
+        let below = caretMaxY + gap
+        let fitsBelow = available <= 0 || below + menuHeight <= available
+        if fitsBelow { return max(0, below) }
+        let above = caretMinY - gap - menuHeight
+        if above >= 0 { return above }
+        // Neither side fits: below, clamped into view. Clipped beats covering
+        // what you are typing.
+        return max(0, min(below, max(0, available - menuHeight)))
+    }
+
     var body: some View {
         if controller.slashVisible, let rect = controller.slashCaretRect {
             let cmds = controller.filteredSlashCommands
@@ -36,9 +60,22 @@ struct SlashCommandMenu: View {
             .background(.regularMaterial, in: RoundedRectangle(cornerRadius: Theme.radius))
             .overlay(RoundedRectangle(cornerRadius: Theme.radius).strokeBorder(Color.secondary.opacity(0.18)))
             .shadow(color: .black.opacity(0.18), radius: 14, y: 5)
-            // Anchor just below the "/" caret. Origin matches the editor overlay's
-            // top-leading; rect is in editor-content coordinates.
-            .offset(x: rect.minX, y: rect.maxY + 6)
+            // Measure ourselves so placement knows whether we fit below the
+            // caret. A .background GeometryReader reads the size WITHOUT
+            // changing the layout — wrapping the palette in one instead makes
+            // it greedy, which expands the enclosing ZStack and throws the
+            // offset off entirely.
+            .background(GeometryReader { g in
+                Color.clear
+                    .onAppear { height = g.size.height }
+                    .onChange(of: g.size.height) { height = $0 }
+            })
+            // Anchor relative to the "/" caret. Origin matches the editor
+            // overlay's top-leading; rect is in editor-content coordinates.
+            .offset(x: rect.minX,
+                    y: Self.originY(caretMinY: rect.minY, caretMaxY: rect.maxY,
+                                    menuHeight: height,
+                                    available: controller.slashViewportHeight))
         }
     }
 

@@ -16,11 +16,7 @@ A native, open-source email client for macOS. Fast search, calmer reading, and m
 
 <p align="center"><sub>macOS 14+ · Apple Silicon · Beta · GPL-3.0</sub></p>
 
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/inbox-dark.jpg">
-  <source media="(prefers-color-scheme: light)" srcset="docs/screenshots/inbox-light.jpg">
-  <img src="docs/screenshots/inbox-dark.jpg" alt="Vireo's three-column inbox: account groups and saved searches on the left, messages in the middle, and a readable design conversation on the right." width="1200">
-</picture>
+<img src="docs/screenshots/inbox-dark.jpg" alt="Vireo in dark mode: account groups and saved searches on the left, messages in the middle, and a readable design conversation on the right." width="1200">
 
 <p align="center"><sub>Real app captures with a synthetic demo mailbox. No personal mail.</sub></p>
 
@@ -61,7 +57,7 @@ use raw notmuch queries when you want more control.
 Save a search as a **Nest** and give it a home in the sidebar. School messages,
 a client, the book club: one click gets you back to what matters.
 
-![A School Nest gathers messages from one domain, with its filter visible above the list and the field-trip conversation open.](docs/screenshots/saved-search.jpg)
+![A School Nest gathers messages from one domain, with its filter visible above the list and the field-trip conversation open.](docs/screenshots/saved-search-dark.jpg)
 
 ### Less formatting. More conversation.
 
@@ -70,9 +66,11 @@ Switch to Original when you need the sender's layout. Remote content stays
 blocked until you choose to load it.
 
 Write with a focused composer: Markdown shortcuts, attachments, signatures,
-reusable templates, and separate compose windows when you need more room.
+reusable templates, and separate compose windows when you need more room. Type
+`/` anywhere in the body for formatting and your saved templates, without
+reaching for the toolbar.
 
-![Vireo's light-mode composer with a short design-project email, recipient chip, formatting controls, and Send Later control.](docs/screenshots/compose.jpg)
+![Vireo's dark-mode composer replying to a design email, with the slash-command menu open below the cursor showing formatting options: bulleted and numbered lists, block quote, headings, code block, plain text and small print.](docs/screenshots/compose-dark.jpg)
 
 ### Make the routine parts easier.
 
@@ -149,7 +147,7 @@ provider setup problem, or a confusing sentence in the docs is a useful start.
 - **Have a fix?** Read [CONTRIBUTING.md](CONTRIBUTING.md), then open a focused pull request. For a larger change, start with an issue so we can agree on scope.
 - **Changing the interface?** Start with [DESIGN.md](DESIGN.md) and [STYLEGUIDE.md](STYLEGUIDE.md).
 - **Touching sync or performance?** Read [ARCHITECTURE.md](ARCHITECTURE.md) and [TESTING.md](TESTING.md).
-- **Found a security issue?** Email [matt@mattblum.com](mailto:matt@mattblum.com) privately; see [SECURITY.md](SECURITY.md).
+- **Found a security issue?** Email [security@nationalmachine.io](mailto:security@nationalmachine.io) privately; see [SECURITY.md](SECURITY.md).
 
 You can also use **Help → Report an Issue…** inside Vireo or email the maintainer.
 

@@ -20,6 +20,14 @@ struct ReleaseNote: Identifiable {
 enum ReleaseNotes {
     static let all: [ReleaseNote] = [
         ReleaseNote(
+            version: "0.0.80",
+            date: "September 2026",
+            headline: "Writing a reply behaves itself again",
+            changes: [
+                "Reply and Forward stopped borrowing the top of the window. The bar at the top of the reply panel \u{2014} the button that hides the original message, the pop-out, Close \u{2014} sat in the same strip as the window\u{2019}s own toolbar, so Refresh and New Message floated on top of it and, worse, swallowed the clicks meant for it. Hiding the original message did nothing at all, however many times you pressed it. The panel now starts below that strip and the toolbar steps aside while you are writing, so those buttons are yours again.",
+                "The \u{201C}/\u{201D} menu stays where it belongs. In a reply long enough to scroll, it could leap out of the writing area and land on top of the To and Subject rows. It now opens below the cursor, flips above only when there isn\u{2019}t room below, and never covers what you are typing.",
+            ]),
+        ReleaseNote(
             version: "0.0.79",
             date: "September 2026",
             headline: "Your Google sign-in details take effect right away \u{2014} and a calmer status line",

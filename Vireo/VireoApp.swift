@@ -1065,9 +1065,17 @@ struct RootView: View {
                 }
             }
             .animation(.easeOut(duration: 0.5), value: state.showLaunchOverlay)
-            // Window-toolbar chrome (the sidebar toggle, the narrow-mode button
-            // strip) draws ABOVE content overlays — hide it while the splash is
-            // up so nothing floats over the bird. Returns as the splash fades.
+            // Window-toolbar chrome (the sidebar toggle, Refresh, Compose, the
+            // narrow-mode button strip) draws ABOVE content overlays — hide it
+            // while the splash is up so nothing floats over the bird. Returns
+            // as the splash fades.
+            //
+            // The compose panel needs the same thing but CANNOT use this
+            // modifier: hiding the toolbar here re-measures the titlebar, and
+            // the splash doesn't care (it covers the window) while compose
+            // does — the UI shifted up and the traffic lights vanished. It
+            // suppresses the NSToolbar directly instead; see
+            // WindowToolbarSuppressor, mounted on SidebarView.
             .toolbar(state.showLaunchOverlay ? .hidden : .automatic, for: .windowToolbar)
             .sheet(isPresented: $state.presentAddAccount) {
                 AccountForm(original: Account(
@@ -1102,7 +1110,7 @@ struct RootView: View {
                     // it — remove it while the splash OR the onboarding wizard
                     // covers the window (field reports: a lone toggle floating
                     // over both).
-                    .toolbar(removing: state.showLaunchOverlay || state.showOnboarding ? .sidebarToggle : nil)
+                    .toolbar(removing: state.showLaunchOverlay || state.showOnboarding || composeIsUp ? .sidebarToggle : nil)
             } detail: {
                 ContentUnavailableView {
                     Label("No mail accounts", systemImage: "tray")
@@ -1123,7 +1131,7 @@ struct RootView: View {
             NavigationSplitView(columnVisibility: columnVisibility) {
                 SidebarView()
                     .navigationSplitViewColumnWidth(min: WindowFloors.sidebar, ideal: clampedSidebarWidth, max: 380)
-                    .toolbar(removing: state.showLaunchOverlay || state.showOnboarding ? .sidebarToggle : nil)
+                    .toolbar(removing: state.showLaunchOverlay || state.showOnboarding || composeIsUp ? .sidebarToggle : nil)
             } detail: {
                 stackedDetail
                     .navigationSplitViewColumnWidth(min: WindowFloors.readerRoom,
@@ -1138,7 +1146,7 @@ struct RootView: View {
                     // it — remove it while the splash OR the onboarding wizard
                     // covers the window (field reports: a lone toggle floating
                     // over both).
-                    .toolbar(removing: state.showLaunchOverlay || state.showOnboarding ? .sidebarToggle : nil)
+                    .toolbar(removing: state.showLaunchOverlay || state.showOnboarding || composeIsUp ? .sidebarToggle : nil)
             } content: {
                 MessageListView()
                     // Clamp the stored width into the column's real bounds: a corrupt/
@@ -1172,6 +1180,12 @@ struct RootView: View {
     /// The list's footer inputs, published up by MessageListView so the
     /// SyncFooter can render at the WINDOW bottom in this layout (the
     /// status-bar position every bottom-preview client uses).
+    /// A compose draft is up, so its panel covers the window. The split
+    /// view's sidebar toggle rides the titlebar OUTSIDE the window toolbar, so
+    /// it needs removing separately from the NSToolbar suppression that
+    /// WindowToolbarSuppressor handles.
+    private var composeIsUp: Bool { state.composeDraft != nil }
+
     @State private var listFooter: ListFooterPreference?
 
     @ViewBuilder private var stackedDetail: some View {
@@ -1306,7 +1320,16 @@ struct RootView: View {
                 .coordinateSpace(name: "composeDrop")
                 .onDrop(of: [.fileURL], delegate: ComposePanelDropDelegate(draft: draft))
             }
-            .ignoresSafeArea()
+            // Bottom and sides only — deliberately NOT the top. The panel used
+            // to ignore the top safe area too, which put its own bar (pane
+            // toggle, pop-out, Close) INSIDE the window's titlebar band. The
+            // toolbar lives above the content view in the window's hierarchy,
+            // so it drew Refresh/Compose over the panel's header and swallowed
+            // every click aimed at the pane toggle — the toggle's preference
+            // never changed no matter how often it was pressed (owner report,
+            // 2026-09-18). Starting below the band costs nothing and leaves the
+            // toolbar's geometry completely alone.
+            .ignoresSafeArea(edges: [.bottom, .horizontal])
         }
     }
 

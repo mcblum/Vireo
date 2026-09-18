@@ -20,6 +20,9 @@ final class RichTextController: ObservableObject {
     @Published var slashQuery = ""
     @Published var slashSelection = 0
     @Published var slashCaretRect: CGRect?
+    /// Height of the editor's VISIBLE area when the menu opened. Drives the
+    /// palette's below/above placement — see SlashCommandMenu.
+    @Published var slashViewportHeight: CGFloat = 0
     /// Character index of the "/" that opened the menu (what we delete on commit).
     var slashLocation = 0
     /// Dynamic insert-content commands for the slash menu — compose templates

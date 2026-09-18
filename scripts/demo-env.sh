@@ -7,6 +7,9 @@
 #   scripts/demo-env.sh reset      tear everything down and rebuild from scratch
 #   scripts/demo-env.sh status     what's running
 #
+# VIREO_DEMO_SKIP_REAL=1 seeds a fully synthetic corpus (no real newsletters
+# ported in) — use it for anything that will be published.
+#
 # How it works: a demo Dovecot (Docker, localhost-only, plaintext — the same
 # fixture image/config as scripts/integration-test.sh) is seeded with a
 # generated corpus for persona "Sam Finch" (two accounts, nests, flocks,
@@ -99,8 +102,18 @@ cmd_start() {
   wait_for_imap
 
   if [[ ! -f "$DEMO_DIR/.seeded" ]]; then
-    echo "▶ seeding demo corpus (fake accounts + sanitized real newsletters)"
-    python3 "$REPO/scripts/demo-env-seed.py" --demo-dir "$DEMO_DIR" --port "$PORT" --helpers "$HELPERS"
+    # VIREO_DEMO_SKIP_REAL=1 keeps the corpus 100% synthetic. REQUIRED for the
+    # README screenshots: the default run ports sanitized real newsletters out
+    # of the maintainer's live store, and sanitized is not the same as public
+    # (see docs/screenshots/README.md).
+    seed_args=()
+    if [[ "${VIREO_DEMO_SKIP_REAL:-0}" = "1" ]]; then
+      seed_args+=(--skip-real)
+      echo "▶ seeding demo corpus (fake accounts only — VIREO_DEMO_SKIP_REAL=1)"
+    else
+      echo "▶ seeding demo corpus (fake accounts + sanitized real newsletters)"
+    fi
+    python3 "$REPO/scripts/demo-env-seed.py" --demo-dir "$DEMO_DIR" --port "$PORT" --helpers "$HELPERS" "${seed_args[@]}"
     echo "▶ first sync (bundled mbsync)"
     "$HELPERS/mbsync" -c "$DEMO_DIR/mbsyncrc" -a
     echo "▶ indexing + tagging (bundled notmuch)"

@@ -207,7 +207,7 @@ disk until retention pruning removes it.
 
 Vireo is a one-person project, so this section is short and honest:
 
-- **Contact:** matt@mattblum.com
+- **Contact:** security@nationalmachine.io
 - **Acknowledgment:** target within 48 hours.
 - **No bug bounty.** There is no budget for one. Credit in the release notes
   is gladly given if you want it.
@@ -322,4 +322,4 @@ would be worse.
 
 *This document describes the code as of version 0.0.55. If you find any claim
 here that the code contradicts, that's a bug in one of the two — report it
-either way: matt@mattblum.com.*
+either way: security@nationalmachine.io.*

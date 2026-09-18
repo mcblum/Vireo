@@ -276,6 +276,10 @@ extension RichTextController {
         if slashQuery != query || !wasVisible { slashSelection = 0 }   // reset highlight as query narrows
         slashQuery = query
         slashCaretRect = caretRect(at: slashIdx)
+        // The VISIBLE editor height, not the text view's — the body can be far
+        // taller than the viewport once a quoted original is in it. The menu
+        // needs this to decide whether it fits below the caret.
+        slashViewportHeight = textView?.enclosingScrollView?.contentView.bounds.height ?? 0
         slashVisible = true
     }
 

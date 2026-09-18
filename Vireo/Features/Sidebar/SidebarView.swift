@@ -119,6 +119,14 @@ struct SidebarView: View {
             // The compose slab covers this column — no hover/clicks from under it
             // (gated inside the column, not on the split view — see ComposeCoveredGate).
             .modifier(ComposeCoveredGate())
+            // Empty the window toolbar while a draft is up, so Refresh/Compose
+            // stop floating above the panel. Mounted here rather than on the
+            // root chain: it must outlive the panel to put the items back, and
+            // VireoApp's chain is at the type-checker's limit.
+            .background(
+                WindowToolbarItemHider(hidden: state.composeDraft != nil)
+                    .frame(width: 0, height: 0)
+            )
     }
 
     // The column proper, split out of `body` so its (type-checker-limit) modifier
