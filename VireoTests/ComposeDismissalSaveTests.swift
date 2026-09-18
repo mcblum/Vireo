@@ -11,6 +11,14 @@ import XCTest
 @MainActor
 final class ComposeDismissalSaveTests: XCTestCase {
     private var tempRoot: URL!
+    /// Every AppState this test made, so tearDown can cancel their pending
+    /// autosaves BEFORE the support-directory override is lifted — otherwise a
+    /// debounced save fires afterwards and writes into the real Drafts folder.
+    private var states: [AppState] = []
+
+    @MainActor private func makeState() -> AppState {
+        let s = AppState(); states.append(s); return s
+    }
 
     override func setUpWithError() throws {
         tempRoot = FileManager.default.temporaryDirectory
@@ -19,7 +27,9 @@ final class ComposeDismissalSaveTests: XCTestCase {
         BundledTools.supportDirectoryOverride = tempRoot
     }
 
-    override func tearDownWithError() throws {
+    @MainActor override func tearDownWithError() throws {
+        for s in states { s.cancelDraftAutosavesForTesting() }
+        states.removeAll()
         BundledTools.supportDirectoryOverride = nil
         try? FileManager.default.removeItem(at: tempRoot)
     }
@@ -32,7 +42,7 @@ final class ComposeDismissalSaveTests: XCTestCase {
     // MARK: - Close (minimize-to-pill)
 
     func test_minimizeCompose_savesTheDraftBeforeClearingTheOpenPanel() {
-        let state = AppState()
+        let state = makeState()
         let draft = editedDraft(subject: "Close saves me")
         state.composeDraft = draft
 
@@ -48,7 +58,7 @@ final class ComposeDismissalSaveTests: XCTestCase {
     // MARK: - Pop-out
 
     func test_popOutCompose_savesTheDraftBeforeHandingOffToTheWindow() {
-        let state = AppState()
+        let state = makeState()
         let draft = editedDraft(subject: "Pop-out saves me")
         state.composeDraft = draft
 
@@ -63,7 +73,7 @@ final class ComposeDismissalSaveTests: XCTestCase {
     // MARK: - Popped-out window closed (⌘W / red ✕)
 
     func test_windowClosed_savesAndDemotesToAPill() {
-        let state = AppState()
+        let state = makeState()
         let draft = editedDraft(subject: "Window close saves me")
         state.windowedDrafts[draft.id] = draft
         draft.subject = "Edited after pop-out"   // an edit made IN the window, before close
@@ -83,7 +93,7 @@ final class ComposeDismissalSaveTests: XCTestCase {
         // A draft closed via minimizeCompose has a copy on disk by the time
         // it is reopened — ComposeSaveStatusModel must not open a REOPENED
         // draft on "Not saved yet" (see ComposeView.onAppear).
-        let state = AppState()
+        let state = makeState()
         let draft = editedDraft(subject: "Reopen me")
         state.composeDraft = draft
         state.minimizeCompose()
@@ -98,7 +108,7 @@ final class ComposeDismissalSaveTests: XCTestCase {
     // MARK: - An empty draft closes without leaving a stray file
 
     func test_minimizeCompose_emptyDraft_doesNotWriteToDisk() {
-        let state = AppState()
+        let state = makeState()
         let draft = ComposeDraft()   // empty: no recipients, no subject, no body
         state.composeDraft = draft
 

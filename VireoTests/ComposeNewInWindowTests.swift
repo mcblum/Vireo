@@ -10,6 +10,14 @@ import XCTest
 final class ComposeNewInWindowTests: XCTestCase {
 
     private var tempRoot: URL!
+    /// Every AppState this test made, so tearDown can cancel their pending
+    /// autosaves BEFORE the support-directory override is lifted — otherwise a
+    /// debounced save fires afterwards and writes into the real Drafts folder.
+    private var states: [AppState] = []
+
+    @MainActor private func makeState() -> AppState {
+        let s = AppState(); states.append(s); return s
+    }
     private var savedPref: Any?
 
     override func setUp() {
@@ -33,7 +41,7 @@ final class ComposeNewInWindowTests: XCTestCase {
 
     func test_defaultOpensThePanel() {
         UserDefaults.standard.removeObject(forKey: AppState.composeNewInWindowKey)
-        let state = AppState()
+        let state = makeState()
         var opened: [UUID] = []
         state.openComposeWindow = { opened.append($0) }
         state.newDraft()
@@ -44,7 +52,7 @@ final class ComposeNewInWindowTests: XCTestCase {
 
     func test_prefRoutesNewDraftToAWindow() {
         UserDefaults.standard.set(true, forKey: AppState.composeNewInWindowKey)
-        let state = AppState()
+        let state = makeState()
         var opened: [UUID] = []
         state.openComposeWindow = { opened.append($0) }
         state.newDraft()
@@ -55,7 +63,7 @@ final class ComposeNewInWindowTests: XCTestCase {
 
     func test_composeNewToRecipientHonorsThePref() {
         UserDefaults.standard.set(true, forKey: AppState.composeNewInWindowKey)
-        let state = AppState()
+        let state = makeState()
         var opened: [UUID] = []
         state.openComposeWindow = { opened.append($0) }
         state.composeNew(to: EmailAddress(name: "Kess", address: "kess@birdsaregreat.com"))
@@ -66,7 +74,7 @@ final class ComposeNewInWindowTests: XCTestCase {
 
     func test_windowPrefFallsBackToPanelWithoutScene() {
         UserDefaults.standard.set(true, forKey: AppState.composeNewInWindowKey)
-        let state = AppState()
+        let state = makeState()
         state.openComposeWindow = nil   // pre-RootView (no scene wiring)
         state.newDraft()
         XCTAssertNotNil(state.composeDraft, "no scene closure → panel fallback, never a lost draft")

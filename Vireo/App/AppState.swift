@@ -1507,6 +1507,23 @@ final class AppState: ObservableObject {
     // resolve to "Saved" rather than sit in an indeterminate state) — was 2s.
     private static let draftAutosaveDebounce: TimeInterval = 1.5
 
+#if DEBUG
+    /// Test hook: drop every live autosave subscription and the backstop timer.
+    ///
+    /// A debounced save fires 1.5s after an edit — long after a test's
+    /// `tearDown` has restored `BundledTools.supportDirectoryOverride` to nil.
+    /// The write then resolves against the REAL Application Support directory
+    /// and drops a stray draft in the maintainer's own Drafts folder; a full
+    /// suite run reliably left one titled "Edited after pop-out" (owner report,
+    /// 2026-09-18). Any test that puts a draft on an AppState must call this
+    /// before it clears the override.
+    func cancelDraftAutosavesForTesting() {
+        draftAutosaves.removeAll()
+        draftSaveTimer?.invalidate()
+        draftSaveTimer = nil
+    }
+#endif
+
     func observeDraftForAutosave(_ draft: ComposeDraft) {
         guard draftAutosaves[draft.id] == nil else { return }
         draftAutosaves[draft.id] = draft.objectWillChange
