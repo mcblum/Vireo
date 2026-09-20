@@ -56,6 +56,14 @@ struct DraftStore {
         /// the user was explicitly told was waiting for a deliberate retry —
         /// the review find that closed the 3am-auto-resend hole.
         var sendFailure: String?
+        /// HTML MODE's raw body (0.0.81; optional: predates the field, and nil
+        /// on every ordinary draft). Plain text in the JSON rather than a
+        /// sidecar: an HTML template is markup, not megabytes, and keeping it
+        /// in the record means a designed draft restores in one read like any
+        /// other. A record with this set reopens in the source/preview editor;
+        /// `bodyArchive` still rides along untouched so clearing HTML mode
+        /// returns the rich body the draft had.
+        var htmlBody: String?
         /// Staged file attachments (0.0.55; optional: predates the field).
         /// Metadata only — bytes live as sidecar files (see `attachmentsDir`)
         /// so a 20 MB attachment doesn't ride every 2s-debounced JSON save.
@@ -96,6 +104,7 @@ struct DraftStore {
                          preserveImageMetadata: draft.preserveImageMetadata,
                          scheduledFor: draft.scheduledAt,
                          sendFailure: draft.sendError,
+                         htmlBody: draft.htmlBody,
                          attachments: saveAttachmentSidecars(draft))
         guard let data = try? JSONEncoder().encode(rec) else { return false }
         do {
@@ -180,6 +189,7 @@ struct DraftStore {
             draft.preserveImageMetadata = rec.preserveImageMetadata ?? false
             draft.scheduledAt = rec.scheduledFor
             draft.sendError = rec.sendFailure
+            draft.htmlBody = rec.htmlBody
             if let atts = rec.attachments {
                 let adir = attachmentsDir(rec.id)
                 // Zero-byte attachments are legal — only a MISSING sidecar

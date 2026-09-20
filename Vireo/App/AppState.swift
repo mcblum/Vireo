@@ -2589,12 +2589,81 @@ final class AppState: ObservableObject {
     private func hydratedTemplates(_ metas: [Template]) -> [Template] {
         metas.map { meta in
             var tpl = meta
+            // An HTML template's payload is markup, not an archive — the flag
+            // in config.json picks which file the store reads.
+            if meta.isHTML {
+                tpl.htmlBody = liveTemplateHTML[meta.id]
+                    ?? templates.first(where: { $0.id == meta.id })?.htmlBody
+                    ?? templateStore.loadHTML(for: meta.id)
+                    ?? ""
+                return tpl
+            }
             tpl.body = liveTemplateBodies[meta.id]
                 ?? templates.first(where: { $0.id == meta.id })?.body
                 ?? templateStore.loadBody(for: meta.id)
                 ?? NSAttributedString()
             return tpl
         }
+    }
+
+    /// Create an empty HTML template and return it for immediate selection —
+    /// `addTemplate` with the markup flag set. Seeded with a minimal document
+    /// rather than an empty file so the preview pane has something to draw and
+    /// the shape of what belongs here is obvious.
+    @discardableResult
+    func addHTMLTemplate() -> Template {
+        let name = Signature.uniqueName("New HTML Template", existing: templates.map(\.name))
+        var template = Template(id: UUID(), name: name)
+        template.isHTML = true
+        template.htmlBody = Self.starterHTMLTemplate
+        templates.append(template)
+        templateStore.saveHTML(template.htmlBody ?? "", for: template.id)
+        saveConfig()
+        return template
+    }
+
+    static let starterHTMLTemplate = """
+    <!DOCTYPE html>
+    <html>
+      <head>
+        <meta charset="utf-8">
+        <style>
+          body { margin: 0; padding: 24px; font-family: -apple-system, Helvetica, Arial, sans-serif; color: #1c1c1e; }
+          .wrap { max-width: 600px; margin: 0 auto; }
+          h1 { font-size: 22px; margin: 0 0 12px; }
+          p { font-size: 15px; line-height: 1.5; margin: 0 0 16px; }
+          .btn { display: inline-block; padding: 10px 18px; border-radius: 6px;
+                 background: #7C4585; color: #ffffff; text-decoration: none; font-weight: 600; }
+        </style>
+      </head>
+      <body>
+        <div class="wrap">
+          <h1>Your headline</h1>
+          <p>Write the message here. Everything in this file goes out exactly as written.</p>
+          <p><a class="btn" href="https://example.com">A button</a></p>
+        </div>
+      </body>
+    </html>
+    """
+
+    /// Live edit of an HTML template's markup — `updateTemplateBody` for
+    /// markup, sharing its debounce so a template can only ever have one
+    /// pending write.
+    func updateTemplateHTML(_ id: UUID, html: String) {
+        liveTemplateHTML[id] = html
+        pendingTemplateSave = id
+        templateSaveDebounce?.cancel()
+        templateSaveDebounce = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: 500_000_000)
+            guard !Task.isCancelled else { return }
+            self?.flushTemplateBodySave()
+        }
+    }
+
+    /// The current markup for an HTML template id: the live edit when one
+    /// exists, else the loaded copy. EVERY markup read goes through here.
+    func templateHTML(id: UUID) -> String? {
+        liveTemplateHTML[id] ?? templates.first { $0.id == id }?.htmlBody
     }
 
     /// Create an empty template ("New Template", unique-ified) and return it
@@ -2638,6 +2707,7 @@ final class AppState: ObservableObject {
         templates.removeAll { $0.id == id }
         templateStore.deleteBody(for: id)
         liveTemplateBodies[id] = nil
+        liveTemplateHTML[id] = nil
         saveConfig()
     }
 
@@ -2661,7 +2731,11 @@ final class AppState: ObservableObject {
         templateSaveDebounce = nil
         guard let id = pendingTemplateSave else { return }
         pendingTemplateSave = nil
-        if let body = liveTemplateBodies[id] {
+        // Exactly one of the two caches holds this id — the store's own
+        // save methods clear the other file, so disk can't end up with both.
+        if let html = liveTemplateHTML[id] {
+            templateStore.saveHTML(html, for: id)
+        } else if let body = liveTemplateBodies[id] {
             templateStore.saveBody(body, for: id)
         }
     }
@@ -2671,6 +2745,9 @@ final class AppState: ObservableObject {
     /// Bodies edited this session, keyed by template id — deliberately NOT
     /// @Published (see updateTemplateBody).
     private var liveTemplateBodies: [UUID: NSAttributedString] = [:]
+    /// Markup edited this session, keyed by HTML-template id — same
+    /// non-@Published rule as liveTemplateBodies.
+    private var liveTemplateHTML: [UUID: String] = [:]
 
     /// The current rich body for a template id: the live edit when one exists,
     /// else the loaded copy. EVERY body read goes through here.
@@ -3328,6 +3405,11 @@ final class AppState: ObservableObject {
     /// composer (key-window guard in ComposeView) consumes and clears it.
     /// Justified @Published: cross-window intent, the customSnoozeRequest shape.
     @Published var requestedTemplateInsertID: UUID?
+    /// Menu-bar Message ▸ Edit as HTML routing (0.0.81) — the Insert Template
+    /// mechanism with no payload: the menu parks a fresh token, the ACTIVE
+    /// composer (key-window guard) consumes it and switches the open draft into
+    /// HTML mode. A token rather than a Bool so two uses in a row both fire.
+    @Published var requestedEditAsHTMLToken: UUID?
     /// Menu-bar Message ▸ Add Mailing List routing (0.0.69) — the Insert
     /// Template mechanism exactly: every live composer sees the intent, the
     /// key window's consumes it (chip lands in To). Same justification.

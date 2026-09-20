@@ -11,8 +11,80 @@ import SwiftUI
 @MainActor
 final class ContactStore: ObservableObject {
 
-    /// Harvested correspondents (emailed = rank 100), autocomplete's source.
+    /// Autocomplete's source: the MERGE of the three below, deduped by address
+    /// (0.0.81). Never assigned directly — call `republish()`.
     @Published private(set) var contacts: [Contact] = []
+
+    /// Correspondents found in your mail (emailed = seenCount 100). The scans
+    /// and the warm-start cache own this one exclusively.
+    private var harvested: [Contact] = []
+    /// People in the macOS address book. Read-only here; refreshed from
+    /// `SystemContacts.allPeople()` whenever access is granted.
+    private var addressBook: [Contact] = []
+    /// People you added yourself — the only source Vireo owns (ContactBookStore).
+    private(set) var userCreated: [ContactBookStore.Person] = []
+
+    private let book = ContactBookStore()
+
+    /// Recompute the published list from the three sources. Merging by lowercased
+    /// address means someone in your address book who also writes to you is ONE
+    /// row carrying both their real name and their correspondence rank.
+    private func republish() {
+        var byAddress: [String: Contact] = [:]
+        for contact in harvested + addressBook + userCreated.map(ContactBookStore.asContact) {
+            let key = contact.address.lowercased()
+            byAddress[key] = byAddress[key].map { $0.merged(with: contact) } ?? contact
+        }
+        contacts = byAddress.values.sorted { $0.rank > $1.rank }
+    }
+
+    /// Re-read the macOS address book. Silent no-op without access — the
+    /// permission prompt belongs to an explicit user action, never to a scan.
+    func refreshAddressBook() async {
+        let people = await systemContacts.allPeople()
+        let now = Date()
+        addressBook = people.map {
+            Contact(address: $0.address, name: $0.name, seenCount: 0,
+                    lastSeen: now, source: .addressBook)
+        }
+        republish()
+    }
+
+    // MARK: - Vireo's own contacts
+
+    func loadUserCreated() {
+        userCreated = book.load()
+        republish()
+    }
+
+    /// Add or edit one of Vireo's own contacts. Returns false when the address
+    /// isn't a deliverable shape — the caller shows that, rather than writing a
+    /// person nothing can be sent to.
+    @discardableResult
+    func saveContact(name: String?, address: String) -> Bool {
+        let trimmed = address.trimmingCharacters(in: .whitespaces)
+        guard EmailAddress.isValidShape(trimmed) else { return false }
+        let clean = name?.trimmingCharacters(in: .whitespaces)
+        let person = ContactBookStore.Person(address: trimmed,
+                                             name: (clean?.isEmpty ?? true) ? nil : clean,
+                                             added: Date())
+        userCreated = book.upsert(person, into: userCreated)
+        book.save(userCreated)
+        republish()
+        return true
+    }
+
+    func deleteContact(address: String) {
+        userCreated = book.removing(address, from: userCreated)
+        book.save(userCreated)
+        republish()
+    }
+
+    /// Whether an address is one of Vireo's own (the only kind it can edit).
+    func isUserCreated(_ address: String) -> Bool {
+        let key = address.lowercased()
+        return userCreated.contains { $0.id == key }
+    }
 
     /// macOS Contacts enrichment for contact cards. Lazy: only touched (and only
     /// prompts for access) when a card is actually opened.
@@ -58,18 +130,22 @@ final class ContactStore: ObservableObject {
         Task {
             // Warm start from cache first (guarded so a refresh never clobbers
             // a fresher in-memory list with stale disk data).
-            if contacts.isEmpty,
+            if harvested.isEmpty,
                let data = try? Data(contentsOf: contactsCacheURL),
                let cached = try? JSONDecoder().decode([Contact].self, from: data),
                !cached.isEmpty {
-                contacts = cached
+                harvested = cached
             }
+            // The other two sources cost nothing to prime and make autocomplete
+            // useful before any scan finishes.
+            loadUserCreated()
+            await refreshAddressBook()
             // The derived trust set must prime even when no scan runs — the
             // screener and spam filter wait on it. Reconstructable from the
             // cache: emailed correspondents persist as seenCount >= 100.
             await rebuildDerivedTrust()
             let lastFull = UserDefaults.standard.object(forKey: Self.fullScanAtKey) as? Date
-            if contacts.isEmpty || lastFull == nil
+            if harvested.isEmpty || lastFull == nil
                 || Date().timeIntervalSince(lastFull!) >= Self.fullScanInterval {
                 await fullScan()
             } else {
@@ -129,7 +205,8 @@ final class ContactStore: ObservableObject {
                                seenCount: emailed.contains(key) ? 100 : 1, lastSeen: Date()))
         }
         guard !out.isEmpty else { return }   // scan failure must not wipe the warm cache
-        contacts = out
+        harvested = out
+        republish()
         try? JSONEncoder().encode(out).write(to: contactsCacheURL)
         UserDefaults.standard.set(Date(), forKey: Self.fullScanAtKey)
         UserDefaults.standard.set(Date(), forKey: Self.watermarkKey)
@@ -150,9 +227,10 @@ final class ContactStore: ObservableObject {
         let found = await foundRaw
         UserDefaults.standard.set(Date(), forKey: Self.watermarkKey)
         guard !found.isEmpty || !emailed.isEmpty else { return }
-        let merged = AppState.mergedContacts(existing: contacts, found: found, emailed: emailed)
-        guard merged != contacts else { return }   // resights only — nothing to publish
-        contacts = merged
+        let merged = AppState.mergedContacts(existing: harvested, found: found, emailed: emailed)
+        guard merged != harvested else { return }   // resights only — nothing to publish
+        harvested = merged
+        republish()
         try? JSONEncoder().encode(merged).write(to: contactsCacheURL)
         await rebuildDerivedTrust()
     }
@@ -161,7 +239,7 @@ final class ContactStore: ObservableObject {
     /// the people you'd never want auto-spammed. Derived (not persisted);
     /// recomputed from the contact list, so a cache warm-start primes it too.
     private func rebuildDerivedTrust() async {
-        let emailed = Set(contacts.filter { $0.seenCount >= 100 }.map { $0.address.lowercased() })
+        let emailed = Set(harvested.filter { $0.seenCount >= 100 }.map { $0.address.lowercased() })
         let book = await systemContacts.allEmails()
         senderRules.setDerived(emailed.union(book))
         hooks.rebuildSpamFilter()
@@ -175,16 +253,20 @@ final class ContactStore: ObservableObject {
     /// (when the person is in the address book and access is granted).
     func details(for address: EmailAddress) async -> ContactDetails {
         let addr = address.address
-        let harvested = contacts.first { $0.address.lowercased() == addr.lowercased() }
+        // The MERGED row, so a card opens with the name you typed into Vireo's
+        // own book if that's the best one we have. Named `known` rather than
+        // `harvested` since 0.0.81 — the instance property of that name is one
+        // of the three sources behind this, and shadowing it here read as a bug.
+        let known = contacts.first { $0.address.lowercased() == addr.lowercased() }
         var details = ContactDetails(
             address: addr,
-            displayName: address.name ?? harvested?.name ?? addr,
+            displayName: address.name ?? known?.name ?? addr,
             organization: nil,
             phones: [],
             emails: [addr],
             imageData: nil,
-            messageCount: harvested?.seenCount,
-            lastSeen: harvested?.lastSeen,
+            messageCount: known?.seenCount,
+            lastSeen: known?.lastSeen,
             systemIdentifier: nil)
 
         if let sys = await systemContacts.contact(for: addr) {

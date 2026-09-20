@@ -20,6 +20,18 @@ final class ComposeDraft: ObservableObject, Identifiable {
     @Published var showBcc: Bool
     @Published var subject: String { didSet { refreshAttachmentReminder() } }
     @Published var body: NSAttributedString { didSet { refreshAttachmentReminder() } }
+    /// HTML MODE (0.0.81). Non-nil = this draft's body is raw HTML the user
+    /// edits as source, not the constrained rich text in `body` — the escape
+    /// hatch for a designed email (a template exported from a mail designer,
+    /// or hand-written markup) that the editor's small vocabulary can't
+    /// express. `body` is left alone and ignored while this is set, so
+    /// clearing it returns the draft to the ordinary editor with whatever the
+    /// rich body held.
+    ///
+    /// Deliberately NOT a second editor mode inside RichTextController: the
+    /// compose vocabulary stays closed (DESIGN.md "Compose"), and HTML arrives
+    /// as an opaque payload the composer previews rather than parses.
+    @Published var htmlBody: String? { didSet { refreshAttachmentReminder() } }
     @Published var fromAddress: String?   // sending account (nil = default)
     /// The send-as identity address when the From picker chose one of the
     /// account's identities (see `Account.Identity`); nil = the account's own
@@ -70,8 +82,14 @@ final class ComposeDraft: ObservableObject, Identifiable {
         to.isEmpty && cc.isEmpty && bcc.isEmpty && allListRefs.isEmpty && attachments.isEmpty &&
         forwardedOriginal == nil &&
         subject.trimmingCharacters(in: .whitespaces).isEmpty &&
+        (htmlBody?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true) &&
         body.string.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
+
+    /// True while the draft's body is raw HTML (see `htmlBody`). The composer
+    /// swaps the editor for the source/preview pair; the send path takes the
+    /// HTML verbatim.
+    var isHTMLMode: Bool { htmlBody != nil }
 
     /// Every list chip on the draft, across all three fields.
     var allListRefs: [MailingListRef] { toLists + ccLists + bccLists }
@@ -309,6 +327,10 @@ struct ComposeView: View {
     /// True when shown in its own window (no minimize-to-pill / pop-out controls).
     var windowed = false
 
+    /// Dismisses a popped-out compose window from its own Save + Close control.
+    /// Unused in the panel, where closing means minimizing to a pill instead.
+    @Environment(\.dismissWindow) private var dismissWindow
+
     /// The original pane's DRAWER SLICE: the exact width the slide-in panel
     /// adds when the pane shows (ComposePanelFrame passes it, derived from
     /// the window). Gating the toggle on this — never on current geometry —
@@ -318,6 +340,14 @@ struct ComposeView: View {
     /// 2026-08-07). nil = a fixed surface (pop-out window): the pane shares
     /// the window's own width instead.
     var paneSliceWidth: CGFloat? = nil
+
+    /// The window this composer lives in, for the menu-routing key-window
+    /// guard. Read from the view tree rather than the rich text view, which is
+    /// unmounted in HTML mode (see HostWindowReader).
+    @State private var hostWindow: NSWindow?
+
+    /// Confirming the one-way trip out of HTML mode (see the alert).
+    @State private var leaveHTMLMode = false
 
     enum Field: Hashable { case to, cc, bcc, subject }
 
@@ -373,10 +403,41 @@ struct ComposeView: View {
                     // ThreadTableView).
                     .zIndex(10)
                 Divider()
+                // maxWidth pins the row full-width. Without it the ZStack
+                // sizes to its widest child, and in HTML mode — where FormatBar
+                // is absent — that is the trailing control group, which the
+                // parent VStack then centres: the buttons visibly slid to the
+                // middle of the bar on switching modes (owner, 2026-09-19).
                 ZStack(alignment: .trailing) {
-                    FormatBar(controller: editor)
+                    // No FormatBar in HTML mode — the format vocabulary acts on
+                    // the rich body, which HTML mode is not editing. The
+                    // assist/attach controls on the trailing edge stay.
+                    if !draft.isHTMLMode { FormatBar(controller: editor) }
                     HStack(spacing: 6) {
-                        if state.llm.isComposeConfigured {
+                        // The mode switch, in the editor rather than buried in
+                        // the Message menu (owner, 2026-09-19 — the menu item
+                        // was the only way in, which is no way to find it).
+                        //
+                        // One icon, not a labelled segmented pair: this is a
+                        // rarely-used mode, and two always-lit text segments
+                        // sat "a little front and center for something that
+                        // doesn't get used that often" (owner, same day). It
+                        // reads as the app's other icon actions until it is
+                        // ON, when the accent says which mode you're in.
+                        HoverIconButton(action: { bodyModeBinding.wrappedValue = !draft.isHTMLMode }) {
+                            Image(systemName: "chevron.left.forwardslash.chevron.right")
+                                .font(.body)
+                                .foregroundStyle(draft.isHTMLMode ? Theme.accent : .secondary)
+                        }
+                        .help(draft.isHTMLMode
+                              ? "Back to the ordinary editor"
+                              : "Edit this message as HTML, with a live preview")
+                        .accessibilityLabel(draft.isHTMLMode ? "Leave HTML mode" : "Edit as HTML")
+                        .accessibilityIdentifier("compose.bodyMode")
+                        // Assist rewrites the RICH body; in HTML mode that body
+                        // isn't what's on screen, so offering it would edit
+                        // something invisible.
+                        if state.llm.isComposeConfigured, !draft.isHTMLMode {
                             ComposeAssistMenu(onVerb: runAssist,
                                               onPrompted: { assistPrompt = $0 })
                                 .popover(item: $assistPrompt) { kind in
@@ -394,6 +455,7 @@ struct ComposeView: View {
                     }
                     .padding(.trailing, 14)
                 }
+                .frame(maxWidth: .infinity, alignment: .trailing)
                 Divider()
                 editorArea
                 if assist.phase != .idle {
@@ -521,17 +583,40 @@ struct ComposeView: View {
         .onChange(of: state.requestedTemplateInsertID) {
             guard let id = state.requestedTemplateInsertID,
                   let tpl = state.templates.first(where: { $0.id == id }),
-                  editor.textView?.window?.isKeyWindow == true,
+                  hostWindow?.isKeyWindow == true,
                   windowed || state.composeDraft?.id == draft.id else { return }
             state.requestedTemplateInsertID = nil
             insertTemplate(tpl, state: state, controller: editor)
+        }
+        // Message ▸ Edit as HTML: same key-window routing. Seeds the source
+        // from what the rich editor already holds, so the switch shows your own
+        // message as markup rather than an empty pane — the serializer output
+        // IS what would have gone out a moment ago.
+        .onChange(of: state.requestedEditAsHTMLToken) {
+            guard state.requestedEditAsHTMLToken != nil, !draft.isHTMLMode,
+                  hostWindow?.isKeyWindow == true,
+                  windowed || state.composeDraft?.id == draft.id else { return }
+            state.requestedEditAsHTMLToken = nil
+            draft.htmlBody = RichTextSerializer.html(from: draft.body)
+        }
+        // Leaving HTML mode reads the markup BACK into the rich editor, so
+        // edits made as HTML aren't silently thrown away. It is lossy by
+        // construction — the editor's vocabulary is closed, so a table or a
+        // background colour has nowhere to land — hence the confirm, worded
+        // like the quote-melt's one-way warning.
+        .background(HostWindowReader { hostWindow = $0 }.frame(width: 0, height: 0))
+        .alert("Go back to the rich text editor?", isPresented: $leaveHTMLMode) {
+            Button("Cancel", role: .cancel) { }
+            Button("Go Back") { returnToRichEditor() }
+        } message: {
+            Text("Your HTML comes back as editable text. Anything the editor can't express — tables, colours, custom spacing — won't survive the trip.")
         }
         // Message ▸ Add Mailing List: same key-window routing — the chip
         // lands in To (dedup by id; a chip you already placed stays put).
         .onChange(of: state.requestedMailingListInsertID) {
             guard let id = state.requestedMailingListInsertID,
                   let list = state.mailingLists.list(id: id),
-                  editor.textView?.window?.isKeyWindow == true,
+                  hostWindow?.isKeyWindow == true,
                   windowed || state.composeDraft?.id == draft.id else { return }
             state.requestedMailingListInsertID = nil
             guard !draft.allListRefs.contains(where: { $0.id == list.id }) else { return }
@@ -560,18 +645,31 @@ struct ComposeView: View {
                 .help(showOriginalPane ? "Hide the original message" : "Show the original message")
                 .accessibilityLabel(showOriginalPane ? "Hide the original message" : "Show the original message")
             }
-            Text(title).font(.headline)
-            // Draft-safety caption (design review, 0.0.76: "I don't see a
-            // Saved to Drafts state... users should feel confident leaving a
-            // half-written message"). Quiet secondary caption normally; the
-            // rare failed-save case gets the same amber the rest of the app
-            // uses for "worth a glance, not an error" (missingAttachmentBand).
-            Text(saveStatus.label())
-                .font(.caption)
-                .foregroundStyle(saveStatus.isFailed ? Theme.flag : Color.secondary)
-                .fixedSize()
-                .accessibilityIdentifier("compose.saveStatus")
+            // Title and caption sit on ONE baseline. Centre-aligning two
+            // different type sizes left the caption floating mid-cap beside
+            // the headline (owner, 2026-09-19); their own HStack keeps the
+            // outer row centred for the icon buttons, which a baseline
+            // alignment would drag out of place.
+            HStack(alignment: .firstTextBaseline, spacing: 10) {
+                Text(title).font(.headline)
+                // Draft-safety caption (design review, 0.0.76: "I don't see a
+                // Saved to Drafts state... users should feel confident leaving
+                // a half-written message"). Quiet secondary caption normally;
+                // the rare failed-save case gets the same amber the rest of
+                // the app uses for "worth a glance, not an error"
+                // (missingAttachmentBand).
+                Text(saveStatus.label())
+                    .font(.caption)
+                    .foregroundStyle(saveStatus.isFailed ? Theme.flag : Color.secondary)
+                    .fixedSize()
+                    .accessibilityIdentifier("compose.saveStatus")
+            }
             Spacer()
+            // Only the pop-out lives up here now (owner, 2026-09-19). Save +
+            // Close moved down beside Send, where the decisions about what
+            // happens to this draft belong together — it sat alone at the top
+            // opposite the title, which read as window chrome rather than an
+            // action on the message.
             if !windowed {
                 HoverIconButton(action: {
                     if let id = state.popOutCompose() { openWindow(id: "compose", value: id) }
@@ -583,25 +681,6 @@ struct ComposeView: View {
                 }
                 .help("Open in separate window")
                 .accessibilityLabel("Open in separate window")
-
-                // The labeled close-and-keep control (design review, 0.0.76:
-                // "no obvious labeled way to close and keep the draft — the
-                // top-right arrow is ambiguous"). What it DOES is minimize to
-                // a pill (`AppState.minimizeCompose`, unchanged) — but what
-                // the user needs to see is that closing is safe, so the
-                // visible text says "Close" while the tooltip/a11y label name
-                // the actual mechanism. Saving-on-close is already guaranteed
-                // (`minimizeCompose` saves unconditionally before it clears
-                // `composeDraft`), so the adjacent caption above is never
-                // stale by the time this fires.
-                ChipActionButton(title: "Close", systemImage: "tray.and.arrow.down") {
-                    state.minimizeCompose()
-                }
-                .help("Close — keeps this draft (Esc)")
-                .accessibilityLabel("Close and keep draft")
-                .keyboardShortcut(.cancelAction)
-                // UI-smoke hook (VireoUITests): Esc routing depends on field focus.
-                .accessibilityIdentifier("compose.minimize")
             }
         }
         .padding(.horizontal, 24)
@@ -717,7 +796,50 @@ struct ComposeView: View {
         // now applies to the editor body alone; see ComposeContentWidth.swift.
     }
 
+    /// Drives the toolbar's code-icon mode toggle. Entering HTML mode is
+    /// immediate and seeded from what the rich editor holds; LEAVING is lossy
+    /// against the closed vocabulary, so it raises a confirm and the icon
+    /// stays lit until that is answered — a control that flipped back after a
+    /// Cancel would read as a glitch.
+    private var bodyModeBinding: Binding<Bool> {
+        Binding(get: { draft.isHTMLMode },
+                set: { wantsHTML in
+                    guard wantsHTML != draft.isHTMLMode else { return }
+                    if wantsHTML {
+                        draft.htmlBody = RichTextSerializer.html(from: draft.body)
+                    } else {
+                        leaveHTMLMode = true
+                    }
+                })
+    }
+
+    /// HTML mode → rich editor. Reads the markup back through
+    /// RichTextDeserializer (the same path a server-side draft resumes
+    /// through) so HTML edits aren't discarded, then clears the mode. A body
+    /// the deserializer can't parse at all leaves the rich body untouched
+    /// rather than blanking the draft.
+    private func returnToRichEditor() {
+        if let html = draft.htmlBody,
+           let parsed = RichTextDeserializer.attributedString(fromHTML: html) {
+            draft.body = parsed
+        }
+        draft.htmlBody = nil
+        // No explicit reload: leaving HTML mode rebuilds RichTextView, whose
+        // makeNSView seeds the storage from `controller.initialBody` — the
+        // draft body we just replaced.
+    }
+
     private var editorArea: some View {
+        Group {
+            if draft.isHTMLMode {
+                HTMLSourceEditor(draft: draft)
+            } else {
+                richEditorArea
+            }
+        }
+    }
+
+    private var richEditorArea: some View {
         ZStack(alignment: .topLeading) {
             RichTextView(
                 controller: editor,
@@ -983,10 +1105,17 @@ struct ComposeView: View {
             // dialog's actual destructive button below (CLAUDE.md rule 8:
             // never delete without confirming; one `.alert`/confirmationDialog
             // presenter per node — this one is its own).
-            ChipActionButton(title: "Discard", systemImage: "trash") {
+            ChipActionButton(title: "Discard", systemImage: "trash", showsRestingFill: false) {
                 if draft.isEmpty { state.discard(draft) } else { confirmingDiscard = true }
             }
             .foregroundStyle(.secondary)
+            // Esc lives on Save + Close while there is something to save, and
+            // moves here when there isn't — otherwise disabling that button
+            // would take the keyboard's way out of an empty composer with it.
+            // The two do the same thing to an empty draft anyway: it leaves,
+            // and nothing is kept either way.
+            .modifier(CancelActionShortcut(enabled: !windowed && draft.isEmpty))
+            .accessibilityIdentifier("compose.discard")
             .confirmationDialog("Discard this draft?", isPresented: $confirmingDiscard, titleVisibility: .visible) {
                 Button("Discard Draft", role: .destructive) { state.discard(draft) }
                 Button("Keep Editing", role: .cancel) {}
@@ -1021,6 +1150,45 @@ struct ComposeView: View {
                 Button("Cancel Send") { state.unscheduleOpenDraft(draft) }
                     .help("Unschedule — keeps the draft open as an ordinary draft")
             }
+            // Save + Close, immediately left of the two send controls (owner,
+            // 2026-09-19). It lived in the top bar until 0.0.81, opposite the
+            // title, where it read as window chrome; the footer is where this
+            // draft's outcomes already are — discard it, schedule it, send it,
+            // or put it down and keep it.
+            //
+            // What it DOES differs by surface and always saves first: the
+            // panel minimizes to a pill (`minimizeCompose` saves
+            // unconditionally before clearing `composeDraft`), a pop-out
+            // dismisses its window down the same path ⌘W takes
+            // (ComposeWindowView's onDisappear → `windowClosed`). Esc stays
+            // bound to the panel's, where it always was.
+            ChipActionButton(title: "Save + Close", systemImage: "tray.and.arrow.down") {
+                if windowed {
+                    dismissWindow(id: "compose", value: draft.id)
+                } else {
+                    state.minimizeCompose()
+                }
+            }
+            // An empty draft has nothing to save, and `minimizeCompose` drops
+            // it — so pressing a button labelled Save + Close made the whole
+            // thing evaporate, which reads as losing something rather than
+            // never having had it (owner, 2026-09-20). Off until the draft is
+            // worth keeping; Discard beside it is the honest way out of an
+            // empty one, and it takes the Esc binding below while this is off.
+            // Same ink as Discard at the other end of the footer: these are
+            // the two quiet outs, and Save + Close sat brighter than its
+            // sibling for no reason (owner, 2026-09-20). Send keeps the weight.
+            .foregroundStyle(.secondary)
+            .disabled(draft.isEmpty)
+            .help(draft.isEmpty
+                  ? "Nothing to save yet"
+                  : (windowed ? "Save and close — this draft is kept (⌘W)"
+                              : "Save and close — this draft is kept (Esc)"))
+            .accessibilityLabel("Save and close draft")
+            .modifier(CancelActionShortcut(enabled: !windowed && !draft.isEmpty))
+            // UI-smoke hook (VireoUITests): Esc routing depends on field focus.
+            .accessibilityIdentifier(windowed ? "compose.saveAndClose" : "compose.minimize")
+
             // Send Later (0.0.55): a TriageMenu (the blessed hover-bg + hand-
             // cursor menu component — Rule #0) beside Send. Presets from
             // SendSchedulePreset (clock-resolved, too-soon options drop out)
@@ -1223,7 +1391,40 @@ struct ComposeView: View {
     /// walk the FOOTER fill flow (Matt's ruling: highlighted blank in the
     /// locked message pane, Typeform-style advance below). The template's
     /// optional subject fills the subject field only when empty.
+    /// A template's To/Cc/subject prefill — shared by the rich and HTML insert
+    /// paths. Mimestream parity (ruled 2026-07-30): only fields still EMPTY
+    /// fill, so a template never overwrites what the user already chose.
+    /// Returns the subject template it applied, if any (the fill flow needs it).
+    @discardableResult
+    private func applyTemplateFieldPrefill(_ tpl: Template, state: AppState) -> String? {
+        let account = state.accounts.first { $0.id == draft.fromAddress } ?? state.sendingAccount
+        let auto = TemplateVariables.autoValues(to: draft.to, myName: account?.displayName)
+        if draft.to.isEmpty, let toList = tpl.to {
+            draft.to = Self.parsedRecipientList(toList)
+        }
+        if draft.cc.isEmpty, let ccList = tpl.cc {
+            draft.cc = Self.parsedRecipientList(ccList)
+            if !draft.cc.isEmpty { draft.showCc = true }
+        }
+        guard let subjectTemplate = tpl.subject,
+              !subjectTemplate.trimmingCharacters(in: .whitespaces).isEmpty,
+              draft.subject.trimmingCharacters(in: .whitespaces).isEmpty else { return nil }
+        draft.subject = TemplateVariables.renderString(subjectTemplate, values: auto)
+        return tpl.subject
+    }
+
     private func insertTemplate(_ tpl: Template, state: AppState, controller: RichTextController) {
+        // An HTML template is a whole document, not a snippet: it REPLACES the
+        // body and puts the draft into HTML mode, rather than splicing at a
+        // caret that doesn't exist in markup. Recipient/subject prefill is
+        // unchanged — those fields are the same fields. Template variables
+        // don't apply: {{…}} rendering walks an attributed string, and the
+        // fill flow highlights runs in the rich editor.
+        if tpl.isHTML {
+            draft.htmlBody = state.templateHTML(id: tpl.id) ?? tpl.htmlBody ?? ""
+            applyTemplateFieldPrefill(tpl, state: state)
+            return
+        }
         // Partials expand FIRST ({{embed:Name}} → that template's rich body,
         // recursive, cycle-safe), so embedded blanks join the fill flow
         // exactly like inline ones (ruled 2026-07-30).
@@ -1239,23 +1440,7 @@ struct ComposeView: View {
         let auto = TemplateVariables.autoValues(to: draft.to, myName: account?.displayName)
         controller.insertTemplate(TemplateVariables.render(body, values: auto,
                                                            liveNames: Set(TemplateVariables.autoNames)))
-        // To/Cc prefill (Mimestream parity, ruled 2026-07-30): only fields
-        // that are still EMPTY fill — a template never overwrites recipients
-        // the user already chose.
-        if draft.to.isEmpty, let toList = tpl.to {
-            draft.to = Self.parsedRecipientList(toList)
-        }
-        if draft.cc.isEmpty, let ccList = tpl.cc {
-            draft.cc = Self.parsedRecipientList(ccList)
-            if !draft.cc.isEmpty { draft.showCc = true }
-        }
-        var appliedSubject: String?
-        if let subjectTemplate = tpl.subject,
-           !subjectTemplate.trimmingCharacters(in: .whitespaces).isEmpty,
-           draft.subject.trimmingCharacters(in: .whitespaces).isEmpty {
-            draft.subject = TemplateVariables.renderString(subjectTemplate, values: auto)
-            appliedSubject = tpl.subject
-        }
+        let appliedSubject = applyTemplateFieldPrefill(tpl, state: state)
         let fields = TemplateVariables.customFields(subject: appliedSubject,
                                                     body: body.string, auto: auto)
         guard !fields.isEmpty else { return }
@@ -1384,7 +1569,7 @@ struct DraftPill: View {
     var body: some View {
         HStack(spacing: 8) {
             Image(systemName: "square.and.pencil").font(.caption)
-            Text(draft.subject.isEmpty ? "New message" : draft.subject)
+            Text(DraftPillTitle.text(for: draft.subject))
                 .font(.callout).lineLimit(1)
             Button { state.discard(draft) } label: {
                 Image(systemName: "xmark").font(.caption2)
@@ -1395,9 +1580,33 @@ struct DraftPill: View {
         .background(.regularMaterial, in: Capsule())
         .overlay(Capsule().strokeBorder(.quaternary))
         .shadow(color: .black.opacity(0.18), radius: 6, y: 2)
-        .frame(maxWidth: 260)
+        // Hug the content. The old `.frame(maxWidth: 260)` sat AFTER the
+        // capsule background, so the capsule floated inside a wider flexible
+        // box whose width depended on whether the content hit the cap — which
+        // is what made the gaps between pills uneven. The title is capped in
+        // DraftPillTitle instead.
+        .fixedSize()
         .contentShape(Capsule())
         .onTapGesture { state.reopen(draft) }
+    }
+}
+
+/// Binds Esc to the footer's Save + Close on the panel only. The pop-out
+/// window has ⌘W for the same job and must NOT take Esc — Esc in a window is
+/// cancel-the-field, not close-the-window.
+///
+/// `.keyboardShortcut` has no "no shortcut" argument, so this branches. That
+/// costs a `_ConditionalContent` around the button, which is fine here for the
+/// reason it usually isn't: `enabled` is `!windowed`, fixed for the life of the
+/// view, so the branch is chosen once and never flips.
+private struct CancelActionShortcut: ViewModifier {
+    let enabled: Bool
+    @ViewBuilder func body(content: Content) -> some View {
+        if enabled {
+            content.keyboardShortcut(.escape, modifiers: [])
+        } else {
+            content
+        }
     }
 }
 

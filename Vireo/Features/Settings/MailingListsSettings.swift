@@ -493,6 +493,14 @@ private struct MailingListDetail: View {
     let list: MailingList
     var onImport: () -> Void
     @State private var newAddress = ""
+    /// The name box beside the address one. A member is a name AND an address,
+    /// and the field only ever offered the second — so putting a name on
+    /// someone meant knowing to type "Jane Doe jane@example.com" into a box
+    /// labelled for an address (owner, 2026-09-19).
+    @State private var newName = ""
+    /// The member being edited, by its ORIGINAL address — the edit may change
+    /// the address itself, so the row can't be found by the field's contents.
+    @State private var editingAddress: String?
     @State private var addError: String?
     @State private var suggestions: [Contact] = []
     @State private var highlighted = 0
@@ -566,11 +574,21 @@ private struct MailingListDetail: View {
             }
             Divider()
             HStack(spacing: 8) {
-                TextField("Add a name or email address\u{2026}", text: $newAddress)
+                TextField(text: $newName, prompt: Text("Name (optional)")) { Text("Name") }
+                    .labelsHidden()
+                    .textFieldStyle(.roundedBorder)
+                    .frame(minWidth: 110, idealWidth: 150, maxWidth: 170)
+                    .onSubmit(acceptCurrent)
+                TextField(text: $newAddress, prompt: Text("name@example.com")) { Text("Email") }
+                    .labelsHidden()
                     .textFieldStyle(.roundedBorder)
                     .onSubmit(acceptCurrent)
                     .onChange(of: newAddress) { _, text in
                         addError = nil
+                        // No suggestions while correcting a row: the dropdown
+                        // exists to find someone NEW, and offering to swap in a
+                        // different person mid-edit is the opposite of the job.
+                        guard editingAddress == nil else { suggestions = []; return }
                         suggestions = MailingListsSettings.memberSuggestions(
                             text, contacts: contactStore.contacts, existing: members)
                         highlighted = 0
@@ -587,7 +605,10 @@ private struct MailingListDetail: View {
                         guard !suggestions.isEmpty else { return .ignored }
                         suggestions = []; return .handled
                     }
-                Button("Add") { acceptCurrent() }
+                if editingAddress != nil {
+                    Button("Cancel") { clearEntry() }
+                }
+                Button(editingAddress == nil ? "Add" : "Save") { acceptCurrent() }
                     .disabled(newAddress.trimmingCharacters(in: .whitespaces).isEmpty)
             }
             .padding(.horizontal, 16).padding(.vertical, 10)
@@ -637,6 +658,20 @@ private struct MailingListDetail: View {
     /// Return/Add: the highlighted suggestion when the dropdown is up, else
     /// whatever was typed (the composer's acceptCurrent contract).
     private func acceptCurrent() {
+        // Editing an existing row commits what's in the boxes, full stop:
+        // suggestions are for finding someone new, and swapping in a
+        // fuzzy match here would silently replace the person being corrected.
+        if editingAddress != nil { addTyped(); return }
+        // A complete address wins over the highlighted suggestion. The matcher
+        // is a fuzzy subsequence over every harvested contact, so a short or
+        // unlucky string can surface someone unrelated at index 0 — and
+        // committing THAT when the user has typed a whole address puts the
+        // wrong person on the list. Arrowing to a suggestion is still explicit
+        // and still wins (highlighted != 0).
+        if case .member = MailingListMemberEntry.parse(newAddress), highlighted == 0 {
+            addTyped()
+            return
+        }
         if !suggestions.isEmpty, suggestions.indices.contains(highlighted) {
             accept(suggestions[highlighted])
         } else {
@@ -645,17 +680,48 @@ private struct MailingListDetail: View {
     }
 
     private func accept(_ contact: Contact) {
-        store.addMembers([EmailAddress(name: contact.name, address: contact.address)], to: list.id)
-        newAddress = ""
-        suggestions = []
+        add(EmailAddress(name: contact.name, address: contact.address))
+    }
+
+    /// The ONE place a member is added, so every path reports the same way.
+    ///
+    /// `addMembers` returns what it did, and before 0.0.81 every caller threw
+    /// that away and cleared the field regardless — so adding someone already
+    /// on the list looked exactly like success: the text vanished and nothing
+    /// appeared (owner report, 2026-09-18, on a 20-person list where the
+    /// existing row was far off screen). A no-op now says so and KEEPS the
+    /// text, so it can be corrected rather than retyped.
+    private func clearEntry() {
+        newName = ""; newAddress = ""; editingAddress = nil; addError = nil; suggestions = []
+    }
+
+    /// Load a member into the entry row for correction. The ORIGINAL address is
+    /// remembered separately — the edit may change it.
+    private func beginEdit(_ member: EmailAddress) {
+        editingAddress = member.address
+        newName = member.name ?? ""
+        newAddress = member.address
         addError = nil
+        suggestions = []
+    }
+
+    private func add(_ member: EmailAddress) {
+        let result = store.addMembers([member], to: list.id)
+        guard result.added > 0 || result.updated > 0 else {
+            addError = "\(member.address) is already on this list."
+            suggestions = []
+            return
+        }
+        clearEntry()
     }
 
     private func memberRow(_ member: EmailAddress) -> some View {
-        // No onTap — a member row isn't clickable, so HoverRow gives it the
-        // hover background without the pointing hand; the remove button rides
-        // the hover-revealed trailing slot.
-        HoverRow {
+        // Clicking a row loads it into the entry boxes for correction (0.0.81).
+        // It used to be inert — "when I click on a name in a mailing list, I
+        // cannot edit it" (owner, 2026-09-19) — which left a typo'd address or
+        // a missing name with no way back short of removing the person and
+        // adding them again, losing their place in the roster.
+        HoverRow(onTap: { beginEdit(member) }) {
             HStack(spacing: 8) {
                 Image(systemName: "person.crop.circle").foregroundStyle(.secondary)
                 if let name = member.name {
@@ -666,31 +732,65 @@ private struct MailingListDetail: View {
                 }
             }
         } trailing: {
-            Button {
-                store.removeMember(member.address, from: list.id)
-            } label: {
-                Image(systemName: "minus.circle").foregroundStyle(.secondary)
+            HStack(spacing: 4) {
+                Button { beginEdit(member) } label: {
+                    Image(systemName: "pencil").foregroundStyle(.secondary)
+                }
+                .buttonStyle(.plain)
+                .onContinuousHover { phase in
+                    if case .active = phase { NSCursor.pointingHand.set() } else { NSCursor.arrow.set() }
+                }
+                .help("Edit this person")
+                Button {
+                    if editingAddress == member.address { clearEntry() }
+                    store.removeMember(member.address, from: list.id)
+                } label: {
+                    Image(systemName: "minus.circle").foregroundStyle(.secondary)
+                }
+                .buttonStyle(.plain)
+                .onContinuousHover { phase in
+                    if case .active = phase { NSCursor.pointingHand.set() } else { NSCursor.arrow.set() }
+                }
+                .help("Remove from this list")
             }
-            .buttonStyle(.plain)
-            .onContinuousHover { phase in
-                if case .active = phase { NSCursor.pointingHand.set() } else { NSCursor.arrow.set() }
-            }
-            .help("Remove from this list")
         }
         .contextMenu {
-            Button("Remove from List") { store.removeMember(member.address, from: list.id) }
+            Button("Edit\u{2026}") { beginEdit(member) }
+            Button("Remove from List") {
+                if editingAddress == member.address { clearEntry() }
+                store.removeMember(member.address, from: list.id)
+            }
         }
     }
 
     private func addTyped() {
-        let parsed = EmailAddress.parse(newAddress)
-        guard EmailAddress.isValidShape(parsed.address) else {
-            addError = "\u{201C}\(newAddress)\u{201D} doesn\u{2019}t look like an email address."
-            return
+        // Both boxes, one grammar: the address box still accepts "Jane Doe
+        // jane@example.com" on its own (paste from anywhere), and a name typed
+        // in its own box joins it the same way.
+        let combined = [newName, newAddress]
+            .map { $0.trimmingCharacters(in: .whitespaces) }
+            .filter { !$0.isEmpty }
+            .joined(separator: " ")
+        switch MailingListMemberEntry.parse(combined) {
+        case .member(let member):
+            addError = nil
+            if let original = editingAddress {
+                guard store.updateMember(original, to: member, in: list.id) else {
+                    addError = "\(member.address) is already on this list."
+                    return
+                }
+                clearEntry()
+                return
+            }
+            add(member)
+        case .missingAddress:
+            // The person may not be in your mail at all — that's exactly the
+            // case this field exists for, so name the syntax rather than
+            // just refusing.
+            addError = "Add an email address too \u{2014} like \u{201C}Jane Doe jane@example.com\u{201D}."
+        case .malformed(let address):
+            addError = "\u{201C}\(address)\u{201D} doesn\u{2019}t look like an email address."
         }
-        addError = nil
-        store.addMembers([parsed], to: list.id)
-        newAddress = ""
     }
 }
 

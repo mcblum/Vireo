@@ -284,3 +284,17 @@ flake.
   Production stays on the fire-and-forget `loadFolders` (never block on a
   scan); a test asserting on role-derived paths (trash/junk/sent) awaits this
   against a temp maildir instead of polling for the async warm to land.
+
+## Known flaky tests
+
+- **`FreshArrivalMarkerTests.test_arrivalFires_thenRetagStormCannotImpersonateArrivals`**
+  (observed 2026-09-19, during 0.0.81). Fails roughly 2 runs in 10 of the FULL
+  suite — `stillFresh` comes back 1 instead of 0, so the assertions about the
+  fresh marker and the retag storm both go — and passes every time the class is
+  run alone. The class is properly isolated (its own support dir, maildir and
+  vault), so the interference is most likely timing around notmuch's database
+  revision and `lastmod` while the rest of the suite keeps the binary busy.
+  Not yet diagnosed, and NOT caused by 0.0.81's changes: it first appeared in a
+  run whose only new code was compose HTML mode, which touches nothing in the
+  workflow/arrival path. If CI goes red on this one alone, re-run before
+  investigating the branch.

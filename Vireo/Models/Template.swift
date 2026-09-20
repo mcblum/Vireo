@@ -31,7 +31,19 @@ struct Template: Identifiable, Hashable {
     var cc: String?
     /// Rich body — NOT part of the Codable form. Loaded from `TemplateStore`
     /// after the metadata decodes; empty until then (tolerant of a missing file).
+    /// Empty and unused on an HTML template (see `isHTML`).
     var body: NSAttributedString = NSAttributedString()
+    /// HTML TEMPLATE (0.0.81): raw markup for a designed email the compose
+    /// vocabulary can't express — a file exported from a mail designer, or
+    /// hand-written. Metadata-only flag here; the markup itself rides beside
+    /// the rich bodies in `TemplateStore` as a `.html` file.
+    ///
+    /// An HTML template REPLACES a draft's body rather than splicing at the
+    /// caret: a designed email is a whole document, not a snippet.
+    var isHTML: Bool = false
+    /// The markup, loaded from `TemplateStore` like `body`. Nil on a rich
+    /// template and until the store has read it.
+    var htmlBody: String?
 
     /// The slash-menu keywords derived from the name: lowercase alphanumeric
     /// tokens ("Intro Call" → ["intro", "call"]). The slash query matcher is
@@ -52,7 +64,7 @@ extension Template: Codable {
     // Only the metadata round-trips through config.json; the body is loaded
     // separately from its keyed-archive file. subject/folder decode
     // tolerantly — templates saved before they existed keep loading.
-    enum CodingKeys: String, CodingKey { case id, name, subject, folder, trigger, to, cc }
+    enum CodingKeys: String, CodingKey { case id, name, subject, folder, trigger, to, cc, isHTML }
 
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -63,6 +75,8 @@ extension Template: Codable {
         trigger = try c.decodeIfPresent(String.self, forKey: .trigger)
         to = try c.decodeIfPresent(String.self, forKey: .to)
         cc = try c.decodeIfPresent(String.self, forKey: .cc)
+        // Tolerant: every template saved before 0.0.81 is a rich one.
+        isHTML = try c.decodeIfPresent(Bool.self, forKey: .isHTML) ?? false
         body = NSAttributedString()
     }
 
@@ -75,5 +89,6 @@ extension Template: Codable {
         try c.encodeIfPresent(trigger, forKey: .trigger)
         try c.encodeIfPresent(to, forKey: .to)
         try c.encodeIfPresent(cc, forKey: .cc)
+        if isHTML { try c.encode(true, forKey: .isHTML) }
     }
 }

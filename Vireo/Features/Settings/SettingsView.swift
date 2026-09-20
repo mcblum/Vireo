@@ -6,6 +6,7 @@ struct SettingsView: View {
     enum Tab: String, CaseIterable, Identifiable {
         case accounts = "Accounts", servers = "Servers", signatures = "Signatures"
         case templates = "Templates", mailingLists = "Mailing Lists"
+        case contacts = "Contacts"
         case appearance = "Appearance", updates = "Updates"
         case spam = "Spam", subscriptions = "Subscriptions"
         case assistant = "AI Assistant", workflows = "Workflows"
@@ -21,6 +22,7 @@ struct SettingsView: View {
             case .signatures:    "signature"
             case .templates:     "doc.text"
             case .mailingLists:  "person.3"
+            case .contacts:      "person.crop.circle"
             case .appearance:    "circle.lefthalf.filled"
             case .updates:       "arrow.down.circle"
             case .spam:          "hand.raised"
@@ -40,7 +42,7 @@ struct SettingsView: View {
         static let sections: [(title: String, tabs: [Tab])] = [
             ("App",                     [.appearance, .updates]),
             ("Mail",                    [.accounts, .servers]),
-            ("Composing",               [.signatures, .templates, .mailingLists]),
+            ("Composing",               [.signatures, .templates, .mailingLists, .contacts]),
             ("Filtering",               [.spam, .subscriptions, .assistant, .workflows]),
             ("Notifications & Access",  [.notifications, .mcp]),
             ("Backups",                 [.backups]),
@@ -92,6 +94,7 @@ struct SettingsView: View {
         case .signatures: SignaturesSettings()
         case .templates:  TemplatesSettings()
         case .mailingLists: MailingListsSettings(store: state.mailingLists)
+        case .contacts: ContactsSettings()
         case .appearance: AppearanceSettings(viewMemory: state.readerViewMemory)
         case .updates:    UpdatesSettings()
         case .spam:      SpamSettings(openAssistant: { tab = .assistant })

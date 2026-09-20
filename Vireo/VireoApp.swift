@@ -146,6 +146,7 @@ struct VireoApp: App {
                 Divider()
                 InsertTemplateMenu(state: state)
                 AddMailingListMenu(state: state, lists: state.mailingLists)
+                EditAsHTMLButton(state: state)
             }
             // Settings / About / Check for Updates, bundled into ONE Commands
             // node: the .commands result builder tops out at 10 elements, and
@@ -389,6 +390,23 @@ private struct InsertTemplateMenu: View {
         }
         .disabled(state.templates.isEmpty ||
                   (state.composeDraft == nil && state.windowedDrafts.isEmpty))
+    }
+}
+
+/// Message ▸ Edit as HTML (0.0.81): hands the open draft's body to the
+/// source/preview editor, for a designed message the compose vocabulary can't
+/// express. Routes like Insert Template — the composer in the KEY window
+/// consumes the token. Absent while a draft is already in HTML mode: that
+/// editor carries its own way back.
+private struct EditAsHTMLButton: View {
+    @ObservedObject var state: AppState
+    private var openDraftIsHTML: Bool {
+        (state.composeDraft?.isHTMLMode ?? false)
+            || state.windowedDrafts.values.contains { $0.isHTMLMode }
+    }
+    var body: some View {
+        Button("Edit as HTML") { state.requestedEditAsHTMLToken = UUID() }
+            .disabled((state.composeDraft == nil && state.windowedDrafts.isEmpty) || openDraftIsHTML)
     }
 }
 
@@ -1074,8 +1092,13 @@ struct RootView: View {
             // modifier: hiding the toolbar here re-measures the titlebar, and
             // the splash doesn't care (it covers the window) while compose
             // does — the UI shifted up and the traffic lights vanished. It
-            // suppresses the NSToolbar directly instead; see
-            // WindowToolbarSuppressor, mounted on SidebarView.
+            // hides the toolbar's item VIEWS instead, which leaves the
+            // titlebar's height alone; see WindowToolbarItemHider, mounted on
+            // SidebarView. The sidebar toggle needs nothing extra here: it is
+            // itself an NSToolbarItem with a view
+            // (com.apple.SwiftUI.navigationSplitView.toggleSidebar), so the
+            // hider already covers it — `.toolbar(removing: .sidebarToggle)`
+            // while composing is what made the band resize (see that file).
             .toolbar(state.showLaunchOverlay ? .hidden : .automatic, for: .windowToolbar)
             .sheet(isPresented: $state.presentAddAccount) {
                 AccountForm(original: Account(
@@ -1110,7 +1133,7 @@ struct RootView: View {
                     // it — remove it while the splash OR the onboarding wizard
                     // covers the window (field reports: a lone toggle floating
                     // over both).
-                    .toolbar(removing: state.showLaunchOverlay || state.showOnboarding || composeIsUp ? .sidebarToggle : nil)
+                    .toolbar(removing: state.showLaunchOverlay || state.showOnboarding ? .sidebarToggle : nil)
             } detail: {
                 ContentUnavailableView {
                     Label("No mail accounts", systemImage: "tray")
@@ -1131,7 +1154,7 @@ struct RootView: View {
             NavigationSplitView(columnVisibility: columnVisibility) {
                 SidebarView()
                     .navigationSplitViewColumnWidth(min: WindowFloors.sidebar, ideal: clampedSidebarWidth, max: 380)
-                    .toolbar(removing: state.showLaunchOverlay || state.showOnboarding || composeIsUp ? .sidebarToggle : nil)
+                    .toolbar(removing: state.showLaunchOverlay || state.showOnboarding ? .sidebarToggle : nil)
             } detail: {
                 stackedDetail
                     .navigationSplitViewColumnWidth(min: WindowFloors.readerRoom,
@@ -1146,7 +1169,7 @@ struct RootView: View {
                     // it — remove it while the splash OR the onboarding wizard
                     // covers the window (field reports: a lone toggle floating
                     // over both).
-                    .toolbar(removing: state.showLaunchOverlay || state.showOnboarding || composeIsUp ? .sidebarToggle : nil)
+                    .toolbar(removing: state.showLaunchOverlay || state.showOnboarding ? .sidebarToggle : nil)
             } content: {
                 MessageListView()
                     // Clamp the stored width into the column's real bounds: a corrupt/
@@ -1180,12 +1203,6 @@ struct RootView: View {
     /// The list's footer inputs, published up by MessageListView so the
     /// SyncFooter can render at the WINDOW bottom in this layout (the
     /// status-bar position every bottom-preview client uses).
-    /// A compose draft is up, so its panel covers the window. The split
-    /// view's sidebar toggle rides the titlebar OUTSIDE the window toolbar, so
-    /// it needs removing separately from the NSToolbar suppression that
-    /// WindowToolbarSuppressor handles.
-    private var composeIsUp: Bool { state.composeDraft != nil }
-
     @State private var listFooter: ListFooterPreference?
 
     @ViewBuilder private var stackedDetail: some View {

@@ -70,6 +70,32 @@ actor SystemContacts {
         return out
     }
 
+    /// Everyone in the macOS address book who has an email address, as
+    /// name+address pairs — the autocomplete's third source (0.0.81). One
+    /// entry per address, so a person with work and home addresses is offered
+    /// under both.
+    ///
+    /// Like `allEmails`, enumerates ONLY when access is already granted, so
+    /// nothing here can trigger a permission prompt on its own — the prompt is
+    /// Settings' business (`ensureAccess`), not a side effect of typing.
+    func allPeople() async -> [(name: String?, address: String)] {
+        guard CNContactStore.authorizationStatus(for: .contacts) == .authorized else { return [] }
+        let request = CNContactFetchRequest(keysToFetch: [
+            CNContactGivenNameKey, CNContactFamilyNameKey, CNContactEmailAddressesKey,
+        ].map { $0 as CNKeyDescriptor })
+        var out: [(name: String?, address: String)] = []
+        try? store.enumerateContacts(with: request) { contact, _ in
+            let full = [contact.givenName, contact.familyName]
+                .filter { !$0.isEmpty }.joined(separator: " ")
+            for e in contact.emailAddresses {
+                let a = (e.value as String).trimmingCharacters(in: .whitespaces)
+                guard !a.isEmpty else { continue }
+                out.append((name: full.isEmpty ? nil : full, address: a))
+            }
+        }
+        return out
+    }
+
     /// Create a new address-book contact (card "Add to Contacts" action).
     /// Returns the new identifier, or nil if access/save failed.
     func add(name: String?, email: String) async -> String? {

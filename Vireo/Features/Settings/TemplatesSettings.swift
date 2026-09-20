@@ -136,6 +136,7 @@ struct TemplatesSettings: View {
             // DESIGN.md context-menu rule; owner ask 2026-07-31).
             .contextMenu {
                 Button("New Template") { addTemplate() }
+                Button("New HTML Template") { addHTMLTemplate() }
                 Button("New Folder…") { newFolderText = ""; creatingEmptyFolder = true }
             }
             Divider()
@@ -145,7 +146,19 @@ struct TemplatesSettings: View {
                 }
                 .controlSize(.small)
                 Spacer()
-                Button { addTemplate() } label: { Label("New Template", systemImage: "plus") }
+                Menu {
+                    Button("New Template") { addTemplate() }
+                    // The designed-email escape hatch (0.0.81): raw markup,
+                    // edited as source beside a live preview, inserted as the
+                    // whole body rather than spliced at the caret.
+                    Button("New HTML Template") { addHTMLTemplate() }
+                } label: {
+                    Label("New Template", systemImage: "plus")
+                } primaryAction: {
+                    addTemplate()
+                }
+                .menuStyle(.button)
+                .fixedSize()
             }
             .padding(.horizontal, 12).padding(.vertical, 10)
         }
@@ -270,6 +283,10 @@ struct TemplatesSettings: View {
     }
 
     // MARK: - Intents
+
+    private func addHTMLTemplate() {
+        selectedID = state.addHTMLTemplate().id
+    }
 
     private func addTemplate() {
         selectedID = state.addTemplate().id
@@ -464,6 +481,9 @@ private struct TemplateEditor: View {
         // Both StateObjects capture the SAME instance (the .id on the editor
         // recreates both when the selection moves to another template).
         let draft = ComposeDraft(body: initialBody)
+        // An HTML template edits markup instead: the same scratch draft in
+        // HTML mode, so HTMLSourceEditor works here unchanged.
+        if template.isHTML { draft.htmlBody = template.htmlBody ?? "" }
         _draft = StateObject(wrappedValue: draft)
         _controller = StateObject(wrappedValue: RichTextController(draft: draft))
         _subjectText = State(initialValue: template.subject ?? "")
@@ -528,6 +548,9 @@ private struct TemplateEditor: View {
             // (Apply already cleared it before rewriting, so this only fires
             // for real typing while the panel is open).
             if editingToken != nil { closeBuilder() }
+        }
+        .onReceive(draft.$htmlBody.dropFirst().compactMap { $0 }) {
+            state.updateTemplateHTML(template.id, html: $0)
         }
         .onChange(of: subjectText) { scheduleMetaSave() }
         .onChange(of: triggerText) { scheduleMetaSave() }
@@ -601,6 +624,11 @@ private struct TemplateEditor: View {
             }
             .padding(.horizontal, 14).padding(.vertical, 6)
             Divider()
+            if template.isHTML {
+                // Markup has no format vocabulary and no caret to insert a
+                // variable at — the source/preview pair is the whole editor.
+                HTMLSourceEditor(draft: draft)
+            } else {
             FormatBar(controller: controller)
             Divider()
             ZStack(alignment: .topLeading) {
@@ -616,6 +644,7 @@ private struct TemplateEditor: View {
                 }
                 SlashCommandMenu(controller: controller)
                 LinkEntryField(controller: controller)
+            }
             }
         }
         .frame(maxWidth: .infinity)

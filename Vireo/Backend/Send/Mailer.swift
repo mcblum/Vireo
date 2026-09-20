@@ -107,7 +107,10 @@ actor Mailer {
         }
         headers.append("MIME-Version: 1.0")
 
-        let htmlDoc = "<!DOCTYPE html><html><body>\(m.html)</body></html>"
+        // A fragment gets the wrapper; a body that is already a complete
+        // document (an HTML-mode draft from a designed template) is passed
+        // through so its own <head>/<style> survives. See OutgoingHTMLDocument.
+        let htmlDoc = OutgoingHTMLDocument.document(for: m.html)
         // Innermost: the text body (plain + html alternatives, plus the
         // iCalendar part when this message carries one — an RSVP's METHOD:REPLY.
         // base64 keeps the ICS's required CRLF line endings intact on the wire).

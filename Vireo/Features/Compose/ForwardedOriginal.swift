@@ -79,6 +79,19 @@ struct ForwardedOriginal: Codable, Hashable {
 /// save so the saved draft and the sent message can never disagree.
 enum OutgoingContent {
     static func assemble(from draft: ComposeDraft) -> (html: String, plain: String, inline: [Mailer.Outgoing.Inline]) {
+        // HTML MODE (0.0.81): the body IS the message. It goes out verbatim —
+        // no serializer, no wrapper here (Mailer's OutgoingHTMLDocument decides
+        // that), and no quote/forward furniture appended: a designed email is a
+        // complete document, and splicing an attribution block after </html>
+        // produces markup no client renders the way the author saw it. HTML
+        // mode is for composing, not for replying.
+        //
+        // The text/plain alternative is extracted from the same HTML, so a
+        // plain-text reader still gets the words (HTMLSanitizer.plainText is
+        // the same SwiftSoup pass replies use for quoting).
+        if let html = draft.htmlBody {
+            return (html, HTMLSanitizer.plainText(from: html), [])
+        }
         let (editorHTML, editorInline) = RichTextSerializer.htmlWithInline(
             from: draft.body, preservingImageMetadata: draft.preserveImageMetadata)
         var inline = editorInline.map { Mailer.Outgoing.Inline(cid: $0.cid, mimeType: $0.mimeType, data: $0.data) }

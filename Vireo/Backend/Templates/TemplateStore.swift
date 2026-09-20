@@ -26,6 +26,7 @@ struct TemplateStore {
         // custom attribute values ride) — one codec, one fidelity guarantee.
         guard let data = DraftStore.encodeBody(body) else { return }
         try? data.write(to: url(id), options: .atomic)
+        try? FileManager.default.removeItem(at: htmlURL(id))
     }
 
     /// nil when the file is missing or unreadable — callers fall back to an
@@ -35,7 +36,30 @@ struct TemplateStore {
         return DraftStore.decodeBody(archive: data, rtf: nil)
     }
 
+    // MARK: - HTML templates (0.0.81)
+
+    /// Markup lives beside the archives as plain UTF-8 — it IS text, and a
+    /// keyed archive would make it unreadable for no gain. A template is
+    /// exactly one of the two: `saveHTML` clears any archive left from a
+    /// rich body, and vice versa, so the flag in config.json and the files on
+    /// disk can never disagree.
+    private func htmlURL(_ id: UUID) -> URL {
+        try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        return directory.appendingPathComponent("\(id.uuidString).html")
+    }
+
+    func saveHTML(_ html: String, for id: UUID) {
+        try? Data(html.utf8).write(to: htmlURL(id), options: .atomic)
+        try? FileManager.default.removeItem(at: url(id))
+    }
+
+    func loadHTML(for id: UUID) -> String? {
+        guard let data = try? Data(contentsOf: htmlURL(id)) else { return nil }
+        return String(decoding: data, as: UTF8.self)
+    }
+
     func deleteBody(for id: UUID) {
         try? FileManager.default.removeItem(at: url(id))
+        try? FileManager.default.removeItem(at: htmlURL(id))
     }
 }

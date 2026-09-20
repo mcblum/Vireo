@@ -155,6 +155,31 @@ final class MailingListStore: ObservableObject {
         replace(list)
     }
 
+    /// Edit one member IN PLACE — name, address, or both — keeping its position
+    /// in the roster (0.0.81). `addMembers` can fill in a missing name but
+    /// can't correct a typo'd address, and removing-then-adding sends the
+    /// person to the bottom of the list.
+    ///
+    /// Returns false when the new address already belongs to someone ELSE on
+    /// this list: the caller says so, rather than silently collapsing two
+    /// people into one row.
+    @discardableResult
+    func updateMember(_ original: String, to member: EmailAddress, in id: UUID) -> Bool {
+        guard var list = list(id: id) else { return false }
+        let oldKey = original.lowercased()
+        let newKey = member.address.lowercased()
+        guard let at = list.members.firstIndex(where: { $0.address.lowercased() == oldKey }) else {
+            return false
+        }
+        if newKey != oldKey, list.members.contains(where: { $0.address.lowercased() == newKey }) {
+            return false
+        }
+        guard list.members[at] != member else { return true }   // nothing to write
+        list.members[at] = member
+        replace(list)
+        return true
+    }
+
     /// Replace a list's autocomplete aliases from the pane's free-text field.
     func setKeywords(_ id: UUID, fromText text: String) {
         guard var list = list(id: id) else { return }

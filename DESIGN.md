@@ -399,6 +399,34 @@ sender's markup. **Original mode always stays on a white canvas** (sender HTML i
 designed for white; darkening it gives dark-on-dark). `MailWebView`'s `prefersDark`
 drives the web view appearance + `color-scheme`; only Reader mode passes it true.
 
+## Contacts
+
+Autocomplete draws on THREE sources, merged by lowercased address into one
+published list (`ContactStore.republish`, 0.0.81) — so a person who is all
+three is one row:
+
+| Source | Where from | Vireo may edit |
+|---|---|---|
+| `.harvested` | `notmuch address` scans of your mail | no (a reflection of your mail) |
+| `.addressBook` | macOS Contacts, via `SystemContacts.allPeople()` | no (the Contacts app owns it) |
+| `.userCreated` | typed into Settings ▸ Contacts | **yes** — `ContactBookStore`, Vireo's own JSON |
+
+- **Name precedence on merge is deliberateness order**: what you typed beats
+  your address book, which beats a mail header. Correspondence history survives
+  regardless (`Contact.merged`), so someone in your address book who also writes
+  to you keeps their rank.
+- **Ranking**: `seenCount` dominates — anyone you have emailed is 100, above
+  every boost — and the source boost only settles ties below that
+  (userCreated 50, addressBook 10, harvested 0).
+- **The address book is never enumerated without existing authorization.** Both
+  `allEmails()` and `allPeople()` check `.authorized` and return empty
+  otherwise, so no scan can trigger a permission prompt; the prompt belongs to
+  the explicit button in Settings ▸ Contacts.
+- **`Contact` has a hand-written `Codable`** so a missing `source` decodes as
+  `.harvested`. The synthesized one ignores property defaults and throws, which
+  would fail the whole `contacts-cache.json` decode and silently kill the
+  warm-start autocomplete every launch.
+
 ## Compose
 
 Constrained, Notion/Obsidian-style: a small format vocabulary
@@ -438,7 +466,41 @@ Constrained, Notion/Obsidian-style: a small format vocabulary
     body preview (`TemplatePreview`, first ~3 lines).
 - **⌘K** → link the selection (or insert the URL), `LinkEntryField.swift`. Links use the
   **brand accent** (`#7c4585` in outbound HTML), never system blue.
+  - **A space ends the link** (`LinkBoundary`, 0.0.81). AppKit rebuilds
+    `typingAttributes` from the character before the caret, so everything typed
+    after a linked run inherited the link — "see example.com now" went out with
+    " now" inside the `<a>` (owner report, 2026-09-18). Whitespace landing at the
+    TRAILING edge of a link drops `.link`/`.foregroundColor`/`.underlineStyle`
+    from itself and from the caret; whitespace INSIDE a link is left alone, so
+    typing a space in "click here" keeps one anchor instead of splitting it.
 - **Markdown shortcuts** (`# `, `## `, `> `, `- `, `1. `, ``` `code` ```) still fire on input.
+
+**HTML mode (0.0.81)** is the escape hatch, and it is deliberately OUTSIDE the
+editor rather than a loosening of it. `ComposeDraft.htmlBody` non-nil means the
+body is raw HTML: `HTMLSourceEditor` replaces the editor stack with the markup
+on the left and a live render on the right, the FormatBar and compose assist
+step aside (both act on the rich body, which HTML mode isn't editing), and
+`OutgoingContent.assemble` ships the markup verbatim with a `plainText`
+alternative extracted from it. The rich `body` is preserved untouched
+underneath.
+
+- **The preview is Original mode, not Reader mode** — raw markup into
+  `MailWebView` with no `reader.css` and no sanitize pass, because the point is
+  to see what a recipient sees. Same protections as the reader's Original:
+  JavaScript off, remote loads blocked by the content rule list until the user
+  presses Load Images (SECURITY.md egress row 10a).
+- **A complete document is passed through** (`OutgoingHTMLDocument`) so a
+  template's own `<head>`/`<style>` survives; fragments keep the wrapper Mailer
+  has always added. Nesting a document inside a second `<html><body>` buries the
+  `<style>` in clients that drop it there.
+- **No quote or forward furniture is appended** in HTML mode. A designed email
+  is a complete document; an attribution block after `</html>` renders
+  unpredictably. HTML mode is for composing, not replying.
+- **Entering** is Message ▸ Edit as HTML (Insert Template's key-window routing),
+  seeded from the serializer's output so you see your own message as markup.
+  **Leaving** reads the HTML back through `RichTextDeserializer` behind a
+  confirm — lossy by construction against the closed vocabulary, worded like the
+  quote-melt's one-way warning.
 
 **Signatures (Settings ▸ Signatures)** are first-class: a library of named RICH
 bodies written in this same constrained editor — never per-account strings.

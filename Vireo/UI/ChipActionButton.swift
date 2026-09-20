@@ -17,10 +17,28 @@ struct ChipActionButton: View {
     let title: String
     let systemImage: String
     var iconOnly = false
+    /// The faint resting box. On by default — it advertises the hit area, which
+    /// is why this component has one at all. Off for a chip that shouldn't
+    /// advertise itself: the compose footer's Discard reads as a button you
+    /// might press by accident when it carries a pill next to Send (owner,
+    /// 2026-09-19). The hover fill is unaffected either way, so the control
+    /// still answers rule #0 the moment a pointer is near it.
+    var showsRestingFill = true
     let action: () -> Void
 
+    /// A disabled chip goes well past the system's own dimming, which on a
+    /// `.plain` button with custom content is barely a change — an off control
+    /// that still reads as live is worse than no control (owner, 2026-09-20).
+    private static let disabledOpacity: Double = 0.35
+
+    /// Reads `.disabled(_:)` applied by ANY ancestor, which is where callers
+    /// put it — the modifier writes this environment value down the tree.
+    @Environment(\.isEnabled) private var isEnabled
     @State private var hovering = false
     @State private var pushedCursor = false
+
+    /// Hover only counts while the control can actually be pressed.
+    private var isHot: Bool { hovering && isEnabled }
 
     var body: some View {
         Button(action: action) {
@@ -35,16 +53,18 @@ struct ChipActionButton: View {
                 }
             }
             .background(RoundedRectangle(cornerRadius: Theme.controlRadius)
-                .fill(hovering ? Color.secondary.opacity(0.18) : Color.secondary.opacity(0.06)))
+                .fill(isHot ? Color.secondary.opacity(0.18)
+                            : Color.secondary.opacity(showsRestingFill ? 0.06 : 0)))
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+        .opacity(isEnabled ? 1 : Self.disabledOpacity)
         .fixedSize()   // labels never wrap/truncate (toolbar rule)
         .help(title)
         .accessibilityLabel(title)
         .onHover { inside in
             withAnimation(.easeInOut(duration: 0.12)) { hovering = inside }
-            if inside {
+            if inside, isEnabled {
                 if !pushedCursor { NSCursor.pointingHand.push(); pushedCursor = true }
             } else if pushedCursor {
                 NSCursor.pop(); pushedCursor = false

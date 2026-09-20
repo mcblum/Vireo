@@ -17,6 +17,17 @@ import AppKit
 /// hit-tests across its width, whatever its items are doing. The compose panel
 /// stays clear of the band instead, by not ignoring the top safe area (see
 /// `composePanel` in VireoApp).
+///
+/// **The sidebar toggle belongs to this mechanism too — do not remove it
+/// separately.** 0.0.80 also passed `composeIsUp` to
+/// `.toolbar(removing: .sidebarToggle)`, on the belief that the toggle rode the
+/// titlebar outside the window toolbar. It does not: it is an ordinary
+/// `NSToolbarItem` (`com.apple.SwiftUI.navigationSplitView.toggleSidebar`) and
+/// it has a view, so the loop below already hides it. Removing it was the
+/// geometry change this type exists to avoid — measured on a window whose
+/// toolbar held only that toggle plus flexible space and a separator, the band
+/// went 52pt → 32pt the moment it left, i.e. the titlebar shrank by 20pt when a
+/// draft opened (owner report, 2026-09-18, the second run at this bug).
 struct WindowToolbarItemHider: NSViewRepresentable {
     /// True while the compose panel owns the window.
     var hidden: Bool

@@ -406,6 +406,7 @@ final class RichTextController: ObservableObject {
     // MARK: - Markdown shortcuts (block-start), run on each text change
 
     func handleTextChange() {
+        closeLinkOnWhitespace()
         applyInlineShortcut()
         applyBlockShortcut()
         // Every edit funnels through one renumber pass, so deleting/pasting whole
@@ -413,6 +414,27 @@ final class RichTextController: ObservableObject {
         if !isMutating, let tv = textView { applyRenumber(around: tv.selectedRange().location) }
         updateSlashState()
         syncToDraft()
+    }
+
+    /// Typing a space at the end of a link ends the link (`LinkBoundary`).
+    /// Without this, AppKit's carry-forward of `typingAttributes` kept every
+    /// following word inside the `<a>` — see LinkBoundary for the why.
+    private func closeLinkOnWhitespace() {
+        guard !isMutating, let tv = textView, let ts = tv.textStorage else { return }
+        let sel = tv.selectedRange()
+        guard sel.length == 0, let range = LinkBoundary.runToClose(in: ts, caret: sel.location) else { return }
+        let block = currentBlock(at: range, in: ts)
+        withEdit(ts, tv) {
+            for key in LinkBoundary.linkAttributes { ts.removeAttribute(key, range: range) }
+            // Put the block's own ink back: removing `.foregroundColor` outright
+            // would fall through to the default, which is wrong in dark mode and
+            // wrong for a quote. Same restore `setBlock` performs.
+            ts.addAttribute(.foregroundColor, value: block.textColor, range: range)
+        }
+        var typing = tv.typingAttributes
+        for key in LinkBoundary.linkAttributes { typing.removeValue(forKey: key) }
+        typing[.foregroundColor] = block.textColor
+        tv.typingAttributes = typing
     }
 
     /// Inline markdown: when a closing delimiter is typed, wrap the run and
