@@ -20,6 +20,13 @@ struct ReleaseNote: Identifiable {
 enum ReleaseNotes {
     static let all: [ReleaseNote] = [
         ReleaseNote(
+            version: "0.0.82",
+            date: "September 2026",
+            headline: "Mail you read somewhere else stops being bold here",
+            changes: [
+                "A message you read on your phone goes read in Vireo now, instead of sitting there bold with the unread count still counting it \u{2014} sometimes for half an hour, until something unrelated happened to shake the list. Vireo had always been told promptly: your phone marks it read, the server records it, and Vireo picks that up within about a minute and files it correctly. What it didn\u{2019}t do was redraw. A message being marked read is the one kind of change that adds nothing and removes nothing, and the part of Vireo that decides whether the screen is worth updating read that as nothing having happened at all. Reading on your phone, on the web, or in another mail app now all clear the bold and the badge on the next sync, without you touching anything.",
+            ]),
+        ReleaseNote(
             version: "0.0.81",
             date: "September 2026",
             headline: "Send a designed email \u{2014} and a composer that stops surprising you",
