@@ -1586,7 +1586,8 @@ final class AppState: ObservableObject {
     /// overlap (notmuch takes a db write lock). Clears the reader cache since new
     /// mail can extend existing threads.
     private func indexNewMail() async {
-        // Quiet pass — `notmuch new` reports nothing added/removed/renamed — skips the
+        // Quiet pass — `notmuch new` reported nothing at all (see
+        // MbsyncRunner.isQuietPass, which pins notmuch's exact wording) — skips the
         // whole refresh cascade: no cache clear, no full list re-query, no sidebar
         // folder rescan + unread recount. Steady-state syncs with no new mail otherwise
         // churned every observer for nothing. On error, assume changed (a spurious

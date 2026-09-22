@@ -367,10 +367,8 @@ actor MbsyncRunner {
     /// on the single-writer lock (a silently lost user action).
     ///
     /// Returns whether the index actually changed, so callers can skip the whole
-    /// UI refresh cascade on a quiet pass. `notmuch new` prints a bare
-    /// "No new mail." when the maildir is untouched; any added/removed/renamed
-    /// report (flag flips are maildir renames) still counts as changed. Unparseable
-    /// output counts as changed — refreshing spuriously is safe, skipping is not.
+    /// UI refresh cascade on a quiet pass. Unparseable output counts as changed —
+    /// refreshing spuriously is safe, skipping is not.
     @discardableResult
     func reindex() async throws -> Bool {
         BundledTools.ensureNotmuchConfig()   // clean installs have none → nothing indexes
@@ -378,9 +376,33 @@ actor MbsyncRunner {
         let result = try await NotmuchWriteGate.shared.withLock {
             try await Subprocess.run(notmuch, ["new"], env: BundledTools.childEnvironment)
         }
-        let out = String(data: result.stdout, encoding: .utf8) ?? ""
-        let quiet = out.contains("No new mail")
-            && !out.contains("Added") && !out.contains("removed") && !out.contains("renamed")
-        return !quiet
+        return !Self.isQuietPass(String(data: result.stdout, encoding: .utf8) ?? "")
+    }
+
+    /// Did `notmuch new` report that nothing at all happened? Pure, so the exact
+    /// wording is pinned by tests instead of by hope (`NotmuchQuietPassTests`).
+    ///
+    /// This is read-state's whole delivery path, and it was broken by ONE WORD.
+    /// Reading a message on a phone sets `\Seen` on the server; mbsync pulls the
+    /// flag by RENAMING the maildir file (`…:2,` → `…:2,S`); notmuch then drops
+    /// the `unread` tag. The only thing `notmuch new` prints for that is:
+    ///
+    ///     No new mail. Detected 1 file rename.
+    ///
+    /// The old check asked for `"renamed"`, which notmuch NEVER emits — its
+    /// vocabulary is "rename"/"renames" (format string ` Detected %d file %s.`).
+    /// So a flag-only pass looked quiet, the refresh cascade was skipped, and the
+    /// list row and unread badges kept showing mail as unread until some
+    /// unrelated change happened to bump them. The intent was right all along —
+    /// the old comment even said "flag flips are maildir renames".
+    ///
+    /// Now keyed on "Detected", which covers both singular and plural and cannot
+    /// drift with the count, plus the two other things a pass can report.
+    nonisolated static func isQuietPass(_ output: String) -> Bool {
+        guard output.contains("No new mail") else { return false }
+        for report in ["Detected", "Added", "Removed"] where output.contains(report) {
+            return false
+        }
+        return true
     }
 }
