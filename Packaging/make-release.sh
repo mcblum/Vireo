@@ -57,25 +57,65 @@ if [ -s "$OAUTH_CLIENT" ] && ! grep -q "YOUR_" "$OAUTH_CLIENT"; then
   fi
 fi
 
+# dSYM prerequisites, checked HERE rather than at upload time. 0.0.81 shipped
+# unsymbolicated because both were absent on the CI runner and the only signal
+# was a warning printed AFTER a 20-minute build+notarize had already succeeded
+# (internal/GLITCHTIP-HANDOFF.md, 2026-09-20). In CI this is now fatal, and fatal
+# in the first seconds: a release that cannot symbolicate is not one to publish
+# silently, and failing fast makes a missing token cost a retry, not a whole cut.
+# Local runs keep warning and proceeding — a hand-cut from a laptop must never be
+# blocked on crash-reporting plumbing.
+if [ -n "${CI:-}" ]; then
+  DSYM_TOKEN="${GLITCHTIP_AUTH_TOKEN:-$(security find-generic-password -a vireo -s glitchtip-token -w 2>/dev/null || true)}"
+  DSYM_MISSING=""
+  command -v sentry-cli >/dev/null || DSYM_MISSING="sentry-cli not on PATH"
+  if [ -z "${DSYM_TOKEN:-}" ]; then
+    DSYM_MISSING="${DSYM_MISSING:+$DSYM_MISSING; }no GlitchTip token (GLITCHTIP_AUTH_TOKEN, or keychain vireo/glitchtip-token)"
+  fi
+  unset DSYM_TOKEN            # never keep the secret in the environment
+  if [ -n "$DSYM_MISSING" ]; then
+    echo "ERROR: [dSYMs] this release could not symbolicate — $DSYM_MISSING" >&2
+    echo "  Crashes from a build published without dSYMs are unreadable, and 0.0.81" >&2
+    echo "  already shipped that way. Provision the runner before releasing:" >&2
+    echo "    internal/GLITCHTIP-HANDOFF.md — the 2026-09-20 correction block" >&2
+    echo "  To cut anyway, accepting unsymbolicated crashes: VIREO_ALLOW_NO_DSYMS=1" >&2
+    if [ "${VIREO_ALLOW_NO_DSYMS:-0}" != "1" ]; then exit 1; fi
+    echo "WARN: proceeding without dSYMs (VIREO_ALLOW_NO_DSYMS=1)." >&2
+  else
+    echo "   [dSYMs] prerequisites OK (sentry-cli + token both present)"
+  fi
+fi
+
 # GlitchTip's uploads volume filling up kills the dSYM upload at the END of the
 # release (2026-07-15: 0.0.44 hit "No space left on device" after build+notarize;
 # DIFs accrue ~300MB/release and GlitchTip never prunes them). Check up front,
 # while there's still time to expand the PVC or prune old DIFs. Needs kubectl
 # access to the k3s cluster; skipped with a soft warning when unreachable.
 GLITCHTIP_MIN_FREE_MB="${GLITCHTIP_MIN_FREE_MB:-1024}"
-UPLOADS_FREE_KB="$(kubectl exec -n glitchtip deploy/glitchtip -- \
-  df -kP /code/uploads 2>/dev/null | awk 'NR==2 {print $4}')" || true
-if [ -n "${UPLOADS_FREE_KB:-}" ] && [ "$UPLOADS_FREE_KB" -eq "$UPLOADS_FREE_KB" ] 2>/dev/null; then
-  UPLOADS_FREE_MB=$((UPLOADS_FREE_KB / 1024))
-  if [ "$UPLOADS_FREE_MB" -lt "$GLITCHTIP_MIN_FREE_MB" ]; then
-    echo "!! [dSYMs] GlitchTip uploads volume: only ${UPLOADS_FREE_MB}MB free (< ${GLITCHTIP_MIN_FREE_MB}MB)." >&2
-    echo "   The dSYM upload will likely fail ENOSPC and crashes on this build will NOT" >&2
-    echo "   symbolicate. Expand glitchtip-uploads-pvc or prune old DIFs first. Release continues." >&2
-  else
-    echo "   [dSYMs] GlitchTip uploads volume OK (${UPLOADS_FREE_MB}MB free)"
-  fi
+if ! command -v kubectl >/dev/null; then
+  # Say what is actually true. "kubectl unreachable?" read like a transient blip
+  # worth chasing; on a host with no kubectl at all this check can NEVER run, and
+  # the CI runner VM is exactly that host (vireo-ci has no kubectl — verified
+  # 2026-09-20), so it fired on every single CI release and meant nothing.
+  echo "   [dSYMs] uploads free-space preflight: SKIPPED, no kubectl on this host (expected in CI)."
+  echo "   [dSYMs] A full uploads volume would surface as an ENOSPC at upload time instead."
 else
-  echo "WARN: could not check GlitchTip uploads free space (kubectl unreachable?) — check skipped." >&2
+  UPLOADS_FREE_KB="$(kubectl exec -n glitchtip deploy/glitchtip -- \
+    df -kP /code/uploads 2>/dev/null | awk 'NR==2 {print $4}')" || true
+  if [ -n "${UPLOADS_FREE_KB:-}" ] && [ "$UPLOADS_FREE_KB" -eq "$UPLOADS_FREE_KB" ] 2>/dev/null; then
+    UPLOADS_FREE_MB=$((UPLOADS_FREE_KB / 1024))
+    if [ "$UPLOADS_FREE_MB" -lt "$GLITCHTIP_MIN_FREE_MB" ]; then
+      echo "!! [dSYMs] GlitchTip uploads volume: only ${UPLOADS_FREE_MB}MB free (< ${GLITCHTIP_MIN_FREE_MB}MB)." >&2
+      echo "   The dSYM upload will likely fail ENOSPC and crashes on this build will NOT" >&2
+      echo "   symbolicate. Expand glitchtip-uploads-pvc or prune old DIFs first. Release continues." >&2
+    else
+      echo "   [dSYMs] GlitchTip uploads volume OK (${UPLOADS_FREE_MB}MB free)"
+    fi
+  else
+    # kubectl IS here, so this one really is a cluster/credentials problem.
+    echo "WARN: kubectl is installed but the GlitchTip uploads check returned nothing" >&2
+    echo "      (cluster unreachable, or no access to deploy/glitchtip) — check skipped." >&2
+  fi
 fi
 
 echo "==> [1/5] Regenerate project + build Release"
@@ -152,6 +192,16 @@ if ! command -v sentry-cli >/dev/null || [ -z "${GLITCHTIP_AUTH_TOKEN:-}" ]; the
   # used to be swallowed so nobody noticed dSYMs stopped uploading (0.0.33 shipped
   # blind — GlitchTip only had 0.0.28's). Warn hard; the release still proceeds.
   echo "!! [dSYMs] NOT UPLOADED — $( command -v sentry-cli >/dev/null || echo 'sentry-cli missing; ' )${GLITCHTIP_AUTH_TOKEN:+}$( [ -z "${GLITCHTIP_AUTH_TOKEN:-}" ] && echo 'glitchtip-token missing; ')crashes on this build will NOT symbolicate." >&2
+  # Both prerequisites are absent on the CI runner VM, so every pipeline-cut
+  # release lands unsymbolicated (0.0.81 did). Provisioning steps, and why this
+  # is not fixed in the script: internal/GLITCHTIP-HANDOFF.md, the 2026-09-20
+  # correction block at the top.
+  # An `if`, not `[ … ] && echo`: a trailing false AND-list would leave this
+  # branch with status 1, which is a `set -e` trip wire waiting for someone to
+  # add a line after it.
+  if [ -n "${CI:-}" ]; then
+    echo "   This is a RUNNER PROVISIONING gap — see internal/GLITCHTIP-HANDOFF.md (2026-09-20)." >&2
+  fi
 elif [ "$DSYM_COUNT" = "0" ]; then
   echo "!! [dSYMs] No .dSYM found under $DSYM_ROOT — the Release build emitted no debug symbols" >&2
   echo "   (check DEBUG_INFORMATION_FORMAT=dwarf-with-dsym). Crashes will NOT symbolicate. Release continues." >&2

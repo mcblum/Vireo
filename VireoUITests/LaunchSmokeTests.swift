@@ -24,4 +24,25 @@ final class LaunchSmokeTests: VireoUITestCase {
         // Full readiness (splash cleared, Add Account clickable).
         waitForEmptyStateReady()
     }
+
+    /// A fresh launch must show the main window with nothing on top of it.
+    ///
+    /// This guards a leak that once failed the whole suite: `SettingsSmokeTests`
+    /// ended with Settings open, tearDown killed the app with it showing, and the
+    /// next launch came up with a real Settings window (92,48,840,640) covering
+    /// the empty state's "Add Account" at (570,445) — so the button `exists` and
+    /// is never `isHittable`. The chain fed itself across runs and CI jobs.
+    ///
+    /// Deliberately uses `launchAppWithoutWindowCleanup()`: `launchApp()` closes
+    /// such a window defensively, so testing through it would hide the very thing
+    /// this asserts. See TESTING.md ▸ "RESOLVED: a Settings window covering the
+    /// empty state".
+    func testFreshLaunchHasNothingOverTheMainWindow() throws {
+        let a = launchAppWithoutWindowCleanup()
+        XCTAssertFalse(settingsWindowIsOnScreen(a), """
+            a Settings window is on screen after a fresh launch, with nothing having \
+            opened it. It covers the main window's empty-state CTA. Whole-app tree:
+            \(a.debugDescription)
+            """)
+    }
 }

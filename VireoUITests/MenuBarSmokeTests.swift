@@ -44,9 +44,13 @@ final class MenuBarSmokeTests: VireoUITestCase {
         closeMenus()
 
         // Help menu — the custom, working entries, and NOT the synthesized
-        // "Vireo Help" (which opened a non-existent help book).
+        // "Vireo Help" (which opened a non-existent help book). "Setup Wizard…"
+        // was "Setup Assistant…" until 0.0.26 (renamed because it kept being
+        // mistaken for the AI assistant); the app's own --smoke list moved, this
+        // one didn't, and nothing noticed for 55 releases because this suite is
+        // manual-only. Keep the two lists in step: Vireo/App/SmokeTest.swift.
         let help = openMenu("Help")
-        for title in ["What's New in Vireo", "Setup Assistant…", "Report an Issue…"] {
+        for title in ["What's New in Vireo", "Setup Wizard…", "Report an Issue…"] {
             XCTAssertTrue(help.menuItems[title].waitForExistence(timeout: 5),
                           "Help ▸ \(title) missing")
         }

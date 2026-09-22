@@ -78,7 +78,8 @@ suite, ad-hoc signed) and **clean-install-smoke** (build Release, stage the
 bundled helpers, assert the app is self-contained in a Homebrew-free env).
 Deliberately absent: the Docker integration suite (no Docker on the runner —
 those tests self-skip), the XCUITest ui-smoke suite (steals the desktop; run it
-by hand), and release signing (signing secrets aren't on the runner).
+by hand — and see "This suite drifts" below for what that costs), and release
+signing (signing secrets aren't on the runner).
 
 **The runner** is a Tart VM (cirruslabs `macos-sequoia-xcode`, tag `macos`,
 registered to starfish as a shared instance runner) on a Mac. It stays on
@@ -213,6 +214,74 @@ Conventions and traps (each one cost a debugging round):
 > `.gitlab-ci.yml` keeps a **manual-trigger** `ui-smoke` job for running it
 > on-demand; otherwise run `scripts/ui-smoke.sh` on a spare Mac/VM yourself.
 
+> **⚠️ Never run `scripts/ui-smoke.sh` on your own working Mac, and never let an
+> agent run it for you.** Play the manual `ui-smoke` job on a branch pipeline
+> instead — it is the same suite on a machine nobody is looking at:
+>
+> ```bash
+> export T=$(security find-generic-password -a vireo -s gitlab-token -w)
+> P=https://starfish.nationalmachine.io/api/v4/projects/vireo%2Fcore
+> curl -s -H "PRIVATE-TOKEN: $T" "$P/pipelines?ref=<branch>" | head   # find the pipeline
+> curl -s -H "PRIVATE-TOKEN: $T" "$P/pipelines/<id>/jobs"             # find the ui-smoke job id
+> curl -s -X POST -H "PRIVATE-TOKEN: $T" "$P/jobs/<job-id>/play"      # run it
+> curl -s -H "PRIVATE-TOKEN: $T" "$P/jobs/<job-id>/trace"             # read the result
+> ```
+
+### This suite drifts, and manual-only is why
+
+**It is the only suite whose expectations rot silently.** Unit tests fail the
+moment the code under them moves; these tests pin things the compiler cannot
+see — user-visible menu titles, pane names, and the **accessibility role** a
+SwiftUI container happens to render as — and every one of those can change in
+an ordinary feature commit without a single test file being touched. Because
+`ui-smoke` is `when: manual`, nothing re-reads them until a human asks.
+
+Measured, not theoretical: the suite was written **2026-07-06** and not edited
+again. Two changes landed *the same day* — the Help item `Setup Assistant…`
+→ `Setup Wizard…`, and the Settings segmented `Picker` → the
+`NavigationSplitView` source list — and both broke it immediately. The next
+real run was **2026-09-20**, at 0.0.81: **3 of 7 tests failing**, on
+expectations that had been wrong for ~55 releases. Two of the three were one
+root cause (the sidebar's AX role moved from radio buttons to outline rows), and
+none of them were a product regression. See
+`internal/ROADMAP.md` → "Accessibility audit" for the VoiceOver-side check this
+suite cannot make on its own.
+
+**So, when you touch UI:** if you rename a menu item, rename or add a Settings
+pane, or swap a container (`Picker` → `List`, `List` → `Table`, …), grep
+`VireoUITests/` for the old string *in the same commit*. The three hand-kept
+lists that pin user-visible strings are:
+
+| List | Pins |
+|------|------|
+| `SettingsSmokeTests.tabs` | every Settings pane, in sidebar order |
+| `MenuBarSmokeTests` (inline) | File / Message / Help menu item titles |
+| `SmokeTest.expectedSettingsPanes` (in-app) | a subset of pane names, structurally |
+
+**Should it run automatically on release branches?** Recommended: yes, and it
+is the only thing that closes the drift window — but it is not done, because
+`when: manual` is a deliberate, documented call (the runner VM is shared, and
+the suite drives its desktop) and flipping it is a runner-policy decision, not
+a test fix. The proposal, when someone takes it:
+
+- Auto-run on `release/*` only (`rules:` → `if: $CI_COMMIT_BRANCH =~ /^release\//`,
+  `when: on_success`), staying `when: manual` on every other ref. One forced
+  read per release cut is enough to stop 55-release drift; running it per push
+  is not worth the desktop.
+- Give it a `resource_group` shared with any other GUI-driving job on that
+  runner, so two desktop-stealing runs can never overlap.
+- Keep `allow_failure: true` until it has been green on two consecutive release
+  cuts, then drop it so it actually gates. Left on `allow_failure` forever it
+  becomes an orange square nobody clicks, which is the current failure mode with
+  extra steps.
+
+**Done, 2026-09-22.** All three landed: `ui-smoke` runs automatically on
+`release/*` and the default branch, `release` lists it in `needs`, and
+`allow_failure` is **false** there — so a red UI suite blocks the release
+instead of decorating it. It stays `when: manual, allow_failure: true` on every
+other ref, where it is an on-demand check rather than a gate. Turned on after
+consecutive green runs (jobs 5281 and 5284).
+
 **Isolation (the whole point):** every test launches the app with
 `VIREO_DATA_DIR` pointing at a fresh per-test path under `/tmp` — zero
 accounts, zero mail, and the developer's real store (`~/Library/Application
@@ -284,6 +353,65 @@ flake.
   Production stays on the fire-and-forget `loadFolders` (never block on a
   scan); a test asserting on role-derived paths (trash/junk/sent) awaits this
   against a temp maildir instead of polling for the async warm to land.
+
+### RESOLVED: a Settings window covering the empty state (the self-feeding leak)
+
+Kept because it cost most of a day and the wrong conclusion is seductive.
+
+**Symptom.** After a launch, a real Settings window — frame `(92, 48, 840, 640)`,
+non-empty and hittable — sat over the main window `(0, 73, 1024, 598)`. The empty
+state's "Add Account" at `(570.5, 445.5)` fell entirely inside it, so the button
+`exists` and was never `isHittable`. Every test that waits for empty-state
+readiness burned its 30s timeout, and nothing in the test had pressed ⌘,.
+
+**Cause.** `SettingsSmokeTests` ended with Settings open, tearDown killed the app
+with it showing, and the next launch came up with it restored in front. The chain
+fed itself — across runs and across CI jobs — which is why it looked immune to
+everything.
+
+**Fixed by** closing Settings at the end of that test (the actual leak), plus
+`VireoUITestCase.closeWindowsOverMainWindow`, which closes such a window at launch
+so one stuck run cannot poison every later one.
+`LaunchSmokeTests.testFreshLaunchHasNothingOverTheMainWindow` keeps the invariant
+under test; it observes the launch state before that cleanup, so the problem
+cannot go quiet again.
+
+**The wrong turn, recorded on purpose.** Window restoration was the first
+hypothesis, and it was "ruled out" because
+`~/Library/Saved Application State/io.nationalmachine.vireo.savedState` did not
+exist on the runner. **That check is unsound: macOS CONSUMES the savedState
+bundle when it restores from it, so looking after the fact proves nothing.**
+The same mistake was made twice — once checking before any quit had happened, once
+after a restore had already eaten the directory. Restoration was most likely the
+mechanism all along. `-NSQuitAlwaysKeepsWindows NO` not helping is genuine
+evidence but not decisive either: SwiftUI `Window(id:)` scene restoration does not
+appear to honour that preference.
+
+What WAS soundly eliminated, and stays eliminated: a stale process (one job
+launched the app 7 times → 7 distinct pids, each terminated), every
+`openWindow(id: "settings")` call site (all user-triggered), scene declaration
+order (the main `WindowGroup` is first in `VireoApp.body`), and an ordered-out
+phantom window (the window reported real geometry AND `isHittable`; an
+ordered-out one reports an empty frame — an `exists`-only check is what made the
+suite briefly report 7/7 red, since SwiftUI builds every `Window` scene's AppKit
+window at launch).
+
+**Lesson for the next person:** when a UI test says an element `exists` but is
+never hittable, dump the whole app's accessibility tree and compare window
+frames. `waitUntilHittable` and `settingsTab` both do this now. The original
+message guessed "launch splash stuck?", which was checkable and wrong —
+`AppState` hard-dismisses the overlay on an 8s timer, so a 30s wait is never the
+splash.
+
+### Isolation leak: `unit-tests` writes the app's REAL preferences
+
+Separate from the above, and worth fixing on its own: the unit suite constructs
+real `AppState` instances, which write to the standard defaults domain and to
+`~/Library/Logs/Vireo/vireo.log` on whatever machine runs them — observed on the
+runner as `inboxAdoptDate`, `inboxAdoptDBUUID`, `sidebarSelection`, and a live
+log. `VIREO_DATA_DIR` does not relocate the defaults domain (see the UI-suite
+note above), so the E2E harness's temp roots do not cover this. On a dev machine
+that means running the unit suite mutates the developer's own Vireo preferences.
 
 ## Known flaky tests
 

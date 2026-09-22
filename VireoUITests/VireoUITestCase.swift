@@ -79,6 +79,19 @@ class VireoUITestCase: XCTestCase {
     /// `terminate()` for relaunch scenarios.
     @discardableResult
     func launchApp() -> XCUIApplication {
+        let a = launchAppWithoutWindowCleanup()
+        dismissWhatsNewIfPresent(a)
+        closeWindowsOverMainWindow(a)
+        return a
+    }
+
+    /// Launch with no post-launch tidying, for the one test that must observe the
+    /// app's real launch state (`LaunchSmokeTests
+    /// .testFreshLaunchHasNothingOverTheMainWindow`). Everything else wants
+    /// `launchApp()`; this exists so the covering-window workaround cannot hide
+    /// the thing it works around.
+    @discardableResult
+    func launchAppWithoutWindowCleanup() -> XCUIApplication {
         let a = XCUIApplication()
         a.launchEnvironment["VIREO_DATA_DIR"] = dataDir.path
         // The app's test-host guard (AppState.startAutoSync): presence of this
@@ -89,14 +102,54 @@ class VireoUITestCase: XCTestCase {
         // fresh CI user would otherwise get the onboarding wizard over the
         // empty state and every window assertion would fail.
         a.launchArguments += ["-onboardingCompleted", "YES"]
+        // Ask macOS not to restore windows on relaunch. Kept as belt-and-braces
+        // hygiene for a UI suite, NOT as the fix it was first added as: it was
+        // tried against the covering-Settings-window defect and made no
+        // difference (CI job 5269), which is one of the reasons restoration is
+        // ruled out as that defect's cause. See closeWindowsOverMainWindow.
+        // NO = "close windows when quitting", i.e. restore nothing.
+        a.launchArguments += ["-NSQuitAlwaysKeepsWindows", "NO"]
         a.launch()
         app = a
         // launch() returns as soon as the process starts; wait until the app is
         // actually frontmost so the first query never races a background launch.
         XCTAssertTrue(a.wait(for: .runningForeground, timeout: 30),
                       "app never reached the foreground after launch")
-        dismissWhatsNewIfPresent(a)
         return a
+    }
+
+    /// Close any Settings window that is on screen at launch, so it cannot cover
+    /// the main window for the rest of the test.
+    ///
+    /// Defence in depth, not the fix. The fix is that `SettingsSmokeTests` now
+    /// closes Settings before the app is terminated; this catches the case where
+    /// some run still leaves one open, so a single stuck run cannot poison every
+    /// later one — which is exactly what happened, across runs AND across CI jobs.
+    ///
+    /// The window is real, not a phantom: frame (92,48,840,640), non-empty and
+    /// hittable, sitting over the empty-state "Add Account" at (570,445), which
+    /// therefore `exists` and is never `isHittable`. Check geometry, not mere
+    /// existence — SwiftUI builds every `Window(id:)` scene's AppKit window at
+    /// launch, so an `exists`-only test is true on a healthy launch and briefly
+    /// made this suite report 7/7 red.
+    ///
+    /// See TESTING.md for the full write-up, including why "no saved application
+    /// state directory" was NOT valid evidence against window restoration.
+    @discardableResult
+    private func closeWindowsOverMainWindow(_ a: XCUIApplication) -> Bool {
+        let settings = a.windows["Settings"]
+        guard settings.exists, !settings.frame.isEmpty, settings.isHittable else { return false }
+        let close = settings.buttons[XCUIIdentifierCloseWindow].firstMatch
+        if close.exists { close.click() } else { a.typeKey("w", modifierFlags: .command) }
+        _ = poll(timeout: 5) { !settings.exists || settings.frame.isEmpty }
+        return true
+    }
+
+    /// Is a Settings window on screen right now? Used by the dedicated launch
+    /// invariant test, which must observe the state BEFORE the workaround runs.
+    func settingsWindowIsOnScreen(_ a: XCUIApplication) -> Bool {
+        let settings = a.windows["Settings"]
+        return settings.exists && !settings.frame.isEmpty && settings.isHittable
     }
 
     // MARK: - Readiness
@@ -113,9 +166,25 @@ class VireoUITestCase: XCTestCase {
     }
 
     /// Wait for the launch splash to clear when an element must be interactable.
-    func waitUntilHittable(_ element: XCUIElement, timeout: TimeInterval = 30) {
-        XCTAssertTrue(poll(timeout: timeout) { element.isHittable },
-                      "\(element) never became hittable (launch splash stuck?)")
+    ///
+    /// On failure, dump the WHOLE app's accessibility tree, not just the element.
+    /// "never became hittable" has several very different causes — another window
+    /// in front of the one under test (Settings restored on relaunch), a window
+    /// positioned off-screen, a zero-width column from leaked layout defaults, or
+    /// the splash genuinely stuck — and they are indistinguishable without seeing
+    /// the windows and their frames. The old message guessed ("launch splash
+    /// stuck?") and the guess is checkable: `AppState` hard-dismisses the overlay
+    /// on an 8s timer, so a 30s wait is never the splash.
+    func waitUntilHittable(_ element: XCUIElement, timeout: TimeInterval = 30,
+                           file: StaticString = #filePath, line: UInt = #line) {
+        guard !poll(timeout: timeout, { element.isHittable }) else { return }
+        XCTFail("""
+            \(element) exists but never became hittable within \(Int(timeout))s. \
+            NOT the launch splash (AppState dismisses it on a hard 8s timeout) — look \
+            for a second window in front, an off-screen frame, or a collapsed column \
+            restored from the shared UserDefaults domain. Whole-app accessibility tree:
+            \(app.debugDescription)
+            """, file: file, line: line)
     }
 
     /// Deterministic condition poll — no sleep-guessing.
@@ -156,16 +225,77 @@ class VireoUITestCase: XCTestCase {
         return settings
     }
 
-    /// The segmented tab strip's segment for a tab name. SwiftUI's segmented
-    /// Picker lands as an AX radio group on macOS, but the exact element type
-    /// has shifted across OS versions — resolve leniently.
-    func settingsTab(_ name: String, in settings: XCUIElement) -> XCUIElement {
-        for candidate in [settings.radioButtons[name],
-                          settings.segmentedControls.buttons[name],
-                          settings.buttons[name]] where candidate.exists {
-            return candidate
+    /// Candidate queries for one Settings pane row, most-likely first.
+    ///
+    /// Settings was a segmented `Picker` (AX: a radio group) when this suite was
+    /// written; 0.0.26 replaced it with a `NavigationSplitView` source list
+    /// (`SettingsView.body`), which AppKit backs with an `NSOutlineView` — so the
+    /// rows are outline rows whose label is a child static text, and a
+    /// `radioButtons` query matches nothing. Both shapes stay listed: the point
+    /// of this suite is that the row is REACHABLE, not which role it wears.
+    ///
+    /// Deliberately scoped to the sidebar's own container. A bare
+    /// `settings.staticTexts[name]` would also match headings in the detail pane
+    /// ("Accounts", "Spam", …), so a genuinely unreachable sidebar would resolve
+    /// to a random label and click nothing — the test would go green over a real
+    /// accessibility regression. Don't add one.
+    private static func tabCandidates(_ name: String, in settings: XCUIElement) -> [XCUIElement] {
+        // A pane row and a SECTION HEADER can carry the same text — "Backups" is
+        // both a section and the pane inside it — and a plain
+        // `staticTexts["Backups"]` matches both, which fails resolution with
+        // "Multiple matching elements found" (CI job 5278). The AX tree separates
+        // them: a pane row's label is the element's VALUE, sitting directly in
+        // the cell, while a section header's is its LABEL, wrapped in a Group.
+        // So match on value first — semantically the right key, and unambiguous.
+        [settings.outlines.staticTexts.matching(NSPredicate(format: "value == %@", name)).firstMatch,
+         settings.tables.staticTexts.matching(NSPredicate(format: "value == %@", name)).firstMatch,
+         settings.outlines.cells[name],
+         settings.tables.cells[name],
+         settings.radioButtons[name],               // segmented Picker (→0.0.26)
+         settings.segmentedControls.buttons[name],
+         settings.buttons[name]]
+    }
+
+    /// The Settings sidebar row for a pane, waited for and scrolled into view.
+    ///
+    /// Fails with the window's real accessibility tree rather than XCUITest's
+    /// "No matches found for Descendants matching type RadioButton", which is
+    /// what this drifted to and which says nothing about what IS there.
+    @discardableResult
+    func settingsTab(_ name: String, in settings: XCUIElement, timeout: TimeInterval = 10,
+                     file: StaticString = #filePath, line: UInt = #line) -> XCUIElement {
+        var resolved: XCUIElement?
+        _ = poll(timeout: timeout) {
+            resolved = Self.tabCandidates(name, in: settings).first { $0.exists }
+            return resolved != nil
         }
-        return settings.radioButtons[name]   // fails the assert with a useful name
+        guard let row = resolved else {
+            XCTFail("""
+                Settings sidebar has no row for "\(name)" after \(Int(timeout))s. Tried \
+                outline/table static texts and cells, radio buttons, segment buttons and \
+                plain buttons — so either the pane was renamed (update `SettingsSmokeTests.tabs`) \
+                or the sidebar stopped exposing rows at all, which is a VoiceOver bug, not a \
+                test bug. The Settings window's accessibility tree:
+                \(settings.debugDescription)
+                """, file: file, line: line)
+            return settings.outlines.staticTexts[name]   // keeps the caller's message useful
+        }
+        scrollIntoView(row, within: settings)
+        return row
+    }
+
+    /// macOS XCUITest does not scroll an off-screen element into view the way iOS
+    /// does: a sidebar row below the fold `exists` but isn't `isHittable`, and
+    /// `click()` on it lands nowhere. With 17 panes in seven sections the last
+    /// rows fall off an 840×640 default window, so nudge the scroller first.
+    func scrollIntoView(_ element: XCUIElement, within container: XCUIElement, maxScrolls: Int = 15) {
+        guard element.exists, !element.isHittable else { return }
+        for direction in [CGFloat(-1), CGFloat(1)] {       // down, then back up
+            for _ in 0..<maxScrolls {
+                container.scroll(byDeltaX: 0, deltaY: direction * 40)
+                if element.isHittable { return }
+            }
+        }
     }
 
     // MARK: - Seeding
@@ -206,8 +336,13 @@ class VireoUITestCase: XCTestCase {
         pasteboard.clearContents()
         if let previous { pasteboard.setString(previous, forType: .string) }
 
-        app.typeKey("w", modifierFlags: .command)   // close Settings
-        _ = poll(timeout: 5) { !settings.exists }
+        // Close Settings, and ASSERT it closed. This used to discard the poll
+        // result, so a ⌘W that missed left Settings open for the rest of the test
+        // and — before restoration was disabled above — for every later launch
+        // too. A silent best-effort cleanup is how that stayed invisible.
+        app.typeKey("w", modifierFlags: .command)
+        XCTAssertTrue(poll(timeout: 5) { !settings.exists },
+                      "⌘W did not close the Settings window after seeding")
     }
 
     // MARK: - Windows

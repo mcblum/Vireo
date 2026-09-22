@@ -4,6 +4,22 @@
 # registered to starfish as a shared INSTANCE runner tagged `macos` (2026-08-04).
 # Rebuild it by provisioning the VM —
 #   brew install gitlab-runner xcodegen dylibbundler isync notmuch
+# — plus sentry-cli, which canNOT come from brew here: the formula downloads from
+# downloads.sentry-cdn.com, and that host is blackholed to 0.0.0.0 by the LAN
+# Pi-hole, so `brew install getsentry/tools/sentry-cli` dies on a connect error
+# that looks like a network outage. Install the identical artifact from GitHub
+# and check it against the sha256 in Sentry's own tap (verified 2026-09-20 for
+# 3.8.0 — the two channels serve byte-identical binaries). This is the intended
+# method, not a workaround: a Pi-hole allowlist cannot be scoped to this VM (its
+# DNS NATs behind the host Mac), so it would mean a standing change to household
+# DNS for a one-off download — see internal/GLITCHTIP-HANDOFF.md:
+#   URL=https://github.com/getsentry/sentry-cli/releases/download/3.8.0/sentry-cli-Darwin-universal
+#   curl -fsSL -o /tmp/sentry-cli "$URL"
+#   shasum -a 256 /tmp/sentry-cli   # must equal the sha256 in
+#                                   # getsentry/homebrew-tools Formula/sentry-cli.rb
+#   chmod +x /tmp/sentry-cli && mv /tmp/sentry-cli /opt/homebrew/bin/sentry-cli
+# Without it the release job now FAILS at preflight (Packaging/make-release.sh):
+# 0.0.81 shipped unsymbolicated because this was missing and only warned.
 # — then registering an instance runner (Admin ▸ CI/CD ▸ Runners, tag `macos`):
 #   gitlab-runner register --url https://starfish.nationalmachine.io \
 #       --token <glrt-…> --executor shell \
@@ -58,17 +74,55 @@ clean-install-smoke:
 # tests can't see: menu items exist (the Save As… CommandGroup regression),
 # composer opens, settings tabs render, window floors hold. See TESTING.md.
 #
-# ⚠️ `when: manual` is deliberate and load-bearing: the runner is a Mac someone
-# may be USING — the suite drives synthesized UI on the current desktop (steals
-# focus, moves windows, quits any running Vireo). It must never fire on push.
-# allow_failure while the new suite earns trust. Also needs a logged-in GUI
-# session on the runner + macOS Automation Mode enabled once:
+# ⚠️ Manual EXCEPT on the release path, and that exception is the whole point.
+# The suite drives synthesized UI on the RUNNER VM's desktop — which is nobody's
+# working Mac, and at `concurrent = 1` no other job (any project: this runner is
+# a shared INSTANCE runner) can be on that desktop at the same time. The original
+# "never fire automatically" rule was written when that was less clear; what it
+# still buys is wall-clock, since three minutes here blocks starfish's ONLY macOS
+# runner. Hence the release path only, not every push.
+# But manual-only meant nobody ran it, and it rotted — written 2026-07-06, first
+# real re-run 2026-09-20, 3 of 7 red on expectations that had been wrong since
+# the day it was written (TESTING.md ▸ "This suite drifts"). One forced read per
+# release cut is the cheapest thing that stops that, and a release branch is
+# exactly when someone is already watching the pipeline.
+#
+# resource_group: two desktop-driving runs on this shared runner would fight over
+# focus and the frontmost window, so they serialise. Any future GUI job joins it.
+#
+# It GATES: allow_failure is false, and `release` needs it. A red UI suite stops
+# the release rather than decorating it with an orange square nobody clicks.
+# Turned on 2026-09-22 after consecutive green runs (jobs 5281, 5284).
+#
+# Also needs a logged-in GUI session on the runner + macOS Automation Mode once:
 #   xcrun automationmodetool enable-automationmode-without-authentication
+# VIREO_UI_SMOKE_ONLY (job variable) restricts the run to named test targets —
+# see scripts/ui-smoke.sh; useful for bisecting cross-test interference.
 ui-smoke:
   stage: verify
   needs: [unit-tests]
-  when: manual
-  allow_failure: true
+  resource_group: runner-desktop
+  rules:
+    # Never in a merge-request pipeline. Load-bearing, not tidiness: every other
+    # job here has no `rules:`, so it defaults to only:[branches,tags] and is
+    # absent from MR pipelines — but a `rules:` list ending in a bare
+    # `when: manual` DOES match merge_request_event. ui-smoke would then be the
+    # only job present while `needs: [unit-tests]` points at a job that is not,
+    # which is an invalid pipeline: GitLab fails it instantly with zero jobs and
+    # no yaml_errors. That broke every MR pipeline on !66 (3217 onward) while the
+    # branch pipelines stayed green, so the MR showed red for a config reason
+    # nothing in the job log explained. With this rule MR pipelines have no jobs
+    # at all and are simply "skipped", as they were before.
+    - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
+      when: never
+    # The release path: release/* branches AND the default branch, which is where
+    # the `release` job cuts from. Automatic on both — the runner is a VM nobody
+    # is looking at, and at concurrent = 1 nothing else can be on its desktop.
+    - if: '$CI_COMMIT_BRANCH =~ /^release\// || $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH'
+      when: on_success
+      allow_failure: false     # gates the release — see the note above
+    - when: manual
+      allow_failure: true      # elsewhere it is an on-demand check, not a gate
   script:
     - bash scripts/ui-smoke.sh
 
@@ -98,7 +152,10 @@ release:
   rules:
     - if: '$CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH'
     - when: never
-  needs: [clean-install-smoke]
+  # A release cannot cut while the UI suite is red: ui-smoke runs on the default
+  # branch with allow_failure: false, so a failure here blocks this job rather
+  # than being reported and ignored.
+  needs: [clean-install-smoke, ui-smoke]
   # One release at a time: two cuts sharing the runner would fight over the
   # keychain, the appcast branch and the DMG at the repo root.
   resource_group: release
