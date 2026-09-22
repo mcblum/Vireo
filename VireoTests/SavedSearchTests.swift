@@ -137,7 +137,7 @@ final class SavedSearchUUIDMigrationTests: XCTestCase {
     private var storedSelection: String?
 
     override func setUpWithError() throws {
-        storedSelection = UserDefaults.standard.string(forKey: "sidebarSelection")
+        storedSelection = AppDefaults.store.string(forKey: "sidebarSelection")
         tempRoot = FileManager.default.temporaryDirectory
             .appendingPathComponent("nest-uuid-tests-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: tempRoot, withIntermediateDirectories: true)
@@ -149,9 +149,9 @@ final class SavedSearchUUIDMigrationTests: XCTestCase {
 
     override func tearDownWithError() throws {
         if let storedSelection {
-            UserDefaults.standard.set(storedSelection, forKey: "sidebarSelection")
+            AppDefaults.store.set(storedSelection, forKey: "sidebarSelection")
         } else {
-            UserDefaults.standard.removeObject(forKey: "sidebarSelection")
+            AppDefaults.store.removeObject(forKey: "sidebarSelection")
         }
         BundledTools.supportDirectoryOverride = nil
         try? FileManager.default.removeItem(at: tempRoot)

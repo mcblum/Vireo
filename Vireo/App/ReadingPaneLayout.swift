@@ -31,6 +31,6 @@ enum ReadingPaneLayout: String, CaseIterable, Identifiable {
     /// The live setting, for AppKit-side code that can't hold an `@AppStorage`
     /// (e.g. ThreadTableView's column-width persister).
     static var current: ReadingPaneLayout {
-        from(UserDefaults.standard.string(forKey: storageKey) ?? "")
+        from(AppDefaults.store.string(forKey: storageKey) ?? "")
     }
 }

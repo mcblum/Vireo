@@ -154,12 +154,12 @@ final class FolderStore: ObservableObject {
 
     private func persistFolderOrder() {
         if let data = try? JSONEncoder().encode(folderOrder) {
-            UserDefaults.standard.set(data, forKey: "folderOrder")
+            AppDefaults.store.set(data, forKey: "folderOrder")
         }
     }
 
     private func loadFolderOrder() {
-        if let data = UserDefaults.standard.data(forKey: "folderOrder"),
+        if let data = AppDefaults.store.data(forKey: "folderOrder"),
            let decoded = try? JSONDecoder().decode([String: [String]].self, from: data) {
             folderOrder = decoded
         }
@@ -202,7 +202,7 @@ final class FolderStore: ObservableObject {
         if let hidden = hiddenFolders[accountID] {
             hiddenFolders[accountID] = Set(Self.rekeyed(Array(hidden), from: old, to: new))
             if let data = try? JSONEncoder().encode(hiddenFolders.mapValues(Array.init)) {
-                UserDefaults.standard.set(data, forKey: "hiddenFolders")
+                AppDefaults.store.set(data, forKey: "hiddenFolders")
             }
         }
         hooks.rekeyExternalPaths(accountID, accountMaildir, old, new)
@@ -221,7 +221,7 @@ final class FolderStore: ObservableObject {
         if hidden { set.insert(relativePath) } else { set.remove(relativePath) }
         hiddenFolders[accountID] = set.isEmpty ? nil : set
         if let data = try? JSONEncoder().encode(hiddenFolders.mapValues(Array.init)) {
-            UserDefaults.standard.set(data, forKey: "hiddenFolders")
+            AppDefaults.store.set(data, forKey: "hiddenFolders")
         }
         guard pushToServer else { return }
         // Hide/Show on a CUSTOM folder IS unsubscribe/subscribe now — push it so
@@ -243,7 +243,7 @@ final class FolderStore: ObservableObject {
     }
 
     private func loadHiddenFolders() {
-        if let data = UserDefaults.standard.data(forKey: "hiddenFolders"),
+        if let data = AppDefaults.store.data(forKey: "hiddenFolders"),
            let decoded = try? JSONDecoder().decode([String: [String]].self, from: data) {
             hiddenFolders = decoded.mapValues(Set.init)
         }

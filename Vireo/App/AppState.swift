@@ -364,13 +364,13 @@ final class AppState: ObservableObject {
     // Selecting a saved search loads its definition into the search bar
     // (Datadog "current view" model); leaving one clears the bar.
     @Published var sidebarSelection: String? = {
-        let stored = UserDefaults.standard.string(forKey: "sidebarSelection") ?? "inbox"
+        let stored = AppDefaults.store.string(forKey: "sidebarSelection") ?? "inbox"
         // 0.0.53 rename: a store that was sitting in the nest when it was
         // still called "purgatory" relaunches into the same nest, not inbox.
         return stored == "purgatory" ? "fallen" : stored
     }() {
         didSet {
-            UserDefaults.standard.set(sidebarSelection, forKey: "sidebarSelection")
+            AppDefaults.store.set(sidebarSelection, forKey: "sidebarSelection")
             guard oldValue != sidebarSelection else { return }
             if let sel = sidebarSelection, sel.hasPrefix("saved:"),
                let saved = savedSearches.first(where: { $0.id == sel }) {
@@ -486,8 +486,8 @@ final class AppState: ObservableObject {
     @Published var listFilters: Set<ListFilter> = []
 
     /// Message list date order. Newest-first by default; persisted across launches.
-    @Published var sortNewestFirst = (UserDefaults.standard.object(forKey: "sortNewestFirst") as? Bool ?? true) {
-        didSet { UserDefaults.standard.set(sortNewestFirst, forKey: "sortNewestFirst") }
+    @Published var sortNewestFirst = (AppDefaults.store.object(forKey: "sortNewestFirst") as? Bool ?? true) {
+        didSet { AppDefaults.store.set(sortNewestFirst, forKey: "sortNewestFirst") }
     }
 
     /// Drives the "Add Account" sheet (from the sidebar menu or the empty state).
@@ -500,7 +500,7 @@ final class AppState: ObservableObject {
 
     /// Wizard finished or was skipped ("Set up later") — never auto-show again.
     func completeOnboarding() {
-        UserDefaults.standard.set(true, forKey: Self.onboardingCompletedKey)
+        AppDefaults.store.set(true, forKey: Self.onboardingCompletedKey)
         showOnboarding = false
     }
 
@@ -657,16 +657,16 @@ final class AppState: ObservableObject {
     /// Reader view-state memory: per-thread within the session, per-sender as
     /// an explicit standing rule (see ReaderViewMemoryStore).
     let readerViewMemory = ReaderViewMemoryStore()
-    @Published var spamFilteringEnabled = (UserDefaults.standard.object(forKey: "spamFilteringEnabled") as? Bool ?? true) {
-        didSet { UserDefaults.standard.set(spamFilteringEnabled, forKey: "spamFilteringEnabled") }
+    @Published var spamFilteringEnabled = (AppDefaults.store.object(forKey: "spamFilteringEnabled") as? Bool ?? true) {
+        didSet { AppDefaults.store.set(spamFilteringEnabled, forKey: "spamFilteringEnabled") }
     }
 
     /// The Vault on/off toggle (BACKUPS.md §2.1, "Default ON") — mirrors
     /// `spamFilteringEnabled` exactly: a `UserDefaults`-backed `@Published` a
     /// background engine (`VaultKeeper`) reads via a `Hooks` closure, not by
     /// reaching into AppState directly.
-    @Published var vaultEnabled = (UserDefaults.standard.object(forKey: VaultKeeper.enabledKey) as? Bool ?? true) {
-        didSet { UserDefaults.standard.set(vaultEnabled, forKey: VaultKeeper.enabledKey) }
+    @Published var vaultEnabled = (AppDefaults.store.object(forKey: VaultKeeper.enabledKey) as? Bool ?? true) {
+        didSet { AppDefaults.store.set(vaultEnabled, forKey: VaultKeeper.enabledKey) }
     }
 
     /// Vault retention horizon in YEARS, 0 = keep forever (BACKUPS.md §2.5,
@@ -677,8 +677,8 @@ final class AppState: ObservableObject {
     /// reason as `vaultEnabled`: it is user configuration a Settings pane
     /// must observe and bind, not derived state. (`integer(forKey:)` returns
     /// 0 when unset — Keep Forever out of the box.)
-    @Published var vaultRetentionYears = UserDefaults.standard.integer(forKey: VaultRetentionSweeper.retentionYearsKey) {
-        didSet { UserDefaults.standard.set(vaultRetentionYears, forKey: VaultRetentionSweeper.retentionYearsKey) }
+    @Published var vaultRetentionYears = AppDefaults.store.integer(forKey: VaultRetentionSweeper.retentionYearsKey) {
+        didSet { AppDefaults.store.set(vaultRetentionYears, forKey: VaultRetentionSweeper.retentionYearsKey) }
     }
 
     /// The Vault link pass (Phase A / Stage 1): pre-mbsync + post-index
@@ -898,8 +898,8 @@ final class AppState: ObservableObject {
             },
             bumpInboxVersion: { [weak self] in self?.inboxVersion += 1 }))
     /// Whether the Assistant panel is open (persisted across launches).
-    @Published var showAssistantDrawer = UserDefaults.standard.bool(forKey: "showAssistantDrawer") {
-        didSet { UserDefaults.standard.set(showAssistantDrawer, forKey: "showAssistantDrawer") }
+    @Published var showAssistantDrawer = AppDefaults.store.bool(forKey: "showAssistantDrawer") {
+        didSet { AppDefaults.store.set(showAssistantDrawer, forKey: "showAssistantDrawer") }
     }
     /// Deep-link into Settings: set before opening the settings window to land on a
     /// specific pane (SettingsView consumes and clears it).
@@ -935,11 +935,11 @@ final class AppState: ObservableObject {
         // First-run wizard: fresh installs (no accounts, never completed) get the
         // guided setup. Existing users are backfilled so the wizard never appears
         // for them — not even if they later delete all accounts.
-        let onboardingCompleted = UserDefaults.standard.bool(forKey: Self.onboardingCompletedKey)
+        let onboardingCompleted = AppDefaults.store.bool(forKey: Self.onboardingCompletedKey)
         showOnboarding = OnboardingFlow.shouldShow(accountsEmpty: accounts.isEmpty,
                                                    completed: onboardingCompleted)
         if !accounts.isEmpty && !onboardingCompleted {
-            UserDefaults.standard.set(true, forKey: Self.onboardingCompletedKey)
+            AppDefaults.store.set(true, forKey: Self.onboardingCompletedKey)
         }
 
         // Build the label index once at launch. The steady-state trigger is a
@@ -3469,8 +3469,8 @@ final class AppState: ObservableObject {
     @Published var showAlertStyleTip = false
     func maybeOfferAlertStyleTip() {
         let key = "offeredAlertStyleTip"
-        guard !UserDefaults.standard.bool(forKey: key) else { return }
-        UserDefaults.standard.set(true, forKey: key)
+        guard !AppDefaults.store.bool(forKey: key) else { return }
+        AppDefaults.store.set(true, forKey: key)
         Task { @MainActor in
             if await ReminderStore.alertStyleIsBanner() { showAlertStyleTip = true }
         }
@@ -4108,7 +4108,7 @@ final class AppState: ObservableObject {
     /// popped-out composer) and opens the compose window scene; it falls back
     /// to the panel if the scene closure isn't wired yet (pre-RootView).
     private func startNewDraft(_ d: ComposeDraft) {
-        if UserDefaults.standard.bool(forKey: Self.composeNewInWindowKey),
+        if AppDefaults.store.bool(forKey: Self.composeNewInWindowKey),
            let openComposeWindow {
             windowedDrafts[d.id] = d
             openComposeWindow(d.id)

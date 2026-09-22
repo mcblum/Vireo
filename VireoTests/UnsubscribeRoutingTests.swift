@@ -75,7 +75,7 @@ final class UnsubscribeRoutingTests: XCTestCase {
     func testUnknownStoredPreferenceFallsBackToSystem() {
         // The briefly-shipped "custom" case (and any future junk) must decode
         // to the system path, not crash or wedge the picker.
-        let defaults = UserDefaults.standard
+        let defaults = AppDefaults.store
         let saved = defaults.string(forKey: UnsubscribeDNS.storageKey)
         defer { defaults.set(saved, forKey: UnsubscribeDNS.storageKey) }
         defaults.set("custom", forKey: UnsubscribeDNS.storageKey)

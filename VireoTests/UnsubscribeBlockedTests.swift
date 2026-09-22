@@ -357,7 +357,7 @@ final class UnsubscribeHandOffTests: XCTestCase {
 
     func test_oneClickBlockedUnderSystemDNS_offersSheetInsteadOfDoomedPOST() async {
         // Pin the resolver preference to system for the duration.
-        let defaults = UserDefaults.standard
+        let defaults = AppDefaults.store
         let saved = defaults.string(forKey: UnsubscribeDNS.storageKey)
         defer { defaults.set(saved, forKey: UnsubscribeDNS.storageKey) }
         defaults.set(UnsubscribeDNS.system.rawValue, forKey: UnsubscribeDNS.storageKey)

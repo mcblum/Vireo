@@ -156,6 +156,12 @@ targets:
         PRODUCT_BUNDLE_IDENTIFIER: io.nationalmachine.vireo.tests
         SWIFT_VERSION: "5.10"
         GENERATE_INFOPLIST_FILE: YES
+        # Loads VireoTests/TestBundleObserver.swift once when the bundle loads, so
+        # every test gets an isolated UserDefaults suite with no per-test
+        # boilerplate. 236 test files and no shared base class — anything opt-in
+        # would be forgotten by the next new test. See that file for why the
+        # defaults domain is the one thing no path override can relocate.
+        INFOPLIST_KEY_NSPrincipalClass: TestBundleObserver
         CODE_SIGN_STYLE: Manual
         CODE_SIGN_IDENTITY: "Vireo Dev"
 

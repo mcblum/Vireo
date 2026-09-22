@@ -373,7 +373,7 @@ final class AssistantEngine: ObservableObject {
     /// calls. Idempotent; guarded by a UserDefaults flag.
     func backfillKindTagsIfNeeded() async {
         let key = "flocksKindBackfillV1"
-        guard !UserDefaults.standard.bool(forKey: key) else { return }
+        guard !AppDefaults.store.bool(forKey: key) else { return }
         let ids = Array(llmActivity.byMessage.keys)
         if !ids.isEmpty {
             await reapplyKindTags(ids)
@@ -384,7 +384,7 @@ final class AssistantEngine: ObservableObject {
             hooks.bumpInboxVersion()
             DebugLog.log("assistant: backfilled Flock (kind/*) tags for \(slugByMessage.count) of \(ids.count) stored verdict(s) — no model calls")
         }
-        UserDefaults.standard.set(true, forKey: key)
+        AppDefaults.store.set(true, forKey: key)
     }
 
     /// Explicit, deliberate reset: forget every assistant decision — remove the

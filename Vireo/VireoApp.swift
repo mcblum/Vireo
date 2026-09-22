@@ -40,7 +40,7 @@ struct VireoApp: App {
     /// 2026-07-16: a launch crash outweighs scroller aesthetics; revisit if
     /// always-visible fans object.
     static func enforceOverlayScrollers() {
-        UserDefaults.standard.set("WhenScrolling", forKey: "AppleShowScrollBars")
+        AppDefaults.store.set("WhenScrolling", forKey: "AppleShowScrollBars")
     }
 
     var body: some Scene {

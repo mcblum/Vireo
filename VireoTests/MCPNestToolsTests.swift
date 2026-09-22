@@ -17,7 +17,7 @@ final class MCPNestToolsTests: XCTestCase {
     override func setUpWithError() throws {
         // Selection tests write through sidebarSelection's didSet, which
         // persists to the REAL UserDefaults — save/restore around each test.
-        storedSelection = UserDefaults.standard.string(forKey: "sidebarSelection")
+        storedSelection = AppDefaults.store.string(forKey: "sidebarSelection")
         tempRoot = FileManager.default.temporaryDirectory
             .appendingPathComponent("mcp-nest-tests-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: tempRoot, withIntermediateDirectories: true)
@@ -30,9 +30,9 @@ final class MCPNestToolsTests: XCTestCase {
 
     override func tearDownWithError() throws {
         if let storedSelection {
-            UserDefaults.standard.set(storedSelection, forKey: "sidebarSelection")
+            AppDefaults.store.set(storedSelection, forKey: "sidebarSelection")
         } else {
-            UserDefaults.standard.removeObject(forKey: "sidebarSelection")
+            AppDefaults.store.removeObject(forKey: "sidebarSelection")
         }
         BundledTools.supportDirectoryOverride = nil
         try? FileManager.default.removeItem(at: tempRoot)

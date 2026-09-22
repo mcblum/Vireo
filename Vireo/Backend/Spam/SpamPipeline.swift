@@ -61,8 +61,8 @@ final class SpamPipeline {
 
     /// One-time bootstrap done? (persisted — retrain resets it).
     private var spamBootstrapped: Bool {
-        get { UserDefaults.standard.bool(forKey: "spamBootstrapped") }
-        set { UserDefaults.standard.set(newValue, forKey: "spamBootstrapped") }
+        get { AppDefaults.store.bool(forKey: "spamBootstrapped") }
+        set { AppDefaults.store.set(newValue, forKey: "spamBootstrapped") }
     }
     private var isRetagging = false   // re-entrancy guard for the post-index pass
     private var isScreening = false   // re-entrancy guard for the human/automated screen
@@ -301,10 +301,10 @@ final class SpamPipeline {
         // tag op) and stamp the new version BEFORE the pass, so a crash mid-pass
         // just resumes instead of resetting again.
         let versionKey = "screenerRulesVersion"
-        if UserDefaults.standard.integer(forKey: versionKey) != SenderScreener.rulesVersion {
+        if AppDefaults.store.integer(forKey: versionKey) != SenderScreener.rulesVersion {
             DebugLog.log("screen: rules v\(SenderScreener.rulesVersion) — rescreening index")
             try? await notmuch.tag(remove: ["screened", "automated", "known"], matching: "tag:screened", lane: .background)
-            UserDefaults.standard.set(SenderScreener.rulesVersion, forKey: versionKey)
+            AppDefaults.store.set(SenderScreener.rulesVersion, forKey: versionKey)
         }
         // New correspondents promote their old mail: when the set changes,
         // un-watermark so their mail re-screens against it. DELTA-BASED since
@@ -324,12 +324,12 @@ final class SpamPipeline {
         let knownHashKey = "screenerKnownSetHash"
         let rescreenAtKey = "screenerStrangerRescreenAt"
         let knownHash = AppState.stableHash(of: knownSenders)
-        if UserDefaults.standard.string(forKey: knownHashKey) != knownHash {
+        if AppDefaults.store.string(forKey: knownHashKey) != knownHash {
             switch Self.strangerRescreenPlan(previous: loadKnownSenderSnapshot(), current: knownSenders) {
             case .none:
                 // Same set, different hash can't happen (the hash is stable) —
                 // but a stale hash against an unchanged snapshot just settles.
-                UserDefaults.standard.set(knownHash, forKey: knownHashKey)
+                AppDefaults.store.set(knownHash, forKey: knownHashKey)
             case .delta(let added, let removed):
                 // Newly-known senders: their stranger mail re-screens (and will
                 // now classify as known). No-longer-known senders: their
@@ -346,16 +346,16 @@ final class SpamPipeline {
                                            lane: .background)
                 }
                 DebugLog.log("screen: known-set delta — promoted \(added.count) added, demoted \(removed.count) removed sender(s)")
-                UserDefaults.standard.set(knownHash, forKey: knownHashKey)
+                AppDefaults.store.set(knownHash, forKey: knownHashKey)
                 saveKnownSenderSnapshot(knownSenders)
             case .full:
-                if AppState.shouldRescreenStrangers(last: UserDefaults.standard.object(forKey: rescreenAtKey) as? Date) {
+                if AppState.shouldRescreenStrangers(last: AppDefaults.store.object(forKey: rescreenAtKey) as? Date) {
                     DebugLog.log("screen: known-set changed with no usable delta — bulk stranger rescreen")
                     try? await notmuch.tag(remove: ["screened"],
                                            matching: "tag:screened and not tag:automated and not tag:known",
                                            lane: .background)
-                    UserDefaults.standard.set(knownHash, forKey: knownHashKey)
-                    UserDefaults.standard.set(Date(), forKey: rescreenAtKey)
+                    AppDefaults.store.set(knownHash, forKey: knownHashKey)
+                    AppDefaults.store.set(Date(), forKey: rescreenAtKey)
                     saveKnownSenderSnapshot(knownSenders)
                 }
             }

@@ -337,6 +337,83 @@ search field/clear button — see `search.field` / `search.clear`). If a test
 can't be made deterministic, drop it and note why here rather than shipping
 flake.
 
+## Test isolation: what the suite may NOT touch
+
+Every unit test runs inside the real app as its test host, on a developer's own
+Mac, next to a **running copy of Vireo with real accounts**. So "the tests are
+green" is not the only bar — they must also not read or write the developer's
+own mail, config, preferences or log. Two mechanisms make that automatic rather
+than remembered.
+
+**`TestBundleObserver`** (`VireoTests/`) is the test bundle's `NSPrincipalClass`
+(wired in `project.yml`), so XCTest loads it once and it wraps **every** test.
+There are 233 test files and no shared base class; anything opt-in would be
+forgotten by the next new test, exactly as the ui-smoke suite rotted. Per test
+it installs:
+
+- `AppDefaults.store` → an isolated defaults suite, cleared between tests.
+- `Keychain.storeOverride` → an in-memory credential store.
+- `BundledTools.supportDirectoryOverride` + `MbsyncConfig.maildirRootOverride`
+  → a fresh scratch profile under the system temp dir.
+
+and restores all three afterwards. A test that sets its own override still wins:
+`testCaseWillStart` runs before `setUp`.
+
+**`AppDefaults.store`** exists because the defaults domain is the ONE piece of
+state no path override can relocate — CFPreferences resolves it through
+`cfprefsd` from the user record, not from `$HOME` or the environment. Before it,
+every test that built an `AppState` wrote into the developer's real Vireo
+preferences. That is not hypothetical: `MbsyncRunner` documents a transient
+mbsync failure inside a test run "learning" `fixture: [Archive, Drafts]` into the
+real defaults, after which every later run silently skipped those folders. Use
+`AppDefaults.store`, never `UserDefaults.standard` — `DefaultsIsolationTests`
+scans both `Vireo/` and `VireoTests/` and fails the build otherwise, with an
+allowlist that requires a stated reason (currently Sparkle's volatile
+`register(defaults:)`, plus the two files that must reference the real domain to
+isolate it).
+
+`DebugLog.url` follows `supportDirectoryOverride` too. It used to be a
+`static let` — "resolved once per process, env is immutable", true of the env var
+and wrong about the tests, which set the override as a static after launch — so
+every run appended to the developer's real `~/Library/Logs/Vireo/vireo.log`, a
+file that carries subject lines and sender names.
+
+**Verifying it stays true.** `DefaultsIsolationTests` asserts in-process that a
+write through the seam is absent from the real domain, and that the scratch
+profile and log path are installed. Do NOT verify this by diffing
+`~/Library/Preferences/io.nationalmachine.vireo.plist` before and after a run:
+the developer's real Vireo is usually running and rewrites its own defaults every
+sync, so the diff measures the app, not the tests. That confounded the first
+attempt — `inboxAdoptDate`, `contactsScanWatermark` and a window frame all moved
+during a run and none of it was the suite.
+
+**Known residue:** one empty `io.nationalmachine.vireo.tests.isolated.plist` can
+survive in `~/Library/Preferences`. The bundle deletes it, but `cfprefsd` may
+rewrite an empty file afterwards. It holds no data. (An earlier design used a
+fresh suite per test and left **160** of them — `removeSuite` only unregisters
+and `removePersistentDomain` empties without deleting.)
+
+**Credentials.** `Keychain.storeOverride` is the third thing the observer
+installs: an `InMemoryKeychain` per test, so nothing in the suite can read,
+write or delete a real credential.
+
+This one was live, not theoretical. `Keychain` talked straight to the login
+keychain with the app's production service name, and
+`DeleteAccountVaultPurgeTests` already performed a real `SecItemDelete` with
+service `"Vireo"` — harmless only because its fixture address happened not to
+match a real account. The failure mode was nasty: `SecItemDelete` of a missing
+item succeeds silently, so a test written with a realistic address would have
+deleted a real mail password and surfaced weeks later as an account that simply
+stopped authenticating.
+
+`KeychainIsolationTests` guards both halves — that the in-memory store is
+installed and round-trips (writing under the real `"Vireo"` service name on
+purpose, then asserting `errSecItemNotFound` in the real keychain), and that no
+code outside the wrapper calls `SecItemAdd`/`CopyMatching`/`Delete`/`Update`
+directly. A raw `SecItem*` call reaches the real keychain whatever the seam is
+set to, so the scan is what makes the seam trustworthy rather than merely
+present.
+
 ## Test seams (kept deliberately tiny)
 
 - `IMAPClient(host:port:useTLS:)` — `useTLS: false` only for the plaintext
@@ -403,15 +480,18 @@ message guessed "launch splash stuck?", which was checkable and wrong —
 `AppState` hard-dismisses the overlay on an 8s timer, so a 30s wait is never the
 splash.
 
-### Isolation leak: `unit-tests` writes the app's REAL preferences
+### Isolation leak: `unit-tests` wrote the app's REAL preferences — FIXED
 
-Separate from the above, and worth fixing on its own: the unit suite constructs
-real `AppState` instances, which write to the standard defaults domain and to
-`~/Library/Logs/Vireo/vireo.log` on whatever machine runs them — observed on the
-runner as `inboxAdoptDate`, `inboxAdoptDBUUID`, `sidebarSelection`, and a live
-log. `VIREO_DATA_DIR` does not relocate the defaults domain (see the UI-suite
-note above), so the E2E harness's temp roots do not cover this. On a dev machine
-that means running the unit suite mutates the developer's own Vireo preferences.
+Found while fixing the drift above: the unit suite constructs real `AppState`
+instances, which wrote the standard defaults domain and
+`~/Library/Logs/Vireo/vireo.log` on whatever machine ran them — observed on the
+runner as `inboxAdoptDate`, `inboxAdoptDBUUID` and `sidebarSelection`, plus a
+live log. `VIREO_DATA_DIR` cannot relocate the defaults domain, so the E2E
+harness's temp roots never covered it.
+
+Fixed, along with two more leaks of the same family (the real support directory
+and the real login keychain) — see **"Test isolation: what the suite may NOT
+touch"** above for the seams and the guard tests that keep them honest.
 
 ## Known flaky tests
 

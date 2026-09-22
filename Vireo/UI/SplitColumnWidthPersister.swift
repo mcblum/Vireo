@@ -62,8 +62,8 @@ struct SplitColumnWidthPersister: NSViewRepresentable {
             guard !SplitWidthPersistenceGate.isSuppressed else { return }
             guard let w = pane?.frame.width, w > 60 else { return }
             let clamped = Double(min(max(w, range.lowerBound), range.upperBound))
-            let prev = UserDefaults.standard.double(forKey: key)
-            if abs(prev - clamped) > 6 { UserDefaults.standard.set(clamped, forKey: key) }
+            let prev = AppDefaults.store.double(forKey: key)
+            if abs(prev - clamped) > 6 { AppDefaults.store.set(clamped, forKey: key) }
         }
     }
 }

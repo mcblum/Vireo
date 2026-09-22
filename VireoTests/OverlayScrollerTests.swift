@@ -13,23 +13,23 @@ final class OverlayScrollerTests: XCTestCase {
     private var saved: Any?
 
     override func setUp() {
-        saved = UserDefaults.standard.object(forKey: key)
+        saved = AppDefaults.store.object(forKey: key)
     }
 
     override func tearDown() {
-        if let saved { UserDefaults.standard.set(saved, forKey: key) }
-        else { UserDefaults.standard.removeObject(forKey: key) }
+        if let saved { AppDefaults.store.set(saved, forKey: key) }
+        else { AppDefaults.store.removeObject(forKey: key) }
     }
 
     func test_launchPinsOverlayScrollers() {
-        UserDefaults.standard.removeObject(forKey: key)
+        AppDefaults.store.removeObject(forKey: key)
         VireoApp.enforceOverlayScrollers()
-        XCTAssertEqual(UserDefaults.standard.string(forKey: key), "WhenScrolling")
+        XCTAssertEqual(AppDefaults.store.string(forKey: key), "WhenScrolling")
     }
 
     func test_overridesAnEarlierStaleValue() {
-        UserDefaults.standard.set("Always", forKey: key)
+        AppDefaults.store.set("Always", forKey: key)
         VireoApp.enforceOverlayScrollers()
-        XCTAssertEqual(UserDefaults.standard.string(forKey: key), "WhenScrolling")
+        XCTAssertEqual(AppDefaults.store.string(forKey: key), "WhenScrolling")
     }
 }

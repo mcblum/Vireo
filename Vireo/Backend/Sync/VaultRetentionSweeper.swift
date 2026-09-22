@@ -126,10 +126,10 @@ final class VaultRetentionSweeper {
     /// `fallenEngine.reconcile()`): runs at most daily, stamping the gate
     /// only when the sweep actually ran so a bail retries next tick.
     func sweepIfDue(now: Date = Date()) async {
-        let last = UserDefaults.standard.object(forKey: Self.lastSweepAtKey) as? Date
+        let last = AppDefaults.store.object(forKey: Self.lastSweepAtKey) as? Date
         guard Self.isSweepDue(lastSweep: last, now: now) else { return }
         if await sweep(now: now) {
-            UserDefaults.standard.set(now, forKey: Self.lastSweepAtKey)
+            AppDefaults.store.set(now, forKey: Self.lastSweepAtKey)
         }
     }
 

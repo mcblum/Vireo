@@ -144,7 +144,7 @@ final class ContactStore: ObservableObject {
             // screener and spam filter wait on it. Reconstructable from the
             // cache: emailed correspondents persist as seenCount >= 100.
             await rebuildDerivedTrust()
-            let lastFull = UserDefaults.standard.object(forKey: Self.fullScanAtKey) as? Date
+            let lastFull = AppDefaults.store.object(forKey: Self.fullScanAtKey) as? Date
             if harvested.isEmpty || lastFull == nil
                 || Date().timeIntervalSince(lastFull!) >= Self.fullScanInterval {
                 await fullScan()
@@ -158,7 +158,7 @@ final class ContactStore: ObservableObject {
     /// scan. Milliseconds, not the old whole-index minute.
     func refreshAfterSync() {
         Task {
-            let lastFull = UserDefaults.standard.object(forKey: Self.fullScanAtKey) as? Date
+            let lastFull = AppDefaults.store.object(forKey: Self.fullScanAtKey) as? Date
             if lastFull == nil || Date().timeIntervalSince(lastFull!) >= Self.fullScanInterval {
                 await fullScan()
             } else {
@@ -208,14 +208,14 @@ final class ContactStore: ObservableObject {
         harvested = out
         republish()
         try? JSONEncoder().encode(out).write(to: contactsCacheURL)
-        UserDefaults.standard.set(Date(), forKey: Self.fullScanAtKey)
-        UserDefaults.standard.set(Date(), forKey: Self.watermarkKey)
+        AppDefaults.store.set(Date(), forKey: Self.fullScanAtKey)
+        AppDefaults.store.set(Date(), forKey: Self.watermarkKey)
         await rebuildDerivedTrust()
     }
 
     private func incrementalScan() async {
         guard canScan else { return }
-        let watermark = UserDefaults.standard.object(forKey: Self.watermarkKey) as? Date
+        let watermark = AppDefaults.store.object(forKey: Self.watermarkKey) as? Date
             ?? Date(timeIntervalSinceNow: -7 * 24 * 3600)
         // Overlap an hour so clock skew / mid-sync arrivals can't slip through;
         // the merge dedups.
@@ -225,7 +225,7 @@ final class ContactStore: ObservableObject {
         async let foundRaw = (try? await notmuch.addresses(dateTerm, lane: .background)) ?? []
         let emailed = Set((await emailedRaw).map { $0.address.lowercased() })
         let found = await foundRaw
-        UserDefaults.standard.set(Date(), forKey: Self.watermarkKey)
+        AppDefaults.store.set(Date(), forKey: Self.watermarkKey)
         guard !found.isEmpty || !emailed.isEmpty else { return }
         let merged = AppState.mergedContacts(existing: harvested, found: found, emailed: emailed)
         guard merged != harvested else { return }   // resights only — nothing to publish

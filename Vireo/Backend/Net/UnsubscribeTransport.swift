@@ -27,7 +27,7 @@ enum UnsubscribeDNS: String, CaseIterable, Identifiable {
     /// The user's current choice (Settings ▸ Subscriptions). Unknown stored
     /// values (e.g. the briefly-shipped "custom") fall back to system.
     static var current: UnsubscribeDNS {
-        UserDefaults.standard.string(forKey: storageKey).flatMap(UnsubscribeDNS.init) ?? .system
+        AppDefaults.store.string(forKey: storageKey).flatMap(UnsubscribeDNS.init) ?? .system
     }
 
     /// The DoH resolver for this choice — nil means "use the system path"
@@ -76,7 +76,7 @@ enum UnsubscribeWebhook {
 
     /// The configured endpoint, or nil when unset/invalid. http(s) only.
     static var url: URL? {
-        let raw = UserDefaults.standard.string(forKey: storageKey)?
+        let raw = AppDefaults.store.string(forKey: storageKey)?
             .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         guard let url = URL(string: raw), let scheme = url.scheme?.lowercased(),
               scheme == "http" || scheme == "https", url.host != nil else { return nil }

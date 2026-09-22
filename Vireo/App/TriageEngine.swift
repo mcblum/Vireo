@@ -937,10 +937,10 @@ final class TriageEngine {
     /// copy already landed (mid-move, Gmail expunge lag) is skipped, same check
     /// as `honorExternalSpamRescues`.
     private func migrateStrandedFilingsToSuspected(stranded: String) async {
-        guard !UserDefaults.standard.bool(forKey: Self.suspectedMigrationKey) else { return }
+        guard !AppDefaults.store.bool(forKey: Self.suspectedMigrationKey) else { return }
         let candidates = (try? await notmuch.files(matching: stranded, lane: .background)) ?? []
         guard !candidates.isEmpty else {
-            UserDefaults.standard.set(true, forKey: Self.suspectedMigrationKey)
+            AppDefaults.store.set(true, forKey: Self.suspectedMigrationKey)
             return
         }
         var junkResident: Set<String> = []
@@ -969,7 +969,7 @@ final class TriageEngine {
         }
         // Stamp only when every write landed — a crash/failure mid-pass retries
         // next sync (the conversion is idempotent per message).
-        if allWritesLanded { UserDefaults.standard.set(true, forKey: Self.suspectedMigrationKey) }
+        if allWritesLanded { AppDefaults.store.set(true, forKey: Self.suspectedMigrationKey) }
         if !ids.isEmpty {
             DebugLog.log("spam migrate: \(ids.count) stranded filing(s) → suspected-spam (0.0.63)")
             hooks.bumpInboxVersion()

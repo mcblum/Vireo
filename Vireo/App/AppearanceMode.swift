@@ -40,7 +40,7 @@ enum AppearanceMode: String, CaseIterable, Identifiable {
     /// Apply the persisted preference to the app — called at launch and
     /// whenever the Settings picker changes.
     static func applyCurrent() {
-        let raw = UserDefaults.standard.string(forKey: storageKey) ?? AppearanceMode.system.rawValue
+        let raw = AppDefaults.store.string(forKey: storageKey) ?? AppearanceMode.system.rawValue
         NSApp.appearance = from(raw).nsAppearance
     }
 }

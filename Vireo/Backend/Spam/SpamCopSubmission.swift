@@ -81,7 +81,7 @@ enum SpamCopSubmission {
         static let storageKey = "pmSpamCopSubmitAddress"
 
         static var address: String {
-            UserDefaults.standard.string(forKey: storageKey)?
+            AppDefaults.store.string(forKey: storageKey)?
                 .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         }
     }

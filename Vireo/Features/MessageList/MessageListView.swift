@@ -163,7 +163,7 @@ struct MessageListView: View {
     /// every row renders a preview line in every mode. Verdict pills are
     /// unaffected either way.
     private var bodyPreviewMode: Bool {
-        UserDefaults.standard.string(forKey: "pmListPreview") == "body"
+        AppDefaults.store.string(forKey: "pmListPreview") == "body"
             || !(state.llm.isConfigured && state.llm.summaries)
     }
 
@@ -2521,8 +2521,8 @@ private struct ThreadTableView: NSViewRepresentable {
             // make the stored `ideal` exceed the window next launch (pushing the sidebar
             // off-canvas). Keep it within the column's [min, max] bounds.
             let clamped = min(max(Double(w), 240), 560)
-            let prev = UserDefaults.standard.double(forKey: "pmContentColWidth")
-            if abs(prev - clamped) > 6 { UserDefaults.standard.set(clamped, forKey: "pmContentColWidth") }
+            let prev = AppDefaults.store.double(forKey: "pmContentColWidth")
+            if abs(prev - clamped) > 6 { AppDefaults.store.set(clamped, forKey: "pmContentColWidth") }
         }
 
         /// Flatten threads (+ expanded children) into the row model. O(threads), run

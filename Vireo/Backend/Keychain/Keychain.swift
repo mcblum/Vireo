@@ -1,12 +1,41 @@
 import Foundation
 import Security
 
+/// Somewhere credentials can be read from and written to. The real one is the
+/// login keychain; the test bundle swaps in an in-memory stand-in.
+protocol KeychainStore: AnyObject {
+    func set(_ secret: String, account: String, service: String) throws
+    func get(account: String, service: String) throws -> String?
+    func delete(account: String, service: String)
+}
+
 /// Thin wrapper over the macOS Keychain. Credentials (app passwords / OAuth
 /// tokens) live here only — never in config files or UserDefaults.
 ///
 /// The service names match what mbsync's PassCmd reads, e.g. "mbsync-work".
 enum Keychain {
+
+    /// Test seam, mirroring `AppDefaults.store` and
+    /// `BundledTools.supportDirectoryOverride`: when set, every call below is
+    /// served from it and the real login keychain is never touched.
+    ///
+    /// This type had no isolation of any kind, and the suite already reached
+    /// it: `DeleteAccountVaultPurgeTests` performs a real `SecItemDelete` with
+    /// service `"Vireo"` — the app's actual production service name. That is
+    /// harmless only because its fixture address happens not to match a real
+    /// account. A test written with a realistic address would delete or
+    /// overwrite the developer's own mail credential, and nothing would report
+    /// it: `SecItemDelete` of a missing item succeeds silently, so the failure
+    /// mode is a mail account that simply stops authenticating later.
+    ///
+    /// `TestBundleObserver` installs a fresh in-memory store for every test.
+    nonisolated(unsafe) static var storeOverride: KeychainStore?
+
     static func set(_ secret: String, account: String, service: String) throws {
+        if let storeOverride {
+            try storeOverride.set(secret, account: account, service: service)
+            return
+        }
         let data = Data(secret.utf8)
         let query: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
@@ -21,6 +50,9 @@ enum Keychain {
     }
 
     static func get(account: String, service: String) throws -> String? {
+        if let storeOverride {
+            return try storeOverride.get(account: account, service: service)
+        }
         let query: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrAccount as String: account,
@@ -38,6 +70,10 @@ enum Keychain {
     }
 
     static func delete(account: String, service: String) {
+        if let storeOverride {
+            storeOverride.delete(account: account, service: service)
+            return
+        }
         let query: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrAccount as String: account,

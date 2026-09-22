@@ -34,8 +34,8 @@ final class UpdatePillTests: XCTestCase {
     /// default is ever flipped back, that history is the reason to check first.
     func test_autoDownloadDefaultIsOn() {
         _ = AppUpdater()   // registers the defaults in init
-        XCTAssertTrue(UserDefaults.standard.bool(forKey: "SUAutomaticallyUpdate"))
-        XCTAssertTrue(UserDefaults.standard.bool(forKey: "SUEnableAutomaticChecks"))
+        XCTAssertTrue(AppDefaults.store.bool(forKey: "SUAutomaticallyUpdate"))
+        XCTAssertTrue(AppDefaults.store.bool(forKey: "SUEnableAutomaticChecks"))
     }
 
     /// AppUpdater must actually conform to (and be wired as) the updater delegate —

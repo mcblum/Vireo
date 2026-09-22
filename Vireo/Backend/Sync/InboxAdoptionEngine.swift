@@ -82,14 +82,14 @@ final class InboxAdoptionEngine {
     private struct Watermark { let uuid: String; let lastmod: Int; let date: Date }
 
     private func storedWatermark() -> Watermark? {
-        let d = UserDefaults.standard
+        let d = AppDefaults.store
         guard let uuid = d.string(forKey: Self.uuidKey),
               let date = d.object(forKey: Self.dateKey) as? Date else { return nil }
         return Watermark(uuid: uuid, lastmod: d.integer(forKey: Self.lastmodKey), date: date)
     }
 
     private func setWatermark(uuid: String, lastmod: Int, date: Date) {
-        let d = UserDefaults.standard
+        let d = AppDefaults.store
         d.set(uuid, forKey: Self.uuidKey)
         d.set(lastmod, forKey: Self.lastmodKey)
         d.set(date, forKey: Self.dateKey)

@@ -87,7 +87,7 @@ struct SidebarView: View {
     @State private var folderExpanded: Set<String> = SidebarView.loadFolderExpansion()
     /// The user's own folders group — collapsible, persisted, defaults open.
     @State private var myFoldersExpanded: Bool =
-        UserDefaults.standard.object(forKey: "myFoldersExpanded") as? Bool ?? true
+        AppDefaults.store.object(forKey: "myFoldersExpanded") as? Bool ?? true
     @State private var renamingNestGroup: String?
     @State private var nestGroupRenameText = ""
     @State private var deletingNestGroup: String?
@@ -1021,7 +1021,7 @@ struct SidebarView: View {
                     SidebarRow(title: "FOLDERS", icon: nil, selected: false,
                                chevron: "chevron.right", chevronRotated: myFoldersExpanded) {
                         myFoldersExpanded.toggle()
-                        UserDefaults.standard.set(myFoldersExpanded, forKey: Self.myFoldersKey)
+                        AppDefaults.store.set(myFoldersExpanded, forKey: Self.myFoldersKey)
                     }
                     .font(.caption).foregroundStyle(.secondary)
                     if myFoldersExpanded {
@@ -1199,14 +1199,14 @@ struct SidebarView: View {
 
     private func toggleFolder(_ id: String) {
         if folderExpanded.contains(id) { folderExpanded.remove(id) } else { folderExpanded.insert(id) }
-        UserDefaults.standard.set(Array(folderExpanded), forKey: Self.folderExpansionKey)
+        AppDefaults.store.set(Array(folderExpanded), forKey: Self.folderExpansionKey)
     }
 
     private static let folderExpansionKey = "folderExpanded"
     private static let myFoldersKey = "myFoldersExpanded"
 
     private static func loadFolderExpansion() -> Set<String> {
-        Set(UserDefaults.standard.stringArray(forKey: folderExpansionKey) ?? [])
+        Set(AppDefaults.store.stringArray(forKey: folderExpansionKey) ?? [])
     }
 
     /// "FOLDERS" header — with a right-justified ＋ to add a folder when a single

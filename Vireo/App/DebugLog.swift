@@ -15,14 +15,32 @@ import Foundation
 enum DebugLog {
     enum Level: String { case info = "INFO", warn = "WARN", error = "ERROR" }
 
-    /// Resolved once per process (env is immutable; log lines are frequent).
-    /// VIREO_DATA_DIR relocates the log with the rest of the app data — the smoke
-    /// and fresh-install harnesses rely on nothing escaping the scratch dir.
-    static let url: URL = {
+    /// Cache of the last resolution, keyed by the override it was computed for.
+    private nonisolated(unsafe) static var cached: (override: URL?, url: URL)?
+
+    /// `~/Library/Logs/Vireo/vireo.log`, or inside whichever scratch root a test
+    /// (or `VIREO_DATA_DIR`) has relocated app data to.
+    ///
+    /// This was a `static let` — "resolved once per process, env is immutable" —
+    /// which was true of the env var and wrong about the tests. The integration
+    /// and E2E harnesses relocate app data with the
+    /// `BundledTools.supportDirectoryOverride` STATIC, set per test after the
+    /// process is already running, and a `static let` cannot see that. So every
+    /// suite run wrote the developer's real `~/Library/Logs/Vireo/vireo.log` —
+    /// a file that carries subject lines and sender names (SECURITY.md gap #2).
+    ///
+    /// Recomputed only when the override actually changes: log lines are
+    /// frequent, so the steady state is one optional comparison, not a mkdir.
+    static var url: URL {
+        let override = BundledTools.supportDirectoryOverride
+        if let cached, cached.override == override { return cached.url }
+
         let dir: URL
-        if let override = ProcessInfo.processInfo.environment["VIREO_DATA_DIR"],
-           !override.isEmpty {
-            dir = URL(fileURLWithPath: (override as NSString).expandingTildeInPath,
+        if let override {
+            dir = override                        // per-test scratch root
+        } else if let env = ProcessInfo.processInfo.environment["VIREO_DATA_DIR"],
+                  !env.isEmpty {
+            dir = URL(fileURLWithPath: (env as NSString).expandingTildeInPath,
                       isDirectory: true)
         } else {
             dir = FileManager.default.urls(for: .libraryDirectory, in: .userDomainMask)[0]
@@ -31,8 +49,10 @@ enum DebugLog {
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         // One-time cleanup of the pre-0.0.34 location — it could hold subject lines.
         try? FileManager.default.removeItem(atPath: "/tmp/vireo.log")
-        return dir.appendingPathComponent("vireo.log")
-    }()
+        let resolved = dir.appendingPathComponent("vireo.log")
+        cached = (override, resolved)
+        return resolved
+    }
 
     static func log(_ s: String, level: Level = .info) {
         // Written in release too (not just DEBUG): the in-app log viewer reads this file,

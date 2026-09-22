@@ -26,21 +26,21 @@ final class ComposeNewInWindowTests: XCTestCase {
             .appendingPathComponent("vireo-composewin-\(UUID().uuidString.prefix(8))", isDirectory: true)
         try? FileManager.default.createDirectory(at: tempRoot, withIntermediateDirectories: true)
         BundledTools.supportDirectoryOverride = tempRoot
-        savedPref = UserDefaults.standard.object(forKey: AppState.composeNewInWindowKey)
+        savedPref = AppDefaults.store.object(forKey: AppState.composeNewInWindowKey)
     }
 
     override func tearDown() {
         if let savedPref {
-            UserDefaults.standard.set(savedPref, forKey: AppState.composeNewInWindowKey)
+            AppDefaults.store.set(savedPref, forKey: AppState.composeNewInWindowKey)
         } else {
-            UserDefaults.standard.removeObject(forKey: AppState.composeNewInWindowKey)
+            AppDefaults.store.removeObject(forKey: AppState.composeNewInWindowKey)
         }
         BundledTools.supportDirectoryOverride = nil
         super.tearDown()
     }
 
     func test_defaultOpensThePanel() {
-        UserDefaults.standard.removeObject(forKey: AppState.composeNewInWindowKey)
+        AppDefaults.store.removeObject(forKey: AppState.composeNewInWindowKey)
         let state = makeState()
         var opened: [UUID] = []
         state.openComposeWindow = { opened.append($0) }
@@ -51,7 +51,7 @@ final class ComposeNewInWindowTests: XCTestCase {
     }
 
     func test_prefRoutesNewDraftToAWindow() {
-        UserDefaults.standard.set(true, forKey: AppState.composeNewInWindowKey)
+        AppDefaults.store.set(true, forKey: AppState.composeNewInWindowKey)
         let state = makeState()
         var opened: [UUID] = []
         state.openComposeWindow = { opened.append($0) }
@@ -62,7 +62,7 @@ final class ComposeNewInWindowTests: XCTestCase {
     }
 
     func test_composeNewToRecipientHonorsThePref() {
-        UserDefaults.standard.set(true, forKey: AppState.composeNewInWindowKey)
+        AppDefaults.store.set(true, forKey: AppState.composeNewInWindowKey)
         let state = makeState()
         var opened: [UUID] = []
         state.openComposeWindow = { opened.append($0) }
@@ -73,7 +73,7 @@ final class ComposeNewInWindowTests: XCTestCase {
     }
 
     func test_windowPrefFallsBackToPanelWithoutScene() {
-        UserDefaults.standard.set(true, forKey: AppState.composeNewInWindowKey)
+        AppDefaults.store.set(true, forKey: AppState.composeNewInWindowKey)
         let state = makeState()
         state.openComposeWindow = nil   // pre-RootView (no scene wiring)
         state.newDraft()

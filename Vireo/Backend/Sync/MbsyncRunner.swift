@@ -302,14 +302,14 @@ actor MbsyncRunner {
                   let dict = try? JSONDecoder().decode([String: [String]].self, from: data) else { return [:] }
             return dict
         }
-        guard let data = UserDefaults.standard.data(forKey: exclusionsKey),
+        guard let data = AppDefaults.store.data(forKey: exclusionsKey),
               let dict = try? JSONDecoder().decode([String: [String]].self, from: data) else { return [:] }
         return dict
     }
     static func savePersistedExclusions(_ ex: [String: [String]]) {
         guard let data = try? JSONEncoder().encode(ex) else { return }
         if let url = exclusionsFileURL { try? data.write(to: url) }
-        else { UserDefaults.standard.set(data, forKey: exclusionsKey) }
+        else { AppDefaults.store.set(data, forKey: exclusionsKey) }
     }
 
     /// Parse mbsync's case-collision failure — "channel <ch>: near/far side box <box>
