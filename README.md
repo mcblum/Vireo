@@ -16,7 +16,7 @@ A native, open-source email client for macOS. Fast search, calmer reading, and m
 
 <p align="center"><sub>macOS 14+ · Apple Silicon · Beta · GPL-3.0</sub></p>
 
-<img src="docs/screenshots/inbox-dark.jpg" alt="Vireo in dark mode: account groups and saved searches on the left, messages in the middle, and a readable design conversation on the right." width="1200">
+<img src="docs/screenshots/inbox-dark.webp" alt="Vireo in dark mode: account groups and saved searches on the left, messages in the middle, and a readable design conversation on the right." width="1200">
 
 <p align="center"><sub>Real app captures with a synthetic demo mailbox. No personal mail.</sub></p>
 
@@ -57,7 +57,7 @@ use raw notmuch queries when you want more control.
 Save a search as a **Nest** and give it a home in the sidebar. School messages,
 a client, the book club: one click gets you back to what matters.
 
-![A School Nest gathers messages from one domain, with its filter visible above the list and the field-trip conversation open.](docs/screenshots/saved-search-dark.jpg)
+![A School Nest gathers messages from one domain, with its filter visible above the list and the field-trip conversation open.](docs/screenshots/saved-search-dark.webp)
 
 ### Less formatting. More conversation.
 
@@ -70,7 +70,7 @@ reusable templates, and separate compose windows when you need more room. Type
 `/` anywhere in the body for formatting and your saved templates, without
 reaching for the toolbar.
 
-![Vireo's dark-mode composer replying to a design email, with the slash-command menu open below the cursor showing formatting options: bulleted and numbered lists, block quote, headings, code block, plain text and small print.](docs/screenshots/compose-dark.jpg)
+![Vireo's dark-mode composer writing a new message beside the open conversation, with the slash-command menu open below the cursor showing formatting options: bulleted and numbered lists, block quote, headings, code block, plain text and small print.](docs/screenshots/compose-dark.webp)
 
 ### Make the routine parts easier.
 
