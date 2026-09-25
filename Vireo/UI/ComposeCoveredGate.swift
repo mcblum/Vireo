@@ -15,8 +15,10 @@ import SwiftUI
 /// A ViewModifier (not an inline `.allowsHitTesting`) so the long body chains
 /// that host it stay inside the type-checker's budget.
 struct ComposeCoveredGate: ViewModifier {
-    @EnvironmentObject private var state: AppState
+    // Observes ComposeModel directly (not AppState's non-published forwarder)
+    // so the gate actually reacts when compose opens/closes — see ComposeModel.
+    @EnvironmentObject private var compose: ComposeModel
     func body(content: Content) -> some View {
-        content.allowsHitTesting(state.composeDraft == nil)
+        content.allowsHitTesting(compose.composeDraft == nil)
     }
 }

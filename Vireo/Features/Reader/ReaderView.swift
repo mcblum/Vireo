@@ -20,6 +20,10 @@ struct ReaderView: View {
     @EnvironmentObject var selection: SelectionModel  // the reader FOLLOWS selection — observed
                                                       // here, not via AppState (per-click isolation)
     @EnvironmentObject var activity: LLMActivityLog   // assistant verdict banner
+    // Observed directly (not via AppState's non-published `composeDraft`
+    // forwarder) so the reader actually reacts when compose opens/closes —
+    // see ComposeModel.
+    @EnvironmentObject var compose: ComposeModel
     /// The system appearance. Reader mode follows it (so a plain-text or restyled
     /// message goes dark with the rest of the app); Original mode stays on white.
     @Environment(\.colorScheme) private var colorScheme
@@ -176,6 +180,7 @@ struct ReaderView: View {
                     scrolledContent
                         .environmentObject(state)
                         .environmentObject(selection)
+                        .environmentObject(compose)
                         .environmentObject(assistant)
                         .environmentObject(activity)
                         .environmentObject(state.unreadCounter)
@@ -277,7 +282,7 @@ struct ReaderView: View {
         // the next message, which reads as the setting doing nothing.
         .onChange(of: defaultModeRaw) { if !keepModeAcrossMessages { mode = defaultMode } }
         .onChange(of: selection.focusedMessageID) { dismissFindOnDisplayChange(); translator.clear() }
-        .onChange(of: state.composeDraft != nil) { _, composeOpen in
+        .onChange(of: compose.composeDraft != nil) { _, composeOpen in
             if composeOpen { dismissFindOnDisplayChange() }
         }
         // One dialog for every reader discard path (toolbar / Delete key /

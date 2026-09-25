@@ -539,12 +539,28 @@ final class AppState: ObservableObject {
         }
     }
 
-    /// The compose draft currently shown in the panel (nil = panel closed).
-    @Published var composeDraft: ComposeDraft? {
-        didSet { if let d = composeDraft { observeDraftForAutosave(d) } }
+    /// Compose/draft state (open panel draft, minimized pills, windowed
+    /// drafts) lives on its own ObservableObject — ComposeModel — because
+    /// reopening a minimized draft measured 500–620ms of main-thread block:
+    /// it was `@Published` here and every AppState observer in the window
+    /// (message list, search bar overflow menu, reader menus) re-evaluated
+    /// for a change none of them show (see the model's doc). Views that
+    /// REACT to compose state observe the model directly; the non-published
+    /// forwarders below keep pull readers (menu checks, MCPTools,
+    /// OutboxEngine, UnsubscribeEngine) unchanged.
+    let compose = ComposeModel()
+
+    /// Forwarder — the compose draft currently shown in the panel (nil =
+    /// panel closed). NOT @Published here on purpose (see `compose` above).
+    var composeDraft: ComposeDraft? {
+        get { compose.composeDraft }
+        set { compose.composeDraft = newValue }
     }
-    /// Drafts the user minimized — kept intact so they can browse and reopen.
-    @Published var minimizedDrafts: [ComposeDraft] = []
+    /// Forwarder — drafts the user minimized (see ComposeModel.minimizedDrafts).
+    var minimizedDrafts: [ComposeDraft] {
+        get { compose.minimizedDrafts }
+        set { compose.minimizedDrafts = newValue }
+    }
     /// Sends held for the undo window, oldest first (see `queueSend`). Each shows
     /// as a "Sending — Undo" toast at the bottom of the window.
     @Published var pendingSends: [PendingSend] = []
@@ -917,6 +933,10 @@ final class AppState: ObservableObject {
         // Debounce live typing into the query layer. Synchronous didSet hook:
         // programmatic setters rely on schedule-then-commitSearchTextNow ordering.
         searchField.onChange = { [weak self] text in self?.scheduleSearchDebounce(for: text) }
+        // ComposeModel's own didSet hook — replaces the autosave observe call
+        // that used to live directly in composeDraft's/windowedDrafts' didSet
+        // before that state moved off AppState (see ComposeModel).
+        compose.onDraftSet = { [weak self] d in self?.observeDraftForAutosave(d) }
         // A clean install has no notmuch config, so the very first list query (and every
         // command after) would fail until a sync wrote one. Ensure it up front.
         BundledTools.ensureNotmuchConfig()
@@ -2118,7 +2138,7 @@ final class AppState: ObservableObject {
     /// `is:newsletter`. Unsubscribed ones stay in: their old mail is still a
     /// newsletter.
     var newsletterSenders: [String] {
-        subscriptions.all.map { $0.senderEmail.lowercased() }
+        subscriptions.cachedSenderEmailsLowercased
     }
 
     /// The user's explicit per-field and/or choices for chip groups (the strip's
@@ -4584,9 +4604,11 @@ final class AppState: ObservableObject {
 
     /// Collapse the open draft to a pill (keeping it) so the user can browse.
     /// Empty drafts are dropped rather than cluttering the tray.
-    /// Drafts that have been popped out into their own window (no pill while open).
-    @Published var windowedDrafts: [UUID: ComposeDraft] = [:] {
-        didSet { windowedDrafts.values.forEach(observeDraftForAutosave) }
+    /// Forwarder — drafts popped out into their own window (see
+    /// ComposeModel.windowedDrafts). NOT @Published here on purpose.
+    var windowedDrafts: [UUID: ComposeDraft] {
+        get { compose.windowedDrafts }
+        set { compose.windowedDrafts = newValue }
     }
 
     func minimizeCompose() {

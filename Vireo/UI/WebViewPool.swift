@@ -231,7 +231,13 @@ final class PMWebView: WKWebView {
                 if let superview = self.superview {
                     let iv = NSImageView(frame: self.frame)
                     iv.image = image
-                    iv.imageScaling = .scaleAxesIndependently
+                    // A picture of the page, never scaled: the view tracks the
+                    // reader's size, but a resize under the draft stretched the
+                    // capture to fit (1037x721 drawn at 1464x2395, owner
+                    // 2026-09-25). Natural size from the top-left, clipped —
+                    // the strip beside the composer keeps the page as it was.
+                    iv.imageScaling = .scaleNone
+                    iv.imageAlignment = .alignTopLeft
                     iv.autoresizingMask = [.width, .height]
                     superview.addSubview(iv, positioned: .above, relativeTo: self)
                     self.coverSnapshotView = iv

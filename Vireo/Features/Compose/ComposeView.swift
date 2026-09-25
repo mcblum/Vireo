@@ -1619,12 +1619,16 @@ private struct CancelActionShortcut: ViewModifier {
 /// popped-out draft then wedged the window open and corrupted the app's window/responder state.
 struct ComposeWindowView: View {
     @EnvironmentObject var state: AppState
+    // Observes ComposeModel directly — this window's whole existence depends
+    // on `windowedDrafts`, which is a non-published forwarder on AppState
+    // (see ComposeModel); reading it via `state` here would never re-render.
+    @EnvironmentObject var compose: ComposeModel
     @Environment(\.dismissWindow) private var dismissWindow
     let draftID: UUID
 
     var body: some View {
         Group {
-            if let draft = state.windowedDrafts[draftID] {
+            if let draft = compose.windowedDrafts[draftID] {
                 ComposeView(draft: draft, windowed: true)
             } else {
                 // Sent or discarded → the draft is gone; close this window. Deferred so the

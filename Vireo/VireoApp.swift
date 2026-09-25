@@ -57,6 +57,7 @@ struct VireoApp: App {
                 .environmentObject(state.searchField)  // live typing, isolated the same way
                 .environmentObject(state.selection)    // per-click selection churn, isolated the same way
                 .environmentObject(state.undoModel)    // undo stack/toast churn, isolated the same way
+                .environmentObject(state.compose)      // compose draft/pill/window churn, isolated the same way
                 .environmentObject(state.readerFind)   // ⌘F find-bar churn, isolated the same way
                 .environmentObject(state.unsubscribeEngine) // blocked-sheet request, isolated from AppState
                 .environmentObject(state.abuseReportEngine) // report sheet, same isolation
@@ -120,7 +121,7 @@ struct VireoApp: App {
             // mailbox op (trash / archive / move / mark spam) via AppState.undo().
             // See UndoableOperation.
             CommandGroup(replacing: .undoRedo) {
-                UndoRedoCommands(state: state, undoModel: state.undoModel)
+                UndoRedoCommands(state: state, undoModel: state.undoModel, compose: state.compose)
             }
             // Edit ▸ Find — find-in-message for the reader's open conversation
             // (the main window's reader, like the Message menu's verbs). The
@@ -133,7 +134,7 @@ struct VireoApp: App {
             }
             CommandGroup(after: .pasteboard) {
                 FindMenuCommands(state: state, selection: state.selection,
-                                 find: state.readerFind)
+                                 find: state.readerFind, compose: state.compose)
                 Divider()
                 // Edit ▸ Keyboard Shortcuts… — the reference sheet (ShortcutsView).
                 KeyboardShortcutsCommand()
@@ -142,11 +143,11 @@ struct VireoApp: App {
             // (⌘R is safe from the web view's reload: content JS/navigation are
             // ours, and menu key equivalents win over responder-chain handling.)
             CommandMenu("Message") {
-                MessageMenuCommands(state: state, selection: state.selection)
+                MessageMenuCommands(state: state, selection: state.selection, compose: state.compose)
                 Divider()
-                InsertTemplateMenu(state: state)
-                AddMailingListMenu(state: state, lists: state.mailingLists)
-                EditAsHTMLButton(state: state)
+                InsertTemplateMenu(state: state, compose: state.compose)
+                AddMailingListMenu(state: state, lists: state.mailingLists, compose: state.compose)
+                EditAsHTMLButton(state: state, compose: state.compose)
             }
             // Settings / About / Check for Updates, bundled into ONE Commands
             // node: the .commands result builder tops out at 10 elements, and
@@ -170,6 +171,7 @@ struct VireoApp: App {
                     .environmentObject(state.contactStore)   // contact cards from the header
                     .environmentObject(state.folderStore)    // Move to Folder menu items
                     .environmentObject(state.selection)      // ReaderView declares it (windows ignore it)
+                    .environmentObject(state.compose)        // ReaderView declares it too (see ComposeModel)
                     .frame(minWidth: 620, minHeight: 440)
             }
         }
@@ -210,6 +212,9 @@ struct VireoApp: App {
                     // keystroke in To/Cc/Bcc here is an assertion crash
                     // (found live: pop-out compose, 2026-08-31).
                     .environmentObject(state.contactStore)
+                    // ComposeWindowView's whole existence is keyed off
+                    // windowedDrafts — must observe ComposeModel, not AppState.
+                    .environmentObject(state.compose)
                     .frame(minWidth: 520, minHeight: 440)
             }
         }
@@ -327,27 +332,33 @@ private struct PrintCommand: View {
 private struct UndoRedoCommands: View {
     @ObservedObject var state: AppState
     @ObservedObject var undoModel: UndoModel
+    // Observed directly — AppState's `composeDraft` forwarder is non-published
+    // (see ComposeModel), so reading it via `state` here would never re-render.
+    @ObservedObject var compose: ComposeModel
     var body: some View {
-        Button(state.composeDraft == nil && !state.queryWorkbenchActive
+        Button(compose.composeDraft == nil && !state.queryWorkbenchActive
                ? (state.canUndoSend ? "Undo Send"
                   : undoModel.stack.last.map { "Undo \($0.menuName)" } ?? "Undo")
                : "Undo") {
-            if let um = NSApplication.shared.keyWindow?.firstResponder?.undoManager, um.canUndo {
+            // Only a FOCUSED editor's undo — the window's shared manager keeps
+            // typing from editors that have closed (UndoRouting).
+            if let um = UndoRouting.editorUndoManager(for: NSApplication.shared.keyWindow?.firstResponder),
+               um.canUndo {
                 um.undo()          // e.g. typing in the rich editor / workbench
             } else {
                 state.undo()       // reversible mailbox op
             }
         }
         .keyboardShortcut("z", modifiers: .command)
-        .disabled(state.composeDraft == nil && !state.queryWorkbenchActive
+        .disabled(compose.composeDraft == nil && !state.queryWorkbenchActive
                   && !state.canUndo)
 
         Button("Redo") {
-            NSApplication.shared.keyWindow?.firstResponder?.undoManager?.redo()
+            UndoRouting.editorUndoManager(for: NSApplication.shared.keyWindow?.firstResponder)?.redo()
         }
         .keyboardShortcut("z", modifiers: [.command, .shift])
         // Mailbox ops have no redo; text editors do.
-        .disabled(state.composeDraft == nil && !state.queryWorkbenchActive)
+        .disabled(compose.composeDraft == nil && !state.queryWorkbenchActive)
     }
 }
 
@@ -360,11 +371,13 @@ private struct FindMenuCommands: View {
     @ObservedObject var state: AppState
     @ObservedObject var selection: SelectionModel
     @ObservedObject var find: ReaderFindModel
+    // Observed directly — AppState's `composeDraft` forwarder is non-published.
+    @ObservedObject var compose: ComposeModel
     var body: some View {
         Menu("Find") {
             Button("Find…") { find.activate() }
                 .keyboardShortcut("f", modifiers: .command)
-                .disabled(selection.selectedMessageID == nil || state.composeDraft != nil)
+                .disabled(selection.selectedMessageID == nil || compose.composeDraft != nil)
             Button("Find Next") { find.findNext() }
                 .keyboardShortcut("g", modifiers: .command)
                 .disabled(!find.isVisible || find.query.isEmpty)
@@ -382,6 +395,9 @@ private struct FindMenuCommands: View {
 /// panel and pop-out windows both host ComposeView).
 private struct InsertTemplateMenu: View {
     @ObservedObject var state: AppState
+    // Observed directly — AppState's `composeDraft`/`windowedDrafts`
+    // forwarders are non-published (see ComposeModel).
+    @ObservedObject var compose: ComposeModel
     var body: some View {
         Menu("Insert Template") {
             ForEach(state.templates) { tpl in
@@ -389,7 +405,7 @@ private struct InsertTemplateMenu: View {
             }
         }
         .disabled(state.templates.isEmpty ||
-                  (state.composeDraft == nil && state.windowedDrafts.isEmpty))
+                  (compose.composeDraft == nil && compose.windowedDrafts.isEmpty))
     }
 }
 
@@ -400,13 +416,16 @@ private struct InsertTemplateMenu: View {
 /// editor carries its own way back.
 private struct EditAsHTMLButton: View {
     @ObservedObject var state: AppState
+    // Observed directly — AppState's `composeDraft`/`windowedDrafts`
+    // forwarders are non-published (see ComposeModel).
+    @ObservedObject var compose: ComposeModel
     private var openDraftIsHTML: Bool {
-        (state.composeDraft?.isHTMLMode ?? false)
-            || state.windowedDrafts.values.contains { $0.isHTMLMode }
+        (compose.composeDraft?.isHTMLMode ?? false)
+            || compose.windowedDrafts.values.contains { $0.isHTMLMode }
     }
     var body: some View {
         Button("Edit as HTML") { state.requestedEditAsHTMLToken = UUID() }
-            .disabled((state.composeDraft == nil && state.windowedDrafts.isEmpty) || openDraftIsHTML)
+            .disabled((compose.composeDraft == nil && compose.windowedDrafts.isEmpty) || openDraftIsHTML)
     }
 }
 
@@ -417,6 +436,9 @@ private struct EditAsHTMLButton: View {
 private struct AddMailingListMenu: View {
     @ObservedObject var state: AppState
     @ObservedObject var lists: MailingListStore
+    // Observed directly — AppState's `composeDraft`/`windowedDrafts`
+    // forwarders are non-published (see ComposeModel).
+    @ObservedObject var compose: ComposeModel
     var body: some View {
         Menu("Add Mailing List") {
             ForEach(lists.lists.filter { $0.folder == nil }) { list in
@@ -431,13 +453,16 @@ private struct AddMailingListMenu: View {
             }
         }
         .disabled(lists.lists.isEmpty ||
-                  (state.composeDraft == nil && state.windowedDrafts.isEmpty))
+                  (compose.composeDraft == nil && compose.windowedDrafts.isEmpty))
     }
 }
 
 private struct MessageMenuCommands: View {
     @ObservedObject var state: AppState
     @ObservedObject var selection: SelectionModel
+    // Observed directly — AppState's `composeDraft` forwarder is non-published
+    // (see ComposeModel).
+    @ObservedObject var compose: ComposeModel
     /// Fallen suppresses every verb below — vault-only mail has no live
     /// server copy for reply/snooze/archive/trash to act on (owner ruling
     /// 2026-07-23). This generic Message menu has never carried a
@@ -447,15 +472,15 @@ private struct MessageMenuCommands: View {
     var body: some View {
         Button("Reply") { state.replyToSelection(all: false) }
             .keyboardShortcut("r", modifiers: .command)
-            .disabled(selection.selectedMessageID == nil || state.composeDraft != nil || isFallenContext)
+            .disabled(selection.selectedMessageID == nil || compose.composeDraft != nil || isFallenContext)
         Button("Reply All") { state.replyToSelection(all: true) }
             .keyboardShortcut("r", modifiers: [.command, .shift])
-            .disabled(selection.selectedMessageID == nil || state.composeDraft != nil || isFallenContext)
+            .disabled(selection.selectedMessageID == nil || compose.composeDraft != nil || isFallenContext)
         // ⇧⌘F belongs to the search bar (focus search), so Forward takes ⌥⌘F;
         // the bare `f` key still works in the list.
         Button("Forward") { state.forwardSelection() }
             .keyboardShortcut("f", modifiers: [.command, .option])
-            .disabled(selection.selectedMessageID == nil || state.composeDraft != nil || isFallenContext)
+            .disabled(selection.selectedMessageID == nil || compose.composeDraft != nil || isFallenContext)
         Divider()
         // Explicit pairs, not state-reading toggles (the multi-select menu
         // ruling 2026-08-03: a pair can't lie) — the menu bar can't cheaply
@@ -796,6 +821,11 @@ private struct WindowSizeReader: NSViewRepresentable {
 struct RootView: View {
     @EnvironmentObject var state: AppState
     @EnvironmentObject var appUpdater: AppUpdater
+    // Observed directly (not via AppState's non-published `composeDraft` /
+    // `minimizedDrafts` / `windowedDrafts` forwarders) so the panel overlay,
+    // the draft tray, and the covered-reader animation actually react when
+    // compose state changes — see ComposeModel.
+    @EnvironmentObject var compose: ComposeModel
     @Environment(\.openWindow) private var openWindow
     /// Last app version we showed the What's New window for. Empty on a fresh
     /// install, so the first launch surfaces it once, then never again for that
@@ -1061,8 +1091,8 @@ struct RootView: View {
             } message: {
                 Text("The crash report was sent automatically. If you have a moment, a note about what you were doing right before is often the missing clue.")
             }
-            .animation(.spring(response: 0.34, dampingFraction: 0.86), value: state.composeDraft?.id)
-            .animation(.spring(response: 0.3, dampingFraction: 0.85), value: state.minimizedDrafts.count)
+            .animation(.spring(response: 0.34, dampingFraction: 0.86), value: compose.composeDraft?.id)
+            .animation(.spring(response: 0.3, dampingFraction: 0.85), value: compose.minimizedDrafts.count)
             .animation(.spring(response: 0.32, dampingFraction: 0.86), value: state.pendingSends.map(\.id))
             .animation(.spring(response: 0.35, dampingFraction: 0.85), value: appUpdater.updateReady != nil)
             // First-run setup wizard — covers the empty state until the user has a
@@ -1258,7 +1288,7 @@ struct RootView: View {
             // WebKit pushes web-process cursor IPC through the compose panel with
             // no hit-test respect (see PMWebView.setCoveredByOverlay). Main-window
             // detail pane ONLY — message windows keep live readers.
-            .environment(\.readerCoveredByCompose, state.composeDraft != nil)
+            .environment(\.readerCoveredByCompose, compose.composeDraft != nil)
     }
 
     @ViewBuilder private var detailPaneContent: some View {
@@ -1315,7 +1345,7 @@ struct RootView: View {
     /// over a dimming scrim. Extends over the toolbar/search area. Tapping the
     /// scrim (or Esc / the minimize chevron) collapses it to a draft pill.
     @ViewBuilder private var composePanel: some View {
-        if let draft = state.composeDraft {
+        if let draft = compose.composeDraft {
             ZStack(alignment: .trailing) {
                 Color.black.opacity(0.18)
                     .onTapGesture { state.minimizeCompose() }
@@ -1380,9 +1410,9 @@ struct RootView: View {
     /// drawer's width (+ its 1pt separator) so the pills always float over the
     /// reading pane, whatever the drawer is doing.
     @ViewBuilder private var draftTray: some View {
-        if state.composeDraft == nil && !state.minimizedDrafts.isEmpty {
+        if compose.composeDraft == nil && !compose.minimizedDrafts.isEmpty {
             HStack(spacing: 10) {
-                ForEach(state.minimizedDrafts) { DraftPill(draft: $0).environmentObject(state) }
+                ForEach(compose.minimizedDrafts) { DraftPill(draft: $0).environmentObject(state) }
             }
             .padding(20)
             .padding(.trailing, state.showAssistantDrawer ? clampedInspectorWidth + 1 : 0)

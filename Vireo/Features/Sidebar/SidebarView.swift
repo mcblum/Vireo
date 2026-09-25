@@ -10,6 +10,9 @@ struct SidebarView: View {
     @EnvironmentObject var unreadCounter: UnreadCounter
     @EnvironmentObject var state: AppState
     @EnvironmentObject var appUpdater: AppUpdater
+    // Observes ComposeModel directly for the toolbar-item-hider gate below —
+    // AppState's `composeDraft` forwarder is non-published (see ComposeModel).
+    @EnvironmentObject var compose: ComposeModel
     @Environment(\.openWindow) private var openWindow
     @State private var expanded: Set<String> = []
     /// Collapsed section ids ("accounts"/"folders"/"nests"), persisted across
@@ -124,7 +127,7 @@ struct SidebarView: View {
             // root chain: it must outlive the panel to put the items back, and
             // VireoApp's chain is at the type-checker's limit.
             .background(
-                WindowToolbarItemHider(hidden: state.composeDraft != nil)
+                WindowToolbarItemHider(hidden: compose.composeDraft != nil)
                     .frame(width: 0, height: 0)
             )
     }

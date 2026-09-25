@@ -6,11 +6,22 @@ import SwiftUI
 /// Support, keyed by sender address so repeats collapse to one entry.
 @MainActor
 final class SubscriptionStore: ObservableObject {
-    @Published private(set) var items: [String: Subscription] = [:]
+    @Published private(set) var items: [String: Subscription] = [:] {
+        // Recomputed only when `items` actually changes — AppState.newsletterSenders
+        // is read repeatedly from inside view bodies (search-query getters), and
+        // `all` sorts the whole set by lastSeen on every call; on a large store
+        // (subscriptions.json runs ~264KB for a heavy inbox) that resort was
+        // measurable list/search-bar render cost for a value that doesn't need
+        // sorting at all. See AppState.newsletterSenders.
+        didSet { cachedSenderEmailsLowercased = items.values.map { $0.senderEmail.lowercased() } }
+    }
     /// Bumps on every mutation so a `NativeList` knows to reload (in-place changes to
     /// the dict aren't a scalar the table can diff).
     @Published private(set) var revision = 0
     private var storeURL: URL { BundledTools.supportDirectory.appendingPathComponent("subscriptions.json") }
+
+    /// Cached, lowercased sender-email list — see the `items` didSet above.
+    private(set) var cachedSenderEmailsLowercased: [String] = []
 
     init() { load() }
 
