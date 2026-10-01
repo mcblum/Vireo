@@ -223,6 +223,11 @@ struct MailWebView: NSViewRepresentable {
         compact ? "html,body{overflow-x:hidden;} body{padding:2px 2px 8px !important; max-width:none !important; margin:0 !important;}" : ""
     }
 
+    /// Original mode's fallback font — the system face, as Apple Mail uses.
+    static let originalFontStack = "-apple-system, BlinkMacSystemFont, \"Helvetica Neue\", Helvetica, Arial, sans-serif"
+    /// Original mode's readable measure (body box, padding included).
+    static let originalMaxWidth = 860
+
     /// Internal (not private) so ReaderFindWebKitTests can load the REAL
     /// wrapped document — CSS, vars, and all — into a real WKWebView.
     func wrap(_ body: String) -> String {
@@ -230,6 +235,15 @@ struct MailWebView: NSViewRepresentable {
         // on a white, light-scheme page so dark email text stays readable. ⌘F works
         // here too, so the find-highlight variables ride in with the LIGHT values
         // (Original is pinned to a light scheme).
+        //
+        // Two defaults that only touch what the sender left unstyled (owner
+        // report 2026-10-01: a plain reply rendered in Times across 1,900px,
+        // while iOS Mail showed it in the system font at phone width):
+        // - font: unstyled text otherwise falls to WebKit's default, Times. A
+        //   body-level font loses to any font the message sets itself (inline
+        //   style, <font>, its own <style>), so designed mail is unchanged.
+        // - measure: cap the body and centre it. Compact (per-message) blocks
+        //   still drop the cap via compactCSS.
         guard readerCSS != nil || !themeVars.isEmpty else {
             let findVars = Theme.findCSSVariables(dark: false)
                 .map { "\($0.key): \($0.value);" }.sorted().joined(separator: " ")
@@ -237,7 +251,7 @@ struct MailWebView: NSViewRepresentable {
             <!DOCTYPE html><html><head><meta charset="utf-8">
             <meta name="viewport" content="width=device-width, initial-scale=1">
             <meta name="color-scheme" content="light">
-            <style>:root { color-scheme: light; \(findVars) } html, body { background: #ffffff; margin: 0; } body { padding: 24px 30px; overflow-wrap: break-word; word-break: break-word; } img { max-width: 100%; height: auto; }\(compactCSS)\(Self.scrollbarCSS)\(Self.findHighlightCSS)</style>
+            <style>:root { color-scheme: light; \(findVars) } html, body { background: #ffffff; margin: 0; } body { padding: 24px 30px; overflow-wrap: break-word; word-break: break-word; font-family: \(Self.originalFontStack); font-size: 15px; line-height: 1.45; max-width: \(Self.originalMaxWidth)px; margin: 0 auto; } img { max-width: 100%; height: auto; }\(compactCSS)\(Self.scrollbarCSS)\(Self.findHighlightCSS)</style>
             </head><body>\(body)</body></html>
             """
         }

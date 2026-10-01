@@ -1365,7 +1365,8 @@ struct RootView: View {
                 // is the shared space the editor area reports its frame in, so the
                 // drop location resolves to body (inline) vs attach band.
                 .coordinateSpace(name: "composeDrop")
-                .onDrop(of: [.fileURL], delegate: ComposePanelDropDelegate(draft: draft))
+                .coordinateSpace(name: RecipientDragState.coordinateSpace)
+                .onDrop(of: [.fileURL, .vireoRecipientChip], delegate: ComposePanelDropDelegate(draft: draft))
             }
             // Bottom and sides only — deliberately NOT the top. The panel used
             // to ignore the top safe area too, which put its own bar (pane

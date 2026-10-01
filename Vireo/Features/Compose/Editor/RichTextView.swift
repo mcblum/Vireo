@@ -157,11 +157,15 @@ struct RichTextView: NSViewRepresentable {
         }
 
         // MARK: PMTextDropHandling
+        // A recipient pill is never body content (it arrives as a file
+        // promise — see NSPasteboard.carriesRecipientChip).
         func dragEntered(_ tv: PMDropTextView, _ sender: NSDraggingInfo) -> NSDragOperation {
+            guard !sender.draggingPasteboard.carriesRecipientChip else { return [] }
             parent.onDragChange(true, isBody(tv, sender), isImage(sender))
             return .copy
         }
         func dragUpdated(_ tv: PMDropTextView, _ sender: NSDraggingInfo) -> NSDragOperation {
+            guard !sender.draggingPasteboard.carriesRecipientChip else { return [] }
             parent.onDragChange(true, isBody(tv, sender), isImage(sender))
             return .copy
         }
@@ -182,6 +186,7 @@ struct RichTextView: NSViewRepresentable {
         }
 
         func performDrop(_ tv: PMDropTextView, _ sender: NSDraggingInfo) -> Bool {
+            guard !sender.draggingPasteboard.carriesRecipientChip else { return false }
             let toBody = isBody(tv, sender)
             let pb = sender.draggingPasteboard
             var handled = false

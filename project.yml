@@ -53,8 +53,8 @@ targets:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: io.nationalmachine.vireo
         SWIFT_VERSION: "5.10"
-        MARKETING_VERSION: "0.0.83"
-        CURRENT_PROJECT_VERSION: "83"   # CFBundleVersion — bump every release; Sparkle compares it
+        MARKETING_VERSION: "0.0.84"
+        CURRENT_PROJECT_VERSION: "84"   # CFBundleVersion — bump every release; Sparkle compares it
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
         # Brand accent (violet on light, raspberry on dark) for every `Color.accentColor`
         # usage app-wide — selection, buttons, sidebar, links. See AccentColor.colorset.
@@ -96,6 +96,13 @@ targets:
           - CFBundleURLName: "io.nationalmachine.vireo.mailto"
             CFBundleURLSchemes: ["mailto"]
             CFBundleTypeRole: "Viewer"
+        # The composer's recipient-pill drag. A private type, NOT plain text: the
+        # rows' NSTextFields accept any dropped string and swallowed the drop
+        # before the row saw it (an empty To row is nearly all text field).
+        UTExportedTypeDeclarations:
+          - UTTypeIdentifier: "io.nationalmachine.vireo.recipient-chip"
+            UTTypeDescription: "Vireo recipient"
+            UTTypeConformsTo: ["public.data"]
         SUFeedURL: "https://starfish.nationalmachine.io/vireo/releases/-/raw/main/appcast.xml"
         SUPublicEDKey: "bnoJrbG4jWnUr0AuUP8f50qxjMm+b/XwwCCdWe/RwSU="
         # Check for updates in the background without waiting for the user to invoke the

@@ -20,6 +20,15 @@ struct ReleaseNote: Identifiable {
 enum ReleaseNotes {
     static let all: [ReleaseNote] = [
         ReleaseNote(
+            version: "0.0.84",
+            date: "October 2026",
+            headline: "Move people between To, Cc and Bcc",
+            changes: [
+                "Drag a recipient from one row to another \u{2014} To, Cc or Bcc. A hidden Cc or Bcc row opens while you drag. Right-click a recipient for Move to To, Cc or Bcc.",
+                "Start typing the name of someone already on the message and they\u{2019}re suggested first, marked with the row they\u{2019}re in. Picking them moves them to the row you\u{2019}re typing in.",
+                "Emails that don\u{2019}t choose a font show in the system font in Original view instead of Times, at a comfortable reading width.",
+            ]),
+        ReleaseNote(
             version: "0.0.83",
             date: "September 2026",
             headline: "Bug fixes",

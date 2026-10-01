@@ -40,7 +40,9 @@ enum RecipientPillIndex {
 /// chip ("Book Club · 14") that stays a chip — it expands to its members at
 /// send time, never in the field. Keyboard highlight and mouse hover share one
 /// highlighted index. Backspace on empty input arms the last pill; a second
-/// press removes it.
+/// press removes it. Pills drag between the To / Cc / Bcc rows (and the chip
+/// menu's "Move to …" verbs do the same), and typing a name that's already in
+/// another row offers that person first — picking them moves them here.
 struct RecipientTokenField: View {
     @EnvironmentObject var contactStore: ContactStore
     @EnvironmentObject var state: AppState
@@ -56,10 +58,16 @@ struct RecipientTokenField: View {
     /// Return — "it's in the box" must mean "it gets the mail".
     @Binding var input: String
     var focus: FocusState<ComposeView.Field?>.Binding
-    let field: ComposeView.Field
-    /// Where the list chip's "Move to Bcc" menu verb sends a ref. nil on the
-    /// Bcc field itself, which hides the verb.
-    var addToBcc: ((MailingListRef) -> Void)? = nil
+    let row: RecipientSlot
+    @ObservedObject var drag: RecipientDragState
+    /// Addresses on the draft in the OTHER rows — offered first by the
+    /// autocomplete, since a reply's Cc people may not be contacts yet.
+    let draftElsewhere: [DraftRecipient]
+    /// Moves a chip to a row — the drag drop, the chip menu, and a draft
+    /// recipient picked from the autocomplete all go through this.
+    let onMove: (RecipientItem, RecipientSlot) -> Void
+
+    private var field: ComposeView.Field { row.field }
 
     @State private var suggestions: [Suggestion] = []
     @State private var highlighted = 0
@@ -76,10 +84,12 @@ struct RecipientTokenField: View {
 
     private enum Suggestion: Identifiable {
         case list(MailingListStore.NameMatch)
+        case onDraft(DraftRecipient)
         case contact(Contact)
         var id: String {
             switch self {
             case .list(let m): "list:\(m.list.id.uuidString)"
+            case .onDraft(let d): "draft:\(d.address.address.lowercased())"
             case .contact(let c): "contact:\(c.id)"
             }
         }
@@ -213,13 +223,16 @@ struct RecipientTokenField: View {
         .background(Capsule().fill(selected ? Theme.accent : Theme.accent.opacity(0.16)))
         .overlay(Capsule().stroke(Theme.accent.opacity(selected ? 0 : 0.35)))
         .contentShape(Capsule())
+        .opacity(drag.isDragging(.address(recipient)) ? 0.35 : 1)
         .onTapGesture { selectedPill = index }   // click selects; the × deletes
+        .onDrag { dragProvider(.address(recipient)) }
         // The shared address-chip verbs (AddressChipMenu — identical on the
         // reader's header chips; Kess's field find: right-click gave nothing
-        // here), plus this surface's own editing verb.
+        // here), plus this surface's own editing verbs.
         .contextMenu {
             AddressChipMenu(person: recipient)
             Divider()
+            moveVerbs(.address(recipient))
             Button("Remove") { remove(at: index) }
         }
         // A pill is a clickable object inside an I-beam row — pointing hand
@@ -254,7 +267,9 @@ struct RecipientTokenField: View {
         .background(Capsule().fill(selected ? Theme.accent : Theme.accent.opacity(0.16)))
         .overlay(Capsule().stroke(Theme.accent.opacity(selected ? 0 : 0.35)))
         .contentShape(Capsule())
+        .opacity(drag.isDragging(.list(ref)) ? 0.35 : 1)
         .onTapGesture { selectedPill = index }
+        .onDrag { dragProvider(.list(ref)) }
         .contextMenu {
             Button("Edit List\u{2026}") {
                 state.requestedSettingsTab = .mailingLists
@@ -265,18 +280,27 @@ struct RecipientTokenField: View {
             // — the ForEach is keyed by address).
             Button("Expand to Members") { expandToMembers(ref) }
                 .disabled((memberCount ?? 0) == 0)
-            if field != .bcc, let addToBcc {
-                Button("Move to Bcc") {
-                    listRefs.removeAll { $0.id == ref.id }
-                    addToBcc(ref)
-                }
-            }
             Divider()
+            moveVerbs(.list(ref))
             Button("Remove") { remove(at: index) }
         }
         .onContinuousHover { phase in
             if case .active = phase { NSCursor.pointingHand.set() } else { NSCursor.iBeam.set() }
         }
+    }
+
+    /// "Move to To / Cc / Bcc" — every row but this one. The keyboard-and-menu
+    /// twin of dragging the pill.
+    @ViewBuilder private func moveVerbs(_ item: RecipientItem) -> some View {
+        ForEach(RecipientSlot.allCases.filter { $0 != row }, id: \.self) { target in
+            Button("Move to \(target.label)") { selectedPill = nil; onMove(item, target) }
+        }
+    }
+
+    private func dragProvider(_ item: RecipientItem) -> NSItemProvider {
+        selectedPill = nil
+        drag.begin(item, from: row)
+        return RecipientDragState.itemProvider()
     }
 
     private func remove(at index: Int) {
@@ -311,6 +335,14 @@ struct RecipientTokenField: View {
                         ListSuggestionRow(match: match, highlighted: index == highlighted) {
                             accept(match.list)
                         } onHover: { hovering in if hovering { highlighted = index } }
+                    case .onDraft(let recipient):
+                        SuggestionRow(contact: Contact(address: recipient.address.address,
+                                                       name: recipient.address.name,
+                                                       seenCount: 0, lastSeen: .distantPast),
+                                      highlighted: index == highlighted,
+                                      currentRow: recipient.row) {
+                            accept(recipient)
+                        } onHover: { hovering in if hovering { highlighted = index } }
                     case .contact(let contact):
                         SuggestionRow(contact: contact, highlighted: index == highlighted) {
                             accept(contact)
@@ -336,9 +368,23 @@ struct RecipientTokenField: View {
         let listMatches = lists.match(token).filter { match in
             !listRefs.contains { $0.id == match.list.id }
         }
+        // People already on the draft in another row come next — that's
+        // almost always "move them here" — then contacts, minus anyone
+        // already offered or already in this row.
+        let draftMatches = RecipientSuggest.draftMatches(token, in: draftElsewhere)
+        var taken = Set((draftMatches.map(\.address) + recipients).map { $0.address.lowercased() })
+        let contacts = contactStore.match(token).filter { taken.insert($0.address.lowercased()).inserted }
         suggestions = listMatches.map(Suggestion.list)
-            + contactStore.match(token).map(Suggestion.contact)
+            + draftMatches.map(Suggestion.onDraft)
+            + contacts.map(Suggestion.contact)
         highlighted = 0
+    }
+
+    /// Someone already on the draft: move them here rather than adding a
+    /// second copy.
+    private func accept(_ recipient: DraftRecipient) {
+        input = ""; suggestions = []
+        onMove(.address(recipient.address), row)
     }
 
     private func accept(_ contact: Contact) {
@@ -359,6 +405,7 @@ struct RecipientTokenField: View {
         if !suggestions.isEmpty, suggestions.indices.contains(highlighted) {
             switch suggestions[highlighted] {
             case .list(let match): accept(match.list)
+            case .onDraft(let recipient): accept(recipient)
             case .contact(let contact): accept(contact)
             }
             return true
@@ -378,6 +425,9 @@ struct RecipientTokenField: View {
 private struct SuggestionRow: View {
     let contact: Contact
     let highlighted: Bool
+    /// Set when this person is already on the draft in another row — shown as
+    /// "in Cc" so it's clear picking them MOVES them.
+    var currentRow: RecipientSlot? = nil
     let onTap: () -> Void
     let onHover: (Bool) -> Void
 
@@ -393,6 +443,11 @@ private struct SuggestionRow: View {
                 Text(contact.address).foregroundStyle(highlighted ? Color.white : .primary)
             }
             Spacer(minLength: 0)
+            if let currentRow {
+                Text("in \(currentRow.label)")
+                    .font(.caption)
+                    .foregroundStyle(highlighted ? Color.white.opacity(0.85) : .secondary)
+            }
         }
         .padding(.horizontal, 8).padding(.vertical, 5)
         .background(RoundedRectangle(cornerRadius: Theme.controlRadius).fill(highlighted ? Theme.accent : .clear))

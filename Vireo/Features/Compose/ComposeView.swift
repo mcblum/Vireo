@@ -75,6 +75,10 @@ final class ComposeDraft: ObservableObject, Identifiable {
     var dragSuppressed = false                        // ignore stray updates after a drop
     var editorFrame: CGRect = .zero                  // editor area, in "composeDrop" space
     var dropHandler: (([URL], CGPoint) -> Void)?     // set by ComposeView, called by the panel target
+    /// A recipient pill being dragged between To / Cc / Bcc (RecipientDrag.swift).
+    /// On the draft, not the view, because the drop lands on the panel / window
+    /// surface, outside ComposeView.
+    let recipientDrag = RecipientDragState()
 
     /// Nothing worth keeping — used to drop blank drafts on minimize. A carried
     /// forward original counts as content: it lives outside the body text.
@@ -284,6 +288,7 @@ struct ComposeView: View {
     @State private var toInput = ""
     @State private var ccInput = ""
     @State private var bccInput = ""
+    @ObservedObject private var recipientDrag: RecipientDragState
     @State private var confirmingDiscard = false
     @State private var confirmingBlankSend = false
     @State private var confirmingMissingAttachment = false
@@ -353,6 +358,7 @@ struct ComposeView: View {
 
     init(draft: ComposeDraft, windowed: Bool = false, paneSliceWidth: CGFloat? = nil) {
         self.draft = draft
+        self.recipientDrag = draft.recipientDrag
         self.windowed = windowed
         self.paneSliceWidth = paneSliceWidth
         _editor = StateObject(wrappedValue: RichTextController(draft: draft))
@@ -744,36 +750,31 @@ struct ComposeView: View {
                 Divider()
             }
             HStack(alignment: .top) {
-                RecipientTokenField(lists: state.mailingLists, label: "To",
-                                    recipients: $draft.to, listRefs: $draft.toLists,
-                                    input: $toInput, focus: $focusedField, field: .to,
-                                    addToBcc: { ref in draft.bccLists.append(ref); draft.showBcc = true })
-                if !draft.showCc {
+                recipientField(.to, recipients: $draft.to, listRefs: $draft.toLists, input: $toInput)
+                if !ccRowVisible {
                     Button("Cc") { draft.showCc = true }.buttonStyle(.link).font(.caption).padding(.top, 4)
                 }
-                if !draft.showBcc {
+                if !bccRowVisible {
                     Button("Bcc") { draft.showBcc = true }.buttonStyle(.link).font(.caption).padding(.top, 4)
                 }
             }
             .padding(.horizontal, 24).padding(.vertical, 9)
+            .recipientDropTarget(.to, drag: recipientDrag)
             .fieldRowHitArea { focusedField = .to }
             .zIndex(3)   // keep the autocomplete dropdown above the rows below
-            if draft.showCc {
+            if ccRowVisible {
                 Divider()
-                RecipientTokenField(lists: state.mailingLists, label: "Cc",
-                                    recipients: $draft.cc, listRefs: $draft.ccLists,
-                                    input: $ccInput, focus: $focusedField, field: .cc,
-                                    addToBcc: { ref in draft.bccLists.append(ref); draft.showBcc = true })
+                recipientField(.cc, recipients: $draft.cc, listRefs: $draft.ccLists, input: $ccInput)
                     .padding(.horizontal, 24).padding(.vertical, 9)
+                    .recipientDropTarget(.cc, drag: recipientDrag)
                     .fieldRowHitArea { focusedField = .cc }
                     .zIndex(2)
             }
-            if draft.showBcc {
+            if bccRowVisible {
                 Divider()
-                RecipientTokenField(lists: state.mailingLists, label: "Bcc",
-                                    recipients: $draft.bcc, listRefs: $draft.bccLists,
-                                    input: $bccInput, focus: $focusedField, field: .bcc)
+                recipientField(.bcc, recipients: $draft.bcc, listRefs: $draft.bccLists, input: $bccInput)
                     .padding(.horizontal, 24).padding(.vertical, 9)
+                    .recipientDropTarget(.bcc, drag: recipientDrag)
                     .fieldRowHitArea { focusedField = .bcc }
                     .zIndex(1)
             }
@@ -794,6 +795,22 @@ struct ComposeView: View {
         // cap left the row RULES capped too, so Subject's full-width rule (the
         // chrome divider below) didn't line up with From's and To's. The cap
         // now applies to the editor body alone; see ComposeContentWidth.swift.
+    }
+
+    /// A hidden Cc / Bcc row opens while a pill is being dragged, so there is
+    /// somewhere to drop it; it stays open only if the drop lands there.
+    private var ccRowVisible: Bool { draft.showCc || recipientDrag.isActive }
+    private var bccRowVisible: Bool { draft.showBcc || recipientDrag.isActive }
+
+    private func recipientField(_ row: RecipientSlot, recipients: Binding<[EmailAddress]>,
+                                listRefs: Binding<[MailingListRef]>,
+                                input: Binding<String>) -> RecipientTokenField {
+        RecipientTokenField(lists: state.mailingLists, label: row.label,
+                            recipients: recipients, listRefs: listRefs,
+                            input: input, focus: $focusedField, row: row,
+                            drag: recipientDrag,
+                            draftElsewhere: draft.recipientBuckets.recipients(outside: row),
+                            onMove: { item, target in draft.move(item, to: target) })
     }
 
     /// Drives the toolbar's code-icon mode toggle. Entering HTML mode is
@@ -1630,6 +1647,8 @@ struct ComposeWindowView: View {
         Group {
             if let draft = compose.windowedDrafts[draftID] {
                 ComposeView(draft: draft, windowed: true)
+                    .coordinateSpace(name: RecipientDragState.coordinateSpace)
+                    .onDrop(of: [.vireoRecipientChip], delegate: RecipientChipDropDelegate(draft: draft))
             } else {
                 // Sent or discarded → the draft is gone; close this window. Deferred so the
                 // dismiss isn't dropped during the state-driven re-render that removed it.
@@ -1686,10 +1705,27 @@ struct ComposePanelFrame: View {
 struct ComposePanelDropDelegate: DropDelegate {
     let draft: ComposeDraft
 
-    func validateDrop(info: DropInfo) -> Bool { info.hasItemsConforming(to: [.fileURL]) }
-    func dropEntered(info: DropInfo) { draft.dragSuppressed = false; update(info) }
-    func dropUpdated(info: DropInfo) -> DropProposal? { update(info); return DropProposal(operation: .copy) }
-    func dropExited(info: DropInfo) { draft.dragTargeted = false }
+    /// A recipient pill drag also looks like a file (SwiftUI ships it as a
+    /// file promise) — check for it FIRST and hand it to the row resolver, or
+    /// a pill dropped on the body becomes an attachment.
+    private func isChip(_ info: DropInfo) -> Bool { info.hasItemsConforming(to: [.vireoRecipientChip]) }
+    private var chips: RecipientChipDropDelegate { RecipientChipDropDelegate(draft: draft) }
+
+    func validateDrop(info: DropInfo) -> Bool {
+        isChip(info) ? chips.validateDrop(info: info) : info.hasItemsConforming(to: [.fileURL])
+    }
+    func dropEntered(info: DropInfo) {
+        if isChip(info) { chips.dropEntered(info: info); return }
+        draft.dragSuppressed = false; update(info)
+    }
+    func dropUpdated(info: DropInfo) -> DropProposal? {
+        if isChip(info) { return chips.dropUpdated(info: info) }
+        update(info); return DropProposal(operation: .copy)
+    }
+    func dropExited(info: DropInfo) {
+        if isChip(info) { chips.dropExited(info: info); return }
+        draft.dragTargeted = false
+    }
 
     private func update(_ info: DropInfo) {
         // After a drop, SwiftUI can deliver stray updates that would re-show the
@@ -1703,6 +1739,7 @@ struct ComposePanelDropDelegate: DropDelegate {
     }
 
     func performDrop(info: DropInfo) -> Bool {
+        if isChip(info) { return chips.performDrop(info: info) }
         draft.dragSuppressed = true
         let location = info.location
         let providers = info.itemProviders(for: [.fileURL])
