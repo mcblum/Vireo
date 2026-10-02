@@ -40,15 +40,20 @@ struct ReaderView: View {
     @AppStorage(ReaderView.showSummaryInReaderKey) private var showSummaryInReader = true
     static let showSummaryInReaderKey = "pmShowReaderSummary"
     /// Settings ▸ Appearance ▸ "Message view" — which mode a newly opened message
-    /// starts in, and whether flipping the toggle sticks as you move down the list.
+    /// starts in (`ReaderOpenMode`; Automatic = by HTMLMailKind), and whether
+    /// flipping the toggle sticks as you move down the list.
     /// Sticky was the old (only) behavior: switching ONE message to Original left
     /// every message after it in Original, which reads as the app forgetting your
     /// default rather than honoring a per-message choice.
-    @AppStorage(ReaderView.defaultModeKey) private var defaultModeRaw = Mode.reader.rawValue
+    @AppStorage(ReaderView.defaultModeKey) private var defaultModeRaw = ReaderOpenMode.fallback.rawValue
     @AppStorage(ReaderView.keepModeAcrossMessagesKey) private var keepModeAcrossMessages = false
     static let defaultModeKey = "pmReaderDefaultMode"
     static let keepModeAcrossMessagesKey = "pmReaderKeepMode"
-    private var defaultMode: Mode { Mode(rawValue: defaultModeRaw) ?? .reader }
+    private var openSetting: ReaderOpenMode { ReaderOpenMode(storedValue: defaultModeRaw) }
+    /// The mode the setting opens `m` in (Automatic classifies its HTML).
+    private func defaultMode(for m: ParsedMessage?) -> Mode {
+        openSetting.mode(for: m.map { HTMLMailKind.classify($0) } ?? .textLike)
+    }
 
     /// When set, this reader is a standalone window showing THIS thread, instead of
     /// following the main window's selection. Such windows show the conversation
@@ -91,17 +96,24 @@ struct ReaderView: View {
 
     enum Mode: String, CaseIterable { case reader = "Reader", original = "Original" }
 
-    /// A message clicked *within the conversation* — highlighted in place (the thread
-    /// stays visible) and made the target of the toolbar actions. Distinct from
-    /// `focusedMessageID`, which collapses to a single message (that's the index-view
-    /// behavior). Reset when the open thread changes.
+    /// The ACTIVE message within the open conversation — highlighted in place (the
+    /// whole thread stays visible) and made the target of the toolbar actions.
+    /// Reset when the open thread changes.
+    ///
+    /// The conversation is always shown whole (owner review 2026-10-02: "when a
+    /// conversation opens in the reading pane, put its full message history
+    /// there"). A list child-row click (`focusedMessageID`) used to collapse the
+    /// reader to that ONE message ("Conversation · Message 9 of 9"); it now JUMPS:
+    /// the message becomes this in-thread selection and scrolls into view. In the
+    /// main reader the two stay mirrored — a block click here sets
+    /// `focusedMessageID` too (`conversationSelection`), so the list's active
+    /// row follows (ListSelectionLevel).
     @State private var selectedInThread: String? = nil
+    /// The jump request ConversationView scrolls to (a list child-row click, or
+    /// a focus that arrived with the thread load). Token-keyed so re-jumping to
+    /// the same message scrolls again.
+    @State private var revealInThread: ConversationReveal?
 
-    /// The message the user has singled out within the thread (nil = whole thread).
-    private var focusedSingle: ParsedMessage? {
-        guard !isWindow, let fid = selection.focusedMessageID else { return nil }
-        return messages.first { $0.id == fid }
-    }
     /// The in-conversation selection, if it's still part of the open thread.
     private var selectedMessage: ParsedMessage? {
         guard let sid = selectedInThread else { return nil }
@@ -109,24 +121,23 @@ struct ReaderView: View {
     }
     /// Whether the toolbar should act on ONE message (a collapsed focus or an in-thread
     /// selection) rather than the whole conversation.
-    private var actsOnSingleMessage: Bool { focusedSingle != nil || selectedMessage != nil }
+    private var actsOnSingleMessage: Bool { selectedMessage != nil }
 
     /// The message the toolbar/metadata act on: the collapsed-focused one, else the
     /// in-conversation selection, else the latest.
-    private var activeMessage: ParsedMessage? { focusedSingle ?? selectedMessage ?? messages.last }
+    private var activeMessage: ParsedMessage? { selectedMessage ?? messages.last }
 
     /// What Reply/Forward quote: the focused/selected message if there is one, else the
     /// most recent message NOT sent by us — so a thread reply quotes the latest inbound
     /// reply, not our own last send and not the thread's root.
-    private var replyTarget: ParsedMessage? { focusedSingle ?? selectedMessage ?? state.replyTarget(in: messages) }
+    private var replyTarget: ParsedMessage? { selectedMessage ?? state.replyTarget(in: messages) }
 
     /// Attachments to surface: the focused message's, else every attachment in the
     /// thread (paired with its owning message id, needed to fetch the bytes).
     /// The event card's own .ics is suppressed — the card IS its presentation.
     private var displayedAttachments: [(att: Attachment, messageID: String)] {
         let all: [(att: Attachment, messageID: String)]
-        if let f = focusedSingle { all = f.attachments.map { (att: $0, messageID: f.id) } }
-        else { all = messages.flatMap { m in m.attachments.map { (att: $0, messageID: m.id) } } }
+        all = messages.flatMap { m in m.attachments.map { (att: $0, messageID: m.id) } }
         return Self.suppressingCardAttachment(all,
                                               cardMessageID: resolvedInvite?.messageID,
                                               cardPartID: resolvedInvite?.partID)
@@ -280,8 +291,10 @@ struct ReaderView: View {
         // Changing the default in Settings retargets the OPEN message too — when
         // the choice isn't sticky, nothing else would show the new default until
         // the next message, which reads as the setting doing nothing.
-        .onChange(of: defaultModeRaw) { if !keepModeAcrossMessages { mode = defaultMode } }
-        .onChange(of: selection.focusedMessageID) { dismissFindOnDisplayChange(); translator.clear() }
+        .onChange(of: defaultModeRaw) { if !keepModeAcrossMessages { mode = defaultMode(for: messages.last) } }
+        // A list child-row click jumps within the (always whole) conversation —
+        // the display doesn't change, so ⌘F stays open (it spans every block).
+        .onChange(of: selection.focusedMessageID) { _, id in jumpToFocusedMessage(id) }
         .onChange(of: compose.composeDraft != nil) { _, composeOpen in
             if composeOpen { dismissFindOnDisplayChange() }
         }
@@ -424,7 +437,7 @@ struct ReaderView: View {
         guard code == 51 || code == 117 else { return event }   // delete / forward-delete
         guard event.modifierFlags.intersection([.command, .option, .control]).isEmpty else { return event }
         guard let window = hostWindow, event.window === window else { return event }
-        let target = focusedSingle ?? selectedMessage           // toolbar's single-message target
+        let target = selectedMessage                            // toolbar's single-message target
         switch Self.deleteKeyAction(selected: target,
                                     typingActive: window.firstResponder is NSText,
                                     composeOpen: state.composeDraft != nil) {
@@ -543,7 +556,7 @@ struct ReaderView: View {
             switch mode {
             case .reader:
                 if !ReaderHTML.hasVisibleContent(single, stripQuotes: true, loadRemote: loadRemote) {
-                    ReaderNoContentView { mode = .original }
+                    ReaderNoContentView { userSetMode(.original) }
                 } else {
                 MailWebView(html: doc, readerCSS: Self.readerCSS,
                             themeVars: Theme.cssVariables(for: colorScheme, textSize: textSize),
@@ -567,7 +580,8 @@ struct ReaderView: View {
         } else {
             // A multi-message thread → per-message blocks on a shared timeline, each
             // selectable in place (highlight + toolbar target, no web-view reload).
-            ConversationView(messages: messages, selected: $selectedInThread,
+            ConversationView(messages: messages, selected: conversationSelection,
+                             reveal: revealInThread,
                              mode: mode, loadRemote: loadRemote, readerCSS: Self.readerCSS,
                              findHost: !isWindow,
                              // Honest Original (0.0.70): Original mode renders raw in the
@@ -614,11 +628,35 @@ struct ReaderView: View {
         return body(of: m, stripQuotes: stripQuotes, preExpandQuotes: preExpandQuotes)
     }
 
-    /// The single message to render full-page (a collapsed sub-message focus, or a
-    /// one-message thread); nil → render the multi-message conversation as blocks.
+    /// The single message to render full-page (a one-message thread); nil →
+    /// render the multi-message conversation as blocks — ALWAYS the whole
+    /// history, a focused message is a jump within it (see selectedInThread).
     private var singleMessage: ParsedMessage? {
-        if let f = focusedSingle { return f }
-        return messages.count == 1 ? messages.first : nil
+        messages.count == 1 ? messages.first : nil
+    }
+
+    /// The conversation's selection binding. In the main reader a block click
+    /// also moves the global focus, so the message list's ACTIVE row follows
+    /// the reader (two selection levels — ListSelectionLevel). Windows keep it
+    /// local; they never own the global focus.
+    private var conversationSelection: Binding<String?> {
+        Binding(
+            get: { selectedInThread },
+            set: { id in
+                selectedInThread = id
+                if !isWindow, selection.focusedMessageID != id { selection.focusedMessageID = id }
+            })
+    }
+
+    /// A focus set from OUTSIDE the reader (a list child-row click): select that
+    /// message in the conversation and scroll it into view. The mirror write
+    /// from `conversationSelection` arrives here already equal — no jump.
+    private func jumpToFocusedMessage(_ id: String?) {
+        guard !isWindow, id != selectedInThread else { return }
+        selectedInThread = id
+        if let id, messages.contains(where: { $0.id == id }) {
+            revealInThread = ConversationReveal(messageID: id)
+        }
     }
 
     /// One message's body for the current mode — a memoized lookup (see
@@ -870,20 +908,13 @@ struct ReaderView: View {
                     // Gated so the line isn't rendered at all when it would be
                     // empty: the VStack has spacing, so an empty row would add
                     // a few points under every plain single-message subject.
-                    let hasCaption = selection.focusedMessageID != nil || count > 1
+                    // (The single-message "‹ Conversation · Message N of M" caption is
+                    // gone with the collapse it navigated back from — 2026-10-02.)
+                    let hasCaption = count > 1
                         || !state.messageActions(for: m).currentFolders.isEmpty
                     if hasCaption {
                     FlowLayout(spacing: 6) {
-                        if let fid = selection.focusedMessageID,
-                           let idx = messages.firstIndex(where: { $0.id == fid }) {
-                            // Single-message view: a way back to the full thread.
-                            Button { selection.focusedMessageID = nil } label: {
-                                Label("Conversation", systemImage: "chevron.left").font(.caption)
-                            }
-                            .buttonStyle(.borderless).foregroundStyle(.tint)
-                            Text("Message \(idx + 1) of \(count)")
-                                .font(.caption).foregroundStyle(.secondary)
-                        } else if count > 1 {
+                        if count > 1 {
                             Text("\(count) messages").font(.caption).foregroundStyle(.secondary)
                         }
                         folderChips(m)
@@ -904,7 +935,8 @@ struct ReaderView: View {
                     if !loadRemote, Self.hasRemoteImages(m) {
                         loadImagesButton()
                     }
-                    CapsulePicker(selection: $mode, options: Mode.allCases) {
+                    CapsulePicker(selection: Binding(get: { mode }, set: { userSetMode($0) }),
+                                  options: Mode.allCases) {
                         Text($0.rawValue)
                     }
                     senderViewMenu(m)
@@ -1031,6 +1063,19 @@ struct ReaderView: View {
         state.readerViewMemory.rememberSession(
             threadID: id,
             choice: .init(original: mode == .original, loadImages: loadRemote))
+    }
+
+    /// The user flipped Reader/Original (the toggle, or "Show Original" on
+    /// the no-content view). Unlike a programmatic seed, this is remembered
+    /// for the sender — keyed like the seeding (the thread's newest
+    /// message), view mode only; images stay the pin menu's opt-in.
+    private func userSetMode(_ newMode: Mode) {
+        guard newMode != mode else { return }
+        mode = newMode
+        if let sender = messages.last?.from.address {
+            state.readerViewMemory.rememberViewMode(original: newMode == .original, for: sender)
+            pinTick += 1
+        }
     }
 
     /// Re-render trigger for the pin — the memory store isn't observed by
@@ -1699,17 +1744,19 @@ struct ReaderView: View {
         } ?? false
         if m.tags.contains("suspected-spam"), !answeredSuspects.contains(m.id), !assistantAsking {
             let expanded = expandedWarningIDs.contains(m.id)
+            let serverFlagged = m.tags.contains(ReplyRescue.serverSpamTag)
             HStack(spacing: 10) {
                 Image(systemName: "questionmark.diamond").foregroundStyle(.orange)
                 VStack(alignment: .leading, spacing: 1) {
                     HStack(spacing: 6) {
-                        Text("Vireo thinks this might be spam").font(.callout.weight(.medium)).lineLimit(1)
+                        Text(SuspectedSpamWording.bannerTitle(serverFlagged: serverFlagged))
+                            .font(.callout.weight(.medium)).lineLimit(1)
                         HoverLinkText(text: expanded ? "Hide" : "Details", font: .caption2, tint: .secondary) {
                             if expanded { expandedWarningIDs.remove(m.id) } else { expandedWarningIDs.insert(m.id) }
                         }
                     }
                     if expanded {
-                        Text("It stays in your inbox until you decide \u{2014} your mail server hasn\u{2019}t flagged it.")
+                        Text(SuspectedSpamWording.bannerDetail(serverFlagged: serverFlagged))
                             .font(.caption).foregroundStyle(.secondary).lineLimit(2)
                     }
                 }
@@ -1786,6 +1833,7 @@ struct ReaderView: View {
 
     private func load() async {
         selectedInThread = nil   // a different thread is opening — drop the in-thread selection
+        revealInThread = nil
         guard let id = sourceID else {
             DebugLog.log("reader: selection cleared (nil)")
             loadRemote = false
@@ -1815,15 +1863,28 @@ struct ReaderView: View {
             }
             DebugLog.log("reader: thread OK \(thread.count) message(s), subject=\(newest.subject)")
             // Decide the view BEFORE anything renders — session memory (the
-            // view you left this thread in) → saved sender rule → the global
-            // default. One shot with the thread publish below; seeding in two
-            // stages rendered the default and flipped a beat later ("it
-            // shouldn't flash" — owner, 2026-07-29).
-            let seeded = state.readerViewMemory.seedChoice(threadID: id,
-                                                           senderAddress: newest.from.address)
-            let carriedMode = didSeedMode && keepModeAcrossMessages ? mode : defaultMode
-            let newMode = seeded.map { $0.original ? Mode.original : .reader } ?? carriedMode
-            let newRemote = seeded?.loadImages ?? false
+            // view you left this thread in) → saved sender rule (an explicit
+            // rule or a remembered flip) → the carried mode → the setting,
+            // whose Automatic default classifies the newest message's HTML
+            // (ReaderModeResolver). One shot with the thread publish below;
+            // seeding in two stages rendered the default and flipped a beat
+            // later ("it shouldn't flash" — owner, 2026-07-29).
+            let memory = state.readerViewMemory
+            let session = memory.sessionChoice(forThread: id)
+            let senderPref = memory.senderPref(for: newest.from.address)
+            let carried: Mode? = didSeedMode && keepModeAcrossMessages ? mode : nil
+            let setting = openSetting
+            // The scan is cheap but runs off the main actor anyway — only
+            // when its verdict actually decides.
+            let kind: HTMLMailKind = ReaderModeResolver.needsClassification(
+                sessionChoice: session, senderPref: senderPref, carriedMode: carried, setting: setting)
+                ? await Task.detached(priority: .userInitiated) { HTMLMailKind.classify(newest) }.value
+                : .designed
+            guard sourceID == id else { return }
+            let newMode = ReaderModeResolver.initialMode(sessionChoice: session, senderPref: senderPref,
+                                                         carriedMode: carried, setting: setting,
+                                                         kind: { kind })
+            let newRemote = (session ?? senderPref)?.loadImages ?? false
             didSeedMode = true
             if mode != newMode { mode = newMode }
             if loadRemote != newRemote { loadRemote = newRemote }
@@ -1855,6 +1916,12 @@ struct ReaderView: View {
             // Only the main reader owns the global focus; windows leave it alone.
             if !isWindow, let f = selection.focusedMessageID, !thread.contains(where: { $0.id == f }) {
                 selection.focusedMessageID = nil
+            }
+            // A focus that arrived WITH the thread (a child row of a thread that
+            // wasn't open yet): jump to it now that its block exists.
+            if !isWindow, let f = selection.focusedMessageID, thread.count > 1 {
+                selectedInThread = f
+                revealInThread = ConversationReveal(messageID: f)
             }
             flagged = activeMessage.map(state.effectiveIsFlagged) ?? false
             unread = false                       // opening it marks the thread read

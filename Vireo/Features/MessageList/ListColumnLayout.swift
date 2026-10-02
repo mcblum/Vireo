@@ -3,12 +3,11 @@ import Foundation
 /// Pure width → layout decisions for the message-list column, so the header can
 /// adapt to narrow columns (13"-class displays) deterministically and testably.
 ///
-/// One threshold for the whole column family: below it the search bar folds its
-/// auxiliary buttons ({} raw-query toggle, save-nest menu, browse-filters) into a
-/// single overflow menu and the quick-filter pills render icon-only. Sized so the
-/// FULL layout only renders when it actually fits: the labeled pill row + sort
-/// toggle need ~420pt, and the expanded search bar (field at its 140pt floor +
-/// three 22pt buttons + the refresh/compose siblings) ~400pt.
+/// One threshold for the whole column family: below it the header's View menu
+/// chip drops its words to icon + active-filter count, so the search field
+/// keeps its floor. (Until 2026-10-02 this also folded three search-field
+/// buttons into an overflow menu and made the filter pills icon-only; the
+/// field now has one options menu at every width and the pills are gone.)
 enum ListColumnLayout {
     /// Column width below which the list header renders its compact layout.
     static let compactWidth: CGFloat = 440
@@ -24,10 +23,13 @@ enum ListColumnLayout {
     }
 
     /// Column width below which even the compact single-row header can't fit —
-    /// the search field at its 140pt floor plus the refresh/compose buttons
-    /// bled off the edge at the 320pt column minimum. Below this the
-    /// header goes TWO rows: search bar on top, action buttons underneath.
-    static let twoRowWidth: CGFloat = 390
+    /// the search field at its 140pt floor (~206pt with its chrome) plus the
+    /// View chip (icon-only, ~50) + its ✕ while filters are on, sync and
+    /// compose (each `Theme.headerControlHeight`) and the gaps come to ~395pt.
+    /// Below this the header goes TWO rows: the search bar in the header, the
+    /// View chip / sync / compose up in the titlebar strip. 390 → 410 when
+    /// the sync button came back (2026-10-02).
+    static let twoRowWidth: CGFloat = 410
 
     /// True when the header should stack into its two-row layout. Same
     /// unmeasured-width guard as `isCompact`.

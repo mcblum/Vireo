@@ -10,12 +10,15 @@ import Foundation
 /// 2. **Sender preferences** (persisted JSON): an explicit "always view this
 ///    sender like this" — the Gmail "always display images from…" shape, but
 ///    covering the view mode too. Saved only by an explicit user action, never
-///    inferred; auto-loading images for a sender is a deliberate opt-in the
-///    user makes knowing it reveals their IP to that sender's image hosts
-///    (SECURITY.md row 10).
+///    inferred from reading habits: the pin menu's "Always Show … Like This",
+///    or (since 0.0.85) flipping the Reader/Original toggle, which records the
+///    VIEW MODE only. Auto-loading images for a sender stays a deliberate
+///    opt-in made from the pin menu, knowing it reveals their IP to that
+///    sender's image hosts (SECURITY.md row 10) — a flip never turns it on.
 ///
 /// Seeding precedence in the reader: session memory (you just had it open) →
-/// sender preference (your standing rule) → the global default.
+/// sender preference (your standing rule) → the global default
+/// (`ReaderModeResolver`).
 @MainActor
 final class ReaderViewMemoryStore: ObservableObject {
 
@@ -75,6 +78,14 @@ final class ReaderViewMemoryStore: ObservableObject {
         guard !k.isEmpty, senderPrefs[k] != choice else { return }
         senderPrefs[k] = choice
         save()
+    }
+
+    /// A Reader/Original flip, remembered for the sender: the view mode
+    /// changes, an existing image rule is kept as it was, and a new rule
+    /// never loads images (that stays the pin menu's explicit opt-in).
+    func rememberViewMode(original: Bool, for address: String) {
+        let images = senderPref(for: address)?.loadImages ?? false
+        setSenderPref(ViewChoice(original: original, loadImages: images), for: address)
     }
 
     /// What the reader should open a thread as, given who sent it. nil = no

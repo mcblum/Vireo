@@ -24,7 +24,7 @@ struct ViewMenuItems: View {
     @AppStorage(TextSize.storageKey) private var textSizeRaw = TextSize.standard.rawValue
     @AppStorage(AppearanceMode.storageKey) private var appearanceRaw = AppearanceMode.system.rawValue
     @AppStorage("pmListPreview") private var listPreview = "summary"
-    @AppStorage(ReaderView.defaultModeKey) private var readerDefaultMode = ReaderView.Mode.reader.rawValue
+    @AppStorage(ReaderView.defaultModeKey) private var readerDefaultMode = ReaderOpenMode.fallback.rawValue
     @AppStorage(ReaderView.showSummaryInReaderKey) private var showSummaryInReader = true
     @AppStorage("pmShowAssistantBadges") private var showAssistantBadges = true
     @AppStorage(MailKind.showFlocksKey) private var showFlocks = true
@@ -53,9 +53,10 @@ struct ViewMenuItems: View {
         }
         Divider()
         // Which mode a message opens in (the reader's Reader/Original toggle
-        // sets it per message; this is the default).
+        // sets it per message and remembers it per sender; this is the
+        // default — Automatic decides by how the message's HTML is built).
         Picker("Open Messages In", selection: $readerDefaultMode) {
-            ForEach(ReaderView.Mode.allCases, id: \.rawValue) { mode in
+            ForEach(ReaderOpenMode.allCases) { mode in
                 Text(mode.rawValue).tag(mode.rawValue)
             }
         }

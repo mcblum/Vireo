@@ -12,6 +12,28 @@ enum Theme {
     /// step against the 18pt icon column, not a full column's worth.
     static let sidebarMemberIndent: CGFloat = 10
 
+    /// The sidebar's trailing COUNT COLUMN (2026-10-02): every row's count —
+    /// accent unread pill or muted presence number — sits in a slot at least
+    /// this wide (two digits) and ends `sidebarCountTrailingInset` from the
+    /// edge, so 1, 12 and a muted 3 all line up on one right edge.
+    static let sidebarCountMinWidth: CGFloat = 22
+    static let sidebarCountTrailingInset: CGFloat = 10
+
+    /// Every navigable sidebar row that is neither the active destination nor
+    /// the current scope (`SidebarRowState.inactive`, 2026-10-02): its label
+    /// and icon sit at this opacity so the active row and its scope stand out
+    /// by contrast, not a fill or colour. 0.78 (owner: 0.65 was "a hair too
+    /// faint", then "dim slightly less" than 0.72) keeps a primary label well above `secondaryLabelColor` (≈0.50
+    /// light / 0.55 dark) — quieter, never "disabled". Hover lifts a row back
+    /// to 1. Counts are NOT dimmed.
+    static let sidebarInactiveScopeOpacity: Double = 0.78
+
+    /// ONE height for every control in the list header (2026-10-02): the
+    /// search field, the View `MenuChip`, its ✕ clear button, sync and
+    /// compose — in the single-row header AND the narrow/titlebar layouts —
+    /// so they share one centre line. Never a per-view literal.
+    static let headerControlHeight: CGFloat = 28
+
     // Corner radii — reference these, never a literal (see STYLEGUIDE.md).
     static let controlRadius: CGFloat = 6   // buttons, rows, inputs, small chips
     static let radius: CGFloat = 8          // larger container surfaces
@@ -61,27 +83,34 @@ enum Theme {
     static func listBody(_ ts: TextSize) -> Font { .system(size: ts.scaled(14)) }
     /// The sender line — a point larger than the subject (15 vs 14) so the
     /// person reads as the row's headline and rows separate by eye without extra
-    /// whitespace. Semibold unread, regular read (the size + brighter color
-    /// carry the read-state contrast; see `senderColor` in ThreadRow).
+    /// whitespace. Bold unread, regular read (`ListRowUnreadStyle.senderWeight`;
+    /// weight never changes the line height, so the fixed row never moves).
     static func listSender(_ ts: TextSize, unread: Bool) -> Font {
-        .system(size: ts.scaled(15), weight: unread ? .semibold : .regular)
+        .system(size: ts.scaled(15),
+                weight: ListRowUnreadStyle.policy(isUnread: unread).senderWeight)
     }
     static func listDetail(_ ts: TextSize) -> Font { .system(size: ts.scaled(11)) }
     static func listSummary(_ ts: TextSize) -> Font { .system(size: ts.scaled(12)) }
     static func listCaption(_ ts: TextSize) -> Font { .system(size: ts.scaled(10)) }
 
-    /// Uniform list row height for a Text Size (base 56, or 86 with the
-    /// AI-summary line) — the fixed-height NSTableView path needs the height to
-    /// scale WITH the type or Large clips the second line.
-    ///
-    /// The summary height is nearly EXACTLY consumed, so it moves with the
-    /// padding: 18 (15pt sender) + 3 + 17 (14pt subject) + 3 + 30 (two 12pt
-    /// summary lines) = 71 of content, plus `listRowVerticalPadding` top and
-    /// bottom (14) = 85, inside 86. Shrink the padding or grow the type without
-    /// revisiting this and the second summary line clips.
+    /// Uniform list row height for a Text Size: the row's CONTENT box plus
+    /// `listRowVerticalPadding` top and bottom, scaled as a whole by the Text
+    /// Size factor — the fixed-height NSTableView path needs the height to
+    /// scale WITH the type or Large clips the second line. Standard: 72 + 2×4
+    /// = 80 with the AI-summary line, 42 + 2×4 = 50 without (0.0.85; was
+    /// 86 / 56 with 7pt padding).
     static func listRowHeight(withSummary: Bool, textSize ts: TextSize) -> CGFloat {
-        ts.scaled(withSummary ? 86 : 56)
+        let content = withSummary ? listRowSummaryContentHeight : listRowPlainContentHeight
+        return ts.scaled(content + 2 * listRowVerticalPadding)
     }
+
+    /// The summary row's content box, nearly EXACTLY consumed: 18 (15pt
+    /// sender) + 3 + 17 (14pt subject) + 3 + 30 (two 12pt summary lines) = 71,
+    /// plus 1pt of slack. Grow the type or the intra-row gaps without
+    /// revisiting this and the second summary line clips.
+    static let listRowSummaryContentHeight: CGFloat = 72
+    /// The two-line row's content box (no summary line).
+    static let listRowPlainContentHeight: CGFloat = 42
 
     /// Single-line row height for the BOTTOM reading-pane layout. A full-width
     /// horizontal list wants the classic columns-style density every
@@ -96,7 +125,8 @@ enum Theme {
 
     // MARK: - Message-list row margins
     //
-    // Top, bottom, and trailing sit at an even 12pt. The LEADING side is wider
+    // Trailing sits at 12pt; top and bottom are the compact
+    // `listRowVerticalPadding` (4). The LEADING side is wider
     // by design: it carries the unread-dot gutter, and a dot squeezed into a
     // 12pt margin (as it briefly was) had no room to read as a row marker. A
     // margin with a dot in it isn't perceived as whitespace the way the empty
@@ -120,9 +150,13 @@ enum Theme {
     /// and child rows share it so their right edges line up in an expanded thread.
     static let listRowTrailingInset: CGFloat = 12
     /// Top and bottom — the most compact margin (rows separate by the sender's
-    /// size/contrast, not by whitespace). Baked into `listRowHeight` — the two
-    /// must move together. Deliberately smaller than the horizontal insets.
-    static let listRowVerticalPadding: CGFloat = 7
+    /// size/contrast, not by whitespace). This IS the space between
+    /// conversations: two adjacent rows sit 2× this apart. `listRowHeight` is
+    /// built from it, so the two always move together; the gaps WITHIN a row
+    /// (sender/subject/preview spacing) are separate and untouched. 7 → 4 in
+    /// 0.0.85 (rows 86 → 80pt at Standard) to tighten the list's rhythm.
+    /// Deliberately smaller than the horizontal insets.
+    static let listRowVerticalPadding: CGFloat = 4
 
     /// Colors exported to `reader.css` as `--ink`, `--muted`, etc.
     /// Resolve against the active color scheme before injecting.
@@ -221,4 +255,14 @@ enum Theme {
     /// "stronger edge indicator" the muted fill needs to still read clearly as
     /// selection at a glance.
     static let selectionEdgeBarWidth: CGFloat = 3
+    /// The SELECTED CONVERSATION's tint (2026-10-02, `ListSelectionLevel.
+    /// conversation`): the parent row while one of its child rows is the
+    /// active message, and every expanded child / "Show all" row under it.
+    /// Deliberately about half the unfocused active fill (0.12) and with no
+    /// edge bar, so "which conversation" reads as context and "which message"
+    /// as the selection. Both appearances checked against the accent pair:
+    /// violet #7C4585 over white → ≈ #F6F2F6, raspberry #C95792 over the dark
+    /// list surface (~#1E1E1E) → ≈ #2A2226 — visible in each, and in each a
+    /// clear step below the 0.12 / 0.18 active wash.
+    static let selectionContextFillAlpha: CGFloat = 0.07
 }

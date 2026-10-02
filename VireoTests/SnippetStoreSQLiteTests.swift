@@ -113,4 +113,52 @@ final class SnippetStoreSQLiteTests: XCTestCase {
                              "the prewarm bumps `revision` so blank previews refill")
         XCTAssertEqual(second.snippet(for: "m3"), "carry me over")
     }
+
+    // MARK: - Own contribution only (2026-10-02)
+
+    func test_plainNote_storesOwnContribution_notTheQuote() async throws {
+        let store = makeStore()
+        await store.prewarmTask?.value
+        store.note(messageID: "q1", body: """
+            Thanks Matt, no need to bring coffees. See you soon
+
+            On Fri, Oct 2, 2026 at 8:52 AM Matt Blum <matt@mattblum.com>
+            wrote:
+
+            > Should I bring coffee?
+            """, isHTML: false)
+        XCTAssertEqual(store.snippet(for: "q1"), "Thanks Matt, no need to bring coffees. See you soon")
+    }
+
+    func test_htmlNote_dropsGmailQuoteContainer() async throws {
+        let store = makeStore()
+        await store.prewarmTask?.value
+        store.note(messageID: "q2", body: """
+            <div dir="ltr">Works for me.</div><div class="gmail_quote"><div class="gmail_attr">On Mon, Aug 24, 2026 at 9:26 AM Jane &lt;jane@example.com&gt; wrote:</div><blockquote class="gmail_quote"><div>Thursday instead?</div></blockquote></div>
+            """, isHTML: true)
+        try await waitUntil("the off-main flatten to land") { store.snippet(for: "q2") != nil }
+        XCTAssertEqual(store.snippet(for: "q2"), "Works for me.")
+    }
+
+    /// Snippets stored before the fix carry the quote (write-once kept them).
+    /// The prewarm heals them ONCE — cache and DB — and never re-scans.
+    func test_prewarm_healsStoredQuotedHistory_once() async throws {
+        let url = tempSupport.appendingPathComponent("snippets.sqlite")
+        let quoted = "Thanks Matt, see you soon On Fri, Oct 2, 2026 at 8:52 AM Matt Blum <matt@mattblum.com> wrote: > old"
+        await SnippetDB(url: url).insertIgnoring(["old": quoted, "plain": "nothing quoted here"])
+
+        let store = makeStore()
+        await store.prewarmTask?.value
+        XCTAssertEqual(store.snippet(for: "old"), "Thanks Matt, see you soon")
+        XCTAssertEqual(store.snippet(for: "plain"), "nothing quoted here")
+        let onDisk = await SnippetDB(url: url).all()
+        XCTAssertEqual(onDisk["old"], "Thanks Matt, see you soon", "the heal is persisted")
+        let version = await SnippetDB(url: url).quoteHealVersion()
+        XCTAssertEqual(version, SnippetStore.quoteHealVersion, "…and marked done")
+    }
+
+    func test_quoteHealed_returnsOnlyChangedRows() {
+        let rows = ["a": "Hi On Fri, Oct 2, 2026 at 8:52 AM Bo wrote: x", "b": "plain"]
+        XCTAssertEqual(SnippetStore.quoteHealed(rows), ["a": "Hi"])
+    }
 }

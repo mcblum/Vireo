@@ -28,9 +28,11 @@ final class SelectionModel: ObservableObject {
         set { selectedMessageIDs = newValue.map { [$0] } ?? [] }
     }
 
-    /// A specific message *within* the open thread to view on its own (so you can
-    /// reply to a non-latest message). nil = show the whole conversation. Set by
-    /// clicking a sub-message in an expanded thread; cleared by selecting a thread.
+    /// The ACTIVE message *within* the open thread (so you can reply to a
+    /// non-latest message); nil = the conversation as a whole. Set by clicking a
+    /// sub-message in an expanded thread (the reader jumps to it — the
+    /// conversation itself always shows whole, 2026-10-02) or a block in the
+    /// reader's conversation; cleared by selecting a thread.
     @Published var focusedMessageID: Message.ID?
 
     /// Bump to ask the message list to scroll to + open the current selection.

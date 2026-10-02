@@ -489,6 +489,7 @@ final class WebViewPool {
         (view as? PMWebView)?.reportLinkHover(nil)                  // the capsule must not outlive the render
         (view as? PMWebView)?.onLinkHover = nil                     // drop the prior reader's hover sink
         (view as? PMWebView)?.onContentClick = nil                  // drop the prior block's re-measure hook
+        view.setValue(false, forKey: "drawsBackground")             // Original's opaque canvas → back to transparent
         if available.count < warmCount { available.append(view) }
     }
 

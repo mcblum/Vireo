@@ -1,5 +1,13 @@
 import SwiftUI
 
+/// A request to scroll one message's block into view — a jump from the
+/// message list's expanded child rows (2026-10-02). Each request carries its
+/// own token, so jumping to the same message twice scrolls twice.
+struct ConversationReveal: Equatable {
+    let messageID: String
+    let token = UUID()
+}
+
 /// A thread shown as a stack of per-message blocks on one continuous timeline rail —
 /// so the whole thread reads as a single cohesive unit, yet any message can be selected
 /// in place (highlighted, made the toolbar's target) with no web-view reload. Each
@@ -11,6 +19,9 @@ struct ConversationView: View {
     @Environment(\.colorScheme) private var colorScheme
     let messages: [ParsedMessage]              // oldest → newest
     @Binding var selected: String?             // selectedInThread (message id)
+    /// Scroll this message's block to the top of the pane (nil = no jump).
+    var reveal: ConversationReveal? = nil
+    @State private var currentRevealToken: UUID?
     let mode: ReaderView.Mode
     let loadRemote: Bool
     let readerCSS: String?
@@ -71,8 +82,9 @@ struct ConversationView: View {
             // (designed for white), so it stays pinned to a light scheme on white.
             .background(mode == .reader ? Theme.readerSurfaceColor(for: colorScheme) : Color.white)
             .environment(\.colorScheme, mode == .reader ? colorScheme : .light)
-            .onAppear { installFindRevealHook(proxy) }
+            .onAppear { installFindRevealHook(proxy); scrollToReveal(proxy) }
             .onChange(of: ordered.map(\.id)) { installFindRevealHook(proxy) }
+            .onChange(of: reveal) { scrollToReveal(proxy) }
             .onDisappear { if findHost { state.readerFind.revealBlock = nil } }
         }
     }
@@ -96,6 +108,23 @@ struct ConversationView: View {
             }
         }
     }
+
+    /// Bring the requested block to the top. Blocks above it size their web
+    /// views asynchronously after first layout, which can push the target down
+    /// again — so the scroll is re-applied once those heights have had a beat
+    /// to settle (only while the same request is still current).
+    private func scrollToReveal(_ proxy: ScrollViewProxy) {
+        guard let reveal, ordered.contains(where: { $0.id == reveal.messageID }) else { return }
+        currentRevealToken = reveal.token
+        proxy.scrollTo(reveal.messageID, anchor: .top)
+        DispatchQueue.main.asyncAfter(deadline: .now() + Self.revealSettleDelay) {
+            // @State reads through to live storage — a newer jump wins.
+            guard currentRevealToken == reveal.token else { return }
+            proxy.scrollTo(reveal.messageID, anchor: .top)
+        }
+    }
+    /// Long enough for the blocks above to finish their first self-size.
+    private static let revealSettleDelay: TimeInterval = 0.35
 
     /// "to you", "to you, Katy", "to Katy + 3" — helps tell apart who each message went to.
     private func recipientLine(for m: ParsedMessage) -> String {

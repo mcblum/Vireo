@@ -2,40 +2,68 @@ import XCTest
 import SwiftUI
 @testable import Vireo
 
-/// The message-list read/unread visual policy (STYLEGUIDE ▸ Rows, 0.0.76): a
-/// design pass found unread hard to distinguish from screenshots alone. Pins
-/// that unread stays full-weight/full-strength and read steps back on both
-/// axes, without collapsing the two into indistinguishable text.
+/// The message-list read/unread visual policy (STYLEGUIDE ▸ Rows ▸ Thread row
+/// anatomy): unread = bold sender + semibold subject + accent dot at full
+/// strength; read = regular sender and subject, no dot, a small opacity step.
 final class ListRowUnreadStyleTests: XCTestCase {
 
-    func testUnreadIsSemiboldAndFullStrength() {
+    func testUnreadIsBoldSenderSemiboldSubjectDotAndFullStrength() {
         let style = ListRowUnreadStyle.policy(isUnread: true)
         XCTAssertEqual(style, .unread)
-        XCTAssertEqual(style.weight, .semibold)
+        XCTAssertEqual(style.senderWeight, .bold)
+        XCTAssertEqual(style.subjectWeight, .semibold)
+        XCTAssertTrue(style.showsDot)
         XCTAssertEqual(style.textOpacity, 1.0)
     }
 
-    func testReadIsRegularAndSteppedBack() {
+    func testReadIsRegularNoDotAndSteppedBack() {
         let style = ListRowUnreadStyle.policy(isUnread: false)
         XCTAssertEqual(style, .read)
-        XCTAssertEqual(style.weight, .regular)
+        XCTAssertEqual(style.senderWeight, .regular)
+        XCTAssertEqual(style.subjectWeight, .regular)
+        XCTAssertFalse(style.showsDot)
         XCTAssertLessThan(style.textOpacity, 1.0)
     }
 
-    /// The step-back must be real — not a rounding no-op that would leave read
-    /// and unread visually identical. Loosened from 0.15 to 0.05 (0.0.76,
-    /// Matt: read rows were too low-contrast to read comfortably) — the
-    /// weight change now carries most of the distinction, so opacity only
-    /// needs to be a real, non-zero nudge, not the primary signal.
+    /// Unread is never weight alone: the dot is a second cue on its own axis.
+    func testUnreadDiffersFromReadOnWeightAndDot() {
+        XCTAssertNotEqual(ListRowUnreadStyle.unread.senderWeight, ListRowUnreadStyle.read.senderWeight)
+        XCTAssertNotEqual(ListRowUnreadStyle.unread.showsDot, ListRowUnreadStyle.read.showsDot)
+    }
+
+    /// The optimistic read overlay works by handing the row a `markedRead()`
+    /// copy; the policy must follow it the instant it flips.
+    func testOptimisticallyReadThreadUnbolds() {
+        let unread = ThreadSummary(threadID: "t1", topMessageID: "m1", authors: "Ann",
+                                   subject: "Hi", date: Date(timeIntervalSince1970: 0),
+                                   dateRelative: "now", tags: ["inbox", "unread"],
+                                   matched: 1, total: 2)
+        XCTAssertEqual(ListRowUnreadStyle.policy(isUnread: unread.isUnread), .unread)
+        XCTAssertEqual(ListRowUnreadStyle.policy(isUnread: unread.markedRead().isUnread), .read)
+    }
+
+    /// The step-back must be real — not a rounding no-op. Loosened to 0.05
+    /// (0.0.76, read rows were too low-contrast): weight carries the
+    /// distinction, opacity is only a real, non-zero nudge.
     func testReadOpacityIsNoticeablyBelowUnread() {
-        let unread = ListRowUnreadStyle.unread.textOpacity
-        let read = ListRowUnreadStyle.read.textOpacity
-        XCTAssertGreaterThanOrEqual(unread - read, 0.05)
+        XCTAssertGreaterThanOrEqual(ListRowUnreadStyle.unread.textOpacity
+                                    - ListRowUnreadStyle.read.textOpacity, 0.05)
     }
 
     /// Never fully transparent — a read row must still be legible, just muted.
-    /// Raised from 0.5 alongside the 0.0.76 legibility fix (read is now 0.90).
     func testReadStaysReasonablyLegible() {
         XCTAssertGreaterThanOrEqual(ListRowUnreadStyle.read.textOpacity, 0.85)
+    }
+
+    /// The selection edge bar (drawn from the row view's leading edge; the
+    /// table has zero intercell spacing) must clear the unread dot's slot.
+    func testSelectionBarClearsTheDotSlot() {
+        XCTAssertGreaterThanOrEqual(Theme.listRowEdgePadding - Theme.selectionEdgeBarWidth, 2)
+    }
+
+    /// The dot slot is fixed width, so text starts at the same x read or unread.
+    func testTextInsetIsTheFixedDotSlot() {
+        XCTAssertEqual(Theme.listRowLeadingInset,
+                       Theme.listRowEdgePadding + Theme.listRowDotWidth + Theme.listRowDotGap)
     }
 }

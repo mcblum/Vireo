@@ -89,6 +89,8 @@ enum ShortcutCatalog {
             entries: [
                 // VireoApp.swift CommandGroup(replacing: .newItem).
                 ShortcutEntry(action: "New message", keys: "⌘N"),
+                // SyncNowCommand (VireoApp.swift) — File ▸ Sync Now. ⌘R is Reply.
+                ShortcutEntry(action: "Sync mail now", keys: "⇧⌘N"),
                 // FindMenuCommands (VireoApp.swift) — reader find bar.
                 ShortcutEntry(action: "Find in message", keys: "⌘F"),
                 ShortcutEntry(action: "Next / previous match", keys: "⌘G / ⇧⌘G"),
@@ -100,7 +102,7 @@ enum ShortcutCatalog {
                 ShortcutEntry(action: "Save message as .eml", keys: "⇧⌘S"),
                 // PrintCommand (VireoApp.swift).
                 ShortcutEntry(action: "Print message", keys: "⌘P"),
-                // SearchBarView's browse-filters button (both layouts bind it).
+                // SearchBarView.searchOptionsMenu (its hidden stand-in button + the menu item).
                 ShortcutEntry(action: "Browse search filters", keys: "⇧⌘F"),
                 // SettingsMenuCommand (VireoApp.swift).
                 ShortcutEntry(action: "Settings", keys: "⌘,"),

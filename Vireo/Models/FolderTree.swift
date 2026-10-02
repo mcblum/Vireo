@@ -28,6 +28,13 @@ struct FolderTreeNode: Identifiable, Hashable {
     var isSynthetic: Bool { folder == nil }
     var notmuchPath: String { "\(accountMaildir)/\(relativePath)" }
     var icon: String { folder?.icon ?? "folder" }
+
+    /// Whether `id` is one of this node's DESCENDANTS (not the node itself) —
+    /// a collapsed parent holding the sidebar selection stands in for it
+    /// (`SidebarRowState.scope`).
+    func descendantsContain(id: String) -> Bool {
+        children.contains { $0.id == id || $0.descendantsContain(id: id) }
+    }
 }
 
 /// Builds the sidebar's folder tree from the flat, already-ordered folder list.

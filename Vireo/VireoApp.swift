@@ -107,6 +107,11 @@ struct VireoApp: App {
             // re-evaluates per click — each item view observes the model it
             // reads, keeping enable/disable and the Undo title live.
             CommandGroup(after: .newItem) {
+                // File ▸ Sync Now ⇧⌘N (2026-10-02 — ⌘R is Reply; ⇧⌘N is
+                // Apple Mail's Get All New Mail). Same verb as the list
+                // header's sync button.
+                SyncNowCommand(state: state, syncEngine: state.syncEngine)
+                Divider()
                 SaveAsCommand(state: state, selection: state.selection)
             }
             // File ▸ Print… — prints the reader's currently-displayed message via
@@ -314,6 +319,19 @@ private struct SaveAsCommand: View {
         Button("Save As…") { state.exportSelectedMessage() }
             .keyboardShortcut("s", modifiers: [.command, .shift])
             .disabled(selection.selectedMessageID == nil)
+    }
+}
+
+/// File ▸ Sync Now — `refreshMail()`, disabled while a sync runs. Its own view
+/// observing SyncEngine so the title/enable state stay live without the App
+/// body re-evaluating per sync tick. Wording: `SyncControlCopy`.
+private struct SyncNowCommand: View {
+    let state: AppState
+    @ObservedObject var syncEngine: SyncEngine
+    var body: some View {
+        Button(SyncControlCopy.menuTitle(syncEngine.status)) { state.refreshMail() }
+            .keyboardShortcut("n", modifiers: [.command, .shift])
+            .disabled(!SyncControlCopy.isEnabled(syncEngine.status))
     }
 }
 

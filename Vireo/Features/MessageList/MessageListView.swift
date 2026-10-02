@@ -21,6 +21,10 @@ struct MessageListView: View {
     @State private var loadedQuery = ""                            // last query we showed results for
     @State private var expanded: Set<String> = []                  // expanded threadIDs
     @State private var previews: [String: [ParsedMessage]] = [:]   // threadID → messages (newest first)
+    /// Expanded threads the user widened past the compact window ("Show all N
+    /// messages" — ExpandedThreadWindow). Kept for the session, across
+    /// collapse/re-expand, like `previews`.
+    @State private var showAllThreads: Set<String> = []
     @State private var threadsByQuery: [String: [ThreadSummary]] = [:]  // last results per folder/search (instant switch-back)
     @State private var scrollTarget: String?                       // row to scroll into view (query change / keyboard nav)
     @State private var draftToDiscard: DraftDiscardTarget?          // pending Discard Draft confirmation (menus / Delete key)
@@ -51,7 +55,7 @@ struct MessageListView: View {
     // threads to the top while unread-since-wake.
     @State private var wakeDates: [String: Date] = [:]
 
-    // Row heights live in Theme.listRowHeight (base 66, 96 with the AI-summary
+    // Row heights live in Theme.listRowHeight (base 50, 80 with the AI-summary
     // line — uniform, not per-row, to keep the fast fixed-height table path)
     // and scale with the user's Text Size setting; a change flows through
     // ThreadTableView's rowHeight compare → one reloadData.
@@ -260,17 +264,11 @@ struct MessageListView: View {
             // (Datadog-style) — complex queries need more room than the bar has.
             if !state.searchChips.isEmpty { SearchChipsStrip() }
             Divider()        // meets the reader's toolbar divider (search bar = toolbarHeight)
-            // BELOW that divider on purpose — it's the one that must land at
-            // exactly toolbarHeight to line up with the reader/assistant-panel
-            // dividers (the comment above); an always-on row ABOVE it would
-            // push it down and break that cross-column alignment every time
-            // (unlike the search-chips strip, which is occasional). The scope
-            // label used to be an always-on row here too — it moved INTO
-            // listBar (a caption above the search field, 0.0.76 — Matt wanted
-            // filter/sort as one clean line right under this divider) so
-            // filterBar is now the only thing between the divider and the list.
-            filterBar
-            Divider()
+            // Nothing sits between this divider and the list any more
+            // (2026-10-02): the filter-pill + sort row folded into the View
+            // menu in listBar. Anything added back here must stay BELOW the
+            // divider — it has to land at exactly toolbarHeight to line up
+            // with the reader/assistant-panel dividers.
             // Bottom layout: the classic From | Subject | Date column header —
             // the mount for the column drag handles (rows mirror the widths).
             if compact {
@@ -310,6 +308,7 @@ struct MessageListView: View {
                                               textSize: TextSize.from(textSizeRaw)),
                     expanded: expanded,
                     previews: previews,
+                    showAllThreads: showAllThreads,
                     focusedID: selection.focusedMessageID,
                     // Selecting a thread clears any single-message focus (back to the
                     // conversation); sub-message taps set focus instead.
@@ -320,6 +319,7 @@ struct MessageListView: View {
                     scrollTargetID: scrollTarget,
                     onToggleExpand: { toggleExpand($0) },
                     onSelectChild: { top, id in state.focusMessage(top: top, id: id) },
+                    onShowAll: { showAllThreads.insert($0) },
                     onClearFocus: { if selection.focusedMessageID != nil { selection.focusedMessageID = nil } },
                     menu: { AnyView(contextMenu(for: $0)) },
                     childMenu: { AnyView(childContextMenu(for: $0)) },
@@ -415,10 +415,11 @@ struct MessageListView: View {
     /// (local Xcode passed; macos-15's toolchain didn't. Third dose of the
     /// SidebarView medicine).
     private var narrowToolbarRow: some View {
-        HStack(spacing: 12) {
-            refreshButton(compact: false)
+        HStack(spacing: 8) {
+            viewMenu
             Spacer(minLength: 0)
-            composeButton(compact: false)
+            syncButton
+            composeButton
         }
         .padding(.leading, max(searchSpanLo - toolbarRowX, 0))
         .frame(width: max(searchSpanHi - toolbarRowX, 10), alignment: .leading)
@@ -441,7 +442,7 @@ struct MessageListView: View {
         // so the list's pill always agrees with the activity pane's "Trusted". The Task
         // defers past objectWillChange so we read the store AFTER the mutation lands.
         .onReceive(state.senderRules.objectWillChange) { Task { @MainActor in rebuildVerdicts() } }
-        // Narrow mode: refresh (leading) + compose (trailing) render
+        // Narrow mode: the View menu (leading) + compose (trailing) render
         // in the titlebar strip above THIS column (macOS per-column toolbar
         // sections) — see listBar/narrowToolbarRow. Wide mode keeps them
         // inline beside search. sharedBackgroundVisibility(.hidden) strips
@@ -554,13 +555,20 @@ struct MessageListView: View {
         if twoRow, rounded != columnWidth { columnWidth = rounded }
     }
 
-    /// Inline search + compose, in SwiftUI content (not the window toolbar) so
-    /// the compose panel can sit over it. Below `ListColumnLayout.twoRowWidth`
-    /// the single row can't fit (search field at its floor + three buttons bled
-    /// off the 320pt column minimum) — the bar stacks: search on top, action
-    /// buttons underneath. The taller bar means the top divider no longer meets
-    /// the reader toolbar's in two-row mode; acceptable at widths where the
-    /// reader is squeezed anyway.
+    /// Inline search + View menu + sync + compose, in SwiftUI content (not the
+    /// window toolbar) so the compose panel can sit over it. Below
+    /// `ListColumnLayout.twoRowWidth` the single row can't fit (search field at
+    /// its floor + the siblings bled off the 320pt column minimum) — the View
+    /// menu, sync and compose move up into the titlebar strip instead.
+    ///
+    /// **One header row (2026-10-02, "reduce toolbar competition").** It used
+    /// to be search with three embedded buttons, sync, compose, then a second
+    /// row of four filter pills + a sort arrow. Now: search (one in-field
+    /// options menu — see `SearchBarView`), ONE labeled View menu (a panel of
+    /// filters and sort; accent + the filter names while any
+    /// filter is on, with a one-click clear), a quiet sync button, and
+    /// compose — all exactly `Theme.headerControlHeight` tall. Sync progress
+    /// and failure stay visible in the footer (`SyncFooter`).
     ///
     /// **The scope label is the search field's placeholder** (0.0.76 —
     /// "Search Inbox · All Accounts", see `SearchBarView`). It was briefly a
@@ -574,7 +582,7 @@ struct MessageListView: View {
             // search bar; the action buttons move UP into the titlebar strip
             // (the per-column .toolbar attached in `body`) — full-size controls
             // in space that was empty anyway, and nothing pushes down.
-            SearchBarView(compact: true)
+            SearchBarView()
                 .background(WindowXSpanReader { lo, hi in
                     if abs(lo - searchSpanLo) > 0.5 { searchSpanLo = lo }
                     if abs(hi - searchSpanHi) > 0.5 { searchSpanHi = hi }
@@ -582,35 +590,88 @@ struct MessageListView: View {
                 .padding(.horizontal, 12)
                 .frame(height: Theme.toolbarHeight)
         } else {
-            HStack(spacing: 12) {
-                SearchBarView(compact: isCompactColumn)
-                refreshButton(compact: false)
-                composeButton(compact: false)
+            // Every control here is `Theme.headerControlHeight` tall, so the
+            // row's default centre alignment puts them on one centre line.
+            HStack(spacing: 8) {
+                SearchBarView()
+                viewMenu
+                syncButton
+                composeButton
             }
             .padding(.horizontal, 12)
             .frame(height: Theme.toolbarHeight)   // matches the reader toolbar → dividers align
         }
     }
 
-    /// The compact variants fit the two-row 48pt header (20pt tall, small icons).
-    private func refreshButton(compact: Bool) -> some View {
-        HoverIconButton(size: compact ? CGSize(width: 26, height: 20) : CGSize(width: 32, height: 32),
-                        disabled: syncEngine.status == .syncing,
-                        action: { state.refreshMail() }) {
-            if syncEngine.status == .syncing {
-                ProgressView().controlSize(.mini)
-            } else {
-                Image(systemName: "arrow.clockwise").font(compact ? .caption : .body)
+    /// The ONE labeled control for everything secondary about the list:
+    /// quick filters and sort order, in a `MenuPanel` popover whose active
+    /// rows wear the list's own selection bar (no checkmarks; 2026-10-02).
+    /// Sync lives on the sync button beside it and ⇧⌘N. While a filter is on
+    /// the chip goes accent and names it ("Unread · Flagged") and a clear ✕
+    /// sits beside it — one click back to everything (`ListViewMenuSummary`).
+    /// Behaviour is untouched: the toggles write the same `state.listFilters`
+    /// the pills did (Unread/Flagged/Attachments narrow the QUERY via
+    /// `QueryBuilder.listFilterTerms`; Multiple-message threads stays
+    /// client-side), the sort is the same client-side `sortNewestFirst`.
+    private var viewMenu: some View {
+        let filters = state.listFilters
+        let active = ListViewMenuSummary.isActive(filters: filters)
+        return HStack(spacing: 4) {
+            MenuChip(title: ListViewMenuSummary.title(filters: filters, newestFirst: state.sortNewestFirst),
+                     // Narrow single-row header only — in two-row mode the chip
+                     // sits in the roomy titlebar strip and keeps its words.
+                     compactTitle: isCompactColumn && !isTwoRowColumn
+                        ? ListViewMenuSummary.compactTitle(filters: filters) : nil,
+                     systemImage: "line.3.horizontal.decrease",
+                     active: active,
+                     height: Theme.headerControlHeight,
+                     help: ListViewMenuSummary.help(filters: filters, newestFirst: state.sortNewestFirst),
+                     accessibilityID: "list.viewMenu") {
+                ListViewPanelView(state: state)
+            }
+            if active {
+                HoverIconButton(size: CGSize(width: Theme.headerControlHeight, height: Theme.headerControlHeight),
+                                action: { state.listFilters = [] }) {
+                    Image(systemName: "xmark").font(.caption2.weight(.bold)).foregroundStyle(.secondary)
+                }
+                .help("Clear filters — show everything")
+                .accessibilityLabel("Clear filters")
+                .accessibilityIdentifier("list.clearFilters")
             }
         }
-        .help(syncHelp)
     }
 
-    private func composeButton(compact: Bool) -> some View {
-        HoverIconButton(size: compact ? CGSize(width: 26, height: 20) : CGSize(width: 34, height: 32),
-                        action: { state.newDraft() }) {
+    /// Header controls share ONE height (`Theme.headerControlHeight`) — the
+    /// search field, the View chip, its ✕, sync and compose — in every layout.
+    private static let headerButtonSize = CGSize(width: Theme.headerControlHeight,
+                                                 height: Theme.headerControlHeight)
+
+    /// Sync back in reach (2026-10-02): a quiet icon button beside compose —
+    /// a spinner while syncing (disabled), `arrow.clockwise` otherwise.
+    /// File ▸ Sync Now (⇧⌘N) does the same thing (the View panel has no
+    /// sync row — this button already shows the spinner); the
+    /// footer (`SyncFooter`) keeps the progress and "Sync failed" + Retry.
+    private var syncButton: some View {
+        HoverIconButton(size: Self.headerButtonSize,
+                        disabled: !SyncControlCopy.isEnabled(syncEngine.status),
+                        action: { state.refreshMail() }) {
+            if syncEngine.status == .syncing {
+                ProgressView().controlSize(.small)
+            } else {
+                Image(systemName: "arrow.clockwise")
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+            }
+        }
+        .help(SyncControlCopy.buttonHelp(syncEngine.status))
+        .accessibilityLabel(SyncControlCopy.menuTitle(syncEngine.status))
+        .accessibilityIdentifier("list.sync")
+    }
+
+    private var composeButton: some View {
+        HoverIconButton(size: Self.headerButtonSize, action: { state.newDraft() }) {
             Image(systemName: "square.and.pencil")
-                .font(compact ? .caption : .title3)
+                .font(.body)
                 .foregroundStyle(Theme.accent)
         }
         .help("New Message (⌘N)")
@@ -721,7 +782,7 @@ struct MessageListView: View {
     /// "Unread + Flagged" — the active quick filters, for the empty-state text.
     private var filterNames: String {
         ListFilter.allCases.filter { state.listFilters.contains($0) }
-            .map(\.rawValue).joined(separator: " + ")
+            .map(\.title).joined(separator: " + ")
     }
 
     private var skeletonList: some View {
@@ -734,59 +795,10 @@ struct MessageListView: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
     }
 
-    /// Quick filters under the search bar (applied client-side, instantly).
-    /// One row at ANY width: below the compact threshold the pills go icon-only
-    /// (tooltips carry the labels) instead of wrapping into ragged rows.
-    private var filterBar: some View {
-        // .top alignment exists for the wide-mode wrapping fallback (sort arrow
-        // stays pinned if pills flow to two lines). Icon-only pills are shorter
-        // than the sort button, so top-alignment floats them off vertical
-        // center — and compact mode is guaranteed single-line, so center there.
-        HStack(alignment: isCompactColumn ? .center : .top, spacing: 8) {
-            // FlowLayout keeps whole-pill wrapping as the graceful fallback, but
-            // the icon-only switch means the row fits single-line at every
-            // reachable column width (icon pills ~150pt vs the ~300pt floor).
-            FlowLayout(spacing: 8) {
-                ForEach(ListFilter.allCases) { filter in
-                    FilterChip(filter: filter,
-                               active: state.listFilters.contains(filter),
-                               iconOnly: isCompactColumn) {
-                        if state.listFilters.contains(filter) { state.listFilters.remove(filter) }
-                        else { state.listFilters.insert(filter) }
-                    }
-                }
-            }
-            Spacer(minLength: 8)
-            sortButton   // pinned top-right, outside the wrapping flow
-        }
-        .padding(.horizontal, 12).padding(.vertical, 8)
-    }
-
-    /// Date sort toggle: newest-first (↓) ↔ oldest-first (↑).
-    private var sortButton: some View {
-        HoverIconButton(size: CGSize(width: 26, height: 24),
-                        action: { state.sortNewestFirst.toggle() }) {
-            Image(systemName: state.sortNewestFirst ? "arrow.down" : "arrow.up")
-                .font(.caption.weight(.semibold))
-                .foregroundStyle(.secondary)
-        }
-        .help(state.sortNewestFirst ? "Newest first — click for oldest first"
-                                    : "Oldest first — click for newest first")
-    }
-
-    private var syncHelp: String {
-        switch syncEngine.status {
-        case .idle: return "Sync mail"
-        case .syncing: return "Syncing…"
-        case .failed(let e): return "Last sync failed: \(e)"
-        }
-    }
-
     /// Order threads by date per the current sort preference (client-side, since the
     /// whole result set is loaded — so a sort toggle never re-fetches/re-decodes 54k).
     private func sortedByDate(_ list: [ThreadSummary]) -> [ThreadSummary] {
-        state.sortNewestFirst ? list.sorted { $0.date > $1.date }
-                              : list.sorted { $0.date < $1.date }
+        ReplyBump.sorted(list, newestFirst: state.sortNewestFirst)
     }
 
     // MARK: Gmail-style reply bump
@@ -808,10 +820,15 @@ struct MessageListView: View {
         // sent date; a fired snooze/reminder lifts it by the wake time — but
         // only while it's still unread-since-wake (reading it lets the thread
         // settle back to its real chronological spot; dates are never changed).
-        let sent = sentThreadDates[t.threadID]
-        let wake = t.isUnread ? wakeDates[t.topMessageID] : nil
-        guard let lift = [sent, wake].compactMap({ $0 }).max(), lift > t.date else { return t }
-        return t.withDate(lift)
+        ReplyBump.bumped(t, sentDates: sentThreadDates, wakeDates: wakeDates)
+    }
+
+    /// Splice one re-fetched row in at `i`: bump it, and MOVE it if its date
+    /// changed (a reply landing in a thread re-dates it; an in-place replace
+    /// left it at its old position until the next full reload).
+    private func replaceRow(at i: Int, with updated: ThreadSummary) {
+        threads = ReplyBump.replacing(threads, at: i, with: bumped(updated),
+                                      newestFirst: state.sortNewestFirst)
     }
 
     /// The standard result pipeline: reply/wake-bump each thread, then sort.
@@ -820,20 +837,25 @@ struct MessageListView: View {
     }
 
     /// Load the sent-activity map when this view can use it (any query scoped to
-    /// the inbox — the plain inbox and group inboxes both render `tag:inbox`).
+    /// the inbox — see `ReplyBump.applies`: the plain inbox renders `tag:inbox`,
+    /// but All Accounts/group Inboxes render `folder:"<acct>/INBOX"` unions, and
+    /// the old `tag:inbox`-only guard silently disabled the bump there — the
+    /// maintainer's default view; field case 2026-10-02).
     /// The LANE is the caller's: the full reload awaits this on its critical
     /// path (a user is waiting — interactive), the new-mail splice is a
     /// background tick (background).
     private func refreshSentDates(for query: String, lane: NotmuchClient.Lane) async {
-        guard query.contains("tag:inbox") else {
+        guard ReplyBump.applies(toQuery: query) else {
             if !sentThreadDates.isEmpty { sentThreadDates = [:] }
             return
         }
         let clause = state.sentFolderClause()
         guard !clause.isEmpty else { return }
-        let sent = (try? await state.notmuch.search(.freeText("(\(clause))"),
-                                                    limit: Self.sentBumpLimit,
-                                                    lane: lane)) ?? []
+        // A failed/cancelled query keeps the last-known map: an empty map would
+        // un-bump every row the next splice/reconcile touches.
+        guard let sent = try? await state.notmuch.search(.freeText("(\(clause))"),
+                                                         limit: Self.sentBumpLimit,
+                                                         lane: lane) else { return }
         sentThreadDates = Dictionary(sent.map { ($0.threadID, $0.date) },
                                      uniquingKeysWith: max)
     }
@@ -1038,7 +1060,7 @@ struct MessageListView: View {
             let fresh = (try? await state.notmuch.search(base.and(.thread(tid)), limit: 1, lane: .background)) ?? []
             if let i = threads.firstIndex(where: { $0.threadID == tid }) {
                 if let updated = fresh.first {
-                    if bumped(updated) != threads[i] { threads[i] = bumped(updated); touched += 1 }
+                    if bumped(updated) != threads[i] { replaceRow(at: i, with: updated); touched += 1 }
                 } else {
                     threads.remove(at: i); touched += 1        // left this view
                 }
@@ -1077,7 +1099,7 @@ struct MessageListView: View {
             let fresh = (try? await state.notmuch.search(base.and(.thread(t.threadID)), limit: 1)) ?? []
             if let i = threads.firstIndex(where: { $0.threadID == t.threadID }) {
                 if let updated = fresh.first {
-                    threads[i] = bumped(updated)                          // still here → new count/flags/unread
+                    replaceRow(at: i, with: updated)                      // still here → new count/flags/unread/date
                     if !updated.isUnread { clearRead.insert(t.id) }       // read committed → drop overlay
                     // A pending HIDE (trash/archive/move) that STILL matches the query means
                     // its tag hasn't committed yet — keep it veiled so it doesn't flicker
@@ -2170,11 +2192,16 @@ private struct ColumnWidthReader: ViewModifier {
 }
 
 /// One message inside an expanded thread, rendered like a top-level row (sender,
-/// subject, date, unread dot) but indented behind a thread arrow — so it reads as a
-/// full email, not a sparse one-liner. Tapping opens just that message in the reader.
+/// date, unread dot, preview) but indented behind a thread arrow — so it reads as a
+/// full email, not a sparse one-liner. Tapping jumps the reader's conversation to
+/// that message. The subject shows ONLY when it differs materially from the
+/// thread's (2026-10-02 — the parent row already states it; `ThreadSubject`).
+/// Selection is drawn by the row view (`ListSelectionLevel`), not here.
 struct ThreadChildRow: View {
     let message: ParsedMessage
     var focused: Bool = false
+    /// The message's subject says something the thread's doesn't.
+    var showsSubject: Bool = false
     /// This sub-message's own assistant verdict/summary (keyed by its id in the
     /// shared badge map — top-level rows key by thread top).
     var badge: AssistantBadge? = nil
@@ -2192,9 +2219,13 @@ struct ThreadChildRow: View {
     /// Mirrors the parent row's sender emphasis in dark mode (see senderColor)
     /// AND its read/unread step-back (`ListRowUnreadStyle`, 0.0.76).
     @Environment(\.colorScheme) private var colorScheme
+    /// Read/unread policy for THIS message (not the thread): an expanded
+    /// thread bolds only its unread messages. `message` already carries the
+    /// optimistic read overlay (`MessageListView.syncPreviewReadState`).
+    private var unreadStyle: ListRowUnreadStyle { .policy(isUnread: message.isUnread) }
     private var senderColor: Color {
         let base: Color = colorScheme == .dark ? .white : .primary
-        return base.opacity(ListRowUnreadStyle.policy(isUnread: message.isUnread).textOpacity)
+        return base.opacity(unreadStyle.textOpacity)
     }
 
     var body: some View {
@@ -2208,7 +2239,7 @@ struct ThreadChildRow: View {
                     .frame(width: 14)
                     .padding(.leading, 14)
                 Circle()
-                    .fill(message.isUnread ? Theme.accent : .clear)
+                    .fill(unreadStyle.showsDot ? Theme.accent : .clear)
                     .frame(width: Theme.listRowDotWidth, height: Theme.listRowDotWidth)
 
                 if compact {
@@ -2230,9 +2261,10 @@ struct ThreadChildRow: View {
                             Image(systemName: "star.fill").font(.caption2).foregroundStyle(Theme.flag)
                         }
                         (
-                            Text(message.subject.isEmpty ? "(no subject)" : message.subject)
+                            Text(showsSubject ? message.subject : "")
                                 .font(Theme.listDetail(textSize))
-                            + Text((badge?.summary ?? "").isEmpty ? "" : "  \u{2014}  \(badge?.summary ?? "")")
+                                .fontWeight(unreadStyle.subjectWeight)
+                            + Text(compactPreviewTail)
                                 .font(Theme.listSummary(textSize))
                         )
                         .foregroundStyle(.secondary)
@@ -2250,24 +2282,28 @@ struct ThreadChildRow: View {
                     }
                 } else {
                     VStack(alignment: .leading, spacing: 3) {
+                        // Sender · (star, paperclip) · date. The markers moved up
+                        // from the subject line, which now usually doesn't render.
                         HStack(spacing: 6) {
                             Text(message.from.display)
                                 .font(Theme.listSender(textSize, unread: message.isUnread))
                                 .foregroundStyle(senderColor)
                                 .lineLimit(1)
+                            if message.isFlagged {
+                                Image(systemName: "star.fill").font(.caption2).foregroundStyle(Theme.flag)
+                            }
+                            if !message.attachments.isEmpty {
+                                Image(systemName: "paperclip").font(.caption2).foregroundStyle(.secondary)
+                            }
                             Spacer(minLength: 6)
                             Text(message.date, format: .dateTime.month().day().hour().minute())
                                 .font(Theme.listCaption(textSize)).foregroundStyle(.secondary)
                         }
-                        HStack(spacing: 6) {
-                            if message.isFlagged {
-                                Image(systemName: "star.fill").font(.caption2).foregroundStyle(Theme.flag)
-                            }
-                            Text(message.subject.isEmpty ? "(no subject)" : message.subject)
-                                .font(Theme.listDetail(textSize)).foregroundStyle(.secondary).lineLimit(1)
-                            if !message.attachments.isEmpty {
-                                Image(systemName: "paperclip").font(.caption2).foregroundStyle(.secondary)
-                            }
+                        if showsSubject {
+                            Text(message.subject)
+                                .font(Theme.listDetail(textSize))
+                                .fontWeight(unreadStyle.subjectWeight)
+                                .foregroundStyle(.secondary).lineLimit(1)
                         }
                         // The sub-message's own preview line — reserves two lines
                         // like the parent row so expanded threads keep the same even
@@ -2291,25 +2327,67 @@ struct ThreadChildRow: View {
             // standard — content-hugging chrome read as a floating chip.
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
             .contentShape(Rectangle())
+            // Hover only — the focused (active) and same-conversation states are
+            // the row view's (BrandSelectionRowView / ListSelectionLevel), so the
+            // two selection levels share one drawing path with the parent row.
             .background(
                 RoundedRectangle(cornerRadius: Theme.controlRadius)
-                    .fill(focused ? Theme.accent.opacity(0.16)
-                          : (hovering ? Color.secondary.opacity(0.10) : .clear))
+                    .fill(hovering ? Color.secondary.opacity(0.10) : .clear)
             )
         }
         .buttonStyle(.plain)
         .onHover { hovering = $0 }
+    }
+
+    /// Bottom-layout tail after the (optional) subject: the preview, joined by
+    /// an em dash only when a subject precedes it.
+    private var compactPreviewTail: String {
+        let preview = badge?.summary ?? ""
+        guard !preview.isEmpty else { return "" }
+        return showsSubject ? "  \u{2014}  " + preview : preview
+    }
+}
+
+/// The compact expanded-thread window's closing row: "Show all N messages"
+/// (2026-10-02, `ExpandedThreadWindow`). A `HoverRow` — full-row hit target,
+/// hover fill, pointing hand — with link-tinted text, indented to the child
+/// rows' content column. The click itself is routed by the table
+/// (`PMTableView.selectFromClick` → `onShowAll`), like a child row's; `onTap`
+/// is the same action so the component's cursor contract engages.
+struct ThreadShowAllRow: View {
+    let total: Int
+    let onTap: () -> Void
+
+    var body: some View {
+        HoverRow(onTap: onTap) {
+            Text(ExpandedThreadWindow.showAllLabel(total: total))
+                .font(.callout)
+                .foregroundStyle(Theme.accent)
+                // Fill the fixed-height cell so the hover fill spans the row,
+                // not a chip floating in it (the list-row standard).
+                .frame(maxHeight: .infinity)
+                // Arrow column (14 + 14) + dot + the child rows' 10pt spacing,
+                // less HoverRow's own 10pt inset — lands under the senders.
+                .padding(.leading, 14 + 14 + Theme.listRowDotWidth + 10 + 10 - 10)
+        }
+        .padding(.trailing, Theme.listRowTrailingInset)
+        .help("List every message in this conversation")
     }
 }
 
 /// One rendered row: a thread, or a sub-message inside an expanded thread.
 private enum ThreadRowItem: Identifiable {
     case thread(ThreadSummary)
-    case child(ParsedMessage, parentTop: String)
+    /// `threadSubject` — the parent row's subject, so the child can drop a
+    /// subject that only restates it (ThreadSubject.differsMaterially).
+    case child(ParsedMessage, parentTop: String, threadSubject: String)
+    /// The compact window's closing "Show all N messages" row.
+    case showAll(threadID: String, parentTop: String, total: Int)
     var id: String {
         switch self {
-        case .thread(let t):   return "t:" + t.id
-        case .child(let m, _): return "c:" + m.id
+        case .thread(let t):            return "t:" + t.id
+        case .child(let m, _, _):       return "c:" + m.id
+        case .showAll(let tid, _, _):   return "s:" + tid
         }
     }
     var isThread: Bool { if case .thread = self { return true }; return false }
@@ -2339,11 +2417,13 @@ private struct ThreadTableView: NSViewRepresentable {
     let rowHeight: CGFloat
     let expanded: Set<String>
     let previews: [String: [ParsedMessage]]
+    let showAllThreads: Set<String>        // threadIDs widened past the compact window
     let focusedID: String?
     @Binding var selection: Set<String>    // selected THREAD ids
     let scrollTargetID: String?
     let onToggleExpand: (ThreadSummary) -> Void
     let onSelectChild: (_ threadTop: String, _ messageID: String) -> Void
+    let onShowAll: (_ threadID: String) -> Void   // "Show all N messages" row
     let onClearFocus: () -> Void           // clicking a thread row returns to its conversation
     let menu: (ThreadSummary) -> AnyView
     let childMenu: (ParsedMessage) -> AnyView   // expanded sub-row right-click (message-scoped)
@@ -2437,11 +2517,13 @@ private struct ThreadTableView: NSViewRepresentable {
         // Rebuild on data/expansion changes AND when an expanded thread's previews finish
         // loading (async) — otherwise the just-expanded children never appear until some
         // later change forces a rebuild (the "click the caret 3 times" bug).
-        if c.version != version || c.expanded != expanded || c.previews != previews {
+        if c.version != version || c.expanded != expanded || c.previews != previews
+            || c.showAllThreads != showAllThreads {
             DebugLog.log("list: FULL rebuild — version \(c.version != version) expanded \(c.expanded != expanded) previews \(c.previews != previews)")
             c.version = version
             c.expanded = expanded
             c.previews = previews
+            c.showAllThreads = showAllThreads
             c.rebuild()                               // full reload renders the new badges + read too
         } else if badgeChanged {
             c.reloadVisibleRows()                     // verdicts landed → refresh visible badges (and any visible read flip)
@@ -2453,6 +2535,10 @@ private struct ThreadTableView: NSViewRepresentable {
             c.reloadRows(forThreadIDs: flippedFlagThreads) // star appeared/disappeared (optimistic)
         }
         c.applySelection(selection)
+        // Two selection levels (ListSelectionLevel): a focus change moves the
+        // "active" row between a parent and its child without touching the
+        // table selection — re-decorate the visible row views.
+        if !focusFlipped.isEmpty { c.refreshSelectionDecorations() }
         if let target = scrollTargetID {
             if target != c.lastScrollTarget { c.lastScrollTarget = target; c.scrollTo(id: target) }
         } else {
@@ -2470,6 +2556,7 @@ private struct ThreadTableView: NSViewRepresentable {
         var focusedID: String?              // last-applied sub-message focus (flips reload its rows)
         var expanded: Set<String> = []
         var previews: [String: [ParsedMessage]] = [:]
+        var showAllThreads: Set<String> = []
         var read: Set<String> = []          // optimistic-read overlay; flips reload single rows
         var reminders: Set<String> = []     // pending-reminder overlay; flips reload single rows
         var flags: [String: Bool] = [:]     // optimistic flag overlay; flips reload single rows
@@ -2538,7 +2625,15 @@ private struct ThreadTableView: NSViewRepresentable {
             for t in parent.threads {
                 out.append(.thread(t))
                 if parent.expanded.contains(t.threadID) {
-                    for m in parent.previews[t.threadID] ?? [] { out.append(.child(m, parentTop: t.topMessageID)) }
+                    // Compact window: newest few + "Show all N" (ExpandedThreadWindow).
+                    let window = ExpandedThreadWindow.window(parent.previews[t.threadID] ?? [],
+                                                             showingAll: parent.showAllThreads.contains(t.threadID))
+                    for m in window.children {
+                        out.append(.child(m, parentTop: t.topMessageID, threadSubject: t.subject))
+                    }
+                    if let total = window.showAllTotal {
+                        out.append(.showAll(threadID: t.threadID, parentTop: t.topMessageID, total: total))
+                    }
                 }
             }
             items = out
@@ -2557,6 +2652,7 @@ private struct ThreadTableView: NSViewRepresentable {
                 scroll.reflectScrolledClipView(scroll.contentView)
             }
             applySelection(parent.selection)
+            refreshSelectionDecorations()
         }
 
         func applySelection(_ ids: Set<String>) {
@@ -2570,6 +2666,50 @@ private struct ThreadTableView: NSViewRepresentable {
             applyingSelection = true
             table.selectRowIndexes(rows, byExtendingSelection: false)
             applyingSelection = false
+            refreshSelectionDecorations()
+        }
+
+        // MARK: Selection levels (ListSelectionLevel)
+
+        /// The level one row draws at, from the table's LIVE selection (not the
+        /// deferred binding — a click must re-decorate before it commits).
+        func selectionLevel(forRow row: Int) -> ListSelectionLevel {
+            guard let table, items.indices.contains(row) else { return .none }
+            func threadSelected(_ top: String) -> Bool {
+                indexByID["t:" + top].map(table.selectedRowIndexes.contains) ?? false
+            }
+            switch items[row] {
+            case .thread(let t):
+                return .threadRow(isSelected: table.selectedRowIndexes.contains(row),
+                                  activeChildShown: activeChildShown(inThread: t.topMessageID))
+            case .child(let m, let top, _):
+                return .childRow(isFocused: m.id == parent.focusedID, threadSelected: threadSelected(top))
+            case .showAll(_, let top, _):
+                return .showAllRow(threadSelected: threadSelected(top))
+            }
+        }
+
+        /// Whether the focused message is one of THIS thread's visible child rows.
+        private func activeChildShown(inThread top: String) -> Bool {
+            guard let fid = parent.focusedID, let i = indexByID["c:" + fid],
+                  case .child(_, let childTop, _) = items[i] else { return false }
+            return childTop == top
+        }
+
+        /// Push the current level onto every on-screen row view (off-screen
+        /// rows get theirs in `didAdd` as they scroll in). O(visible).
+        func refreshSelectionDecorations() {
+            guard let table else { return }
+            let r = table.rows(in: table.visibleRect)
+            guard r.length > 0 else { return }
+            for row in r.location..<(r.location + r.length) {
+                (table.rowView(atRow: row, makeIfNecessary: false) as? BrandSelectionRowView)?
+                    .level = selectionLevel(forRow: row)
+            }
+        }
+
+        func tableView(_ tableView: NSTableView, didAdd rowView: NSTableRowView, forRow row: Int) {
+            (rowView as? BrandSelectionRowView)?.level = selectionLevel(forRow: row)
         }
 
         /// Reload only the rows for these thread ids (e.g. an optimistic-read dot flip on
@@ -2644,6 +2784,7 @@ private struct ThreadTableView: NSViewRepresentable {
             // Mark a user selection in flight so applySelection won't revert it from a
             // concurrent updateNSView before the deferred write below commits it.
             pendingUserSelection = true
+            refreshSelectionDecorations()   // the conversation/active levels follow the click NOW
             // Defer the binding write OUT of this AppKit delegate callback. Writing
             // `parent.selection` mutates an @Published on AppState, and SwiftUI flushes
             // `updateNSView` SYNCHRONOUSLY in response — which calls reloadData/
@@ -2685,8 +2826,9 @@ private struct ThreadTableView: NSViewRepresentable {
                           onToggleExpand: { self.parent.onToggleExpand(t) })
                     .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
                     .contextMenu { self.parent.menu(t) }
-            case .child(let m, let top):
+            case .child(let m, let top, let threadSubject):
                 ThreadChildRow(message: m, focused: m.id == parent.focusedID,
+                               showsSubject: ThreadSubject.differsMaterially(m.subject, from: threadSubject),
                                badge: parent.verdicts[m.id]) {
                     self.parent.onSelectChild(top, m.id)
                 }
@@ -2694,6 +2836,9 @@ private struct ThreadTableView: NSViewRepresentable {
                 // Message-scoped menu (same as a conversation block) — rebuilt on
                 // right-click like the thread rows (RowHostingView.onContextMenu).
                 .contextMenu { self.parent.childMenu(m) }
+            case .showAll(let threadID, _, let total):
+                ThreadShowAllRow(total: total) { self.parent.onShowAll(threadID) }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
             }
         }
     }
@@ -2828,16 +2973,34 @@ final class RowEmphasis: ObservableObject { @Published var on = false }
 /// table IS the key/first-responder view (`isEmphasized`) so a keyboard-focused
 /// selection stays visually distinct from a selected-but-unfocused row — the edge
 /// bar itself stays constant, it just means "selected".
+///
+/// Two levels (2026-10-02, `ListSelectionLevel`): the coordinator sets `level`
+/// per row. `.active` is the treatment above; `.conversation` — the selected
+/// thread's parent row while a child is active, and the children / "Show all"
+/// row under a selected thread — is a subtle tint with no bar. Child rows
+/// aren't table-selectable, so their level paints in `drawBackground`.
 private final class BrandSelectionRowView: NSTableRowView {
+    var level: ListSelectionLevel = .none {
+        didSet { if level != oldValue { needsDisplay = true } }
+    }
+
+    override func drawBackground(in dirtyRect: NSRect) {
+        super.drawBackground(in: dirtyRect)
+        guard !isSelected else { return }   // drawSelection owns selected rows
+        paint(level)
+    }
+
     override func drawSelection(in dirtyRect: NSRect) {
         guard selectionHighlightStyle != .none, isSelected else { return }
-        let alpha = isEmphasized ? Theme.selectionFillAlphaFocused : Theme.selectionFillAlpha
-        Theme.accentNSColor.withAlphaComponent(alpha).setFill()
-        bounds.fill()
-        var edge = bounds
-        edge.size.width = Theme.selectionEdgeBarWidth
-        Theme.accentNSColor.setFill()
-        edge.fill()
+        // A selected thread row is never plain: if the coordinator hasn't
+        // decorated it yet, it is the active row.
+        paint(level == .none ? .active : level)
+    }
+
+    /// The shared selection drawing (`UI/SelectionLevelPaint.swift`) — the
+    /// View panel's active rows paint through the same function.
+    private func paint(_ level: ListSelectionLevel) {
+        level.paint(in: bounds, emphasized: isEmphasized)
     }
 }
 
@@ -2979,8 +3142,12 @@ private final class PMTableView: NSTableView {
         if let n = handledEventNumber, n == event.eventNumber { return }
         let p = convert(event.locationInWindow, from: nil)
         let r = row(at: p)
-        if r >= 0, case .child(let m, let top)? = coord?.item(at: r) {
+        if r >= 0, case .child(let m, let top, _)? = coord?.item(at: r) {
             coord?.parent.onSelectChild(top, m.id)   // open the sub-message; don't select
+            return
+        }
+        if r >= 0, case .showAll(let tid, _, _)? = coord?.item(at: r) {
+            coord?.parent.onShowAll(tid)             // widen the thread; don't select
             return
         }
         if r >= 0 { coord?.parent.onClearFocus() }   // thread-row click → back to its conversation
@@ -2997,8 +3164,12 @@ private final class PMTableView: NSTableView {
         let r = row(for: view)
         guard r >= 0 else { return false }
         window?.makeFirstResponder(self)
-        if case .child(let m, let top)? = coord?.item(at: r) {
+        if case .child(let m, let top, _)? = coord?.item(at: r) {
             coord?.parent.onSelectChild(top, m.id)
+            return true
+        }
+        if case .showAll(let tid, _, _)? = coord?.item(at: r) {
+            coord?.parent.onShowAll(tid)
             return true
         }
         // Any click on a thread row shows its conversation — clear a sub-message focus
@@ -3200,8 +3371,10 @@ struct ThreadRow: View, Equatable {
     private var primary: Color { .primary }
     private var secondary: Color { .primary.opacity(0.72) }
     private var previewColor: Color { .secondary }
-    /// Read/unread visual policy (weight + text opacity) — pure logic in
-    /// `ListRowUnreadStyle`, unit-tested there.
+    /// Read/unread visual policy (dot, sender/subject weight, text opacity) —
+    /// pure logic in `ListRowUnreadStyle`, unit-tested there. `thread` is
+    /// already the optimistic-read overlay's copy (`ThreadTableView` passes
+    /// `markedRead()` for ids in `state.optimisticallyRead`).
     private var unreadStyle: ListRowUnreadStyle { .policy(isUnread: thread.isUnread) }
     /// The sender headline. Brighter than `.primary` (the ~85% label white) in
     /// dark mode, so the person's name is the most contrasty thing on the row and
@@ -3223,7 +3396,7 @@ struct ThreadRow: View, Equatable {
             // edge with the real breathing room on its trailing side (the gap to
             // the text), so it reads as a row marker, not crammed against the text.
             Circle()
-                .fill(thread.isUnread ? Theme.accent : .clear)
+                .fill(unreadStyle.showsDot ? Theme.accent : .clear)
                 .frame(width: Theme.listRowDotWidth, height: Theme.listRowDotWidth)
 
             if compact { compactLine } else { cardLines }
@@ -3234,7 +3407,8 @@ struct ThreadRow: View, Equatable {
         // the hover/selection box spans the whole cell rather than hugging
         // the content (field report).
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: compact ? .leading : .top)
-        // Even 12pt top/bottom/trailing; the leading side is wider to give the
+        // Compact top/bottom (Theme.listRowVerticalPadding — the space between
+        // conversations), 12pt trailing; the leading side is wider to give the
         // unread dot a real gutter (edge padding here + the dot + the HStack
         // gap = listRowLeadingInset). The hover/selection fill is applied
         // outside this padding, so it still spans the whole cell. Compact rows
@@ -3274,7 +3448,7 @@ struct ThreadRow: View, Equatable {
                 folderPills
                 Text(thread.subject.isEmpty ? "(no subject)" : thread.subject)
                     .font(Theme.listBody(textSize))
-                    .fontWeight(unreadStyle.weight)
+                    .fontWeight(unreadStyle.subjectWeight)
                     .foregroundStyle(subjectColor)
                     .lineLimit(1)
                 statusGlyphs
@@ -3316,7 +3490,7 @@ struct ThreadRow: View, Equatable {
             (
                 Text(thread.subject.isEmpty ? "(no subject)" : thread.subject)
                     .font(Theme.listBody(textSize))
-                    .fontWeight(unreadStyle.weight)
+                    .fontWeight(unreadStyle.subjectWeight)
                 + Text((badge?.summary ?? "").isEmpty ? "" : "  \u{2014}  ")
                     .font(Theme.listSummary(textSize)).foregroundStyle(previewColor)
                 + flockGlyphText
@@ -3434,12 +3608,12 @@ struct ThreadRow: View, Equatable {
             AssistantPill(badge: badge)
         }
         if thread.isSuspectedSpam {
-            Text("Spam?")
+            Text(SuspectedSpamWording.chip(serverFlagged: thread.isServerFlaggedSpam))
                 .font(.system(size: 9, weight: .semibold))
                 .padding(.horizontal, 5).padding(.vertical, 1)
                 .background(Capsule().fill(Color.orange.opacity(0.18)))
                 .foregroundStyle(.orange)
-                .help("Vireo thinks this might be spam. It stays in your inbox until you decide — Mark as Spam files it, Not Spam clears the flag.")
+                .help(SuspectedSpamWording.chipHelp(serverFlagged: thread.isServerFlaggedSpam))
         }
     }
 

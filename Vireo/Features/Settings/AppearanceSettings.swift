@@ -30,18 +30,13 @@ struct AppearanceSettings: View {
     @AppStorage(MailKind.showFlocksKey) private var showFlocks = true
     @AppStorage(MailKind.showFlockInSummaryKey) private var showFlockInSummary = true
     @AppStorage(ReaderView.showSummaryInReaderKey) private var showSummaryInReader = true
-    @AppStorage(ReaderView.defaultModeKey) private var readerDefaultMode = ReaderView.Mode.reader.rawValue
+    @AppStorage(ReaderView.defaultModeKey) private var readerDefaultMode = ReaderOpenMode.fallback.rawValue
     @AppStorage(ReaderView.keepModeAcrossMessagesKey) private var readerKeepMode = false
     @AppStorage(SyncInterval.storageKey) private var syncMinutes = SyncInterval.defaultMinutes
 
     private var summariesAvailable: Bool { state.llm.isConfigured && state.llm.summaries }
 
-    /// The mode the user would be switching TO — names the non-default one, so the
-    /// caption under the toggle describes their actual gesture.
-    private var otherReaderMode: String {
-        (ReaderView.Mode(rawValue: readerDefaultMode) ?? .reader) == .reader
-            ? ReaderView.Mode.original.rawValue : ReaderView.Mode.reader.rawValue
-    }
+    private var readerOpenMode: ReaderOpenMode { ReaderOpenMode(storedValue: readerDefaultMode) }
 
     // Saved sender views (list narrowing, Sender-rules convention).
     @State private var senderPrefSearch = ""
@@ -131,19 +126,23 @@ struct AppearanceSettings: View {
                             .controlSize(.small)
                     }
                 }
-                // Which mode a message opens in, and whether flipping the reader's
+                // Which mode a message opens in (Automatic: by how the HTML is
+                // built — ReaderOpenMode), and whether flipping the reader's
                 // Reader/Original toggle carries to the next message you select.
+                // A flip is always remembered for its sender (Saved sender views).
                 HStack {
                     Text("Messages open in")
                     Spacer()
-                    CapsulePicker(selection: $readerDefaultMode, options: ReaderView.Mode.allCases.map(\.rawValue)) { raw in
+                    CapsulePicker(selection: $readerDefaultMode, options: ReaderOpenMode.allCases.map(\.rawValue)) { raw in
                         Text(raw)
                     }
                 }
+                Text(readerOpenMode.explanation)
+                    .font(.caption).foregroundStyle(.secondary)
                 Toggle("Keep that choice when switching messages", isOn: $readerKeepMode)
                 Text(readerKeepMode
-                     ? "Switching one message to \(otherReaderMode) keeps every message after it in \(otherReaderMode)."
-                     : "Switching one message to \(otherReaderMode) affects only that message.")
+                     ? "Switching a message's view keeps every message after it in that view, and is remembered for its sender."
+                     : "Switching a message's view is remembered for its sender; other messages keep their own default.")
                     .font(.caption).foregroundStyle(.secondary)
                 // Hides the READER's summary strip only — the list's summary
                 // preview stays governed by "Preview line" above.

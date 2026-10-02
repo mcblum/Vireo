@@ -185,13 +185,20 @@ Each interactive row MUST:
    row (Inbox/Unread/accounts/groups/…), button, menu trigger — MUST switch to
    the pointing-hand cursor on hover.** (Text inputs use the I-beam instead.)
 4. **Selected state** — if the row can be selected, selection shows a **neutral
-   grey fill** (`Color.secondary` ~0.30 opacity), NOT an accent fill: sidebar
-   rows can carry custom icon colors (Nests/accounts/groups) and the accent
-   unread pill, and both must stay legible on the selected row. Selection is
-   reinforced with semibold text; icons keep their own color (custom or the
-   default grey) in every state. (Accent fills are still fine for selection
-   surfaces that never host colored content — e.g. the message list's native
-   selection. Never `Color.accentColor`; see Typography & color.)
+   grey fill** (`Color.secondary` ~0.30 opacity), NOT an accent fill — custom
+   icon colors and the accent unread pill must stay legible on it. **The
+   sidebar is the exception (2026-10-02): no fill at all.** Its active row and
+   the account/group it sits inside are marked by *contrast* — they stay full
+   strength while every other navigable row, in every section, dims
+   (`SidebarRowState`, `Theme.sidebarInactiveScopeOpacity` 0.78); hover lifts
+   a row back; counts never dim; VoiceOver hears "selected". **Bold is not
+   selection** in the sidebar: a bold label means unread mail waits at that
+   row (`SidebarCountKind.emphasizesLabel`); the active/scope rows without
+   unread read medium (`SidebarRowState.labelWeight`). Exactly ONE row reads
+   as selected — never a second, softer fill, a bar or an accent label.
+   (Accent fills are still fine for selection surfaces that never host
+   colored content — e.g. the message list's native selection. Never
+   `Color.accentColor`; see Typography & color.)
 5. **Hover-revealed controls** — secondary actions (delete, ⋯ menu) appear on
    hover only, and don't shift layout (reserve their space).
 
@@ -398,6 +405,17 @@ tokens (`Theme.cssVariables(for:)`), so it's safe to darken regardless of the
 sender's markup. **Original mode always stays on a white canvas** (sender HTML is
 designed for white; darkening it gives dark-on-dark). `MailWebView`'s `prefersDark`
 drives the web view appearance + `color-scheme`; only Reader mode passes it true.
+**Original means the sender's HTML untouched** (0.0.85): the wrapper injects
+only `color-scheme: light`, the scrollbar and ⌘F highlight CSS, and a
+zero-specificity fit for unsized images — no width cap, padding, font, or
+background. Its white canvas comes from the web view (`drawsBackground`), so a
+sender's body colour still runs full bleed. **Which mode a message opens in**
+defaults to Automatic (`ReaderOpenMode`): `HTMLMailKind` classifies the
+newest message — text-like mail (Gmail/Apple Mail/Outlook personal mail)
+opens in Reader, designed mail (newsletters, receipts, notifications) in
+Original; unsure → Original. A Reader/Original flip is remembered per sender
+in `reader-sender-prefs.json` and beats the classifier
+(`ReaderModeResolver`: session → sender → carried → setting).
 
 ## Contacts
 

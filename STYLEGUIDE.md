@@ -64,16 +64,20 @@ Never hard-code these; reference `Theme`.
 | `Theme.radius` | 8 | Corner radius for **larger container surfaces** (incl. floating cards: slash palette, autocomplete). |
 | `Theme.cardRadius` | 12 | Corner radius for **large content cards** (conversation message blocks). |
 | `Theme.toolbarHeight` | 48 | Top toolbars (list search bar, reader action bar) — keeps cross-column dividers aligned. |
+| `Theme.headerControlHeight` | 28 | ONE height for every list-header control — search field, View `MenuChip`, its ✕, sync, compose — in the single-row header and the narrow/titlebar layouts. |
+| `Theme.sidebarCountMinWidth` / `Theme.sidebarCountTrailingInset` | 22 / 10 | The sidebar's trailing count column: minimum slot width (two digits) and the trailing inset every `SidebarRow` shares. |
 | `Theme.bottomBarHeight` | 40 | Bottom bars (sidebar Settings row, list footer). |
 | `Theme.sidebarBottomInset` | 8 | Compensates for the Tahoe floating-sidebar inset. |
 | `Theme.composeContentMaxWidth` | 680 | Readable-width CAP (never a forced width) for the compose header fields and editor body — see `ComposeContentWidthLayout`. |
 | `Theme.body` | system 14 | Body text. |
 | `Theme.subject` | system 14 semibold | Subjects / emphasized row text. |
 | `Theme.title` | system 20 semibold | Reader subject, large titles. |
-| `Theme.listBody/listSender/listDetail/listSummary/listCaption(ts)` | bases 14/15/11/12/10, × Text Size | Message-list row type, scaled by the user's Text Size setting (`TextSize`, 0.85/1.0/1.15). `listSender` takes an `unread:` flag (semibold only when unread); the subject gets the same weight via `.fontWeight(ListRowUnreadStyle...)` (0.0.76). Row height scales in step via `Theme.listRowHeight`. |
+| `Theme.listBody/listSender/listDetail/listSummary/listCaption(ts)` | bases 14/15/11/12/10, × Text Size | Message-list row type, scaled by the user's Text Size setting (`TextSize`, 0.85/1.0/1.15). `listSender` takes an `unread:` flag (bold only when unread); the subject gets `.fontWeight(ListRowUnreadStyle.subjectWeight)` (semibold unread) — see Thread row anatomy. Row height scales in step via `Theme.listRowHeight`. |
+| `Theme.listRowVerticalPadding` / `Theme.listRowSummaryContentHeight` | 4 / 72 | Message-list row **outer** top/bottom padding — the space between conversations (adjacent rows sit 2× apart) — and the content box it wraps. `listRowHeight` = (content + 2 × padding) × Text Size: **80pt** Standard (68 Small, 92 Large) since 0.0.85, was 86 with 7pt padding. Trim the rhythm here, never the intra-row line gaps (`spacing: 3`). Expanded child rows and the "Show all" row share the same fixed height. |
 | `Theme.cssVariables(for:textSize:)` | ink/muted/surface/line/accent + `--body-size` | The reader HTML color ramp + body type size (`reader.css`). |
 | `Theme.selectionFillAlpha` / `Theme.selectionFillAlphaFocused` | 0.12 / 0.18 | Message-list selected-row fill alpha (muted accent wash) — the stronger value when the table is key/first-responder (`isEmphasized`), so a keyboard-focused selection reads distinct from a selected-but-unfocused row. |
 | `Theme.selectionEdgeBarWidth` | 3 | Width of the solid accent bar on a selected row's leading edge — the edge indicator that reinforces the muted fill. |
+| `Theme.selectionContextFillAlpha` | 0.07 | Message-list **selected-conversation** tint (`ListSelectionLevel.conversation`): the parent row while one of its child rows is the active message, plus the expanded children / "Show all" row under a selected thread. No edge bar. |
 
 **Color conventions:** accent = **`Theme.accent`** (selection, active, focus) — the
 brand violet/raspberry, **never `Color.accentColor`** (macOS overrides the system
@@ -87,9 +91,9 @@ color. See `DESIGN.md` `## Typography & color`.
 review found Load Images, an occasional escape hatch, filled with the SAME
 accent as Reply, reading as a second primary action beside it):
 - **Selection** — the message list's row fill, the sidebar's full-bleed grey
-  is NOT this (DESIGN.md rule 4: selection is neutral grey, never accent).
-  Accent selection is the CapsulePicker thumb / active-segment kind, and
-  `SidebarRow`'s accent-tinted "you are here" icon.
+  is NOT this (DESIGN.md rule 4: the sidebar marks selection by dimming the rest).
+  Accent selection is the CapsulePicker thumb / active-segment kind. (The
+  sidebar's active row has no fill and no accent — ▸ `SidebarRow`.)
 - **Links** — `HoverLinkText` at its default `tint: Theme.accent` (contact
   card addresses, in-message links); a quiet metadata affordance passes
   `tint: .secondary` instead and doesn't count.
@@ -143,13 +147,14 @@ here first.
 | **`HoverIconMenu`** | `UI/HoverIconMenu.swift` | A **pull-down with the `HoverIconButton` contract** (faint box, hover deepen, hand cursor) so a menu sits flush in a toolbar cluster (search bar save/overflow menus). Gotchas baked in: `.menuStyle(.button)` + `.buttonStyle(.plain)` render the label verbatim, and an explicit `.tint(Color.secondary)` counters the app root's accent tint. |
 | **`TriageButton`** | `UI/TriageButton.swift` | **Compact icon actions in a tight cluster** (message triage; the reader's right-side icon row). |
 | **`TriageMenu`** | `UI/TriageButton.swift` | A **pull-down with the `TriageButton` contract** (same faint chip, hover deepen, hand cursor) so a menu sits flush in a triage cluster (reader toolbar folding, `CalendarInviteCard` RSVP change). Gotcha baked in: the menu's `.tint` must match `activeTint`. Optional `label:` (0.0.76) adds visible text beside the icon for a menu that needs to be discoverable without a hover — the compose footer's "Schedule" beside the clock (an icon-only schedule-send control read as easy to miss). `nil` (default) keeps the plain icon-only chip everywhere else. |
-| **`FilterChip`** | `UI/FilterChip.swift` | A **toggleable pill** (icon + label) for filters. |
 | **`TextPillButton`** | `UI/TextPillButton.swift` | A **small text pill action** (filled/unfilled variants) — RSVP rows, toasts, settings, and the reader's **label chips** (0.0.74). |
 | **`HoverLinkText`** | `UI/HoverLinkText.swift` | An **inline text link** — plain text, no fill/chip; hover = underline + hand cursor. |
+| **`MenuChip`** | `UI/MenuChip.swift` | A **labeled pull-down that shows a current state and changes it** — the list header's View menu. Icon + title + disclosure glyph; idle or accent-filled `active`. Opens its content in a transient popover (a `MenuPanel`). |
+| **`MenuPanel`** | `UI/MenuPanel.swift` | A **small custom option list in a popover** — rows that toggle or pick and keep the panel open; state = an accent ✓ in a fixed leading check column, hover/keyboard focus = the list's accent tint (no bar). The View menu's panel. |
 
 **`HoverIconButton`** — configurable size (default 34×32), `RoundedRectangle`
 `Theme.controlRadius` fill `secondary` 0.08 idle → 0.20 hover, full-frame hit target,
-pointing-hand cursor. *Examples: list refresh & compose, message-list sort toggle,
+pointing-hand cursor. *Examples: list compose, the View menu's clear-filters ✕,
 compose minimize / pop-out.*
 
 **`TriageButton`** — 24×24, `RoundedRectangle` `Theme.controlRadius` fill `secondary` 0.06 →
@@ -170,20 +175,135 @@ tooltip. Use where a pill/chip would read as a badge or an identity chip
 chip read as a second sender). *Examples: contact-card email links, the
 reader header's Unsubscribe beside the sender chip.*
 
-**`FilterChip`** — `Capsule`, icon + `.fixedSize()` label (never wraps), padding
-9×4. Off = `secondary` 0.08 (0.16 hover), secondary text. Active = `Theme.accent`
-fill, white text. Pointer cursor. Below `ListColumnLayout.compactWidth` pass
-`iconOnly: true`: the label drops, the icon steps up to `.caption`, and the
-`.help` tooltip carries the filter name — hover/active/cursor unchanged. The
-pill row stays ONE row at any column width.
+**`MenuChip`** (2026-10-02) — `RoundedRectangle` `Theme.controlRadius`, height
+`Theme.headerControlHeight` (28) by default, 9pt horizontal padding: optional leading icon
+(`.callout`, `iconColor` or secondary), `.callout` one-line title (tail
+truncation), trailing disclosure glyph at 9pt semibold — `chevron.up.chevron.down`
+for a **selector** (pick one of N), `chevron.down` for an
+**options menu** (the list's View menu). Two states, never a third:
+**idle** = `secondary` 0.08 fill (0.18 hover), primary title, secondary glyphs —
+a quiet control that must never read as a selected row; **active** =
+`Theme.accent` fill (0.85 on hover), white semibold title + glyphs — "something
+you turned on is narrowing what you see". `fillsWidth` stretches it to its
+container with the glyph pinned trailing; otherwise it hugs its
+label (`.fixedSize`). A plain `Button` (`.buttonStyle(.plain)`, so the label
+renders verbatim) with `.onHover` deepen + pointing hand (Rule #0). **The content opens in a transient popover**
+(arrow up, under the chip), not an NSMenu (owner review 2026-10-02: a native
+menu can't draw Vireo's leading selection bar, and its two leading gutters —
+icons in the image column, ✓ in the state column — never lined up). Put a
+`MenuPanel` in it. Esc / a click outside closes; a click on the chip while open
+closes it (`MenuChipToggle`, pure + tested, keeps the dismissing click from
+reopening it). Optional `accessibilityID` (on the chip button).
+`compactTitle` replaces the visible text in a narrow column ("" = icon only)
+while `title` stays the accessibility label.
+
+**`MenuPanel`** (2026-10-02) — the popover body for a `MenuChip` (or any
+small custom option list). Data-driven: `[MenuPanelSection]` (title + optional
+header `accessory` + `[MenuPanelItem]`: id, title, systemImage, `isActive`)
+and one `onSelect(id)`; the caller maps ids to actions (keeps the row set
+pure and testable — see `ListViewPanel`). Contract:
+- **One leading layout: check → icon → label.** Every row is full-bleed,
+  content at ONE inset (`MenuPanelMetrics.inset`, 12): a fixed 12pt **check
+  column** (`MenuPanelMetrics.checkColumn`), a fixed 16pt icon column, then the
+  `.callout` label. Every row has an icon and every row has the check column —
+  an off row keeps the column's space (the ✓ is drawn at opacity 0), so labels
+  never shift as rows turn on and off.
+- **State = a ✓, owner review 2026-10-02 (revising the bar).** Active rows
+  (`MenuPanelItem.showsCheckmark`) show `checkmark` in `Theme.accent`
+  (`.caption` bold) in the check column: filters check independently, Sort
+  checks exactly one row, the current one. **Leading, not trailing:** it is
+  where a macOS menu's state column sits, it reads state-then-name in one
+  left-to-right pass, and it stays beside the label instead of floating at
+  the far edge of a 228pt panel; the old NSMenu's problem was two gutters that
+  didn't line up, which one fixed column in our own layout can't repeat. The
+  icon stays `.secondary` and the label regular weight on every row — the ✓ is
+  the ONE state signal (an accent icon and a semibold label beside an accent ✓
+  were three marks for one bit, and competed with the hover tint).
+- **Pink = hover / keyboard focus only, never state.** The highlighted row's
+  background is `SelectionLevelBackground(level: .conversation)`
+  (`MenuPanelItem.backgroundLevel(highlighted:)`) — the message list's own
+  painter at `Theme.selectionContextFillAlpha`, the selected-conversation tint,
+  **no leading bar** (no panel row ever draws one). So "checked" (✓) and
+  "where the cursor is" (pink) can't be confused. 8pt top/bottom padding
+  keeps the first/last row's tint clear of the popover's rounded corners.
+- **Section headers** — the sidebar's small-caps style: uppercased
+  `.caption2.weight(.semibold)` `.secondary`, at the row inset; a hairline
+  `Divider` between sections. A section's `accessory` is a quiet accent
+  `.caption` text action in the header's trailing corner (hover/keyboard: faint
+  chip + underline, hand cursor) — it lives in the header so showing or hiding
+  it never shifts the rows under the pointer.
+- **Hover + keyboard are ONE highlight** (like a native menu): the accent
+  tint above (the header accessory gets the same tint as a small rounded
+  chip), pointing hand (Rule #0). ↑/↓ move it through the
+  accessories and rows in visual order, wrapping (`MenuPanelNavigation`, pure +
+  tested; with nothing highlighted ↓ lands first, ↑ last); Space/Return pick
+  the highlighted stop; Esc dismisses. The panel takes focus on appear (no
+  focus ring).
+- **A pick keeps the panel open** — toggle several filters, flip the sort.
+- **VoiceOver:** each row is one button element labelled with its title (the
+  ✓ glyph is hidden from accessibility); checked rows add the `.isSelected`
+  trait ("selected"); headers are `.isHeader`.
+
+**`FilterChip` — retired (2026-10-02).** The four quick-filter pills it drew
+under the search bar folded into the list header's View menu (now a
+`MenuPanel` inside a `MenuChip`; see "List header" below). No call site was
+left, so the file is gone; a future toggleable pill starts from a spec here.
+
+**List header (2026-10-02, "reduce toolbar competition").** One row, four
+things: the search field (`SearchBarView`, with ONE in-field options menu —
+`HoverIconMenu` `ellipsis`: Edit as Raw Query / Back to Chips, Save as Nest… /
+Save Changes / Save As New Nest… / Revert, Create Workflow from Search…,
+Browse Filters… ⇧⌘F — accent while raw mode, a melted query, or unsaved nest
+edits are live), the **View** menu, a quiet **sync** button, and compose. It replaced: three embedded
+search icons ({} raw query, the bird save-as-Nest menu, the sliders Browse
+Filters) and a second row of four `FilterChip`s + a sort
+arrow. The **View** `MenuChip` (`line.3.horizontal.decrease`, `chevron.down`)
+opens a `MenuPanel` (`ListViewPanel`, pure + tested): **Show Only** —
+Unread / Flagged / Attachments / Multiple-message threads, each toggling with
+the panel left open — and **Sort** — Newest First (`arrow.down`) / Oldest First (`arrow.up`),
+exactly one active. Active rows show an accent ✓. **Clear
+Filters** is the Show Only header's accent accessory and is **hidden** while
+no filter is on (a disabled row was a dead keyboard stop, and the chip's
+accent + ✕ already signal the zero state); it sits in the header so the
+filter rows never jump as the first one turns on. **No sync row** — the sync
+button beside the chip carries the spinner, and File ▸ Sync Now ⇧⌘N stays.
+Its title and state are `ListViewMenuSummary` (pure + tested): idle
+"View" (or "Oldest First" when the sort isn't the default — not a filter, so
+never accent); with filters on it is **accent-filled** and names them in
+canonical order ("Unread · Flagged", "3 Filters" past two; the chip uses
+`ListFilter.chipName`, so Multiple-message threads reads "Multi-message"
+there and in full in the tooltip) and a 24pt
+`HoverIconButton` ✕ beside it clears them in one click.
+**One control height:** the search capsule (`.frame(height:)`, never
+padding-derived), the View chip, its ✕, sync and compose (square
+`HoverIconButton`s) are all exactly `Theme.headerControlHeight` (28) tall and
+sit in a centre-aligned `HStack` — in the single-row header and in the
+titlebar strip (narrowToolbarRow) alike — so they share one centre line. Never
+a per-view literal; change the token.
+**Sync** (back 2026-10-02): a `HoverIconButton` `arrow.clockwise` in secondary
+beside compose — a small `ProgressView` (and disabled) while syncing; its
+tooltip names the last failure. The same verb is the menu bar's File ▸ Sync Now **⇧⌘N** (⌘R is Reply); all three take their
+wording from `SyncControlCopy` (pure + tested). Below
+`ListColumnLayout.compactWidth` (single-row header) the chip drops to its icon
+plus the filter count (`compactTitle`); in the two-row header (below
+`ListColumnLayout.twoRowWidth`, 410) it moves to the titlebar strip with sync
+and compose and keeps its words. Sync progress and failure live in the
+footer (`SyncFooter`: spinner / "Sync failed" + Retry), unchanged. Behaviour is
+unchanged: the toggles write `state.listFilters` (Unread/Flagged/Attachments
+narrow the query via `QueryBuilder.listFilterTerms`; Multiple-message threads
+is client-side, `ThreadSummary.total > 1` — a filter that hides
+single-message conversations, never a grouping switch; the list is always
+one row per conversation),
+sort is client-side `sortNewestFirst`, the sync button / ⇧⌘N are
+`refreshMail()`.
 
 ### Rows (anything in a list)
 
 | Component | File | Use it for |
 |-----------|------|-----------|
 | **`HoverRow`** | `UI/HoverRow.swift` | Every settings/list row. Full-row hit target, hover bg, hover-revealed trailing controls. |
-| **`SidebarRow`** | `Features/Sidebar/SidebarView.swift` | Sidebar rows (smart mailboxes, accounts, groups). Full-bleed selection, indent, chevron, ⋯ menu. |
-| `ThreadRow` / `ThreadChildRow` | `Features/MessageList/MessageListView.swift` | Message-list rows (and expanded-thread sub-rows). Feature-local; not for reuse elsewhere. |
+| **`SidebarRow`** | `Features/Sidebar/SidebarView.swift` | Sidebar rows (smart mailboxes, accounts, groups). Active/scope by contrast (others dim), full-bleed hover, indent, chevron, ⋯ menu. |
+| `ThreadRow` / `ThreadChildRow` / `ThreadShowAllRow` | `Features/MessageList/MessageListView.swift` | Message-list rows, expanded-thread sub-rows, and the compact window's "Show all N messages" row (a `HoverRow`). Feature-local; not for reuse elsewhere. |
 
 ### Toasts (transient bottom-of-list capsules)
 
@@ -217,20 +337,74 @@ are the ONLY thing that distinguishes a keyboard-focused selection from a
 selected-but-unfocused one (e.g. after clicking into the reader) — never
 introduce a third focus treatment without a token here.
 
-**Message-list unread (0.0.76)** — unread is never font-weight alone: an
-**accent dot** in the row's leading gutter (`Theme.listRowDotWidth`, existing),
-**semibold sender AND subject** (`Theme.listSender(unread:)` +
-`.fontWeight(ListRowUnreadStyle.policy(isUnread:).weight)` on the subject), and
-**full-strength text color**. Read rows step back on the same two axes —
-regular weight, `ListRowUnreadStyle.read.textOpacity` (0.90 — raised from an
-initial 0.72 after Matt found read rows too low-contrast to read comfortably;
-the weight change now carries most of the distinction, opacity is just a
-nudge) applied to the sender/subject color — rather than switching to
-`Color.secondary` (a different hue ramp on some appearances, already spoken
-for by the row's date/status text). The preview/summary line is intentionally MORE muted than that — plain
-`Color.secondary` (`ThreadRow.previewColor`) — so it recedes behind the subject
-per the design pass ("give previews less emphasis"). Pure policy: unit-tested
-`ListRowUnreadStyle` (`Features/MessageList/ListRowUnreadStyle.swift`).
+**Two selection levels (2026-10-02)** — the parent row's selection and an
+expanded child's highlight used to be two unrelated treatments (the native
+wash vs. a SwiftUI accent fill inside the child row) that competed for the eye.
+Both now come from ONE drawing path, `BrandSelectionRowView`, at a level the
+table coordinator computes per row (`ListSelectionLevel`, pure + tested):
+- **`.active`** — the one message the reader is on: the focused child row, or
+  the selected parent row itself when no child of it is focused (always the
+  case for a COLLAPSED thread, so collapsed selection reads exactly as before).
+  The 0.0.76 treatment above: accent wash (0.12 / 0.18 focused) + edge bar.
+- **`.conversation`** — the rest of the selected thread's block: its parent
+  row while a child is active, every expanded child, and the "Show all" row.
+  `Theme.accent` at `Theme.selectionContextFillAlpha` (0.07), **no bar**.
+Child rows aren't table-selectable, so their level paints in the row view's
+`drawBackground`; the hosted `ThreadChildRow` draws hover only. The level
+follows a click immediately (the coordinator re-decorates visible row views on
+selection and focus changes — no row rebuild). Never add a selection fill
+inside a hosted row again: it can't agree with the row view.
+
+**Expanded threads — compact window + no repeated subjects (2026-10-02)** —
+an expanded thread lists its newest **three** messages, then one
+`ThreadShowAllRow` ("Show all N messages", `HoverRow` + accent `.callout`
+text, indented to the senders); clicking it widens that thread to every
+message for the session (`ExpandedThreadWindow`, pure + tested; the state is
+`MessageListView.showAllThreads`). Threads of ≤3 show everything, no extra
+row. The full history lives in the reader — the expanded list is the quick
+jump-to-a-message index, and a child-row click jumps the conversation to that
+message (it no longer collapses the reader to one message). A child row shows
+sender · star/paperclip · date, then its preview; its **subject only when it
+differs materially** from the thread's after stripping Re:/Fwd:/Fw:/AW:/WG:/…
+prefixes (`ThreadSubject.differsMaterially`). Previews are the message's OWN
+words — quoted lines, "On … wrote:" attributions (EN/FR/DE/ES/IT/NL/PT/Nordic),
+Outlook "From: … Sent:" blocks and Gmail/Outlook/Yahoo quote containers are
+stripped where snippets are made (`PreviewText`, `SnippetStore`), so parent
+rows benefit too.
+
+**Thread row anatomy — read vs unread (0.0.76, bold + dot 0.0.85)** — left to
+right: `Theme.listRowEdgePadding` (5) · the **dot slot**
+(`Theme.listRowDotWidth`, 7 — ALWAYS laid out, painted `Theme.accent` only when
+unread, `.clear` when read, so text never shifts) · `Theme.listRowDotGap` (8) ·
+the text column (`Theme.listRowLeadingInset` = 20). The text column is the
+sender/date line, the subject + marks line, and the two-line preview.
+Unread is never font-weight alone:
+- **Unread:** **bold sender** (`Theme.listSender(unread: true)`), **semibold
+  subject** (one step under the sender, so the person stays the headline), the
+  accent dot, full-strength text color.
+- **Read:** **regular** sender and subject, no dot, and
+  `ListRowUnreadStyle.read.textOpacity` (0.90 — raised from an initial 0.72
+  after Matt found read rows too low-contrast; weight carries the distinction,
+  opacity is just a nudge) on the sender/subject color — never `Color.secondary`
+  (a different hue ramp on some appearances, already spoken for by the row's
+  date/status text).
+- **Height never moves:** SF's line height is weight-invariant and the table's
+  row height is fixed, so bold vs regular can't change a row's height.
+- **Immediate:** rows resolve `isUnread` after the optimistic read overlay
+  (`state.optimisticallyRead` → `ThreadSummary.markedRead()` per row; cached
+  child rows via `syncPreviewReadState`), so marking a row read un-bolds it and
+  clears its dot at once, before the tag write lands.
+- **Child rows** (`ThreadChildRow`) apply the same rule **per message** — an
+  expanded thread bolds only its unread messages; their dot slot sits after
+  the thread arrow.
+- **Selection bar vs dot:** the 3pt `.active` edge bar paints from the row
+  view's leading edge (zero intercell spacing); the dot starts at 5pt, so a
+  2pt gap always separates them (pinned by `ListRowUnreadStyleTests`).
+The preview/summary line is intentionally MORE muted than either state —
+plain `Color.secondary` (`ThreadRow.previewColor`) — so it recedes behind the
+subject. Pure policy: unit-tested `ListRowUnreadStyle`
+(`Features/MessageList/ListRowUnreadStyle.swift`: `senderWeight`,
+`subjectWeight`, `showsDot`, `textOpacity`).
 
 **Message-list scope — the search placeholder (0.0.76)** — the search field's
 placeholder names what the list is currently showing: "Search Inbox · All
@@ -244,8 +418,8 @@ touching the divider — and that height is load-bearing for the
 reader/assistant-panel divider alignment (see the comment in `listColumnCore`).
 The placeholder costs nothing. It is computed WITHOUT the search state
 (`SearchBarView.scopeTitle`) because while a query is active the field shows
-the query, never the placeholder. `filterBar` (filter chips + sort) is the one
-clean line directly under the divider. Text comes from `ListScopeTitle`
+the query, never the placeholder. Nothing sits directly under the divider now
+(the filter/sort row folded into the View menu, 2026-10-02). Text comes from `ListScopeTitle`
 (`Features/MessageList/ListScopeTitle.swift`), a pure formatter over state
 `AppState` already publishes — no new `@Published` (DESIGN's "AppState stays
 spare").
@@ -259,11 +433,49 @@ calls the same `AssistantEngine.summarizeRecent(count:scope:)` with the same
 current-view scope. (Settings ▸ Assistant's "Summarize 20 most recent" is a
 different, mailbox-wide scope — not a replacement for this.)
 
-**`SidebarRow`** — full-bleed neutral-grey selection (no side margin): `secondary`
-0.30 (0.36 hovered; soft/active-context 0.18), with semibold text + accent-tinted
-icon carrying the "you are here". Deliberately NOT an accent fill — custom icon
-colors and the accent unread pill must stay legible on the selected row. Hover
-`secondary` 0.14, content leads at 16 + indent, optional disclosure chevron and
+**`SidebarRow`** — marked by **contrast, never a fill** (2026-10-02). One pure
+resolver for every row, `SidebarRowState.resolve(isSelected:holdsSelection:hasSelection:)`
+(`Features/Sidebar/SidebarScope.swift`, tested), passed as `state:`:
+- **active** — the ONE row the list is showing (Inbox, Sent, a folder, a nest,
+  a nest group, a flock, a smart mailbox, Snoozed…, or an account/group row
+  itself). Full-strength primary label, its normal icon colour (a custom icon
+  colour stays its colour) — **no fill, no accent icon, no bar**. VoiceOver:
+  the `.isSelected` trait.
+- **scope** — the row that HOLDS the selection without being it: the account /
+  group / All Accounts row whose folders are showing
+  (`SidebarRowState.holds(rowScope:currentScope:)`, from
+  `SidebarScope.current(in:)`), or a **collapsed** parent hiding the active row
+  (a collapsed account group whose member account is the scope, a collapsed
+  nest group holding the active nest, a collapsed folder whose subtree holds
+  it — `FolderTreeNode.descendantsContain(id:)`), which stands in for it so
+  something on the path stays bright. Full strength; VoiceOver "Current scope".
+- **inactive** — every other navigable row, in **every** section (ACCOUNTS,
+  MAILBOXES/FOLDERS, NESTS, FLOCKS, smart mailboxes), while anything is
+  selected: label and icon at `Theme.sidebarInactiveScopeOpacity` (**0.78** —
+  above `secondaryLabelColor`, quieter but never "disabled"). Dimming is
+  GLOBAL, not per section (owner ruling 2026-10-02): exactly one destination
+  is active app-wide, so a nest selection dims every account, mailbox, flock
+  and other nest and the active nest alone is bright; an unscoped selection
+  (nest, flock, smart mailbox) leaves NO account row bright.
+- **none** — nothing selected, or a utility row (Settings, "Show N hidden",
+  the FOLDERS sub-header, "Loading folders…"): full strength, never dimmed.
+
+Rules on top of the state: hover lifts any row to full strength
+(`SidebarRowState.contentOpacity(state:isHovering:)`) with the hover wash
+(`secondary` 0.14) and pointing hand; **counts are never dimmed** — the
+trailing count column reads the same on every row, and an unread pill is
+information you act on; the drop-target ring (`containerRing`) and the
+hidden-row 0.45 fade are separate overlays/modifiers and compose with it.
+History: the active row wore a grey `secondary` 0.30 fill + accent icon until
+2026-10-02, and the scope an accent bar (before that, a checkmark) — both
+retired for this one contrast convention.
+
+**Label weight** (`SidebarRowState.labelWeight(isUnread:isActiveOrScope:)`,
+2026-10-02): semibold = unread mail waits there
+(`SidebarCountKind.emphasizesLabel`), on any row, active or not; otherwise the
+full-strength marks (active, scope) are **medium** and everything else
+regular. Weight never changes row height or the count column. Content leads
+at 16 + indent, optional disclosure chevron and
 hover ⋯ menu, pointer cursor. The disclosure chevron TRAILS the label
 ("Personal ›", tertiary caption) — never a leading slot — so every row's icon
 starts at the same left edge; group members sit one `indent` deeper
@@ -296,26 +508,26 @@ onboarding step that introduces the sidebar must describe a section identically.
 
 **Sidebar row counts (0.0.76)** — `SidebarRow`'s trailing `badge: Int?` carries
 a `badgeKind: SidebarCountKind` (`Features/Sidebar/SidebarCountKind.swift`,
-default `.unread` — every count in the app today, from accounts through
-Flocks, sums `UnreadCounter`). `.unread` renders the existing accent-filled
-capsule; `.total` (reserved for a future all-messages count) renders a plain
-muted number instead, so the two meanings are never visually interchangeable —
+default `.unread` — accounts, groups, Nests and Flocks sum `UnreadCounter`).
+`.unread` renders the accent-filled capsule; `.total` renders a plain muted
+number — Snoozed, Reminders, Scheduled and Fallen pass it (2026-10-02: they
+count what's waiting there, read or not, so they never bold). The two meanings
+are never visually interchangeable —
 if a future row kind counts something else, it must look different, not just
 say so in a tooltip. Every count gets a `.help()` tooltip via
 `badgeKind.defaultHelp(count:)` ("89 unread" / "89 messages"); a call site can
 override it with `badgeHelp:` for wording specific to that row kind (e.g. a
-Nest vs. a Flock).
+Nest vs. a Flock). **One count column** (2026-10-02): both kinds use
+`.caption2` semibold monospaced digits, 6pt horizontal padding, a
+`Theme.sidebarCountMinWidth` (22) slot, and every row ends
+`Theme.sidebarCountTrailingInset` (10) from the edge, so pills and muted
+numbers right-align on one edge.
 
-**Section-header count caption (0.0.76 reviewer refinement).** A design
-review still couldn't tell what a Flock row's "89" counted from the visual
-alone (the tooltip requires a hover). The NESTS and FLOCKS section headers
-(the only sections whose rows share one `badgeKind` today) now carry a quiet
-"· unread" aside after the title — `SidebarCountKind.sectionCaption`
-("unread" for `.unread`, "total" for `.total`), threaded through
-`collapsibleHeader`/`CollapsibleSectionHeader`/`SectionHeaderToggle`'s
-optional `countCaption:`. `.tertiary` `.caption2`, no weight — reads as a
-label, not a second headline beside the semibold section title. ACCOUNTS and
-FOLDERS don't take it (their rows don't all share one badge meaning).
+**Section-header count caption — retired (2026-10-02).** NESTS and FLOCKS
+used to carry a "· unread" aside after the title. The rows say it now (bold
+label + accent pill = unread mail waits there) and every count keeps its
+"N unread" tooltip, so the caption and its plumbing
+(`SidebarCountKind.sectionCaption`, `countCaption:`) are gone.
 
 **Correcting a Flock** — `ChangeFlockItems` (`UI/ChangeFlockItems.swift`, embed in a
 `Menu`; cloned from `MoveToFolderItems`, so it takes `state`/inputs explicitly, never
@@ -644,7 +856,8 @@ describing evidence, not a verified fact.
 |-----|-----|
 | Icon-only action in a toolbar | `HoverIconButton` (or `TriageButton` in a dense triage cluster) |
 | Occasional actions collapsed behind one labeled overflow menu | `MoreActionsChip` ("More ⌄") — text label, not an icon; built from the `MessageActions` oracle |
-| Toggleable filter | `FilterChip` |
+| Toggleable filter / a view option | A `MenuPanel` row inside a `MenuChip` popover (the list's View menu) — active = an accent ✓ in the check column; pink = hover/focus only |
+| Show a current state + change it from a menu | `MenuChip` (selector glyph for pick-one-of-N) |
 | Primary action in a form/compose | native `Button(...).buttonStyle(.borderedProminent)` (e.g. **Send**, **Save**) |
 | Secondary / inline text action | native `Button(...).buttonStyle(.link)` or `.bordered` |
 | Alert / sheet / confirmation buttons | native `Button(..., role:)` — system styling, **no** custom component |
@@ -666,8 +879,13 @@ don't wrap them in hover components. The hover-chip components are only for
 - **Selection:** message list = a **muted** `Theme.accentNSColor` full-width
   fill (`Theme.selectionFillAlpha`/`selectionFillAlphaFocused`) plus a solid
   accent edge bar (`Theme.selectionEdgeBarWidth`), drawn by the NSTableView row
-  view (`BrandSelectionRowView`; see ▸ Rows above for the full rationale — 0.0.76).
-  Sidebar = full-bleed neutral grey via `SidebarRow`. Settings/utility rows =
+  view (`BrandSelectionRowView`; see ▸ Rows above for the full rationale — 0.0.76),
+  at two levels — the selected conversation tinted, the active message barred
+  (`ListSelectionLevel`, 2026-10-02). The same drawing (`ListSelectionLevel.paint`
+  via `SelectionLevelBackground`) paints a `MenuPanel`'s hover/keyboard
+  highlight (as `.conversation`, the tint without a bar — the panel's state is
+  a ✓). The sidebar marks its active row and scope by dimming every other
+  row (`SidebarRow`), never by this or a fill. Settings/utility rows =
   `HoverRow`'s grey 0.30. One selection highlight per list.
 - **Hover background:** subtle `secondary` fill, fading in ~0.12s.
 - **Motion (the sweetness-pass doctrine, 0.0.57):** motion is only ever a
@@ -682,9 +900,11 @@ don't wrap them in hover components. The hover-chip components are only for
   key the trigger to the gesture, not to the state it produced.
 - **Narrow list column (compact header):** below `ListColumnLayout.compactWidth`
   (440pt of *column* width, measured on the column — never the window) the list
-  header folds: the search bar's auxiliary buttons collapse into one
-  `HoverIconMenu` overflow (every action stays reachable; ⇧⌘F keeps working) and
-  the quick-filter pills go icon-only with `.help` carrying the label. The search
+  header folds: the View menu chip drops to its icon + active-filter count
+  (`ListViewMenuSummary.compactTitle`; the tooltip names the filters). The
+  search field's options are ONE `HoverIconMenu` at every width (⇧⌘F keeps
+  working); below `twoRowWidth` the View menu + compose move to the titlebar
+  strip. The search
   field compresses with the column but never below
   `ListColumnLayout.searchFieldMinWidth` (140pt). Nothing in the header may ever
   render wider than the column — an overflowing HStack clips under the sidebar.

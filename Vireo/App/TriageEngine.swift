@@ -468,7 +468,7 @@ final class TriageEngine {
                 // A user filing also resolves any heuristic suspicion — the marker's
                 // question ("is this spam?") was just answered.
                 try? await notmuch.tag(add: ["spam", "spam-checked", "spam-routing"],
-                                       remove: ["inbox", "suspected-spam"], matching: selector)
+                                       remove: ["inbox", "suspected-spam", ReplyRescue.serverSpamTag], matching: selector)
             } else {
                 // Not spam → clear the verdict; TRASHED mail stays trashed (field
                 // ruling 2026-07-17, extended 2026-07-22 to external deletes):
@@ -480,7 +480,7 @@ final class TriageEngine {
                 // tag-deleted nor trash-located (a buried message with a stray
                 // `inbox` tag would fight the trash reconcile / hygiene pass).
                 try? await notmuch.tag(add: ["spam-checked"],
-                                       remove: ["spam", "spam-routing", "suspected-spam"], matching: selector)
+                                       remove: ["spam", "spam-routing", "suspected-spam", ReplyRescue.serverSpamTag], matching: selector)
                 try? await notmuch.tag(add: ["inbox"], matching: notDeleted)
             }
             // A USER decision is ground truth — set the `llm-reviewed` watermark (+ verdict

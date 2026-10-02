@@ -190,7 +190,7 @@ struct SidebarView: View {
             }
             // The Assistant toggle now lives as a sparkles icon in the reader's
             // top-right toolbar (it pops the right-side drawer).
-            SidebarRow(title: "Settings", icon: "gearshape", selected: false) {
+            SidebarRow(title: "Settings", icon: "gearshape") {
                 openWindow(id: "settings")
             }
             .frame(height: Theme.bottomBarHeight)
@@ -366,7 +366,7 @@ struct SidebarView: View {
                    icon: (indent > 0 && !showGroupedAccountIcons)
                        ? nil : (account.icon ?? "person.crop.circle"),
                    iconColor: NestStyle.color(forKey: account.color),
-                   selected: state.sidebarSelection == account.id,
+                   state: scopeMarking(id: account.id, rowScope: .account(account.id)),
                    badge: unreadCounter.accountUnread[account.id], indent: indent,
                    menu: AnyView(accountMenu(account))) {
             state.sidebarSelection = account.id      // show all the account's mail
@@ -397,8 +397,7 @@ struct SidebarView: View {
         let group = state.allAccountsGroup
         return SidebarRow(
             title: AppState.allAccountsName, icon: "tray.2",
-            selected: false,
-            softSelected: isGroupSelected(group),
+            state: scopeMarking(id: group.id, rowScope: .group(AppState.allAccountsName)),
             badge: unreadCounter.groupUnread[AppState.allAccountsName]
         ) {
             state.sidebarSelection = "gfolder:\(CommonFolder.inbox.rawValue):\(AppState.allAccountsName)"
@@ -435,19 +434,32 @@ struct SidebarView: View {
         .fixedSize()
     }
 
-    /// True when the current selection is scoped to `group` (its inbox or any of its
-    /// common folders) — drives the subtle "you're viewing this group" highlight.
-    /// Group rows never take the full accent; the exact folder row inside does.
-    private func isGroupSelected(_ group: MailGroup) -> Bool {
-        guard let sel = state.sidebarSelection else { return false }
-        if sel == group.id { return true }
-        if sel.hasPrefix("gfolder:") {
-            let rest = sel.dropFirst("gfolder:".count)
-            if let colon = rest.firstIndex(of: ":") {
-                return String(rest[rest.index(after: colon)...]) == group.name
-            }
-        }
-        return false
+    /// How an ACCOUNTS-section row is marked (`SidebarRowState`): `.active`
+    /// when the selection is the row's own id, `.scope` when the selection
+    /// sits INSIDE it (a group's common Inbox, an account's folder — or a
+    /// member account of this group while the group is collapsed), and
+    /// `.inactive` (dimmed) otherwise — including every account/group row
+    /// while an unscoped nest, flock or smart mailbox is selected (owner,
+    /// 2026-10-02: accounts must not snap back to full strength then).
+    private func scopeMarking(id: String, rowScope: SidebarScope,
+                              collapsedMemberIDs: [String] = []) -> SidebarRowState {
+        SidebarRowState.resolve(
+            isSelected: state.sidebarSelection == id,
+            holdsSelection: SidebarRowState.holds(rowScope: rowScope,
+                                                  currentScope: SidebarScope.current(in: state),
+                                                  collapsedMemberIDs: collapsedMemberIDs),
+            hasSelection: state.sidebarSelection != nil)
+    }
+
+    /// How a DESTINATION row (mailbox, folder, nest, nest group, flock, smart
+    /// mailbox, Snoozed …) is marked: `.active` when it is the selection,
+    /// `.scope` when it is a collapsed parent hiding the selection, else
+    /// `.inactive` (dimmed) — across every section, since exactly one
+    /// destination is active app-wide.
+    private func destinationMarking(id: String, holdsSelection: Bool = false) -> SidebarRowState {
+        SidebarRowState.resolve(isSelected: state.sidebarSelection == id,
+                                holdsSelection: holdsSelection,
+                                hasSelection: state.sidebarSelection != nil)
     }
 
     private func groupRow(_ group: MailGroup, index: Int) -> some View {
@@ -455,8 +467,8 @@ struct SidebarView: View {
         return SidebarRow(
             title: group.name, icon: group.icon ?? "rectangle.3.group",
             iconColor: NestStyle.color(forKey: group.color),
-            selected: false,
-            softSelected: isGroupSelected(group),
+            state: scopeMarking(id: group.id, rowScope: .group(group.name),
+                                collapsedMemberIDs: isOpen ? [] : group.accounts),
             badge: unreadCounter.groupUnread[group.name],
             chevron: "chevron.right", chevronRotated: isOpen,
             menu: AnyView(groupMenu(group))
@@ -524,8 +536,7 @@ struct SidebarView: View {
             || unreadCounter.snoozedCount > 0 || state.reminderCount > 0
             || state.scheduledSendCount > 0 || state.sidebarSelection == "scheduled"
             || unreadCounter.fallenCount > 0 || state.sidebarSelection == "fallen" {
-            collapsibleHeader("NESTS", section: "nests", help: SidebarSectionCopy.nests,
-                              countCaption: SidebarCountKind.unread.sectionCaption)
+            collapsibleHeader("NESTS", section: "nests", help: SidebarSectionCopy.nests)
                 .modifier(SavedSearchAlerts(
                     state: state, renamingSearch: $renamingSearch,
                     searchRenameText: $searchRenameText, deletingSearch: $deletingSearch))
@@ -542,8 +553,8 @@ struct SidebarView: View {
             Group {
                 if unreadCounter.snoozedCount > 0 || state.sidebarSelection == "snoozed" {
                     SidebarRow(title: "Snoozed", icon: "clock",
-                               selected: state.sidebarSelection == "snoozed",
-                               badge: unreadCounter.snoozedCount) {
+                               state: destinationMarking(id: "snoozed"),
+                               badge: unreadCounter.snoozedCount, badgeKind: .total) {
                         state.sidebarSelection = "snoozed"
                     }
                 }
@@ -552,8 +563,8 @@ struct SidebarView: View {
                 // ReminderStore, since plain reminders touch no tags.
                 if state.reminderCount > 0 || state.sidebarSelection == "reminders" {
                     SidebarRow(title: "Reminders", icon: "bell",
-                               selected: state.sidebarSelection == "reminders",
-                               badge: state.reminderCount) {
+                               state: destinationMarking(id: "reminders"),
+                               badge: state.reminderCount, badgeKind: .total) {
                         state.sidebarSelection = "reminders"
                     }
                 }
@@ -563,8 +574,8 @@ struct SidebarView: View {
                 // ScheduledListView for this selection.
                 if state.scheduledSendCount > 0 || state.sidebarSelection == "scheduled" {
                     SidebarRow(title: "Scheduled", icon: "paperplane",
-                               selected: state.sidebarSelection == "scheduled",
-                               badge: state.scheduledSendCount) {
+                               state: destinationMarking(id: "scheduled"),
+                               badge: state.scheduledSendCount, badgeKind: .total) {
                         state.sidebarSelection = "scheduled"
                     }
                 }
@@ -574,8 +585,8 @@ struct SidebarView: View {
                 // the last message doesn't yank the row out from under you).
                 if unreadCounter.fallenCount > 0 || state.sidebarSelection == "fallen" {
                     SidebarRow(title: "Fallen", icon: "questionmark.folder",
-                               selected: state.sidebarSelection == "fallen",
-                               badge: unreadCounter.fallenCount) {
+                               state: destinationMarking(id: "fallen"),
+                               badge: unreadCounter.fallenCount, badgeKind: .total) {
                         state.sidebarSelection = "fallen"
                     }
                     .contextMenu {
@@ -697,7 +708,11 @@ struct SidebarView: View {
         return SidebarRow(
             title: group.name, icon: group.icon ?? "rectangle.3.group",
             iconColor: NestStyle.color(forKey: group.color),
-            selected: state.sidebarSelection == group.id,
+            // Collapsed, it stands in for an active member nest.
+            state: destinationMarking(
+                id: group.id,
+                holdsSelection: !isOpen && state.savedSearches(inNestGroup: group.name)
+                    .contains { $0.id == state.sidebarSelection }),
             badge: unread,
             chevron: "chevron.right", chevronRotated: isOpen,
             menu: AnyView(nestGroupMenu(group))
@@ -770,7 +785,7 @@ struct SidebarView: View {
                          container: DropContainer, index: Int) -> some View {
         SidebarRow(title: saved.name, icon: saved.icon ?? NestStyle.defaultIcon,
                    iconColor: NestStyle.color(forKey: saved.color),
-                   selected: state.sidebarSelection == saved.id,
+                   state: destinationMarking(id: saved.id),
                    badge: unreadCounter.savedSearchUnread[saved.name],
                    indent: indent) {
             state.sidebarSelection = saved.id
@@ -874,13 +889,12 @@ struct SidebarView: View {
     /// Header text + rotating chevron, one full-width hit target. `help` is a
     /// one-line tooltip clarifying what the section actually is (0.0.76 — Nests
     /// and Flocks read as decorative bird-wordplay names with no obvious
-    /// relationship; see `SidebarSectionCopy`). `countCaption` is the reviewer
-    /// refinement from the same pass: a "· unread" aside so the section's row
-    /// counts are self-explanatory without a hover (`SidebarCountKind.sectionCaption`).
-    private func collapsibleHeader(_ title: String, section id: String, help: String? = nil,
-                                    countCaption: String? = nil) -> some View {
-        CollapsibleSectionHeader(title: title, collapsed: sectionCollapsed(id), help: help,
-                                  countCaption: countCaption) {
+    /// relationship; see `SidebarSectionCopy`). The "· unread" caption that
+    /// used to follow NESTS/FLOCKS is gone (2026-10-02): a bold label + the
+    /// accent pill say "unread" on the row itself, and each count keeps its
+    /// "N unread" tooltip.
+    private func collapsibleHeader(_ title: String, section id: String, help: String? = nil) -> some View {
+        CollapsibleSectionHeader(title: title, collapsed: sectionCollapsed(id), help: help) {
             toggleSection(id)
         }
     }
@@ -893,8 +907,7 @@ struct SidebarView: View {
     /// hideable, with a Folders-style "Show N hidden" reveal to bring them back.
     @ViewBuilder private func flocksSection(index: Int) -> some View {
         if state.llm.isConfigured && showFlocks {
-            collapsibleHeader("FLOCKS", section: "flocks", help: SidebarSectionCopy.flocks,
-                              countCaption: SidebarCountKind.unread.sectionCaption)
+            collapsibleHeader("FLOCKS", section: "flocks", help: SidebarSectionCopy.flocks)
                 .modifier(ReorderGapVisuals(id: "section:flocks", container: .sections,
                                             index: index, drag: dragState))
                 .onDrop(of: [.text], delegate: SectionHeaderDropDelegate(
@@ -916,7 +929,7 @@ struct SidebarView: View {
                     let hiddenCount = MailKind.flocks.filter(isFlockHidden).count
                     if hiddenCount > 0 {
                         SidebarRow(title: showHiddenFlocks ? "Hide hidden flocks" : "Show \(hiddenCount) hidden",
-                                   icon: showHiddenFlocks ? "eye.slash" : "eye", selected: false) {
+                                   icon: showHiddenFlocks ? "eye.slash" : "eye") {
                             showHiddenFlocks.toggle()
                         }
                     }
@@ -934,7 +947,7 @@ struct SidebarView: View {
         let hidden = isFlockHidden(kind)
         return SidebarRow(title: kind.title, icon: kind.icon,
                           iconColor: kind.nestColor,
-                          selected: state.sidebarSelection == id,
+                          state: destinationMarking(id: id),
                           badge: unreadCounter.kindUnread[kind.rawValue]) {
             state.sidebarSelection = id
         }
@@ -952,26 +965,20 @@ struct SidebarView: View {
 
     /// What the bottom Folders section shows: a selected account's own folders,
     /// a selected group's common folders, or (otherwise) the smart mailboxes.
+    /// The scope is read out of the selection by `SidebarScope` — the same
+    /// rule the ACCOUNTS rows use for their scope marking, so the row marked
+    /// as the scope and the folders listed here can never disagree. (A folder
+    /// or synthetic container keeps its account in context, or the tree would
+    /// collapse back to the smart mailboxes the moment a parent row was clicked.)
     private var folderContext: FolderContext {
-        guard let sel = state.sidebarSelection else { return .none }
-        if let account = state.accounts.first(where: { $0.id == sel }) { return .account(account) }
-        // Both a real folder and a synthetic container (0.0.74) carry their
-        // account's maildir as the first path segment — selecting either must
-        // keep the Folders section on that account, or the tree would collapse
-        // back to the smart mailboxes the moment a parent row was clicked.
-        for prefix in ["folder:", "vfolder:"] where sel.hasPrefix(prefix) {
-            let maildir = String(sel.dropFirst(prefix.count).prefix { $0 != "/" })
-            if let account = state.accounts.first(where: { $0.maildir == maildir }) { return .account(account) }
+        switch SidebarScope.current(in: state) {
+        case .account(let id):
+            return state.accounts.first(where: { $0.id == id }).map { .account($0) } ?? .none
+        case .group(let name):
+            return state.resolvedGroup(named: name).map { .group($0) } ?? .none
+        case nil:
+            return .none
         }
-        if sel.hasPrefix("group:"), let g = state.resolvedGroup(named: String(sel.dropFirst("group:".count))) { return .group(g) }
-        if sel.hasPrefix("gfolder:") {
-            let rest = sel.dropFirst("gfolder:".count)
-            if let colon = rest.firstIndex(of: ":"),
-               let g = state.resolvedGroup(named: String(rest[rest.index(after: colon)...])) {
-                return .group(g)
-            }
-        }
-        return .none
     }
 
     @ViewBuilder private func foldersSection(index: Int) -> some View {
@@ -1021,7 +1028,7 @@ struct SidebarView: View {
                     // header for the user's own — so a long folder list can be
                     // folded away without hiding the mailboxes you navigate by.
                     Color.clear.frame(height: 8)
-                    SidebarRow(title: "FOLDERS", icon: nil, selected: false,
+                    SidebarRow(title: "FOLDERS", icon: nil,
                                chevron: "chevron.right", chevronRotated: myFoldersExpanded) {
                         myFoldersExpanded.toggle()
                         AppDefaults.store.set(myFoldersExpanded, forKey: Self.myFoldersKey)
@@ -1054,18 +1061,18 @@ struct SidebarView: View {
                 let hiddenCount = hiddenPaths.count
                 if hiddenCount > 0 {
                     SidebarRow(title: state.showHiddenFolders ? "Hide hidden folders" : "Show \(hiddenCount) hidden",
-                               icon: state.showHiddenFolders ? "eye.slash" : "eye", selected: false) {
+                               icon: state.showHiddenFolders ? "eye.slash" : "eye") {
                         state.showHiddenFolders.toggle()
                     }
                 }
             } else {
-                SidebarRow(title: "Loading folders…", icon: "ellipsis", selected: false) {}
+                SidebarRow(title: "Loading folders…", icon: "ellipsis") {}
             }
         case .group(let group):
             ForEach(state.commonFolders(inGroup: group), id: \.self) { common in
                 let sel = "gfolder:\(common.rawValue):\(group.name)"
                 SidebarRow(title: common.rawValue, icon: common.icon,
-                           selected: state.sidebarSelection == sel) {
+                           state: destinationMarking(id: sel)) {
                     state.sidebarSelection = sel
                 }
             }
@@ -1073,7 +1080,7 @@ struct SidebarView: View {
             let smart = orderedSmartMailboxes
             ForEach(Array(smart.enumerated()), id: \.element.id) { i, box in
                 SidebarRow(title: box.title, icon: box.icon,
-                           selected: state.sidebarSelection == box.id) {
+                           state: destinationMarking(id: box.id)) {
                     state.sidebarSelection = box.id
                 }
                 .reorderable(id: "smart:\(box.id)", container: .smart, index: i,
@@ -1121,7 +1128,11 @@ struct SidebarView: View {
         let hasChildren = !node.children.isEmpty
         let isOpen = folderExpanded.contains(node.id)
         SidebarRow(title: node.title, icon: node.icon,
-                   selected: state.sidebarSelection == node.id,
+                   // Collapsed, a parent stands in for an active subfolder.
+                   state: destinationMarking(
+                       id: node.id,
+                       holdsSelection: !isOpen && state.sidebarSelection
+                           .map(node.descendantsContain(id:)) == true),
                    indent: CGFloat(node.depth) * Theme.sidebarMemberIndent,
                    chevron: hasChildren ? "chevron.right" : nil,
                    chevronRotated: isOpen) {
@@ -1537,11 +1548,19 @@ private struct SidebarRow: View {
     let title: String
     let icon: String?                // nil = no icon (grouped accounts w/ icons off)
     var iconColor: Color? = nil      // custom tint (Nest icons); nil = the default grey
-    let selected: Bool
-    var softSelected: Bool = false   // active context (e.g. the group you're viewing) — subtle, not the full accent
-    var badge: Int? = nil            // trailing count pill
-    /// What `badge` counts — drives its visual treatment (0.0.76). Every call
-    /// site today passes unread counts, so this defaults to `.unread`.
+    /// How the row is marked (`SidebarRowState.resolve`, 2026-10-02). No
+    /// state draws a fill or an accent: `.active` and `.scope` sit at full
+    /// strength, `.inactive` dims its label + icon to
+    /// `Theme.sidebarInactiveScopeOpacity` (full again on hover), so the
+    /// active row reads by contrast. `.active` tells VoiceOver "selected",
+    /// `.scope` "Current scope". Utility rows (Settings, "Show N hidden")
+    /// keep the default `.none`.
+    var state: SidebarRowState = .none
+    var badge: Int? = nil            // trailing count, right-aligned in one column
+    /// What `badge` counts — drives its visual treatment (0.0.76) and whether
+    /// the label goes bold (`SidebarCountKind.emphasizesLabel`). Mailbox,
+    /// account, group, Nest and Flock counts are unread (the default);
+    /// Snoozed/Reminders/Scheduled/Fallen count presence and pass `.total`.
     var badgeKind: SidebarCountKind = .unread
     /// Override for the count's `.help()` tooltip. nil uses
     /// `badgeKind.defaultHelp(count:)`.
@@ -1567,11 +1586,21 @@ private struct SidebarRow: View {
             if let icon {
                 Image(systemName: icon)
                     .frame(width: 18)
-                    .foregroundStyle(iconColor ?? .secondary)
+                    .foregroundStyle(iconColor ?? Color.secondary)
+                    .opacity(contentOpacity)
             }
+            // Bold (semibold) means ONE thing: unread mail waits there
+            // (2026-10-02). Active/scope rows without unread read medium;
+            // their main mark is contrast (every other row dims).
             Text(title).lineLimit(1)
-                .fontWeight(selected ? .semibold : .regular)
-                .foregroundStyle(.primary)
+                .fontWeight(SidebarRowState.labelWeight(
+                    isUnread: badgeKind.emphasizesLabel(count: badge),
+                    isActiveOrScope: state.isActiveOrScope))
+                .foregroundStyle(Color.primary)
+                .opacity(contentOpacity)
+                // The dimming is visual only; VoiceOver hears the marking here.
+                .accessibilityAddTraits(state == .active ? .isSelected : [])
+                .accessibilityValue(state == .scope ? "Current scope" : "")
             if let chevron {
                 Image(systemName: chevron).font(.caption2)
                     .foregroundStyle(.tertiary)
@@ -1585,12 +1614,14 @@ private struct SidebarRow: View {
             }
             if let badge, badge > 0 { countBadge(badge) }
         }
-        .padding(.leading, 16 + indent).padding(.trailing, 10).padding(.vertical, 5)
+        .padding(.leading, 16 + indent).padding(.trailing, Theme.sidebarCountTrailingInset)
+        .padding(.vertical, 5)
         .frame(maxWidth: .infinity, alignment: .leading)
-        // Full-bleed selection/hover fill — no margin to the window edge (matches
-        // the list/reader). Content leads at 16 (the chevron slot) to line up
-        // with the headers.
-        .background(rowBackground)
+        // Full-bleed hover wash — no margin to the window edge (matches the
+        // list/reader). No selection fill: the active row is marked by the
+        // other rows dimming. Content leads at 16 (the chevron slot) to line
+        // up with the headers.
+        .background(hovering ? Color.secondary.opacity(0.14) : Color.clear)
         .contentShape(Rectangle())
         .onTapGesture(perform: onTap)
         .onHover { inside in
@@ -1601,20 +1632,21 @@ private struct SidebarRow: View {
         .onDisappear { if pushedCursor { NSCursor.pop(); pushedCursor = false } }
     }
 
-    /// Selection is a light grey (NOT the accent fill it used to be) so custom
-    /// icon colors — and the accent unread pill — still read on the selected row;
-    /// semibold text + the accent-tinted icon carry the "you are here". The
-    /// active-context (softSelected) grey sits a step lighter.
-    private var rowBackground: Color {
-        if selected { return Color.secondary.opacity(hovering ? 0.36 : 0.30) }
-        if softSelected { return Color.secondary.opacity(hovering ? 0.26 : 0.18) }
-        return hovering ? Color.secondary.opacity(0.14) : .clear
+    /// Label + icon strength: `.inactive` rows dim, everything else (and any
+    /// hovered row) is full strength. Counts never dim.
+    private var contentOpacity: Double {
+        SidebarRowState.contentOpacity(state: state, isHovering: hovering)
     }
 
-    /// The trailing count. `.unread` is the accent-filled capsule (always
-    /// legible now that selection is a grey fill, never accent); `.total` is a
+    /// The trailing count. `.unread` is the accent-filled capsule (no row
+    /// ever wears a fill or accent behind it); `.total` is a
     /// plain muted number, so the two meanings never look interchangeable
     /// (0.0.76). Every count gets a `.help()` naming exactly what it counts.
+    ///
+    /// One count COLUMN on every row type (2026-10-02): both kinds share the
+    /// font, the 6pt inner padding and `Theme.sidebarCountMinWidth`, and every
+    /// row shares `Theme.sidebarCountTrailingInset`, so a lone digit, a pill
+    /// and a muted number all end on the same right edge.
     @ViewBuilder private func countBadge(_ count: Int) -> some View {
         Group {
             switch badgeKind {
@@ -1622,10 +1654,13 @@ private struct SidebarRow: View {
                 Text("\(count)").font(.caption2.weight(.semibold)).monospacedDigit()
                     .foregroundStyle(Color.white)
                     .padding(.horizontal, 6).padding(.vertical, 1)
+                    .frame(minWidth: Theme.sidebarCountMinWidth)
                     .background(Capsule().fill(Theme.accent))
             case .total:
-                Text("\(count)").font(.caption2).monospacedDigit()
+                Text("\(count)").font(.caption2.weight(.semibold)).monospacedDigit()
                     .foregroundStyle(.secondary)
+                    .padding(.horizontal, 6).padding(.vertical, 1)
+                    .frame(minWidth: Theme.sidebarCountMinWidth)
             }
         }
         .help(badgeHelp ?? badgeKind.defaultHelp(count: count))
@@ -1643,17 +1678,15 @@ private struct CollapsibleSectionHeader: View {
     /// tooltip (an empty `.help` still draws a blank hover bubble, so this is
     /// applied only when there's real text).
     var help: String? = nil
-    /// See `SectionHeaderToggle.countCaption`.
-    var countCaption: String? = nil
     let toggle: () -> Void
 
     var body: some View {
         Group {
             if let help {
-                SectionHeaderToggle(title: title, collapsed: collapsed, countCaption: countCaption, toggle: toggle)
+                SectionHeaderToggle(title: title, collapsed: collapsed, toggle: toggle)
                     .help(help)
             } else {
-                SectionHeaderToggle(title: title, collapsed: collapsed, countCaption: countCaption, toggle: toggle)
+                SectionHeaderToggle(title: title, collapsed: collapsed, toggle: toggle)
             }
         }
         .padding(.horizontal, 16).padding(.top, 12).padding(.bottom, 2)
@@ -1684,11 +1717,6 @@ enum SidebarSectionCopy {
 private struct SectionHeaderToggle: View {
     let title: String
     let collapsed: Bool
-    /// A quiet "· unread" aside after the title, naming what every row's
-    /// trailing number in this section counts (0.0.76 reviewer refinement —
-    /// see `SidebarCountKind.sectionCaption`). nil = no aside (ACCOUNTS/
-    /// FOLDERS rows don't all share one badge kind today).
-    var countCaption: String? = nil
     let toggle: () -> Void
 
     @State private var hovering = false
@@ -1699,11 +1727,6 @@ private struct SectionHeaderToggle: View {
             HStack(spacing: 4) {
                 Text(title).font(.caption2.weight(.semibold))
                     .foregroundStyle(hovering ? .primary : .secondary)
-                if let countCaption {
-                    Text("· \(countCaption)")
-                        .font(.caption2)
-                        .foregroundStyle(.tertiary)
-                }
                 Image(systemName: "chevron.right")
                     .font(.system(size: 7, weight: .bold))
                     .rotationEffect(.degrees(collapsed ? 0 : 90))

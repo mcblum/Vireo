@@ -30,6 +30,9 @@ struct ThreadSummary: Identifiable, Hashable {
     /// the chip is the visible question the user answers with Mark as Spam /
     /// Not Spam.
     var isSuspectedSpam: Bool { tags.contains("suspected-spam") }
+    /// The suspicion came from the SERVER: it filed this into Spam and Vireo
+    /// pulled it back because it replies to mail you sent (ReplyRescue).
+    var isServerFlaggedSpam: Bool { isSuspectedSpam && tags.contains(ReplyRescue.serverSpamTag) }
     var isInInbox: Bool { tags.contains("inbox") }
     /// The thread contains an unsent draft (notmuch mirrors the maildir `D`
     /// flag as `draft`) — the row/menu should offer "Edit Draft", not reply verbs.

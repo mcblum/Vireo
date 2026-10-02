@@ -38,6 +38,9 @@ final class SpamPipeline {
         var bumpInboxVersion: @MainActor () -> Void
         var refreshUnreadCounts: @MainActor () -> Void
         var refreshMail: @MainActor () -> Void
+        /// Hand server side effects to the op queue (L2) — the reply rescue's
+        /// move back to INBOX rides the same `.rescueSpam` intents as Not Spam.
+        var enqueueIntents: @MainActor ([MailIntent]) async -> Void = { _ in }
     }
 
     private let notmuch: NotmuchClient
@@ -58,6 +61,7 @@ final class SpamPipeline {
     // MARK: - The classifier pipeline
 
     private(set) var spamFilter = SpamFilter()
+    private var replyRescue: ReplyRescue { ReplyRescue(notmuch: notmuch) }
 
     /// One-time bootstrap done? (persisted — retrain resets it).
     private var spamBootstrapped: Bool {
@@ -139,11 +143,25 @@ final class SpamPipeline {
                                                    includeSnoozed: true, lane: .background)) ?? 0
         do { try await notmuch.tag(remove: ["inbox"], matching: "tag:inbox and not (\(inboxClause))", lane: .background) }
         catch { DebugLog.log("spam: inbox hygiene tag write FAILED (\(staleInbox) stale): \(error)") }
+        // 1.5 Reply rescue (owner ruling 2026-10-02): a junk-folder arrival that
+        //     replies to mail the USER SENT is never hidden as spam. Runs BEFORE
+        //     the mirror: it stamps `spam-checked`, which the mirror skips, so the
+        //     message lands in the inbox marked "server flagged" instead of being
+        //     filed. The physical move back to INBOX rides the op queue (and the
+        //     not-spam reconcile backstops a failed move). See ReplyRescue.
+        var rescued = 0
+        let junkPaths = folders.junkFolderPaths()
+        let rescuedFiles = await replyRescue.rescueServerFiled(junkPaths: junkPaths,
+                                                              sentPaths: folders.sentFolderPaths())
+        if !rescuedFiles.isEmpty {
+            rescued = rescuedFiles.count
+            await hooks.enqueueIntents(TriageEngine.intents(from: rescuedFiles, kind: .rescueSpam))
+        }
         // 2. Mirror the server's spam decision — once per message (the `spam-checked`
         //    marker also stops a just-rescued "Not Spam" message being re-flagged
         //    before its file relocates out of the Spam folder).
         var mirrored = 0
-        let junk = folders.junkFolderPaths()
+        let junk = junkPaths
         if !junk.isEmpty {
             let q = junk.map { "folder:\"\($0)\"" }.joined(separator: " or ")
             let mirrorQuery = "(\(q)) and not tag:spam-checked and (tag:spam or not tag:spam) and (tag:deleted or not tag:deleted)"
@@ -178,7 +196,7 @@ final class SpamPipeline {
         //     idempotent DB op over ALL history — the clause IS its own backfill,
         //     no budgeted screening-style pass needed.
         try? await notmuch.tag(add: ["event"], matching: Self.eventTagClause, lane: .background)
-        let corrected = staleInbox > 0 || mirrored > 0
+        let corrected = staleInbox > 0 || mirrored > 0 || rescued > 0
         // 3. Learned classifier on new inbox arrivals.
         guard hooks.spamFilteringEnabled() else { return corrected }
         if !spamBootstrapped { await bootstrap(inboxClause: inboxClause) }
@@ -237,13 +255,24 @@ final class SpamPipeline {
         var filedIDs: [String] = []       // definitive: the user ruled this sender spam
         var suspectedIDs: [String] = []   // heuristic guess: mark, never file
         var hamIDs: [String] = []
+        var definitive: [(path: String, mid: String)] = []
         for path in files.prefix(500) {
             guard let mid = MaildirMessage.messageID(fromFile: path) else { continue }
             if let verdict = await spamFilter.classify(file: path), verdict.isSpam {
-                if verdict.definitive { filedIDs.append(mid) } else { suspectedIDs.append(mid) }
+                if verdict.definitive { definitive.append((path, mid)) } else { suspectedIDs.append(mid) }
                 DebugLog.log("spam: \(verdict.definitive ? "flagged" : "suspected") \(mid) (\(verdict.source) \(verdict.score))")
             } else {
                 hamIDs.append(mid)
+            }
+        }
+        // A reply to mail the user SENT is never filed, even by a definitive
+        // verdict (owner ruling 2026-10-02 — see ReplyRescue): it stays in the
+        // inbox, marked, for the user to answer.
+        if !definitive.isEmpty {
+            let replies = Set(await replyRescue.repliesToSent(definitive.map(\.path),
+                                                             sentPaths: folders.sentFolderPaths()))
+            for d in definitive {
+                if replies.contains(d.path) { suspectedIDs.append(d.mid) } else { filedIDs.append(d.mid) }
             }
         }
         // Batched: one `notmuch tag` per ~200 ids instead of one per message (≈500

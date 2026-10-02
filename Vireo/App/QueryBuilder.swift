@@ -27,7 +27,8 @@ struct QueryBuilder {
     /// The search narrowing as the QUERY layer sees it — compiled chips +
     /// debounced text (`AppState.queryLayerSearchString`).
     let searchTerms: String
-    /// Quick-filter query terms (Unread/Flagged/Attachments; Threads is client-side).
+    /// Quick-filter query terms (Unread/Flagged/Attachments; Multiple-message
+    /// threads is client-side).
     let listFilterTerms: [String]
     /// Messages with a pending "Remind Me" — the Reminders smart mailbox.
     let reminderMessageIDs: Set<String>
@@ -181,9 +182,9 @@ struct QueryBuilder {
         // Quick filters with a query term (Unread/Flagged/Attachments) narrow
         // the QUERY, not just the loaded rows: client-side filtering inside the
         // 2000-row window silently dropped older matches — an Unread view of 12
-        // under a truthful badge of 49. (Threads stays client-side: "multi-
-        // message conversation" isn't a notmuch term.) The list reloads on
-        // toggle automatically — these terms are part of reloadKey.
+        // under a truthful badge of 49. (Multiple-message threads stays
+        // client-side: "multi-message conversation" isn't a notmuch term.) The
+        // list reloads on toggle automatically — these terms are part of reloadKey.
         if !listFilterTerms.isEmpty {
             q = q.and(.freeText(listFilterTerms.joined(separator: " and ")))
         }

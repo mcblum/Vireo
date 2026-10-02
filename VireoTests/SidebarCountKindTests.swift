@@ -28,4 +28,23 @@ final class SidebarCountKindTests: XCTestCase {
         XCTAssertNotEqual(SidebarCountKind.unread.defaultHelp(count: 5),
                           SidebarCountKind.total.defaultHelp(count: 5))
     }
+
+    // MARK: - Bold label rule (2026-10-02)
+
+    func testUnreadCountAboveZeroBoldsTheLabel() {
+        XCTAssertTrue(SidebarCountKind.unread.emphasizesLabel(count: 1))
+        XCTAssertTrue(SidebarCountKind.unread.emphasizesLabel(count: 89))
+    }
+
+    func testNoUnreadMailKeepsTheRegularWeight() {
+        XCTAssertFalse(SidebarCountKind.unread.emphasizesLabel(count: 0))
+        XCTAssertFalse(SidebarCountKind.unread.emphasizesLabel(count: nil))
+    }
+
+    func testPresenceCountsNeverBold() {
+        // Snoozed / Fallen / Scheduled / Reminders count what's waiting there,
+        // read or not — bolding them would claim unread mail that isn't there.
+        XCTAssertFalse(SidebarCountKind.total.emphasizesLabel(count: 12))
+        XCTAssertFalse(SidebarCountKind.total.emphasizesLabel(count: 0))
+    }
 }

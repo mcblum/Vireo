@@ -20,6 +20,20 @@ struct ReleaseNote: Identifiable {
 enum ReleaseNotes {
     static let all: [ReleaseNote] = [
         ReleaseNote(
+            version: "0.0.85",
+            date: "October 2026",
+            headline: "Replies rise to the top, and a calmer window",
+            changes: [
+                "A conversation you reply to moves to the top of All Accounts \u{25b8} Inbox, the way it always did in a single account\u{2019}s inbox. A thread that changes date while you watch now moves straight away instead of waiting for the next reload.",
+                "A reply to mail you sent is never hidden in Spam. If your mail server flags it, Vireo moves it back to the inbox with a \u{201C}Server: spam?\u{201D} marker, so you can confirm it or dismiss the warning.",
+                "Designed emails show exactly as they were sent in Original view \u{2014} full width, their own colours and layout. Personal mail opens in Reader by default; flip either one and Vireo remembers that sender.",
+                "Opening a conversation shows the whole thing. Clicking a message under an expanded thread jumps to it in place, and long threads show their newest three with \u{201C}Show all\u{201D} for the rest.",
+                "Previews show what each person actually wrote, not the quoted reply underneath, and messages in a thread no longer repeat its subject.",
+                "Unread mail is bold with a dot; read mail is regular. Conversations sit a little closer together, so more fit on screen.",
+                "The sidebar marks where you are by dimming everything else, with no coloured blocks. Bold still means unread.",
+                "One row of controls above the list: search, View, sync and compose, all the same height. View holds the filters and sort, and the chip names any filter that\u{2019}s on. Sync Now is \u{21e7}\u{2318}N. \u{201C}Threads\u{201D} is now \u{201C}Multiple-message threads\u{201D}.",
+            ]),
+        ReleaseNote(
             version: "0.0.84",
             date: "October 2026",
             headline: "Move people between To, Cc and Bcc",

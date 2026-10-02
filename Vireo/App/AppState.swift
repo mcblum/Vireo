@@ -4,8 +4,14 @@ import AppKit
 import CryptoKit
 import UniformTypeIdentifiers
 
-/// Quick-filter chips shown under the search bar. Most compile to a notmuch
-/// query term; `threads` (more than one message) is filtered client-side.
+/// The View panel's "Show Only" quick filters. Most compile to a notmuch
+/// query term; `threads` — conversations with MORE THAN ONE message — is
+/// filtered client-side. It never groups or ungroups the list (the list is
+/// always one row per conversation); it only hides single-message ones.
+///
+/// `rawValue` is the stable identity (panel row id, accessibility id
+/// `list.viewMenu.<rawValue lowercased>`); on-screen words come from `title`
+/// and `chipName`, so a rename never moves an id a UI test pins.
 enum ListFilter: String, CaseIterable, Hashable, Identifiable {
     case unread = "Unread"
     case flagged = "Flagged"
@@ -13,6 +19,24 @@ enum ListFilter: String, CaseIterable, Hashable, Identifiable {
     case threads = "Threads"
 
     var id: String { rawValue }
+
+    /// The panel row / tooltip / empty-state name. `threads` says what it
+    /// filters on ("Threads" alone read as a grouping switch).
+    var title: String {
+        switch self {
+        case .threads: return "Multiple-message threads"
+        default:       return rawValue
+        }
+    }
+
+    /// The View chip's short form ("Unread · Multi-message") — the chip sits
+    /// beside the search field and can't carry the full title.
+    var chipName: String {
+        switch self {
+        case .threads: return "Multi-message"
+        default:       return title
+        }
+    }
 
     var icon: String {
         switch self {
@@ -425,8 +449,9 @@ final class AppState: ObservableObject {
         set { selection.focusedMessageID = newValue }
     }
 
-    /// Open `messageID` as a single message inside its thread `top`, keeping the
-    /// parent thread row selected (pink).
+    /// Make `messageID` the active message of its thread `top` — the reader
+    /// jumps to it in the whole conversation — keeping the parent thread row
+    /// selected (the list draws it as the conversation, the child as active).
     func focusMessage(top: String, id: String) {
         if selectedMessageID != top { selectedMessageID = top }
         focusedMessageID = id
@@ -664,7 +689,8 @@ final class AppState: ObservableObject {
             backgroundWork: { [weak self] in self?.syncActivity.backgroundWork = $0 },
             bumpInboxVersion: { [weak self] in self?.inboxVersion += 1 },
             refreshUnreadCounts: { [weak self] in self?.refreshUnreadCounts() },
-            refreshMail: { [weak self] in self?.refreshMail() }))
+            refreshMail: { [weak self] in self?.refreshMail() },
+            enqueueIntents: { [weak self] in await self?.mailOps.enqueue($0) }))
     var spamFilter: SpamFilter { spamPipeline.spamFilter }
     let senderOverrides = SenderOverrideStore()
     /// Per-sender FLOCK rulings — "mail from this address is always kind X" (the kind

@@ -27,6 +27,14 @@ import SQLite3
 final class SnippetStore: ObservableObject {
     /// Stored length — the settings maximum, truncated at display time.
     static let storedLength = 400
+    /// Bumped when the preview's quote rule changes so stored rows re-heal
+    /// once (`SnippetDB.quoteHealVersion`). 1 = PreviewText (2026-10-02):
+    /// previews show the message's own words, never the quoted history.
+    static let quoteHealVersion: Int32 = 1
+    /// A plain-text body is scanned for its own contribution synchronously
+    /// (the note() contract); bound the scan — a 400-character preview never
+    /// needs more than the head of a pathological multi-MB body.
+    private static let plainScanLimit = 16 * 1024
 
     /// Bumps when new snippets land so the list refreshes its badge map.
     @Published private(set) var revision = 0
@@ -68,7 +76,20 @@ final class SnippetStore: ObservableObject {
                 try? FileManager.default.removeItem(at: importedURL)
                 try? FileManager.default.moveItem(at: legacyURL, to: importedURL)
             }
-            let rows = await db.all()
+            var rows = await db.all()
+            // One-time heal of rows stored before previews dropped quoted
+            // history (write-once had kept "… On <date>, X wrote:" forever).
+            // Off-main, changed rows only, persisted, then marked done so
+            // later launches never re-scan.
+            if await db.quoteHealVersion() < Self.quoteHealVersion {
+                let snapshot = rows
+                let healed = await Task.detached(priority: .utility) {
+                    Self.quoteHealed(snapshot)
+                }.value
+                await db.replace(healed)
+                await db.setQuoteHealVersion(Self.quoteHealVersion)
+                rows.merge(healed) { _, new in new }
+            }
             guard let self, !Task.isCancelled else { return }
             // The DB is the write-once authority: for any id both sides know,
             // its row won (a racing `note()` lost its INSERT OR IGNORE too).
@@ -92,6 +113,28 @@ final class SnippetStore: ObservableObject {
         }
     }
 
+    /// Stored rows whose text changes under the quote rule, mapped to their
+    /// healed text — ONLY the changed ones, so the write-back is minimal.
+    /// Pure so tests pin it.
+    nonisolated static func quoteHealed(_ rows: [String: String]) -> [String: String] {
+        var out: [String: String] = [:]
+        for (mid, text) in rows {
+            let healed = PreviewText.stripFlattened(text)
+            if healed != text { out[mid] = healed }
+        }
+        return out
+    }
+
+    /// A body in hand → its preview text: the sender's OWN contribution
+    /// (quoted history, attributions and reply headers dropped), flattened.
+    /// HTML runs the quote-container pre-pass before flattening.
+    nonisolated static func ownPreview(body: String, isHTML: Bool) -> String {
+        let text = isHTML
+            ? HTMLSanitizer.plainText(from: PreviewText.stripQuoteMarkup(body))
+            : String(body.prefix(plainScanLimit))
+        return PreviewText.stripFlattened(clean(PreviewText.ownContribution(text)))
+    }
+
     func snippet(for mid: String) -> String? { cache[mid] }
 
     /// Write-once backfill from a path that already has the body in hand (the
@@ -103,20 +146,19 @@ final class SnippetStore: ObservableObject {
     func note(messageID mid: String, body: String, isHTML: Bool) {
         guard cache[mid] == nil, !inFlight.contains(mid) else { return }
         guard isHTML else {
-            let cleaned = Self.clean(body)
+            let cleaned = Self.ownPreview(body: body, isHTML: false)
             cache[mid] = cleaned
             persistRows([mid: cleaned])
             return
         }
         inFlight.insert(mid)
         Task { [weak self] in
-            let flat = await Task.detached(priority: .utility) {
-                HTMLSanitizer.plainText(from: body)
+            let cleaned = await Task.detached(priority: .utility) {
+                Self.ownPreview(body: body, isHTML: true)
             }.value
             guard let self else { return }
             self.inFlight.remove(mid)
             guard self.cache[mid] == nil else { return }
-            let cleaned = Self.clean(flat)
             self.cache[mid] = cleaned
             self.revision += 1   // async land — rows re-render with the clean text
             self.persistRows([mid: cleaned])
@@ -144,7 +186,11 @@ final class SnippetStore: ObservableObject {
             let found = await Task.detached(priority: .utility) {
                 var out: [String: String] = [:]
                 for (mid, file) in pairs {
-                    out[mid] = Self.clean(LLMClassifier.extract(file)?.snippet ?? "")
+                    // cleanBody already drops blockquotes / "> " lines /
+                    // one-line attributions; the flattened pass catches what
+                    // it can't (wrapped attributions, Outlook header blocks).
+                    out[mid] = PreviewText.stripFlattened(
+                        Self.clean(LLMClassifier.extract(file)?.snippet ?? ""))
                 }
                 return out
             }.value
@@ -235,6 +281,43 @@ actor SnippetDB {
             sqlite3_clear_bindings(stmt)
         }
         sqlite3_exec(db, "COMMIT", nil, nil, nil)
+    }
+
+    /// Write-back for the one-time quote heal — the ONE place a stored
+    /// snippet is replaced (write-once otherwise; see quoteHealVersion).
+    func replace(_ rows: [String: String]) {
+        guard !rows.isEmpty, let db = ensureOpen() else { return }
+        sqlite3_exec(db, "BEGIN IMMEDIATE", nil, nil, nil)
+        var stmt: OpaquePointer?
+        let sql = "INSERT OR REPLACE INTO snippets (message_id, snippet) VALUES (?, ?)"
+        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {
+            sqlite3_exec(db, "ROLLBACK", nil, nil, nil)
+            return
+        }
+        defer { sqlite3_finalize(stmt) }
+        for (mid, snippet) in rows {
+            sqlite3_bind_text(stmt, 1, mid, -1, SQLITE_TRANSIENT)
+            sqlite3_bind_text(stmt, 2, snippet, -1, SQLITE_TRANSIENT)
+            sqlite3_step(stmt)
+            sqlite3_reset(stmt)
+            sqlite3_clear_bindings(stmt)
+        }
+        sqlite3_exec(db, "COMMIT", nil, nil, nil)
+    }
+
+    /// Which quote-heal pass the stored rows have had (SQLite `user_version`;
+    /// 0 on a fresh or pre-2026-10 DB).
+    func quoteHealVersion() -> Int32 {
+        guard let db = ensureOpen() else { return 0 }
+        var stmt: OpaquePointer?
+        guard sqlite3_prepare_v2(db, "PRAGMA user_version", -1, &stmt, nil) == SQLITE_OK else { return 0 }
+        defer { sqlite3_finalize(stmt) }
+        return sqlite3_step(stmt) == SQLITE_ROW ? sqlite3_column_int(stmt, 0) : 0
+    }
+
+    func setQuoteHealVersion(_ v: Int32) {
+        guard let db = ensureOpen() else { return }
+        sqlite3_exec(db, "PRAGMA user_version = \(v)", nil, nil, nil)
     }
 
     /// The prewarm's one full read — a single table scan off the main actor,

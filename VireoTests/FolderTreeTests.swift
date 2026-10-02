@@ -157,4 +157,16 @@ final class FolderTreeTests: XCTestCase {
         let tree = FolderTree.build(folders(["Work", "Work"]))
         XCTAssertEqual(tree.count, 1)
     }
+
+    // MARK: - Descendants (a collapsed parent stands in for the selection)
+
+    func test_descendantsContainFindsDeepChildrenButNotSelf() {
+        let tree = FolderTree.build(folders(["Work", "Work/Clients", "Work/Clients/Acme", "Home"]))
+        let work = tree[0]
+        let acme = work.children[0].children[0]
+        XCTAssertTrue(work.descendantsContain(id: work.children[0].id))
+        XCTAssertTrue(work.descendantsContain(id: acme.id))
+        XCTAssertFalse(work.descendantsContain(id: work.id))
+        XCTAssertFalse(work.descendantsContain(id: tree[1].id))
+    }
 }

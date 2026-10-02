@@ -114,6 +114,7 @@ struct MailWebView: NSViewRepresentable {
         // restyled by reader.css, so it can follow a dark appearance. Re-applied in
         // updateNSView because pooled views are reused across modes.
         view.appearance = NSAppearance(named: prefersDark ? .darkAqua : .aqua)
+        Self.setDrawsBackground(drawsOpaqueCanvas, on: view, coordinator: context.coordinator)
         // Hide until the first content paint (revealed in didFinish). A freshly-acquired
         // pooled view is laid out at 0×0 before SwiftUI sizes it and the content loads;
         // showing that produced the "blank scrollbar flashes mid-pane on first open" jank.
@@ -156,6 +157,8 @@ struct MailWebView: NSViewRepresentable {
         // into a light Original render (or vice versa).
         let wantAppearance: NSAppearance.Name = prefersDark ? .darkAqua : .aqua
         if view.appearance?.name != wantAppearance { view.appearance = NSAppearance(named: wantAppearance) }
+        // Same reuse rule for the canvas: Original's white comes from the view.
+        Self.setDrawsBackground(drawsOpaqueCanvas, on: view, coordinator: context.coordinator)
         (view as? PMWebView)?.passesScrollToParent = compact   // block bodies don't trap conversation scroll
         (view as? PMWebView)?.contextActions = contextActions  // right-click menu reflects the current message
         // Compose panel up → snapshot-swap (cursor-IPC off-switch); down → live again.
@@ -223,35 +226,47 @@ struct MailWebView: NSViewRepresentable {
         compact ? "html,body{overflow-x:hidden;} body{padding:2px 2px 8px !important; max-width:none !important; margin:0 !important;}" : ""
     }
 
-    /// Original mode's fallback font — the system face, as Apple Mail uses.
-    static let originalFontStack = "-apple-system, BlinkMacSystemFont, \"Helvetica Neue\", Helvetica, Arial, sans-serif"
-    /// Original mode's readable measure (body box, padding included).
-    static let originalMaxWidth = 860
+    /// Original mode = no reader CSS and no theme vars: the sender's markup.
+    var isOriginalMode: Bool { readerCSS == nil && themeVars.isEmpty }
+
+    /// Original mode paints its white canvas with the VIEW, not with CSS.
+    /// Pooled views are transparent (Reader themes them); a CSS
+    /// `html { background }` would stop a sender's body background from
+    /// propagating to the canvas — the full-bleed newsletter bug. An opaque
+    /// view canvas sits BEHIND the document, so the sender's colour still
+    /// paints over it, and mail that sets no background reads on white.
+    var drawsOpaqueCanvas: Bool { isOriginalMode }
+
+    /// Original mode's one layout aid: an unsized image may not overflow a
+    /// narrow pane. `:where()` makes it zero-specificity (any sender rule
+    /// wins) and it skips every image whose author fixed a height —
+    /// shrinking only the width of those would squash them, and the old
+    /// `height: auto` collapsed spacer GIFs and blocked (unloaded) images
+    /// in table layouts. Internal for OriginalModeDocumentTests.
+    static let originalImageFitCSS =
+        #":where(img:not([height]):not([style*="height"])) { max-width: 100%; }"#
 
     /// Internal (not private) so ReaderFindWebKitTests can load the REAL
     /// wrapped document — CSS, vars, and all — into a real WKWebView.
     func wrap(_ body: String) -> String {
-        // Original mode (no CSS, no theme vars): show the sender's own markup, but
-        // on a white, light-scheme page so dark email text stays readable. ⌘F works
-        // here too, so the find-highlight variables ride in with the LIGHT values
-        // (Original is pinned to a light scheme).
-        //
-        // Two defaults that only touch what the sender left unstyled (owner
-        // report 2026-10-01: a plain reply rendered in Times across 1,900px,
-        // while iOS Mail showed it in the system font at phone width):
-        // - font: unstyled text otherwise falls to WebKit's default, Times. A
-        //   body-level font loses to any font the message sets itself (inline
-        //   style, <font>, its own <style>), so designed mail is unchanged.
-        // - measure: cap the body and centre it. Compact (per-message) blocks
-        //   still drop the cap via compactCSS.
-        guard readerCSS != nil || !themeVars.isEmpty else {
+        // Original mode means the sender's HTML, untouched (owner ruling
+        // 2026-10-02 — a school newsletter's teal full-bleed background
+        // stopped at our 860px cap with white beside it, and its centred
+        // table was squeezed by our padding). The wrapper injects only what
+        // the APP needs: a light color-scheme (Original is pinned light),
+        // the scrollbar styling, the ⌘F highlight rules + their LIGHT colour
+        // variables, and the zero-specificity image fit. No width cap,
+        // padding, font, or background — the reading treatment is Reader
+        // mode's job. Compact blocks still apply compactCSS (their
+        // measurement needs a zero body margin).
+        guard !isOriginalMode else {
             let findVars = Theme.findCSSVariables(dark: false)
                 .map { "\($0.key): \($0.value);" }.sorted().joined(separator: " ")
             return """
             <!DOCTYPE html><html><head><meta charset="utf-8">
             <meta name="viewport" content="width=device-width, initial-scale=1">
             <meta name="color-scheme" content="light">
-            <style>:root { color-scheme: light; \(findVars) } html, body { background: #ffffff; margin: 0; } body { padding: 24px 30px; overflow-wrap: break-word; word-break: break-word; font-family: \(Self.originalFontStack); font-size: 15px; line-height: 1.45; max-width: \(Self.originalMaxWidth)px; margin: 0 auto; } img { max-width: 100%; height: auto; }\(compactCSS)\(Self.scrollbarCSS)\(Self.findHighlightCSS)</style>
+            <style>:root { color-scheme: light; \(findVars) } \(Self.originalImageFitCSS)\(compactCSS)\(Self.scrollbarCSS)\(Self.findHighlightCSS)</style>
             </head><body>\(body)</body></html>
             """
         }
@@ -294,6 +309,15 @@ struct MailWebView: NSViewRepresentable {
     ::highlight(\(ReaderFindModel.highlightName)) { background-color: var(--find-wash, rgba(217, 145, 47, 0.28)); }
     ::highlight(\(ReaderFindModel.activeHighlightName)) { background-color: var(--find-active, #d9912f); color: var(--find-active-ink, #1c1c1e); }
     """
+
+    /// Toggle the web view's own canvas (the pool's KVC switch — WKWebView
+    /// has no public API for it on macOS). The coordinator remembers what it
+    /// last set so the per-render update pass doesn't re-poke WebKit.
+    static func setDrawsBackground(_ draws: Bool, on view: WKWebView, coordinator: Coordinator) {
+        guard coordinator.lastDrawsBackground != draws else { return }
+        coordinator.lastDrawsBackground = draws
+        view.setValue(draws, forKey: "drawsBackground")
+    }
 
     // MARK: - Remote-content blocking
 
@@ -339,6 +363,7 @@ struct MailWebView: NSViewRepresentable {
         var lastDocument: String?
         var lastAllowRemote: Bool?
         var lastImageFingerprint = 0
+        var lastDrawsBackground: Bool?
         var onPick: ((String) -> Void)?
         var onExternalLink: ((URL) -> Bool)?
         var onOpenEmbedded: ((Int) -> Void)?

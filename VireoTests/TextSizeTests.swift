@@ -68,12 +68,13 @@ final class TextSizeTests: XCTestCase {
     // MARK: Row heights scale with the type
 
     func testListRowHeightsScale() {
-        XCTAssertEqual(Theme.listRowHeight(withSummary: false, textSize: .standard), 56)
-        XCTAssertEqual(Theme.listRowHeight(withSummary: true, textSize: .standard), 86)
-        XCTAssertEqual(Theme.listRowHeight(withSummary: false, textSize: .small), 48)
-        XCTAssertEqual(Theme.listRowHeight(withSummary: false, textSize: .large), 64)
-        XCTAssertEqual(Theme.listRowHeight(withSummary: true, textSize: .small), 73)
-        XCTAssertEqual(Theme.listRowHeight(withSummary: true, textSize: .large), 99)
+        // 0.0.85: 4pt row padding (was 7) — 86/56 → 80/50 at Standard.
+        XCTAssertEqual(Theme.listRowHeight(withSummary: false, textSize: .standard), 50)
+        XCTAssertEqual(Theme.listRowHeight(withSummary: true, textSize: .standard), 80)
+        XCTAssertEqual(Theme.listRowHeight(withSummary: false, textSize: .small), 43)
+        XCTAssertEqual(Theme.listRowHeight(withSummary: false, textSize: .large), 57)
+        XCTAssertEqual(Theme.listRowHeight(withSummary: true, textSize: .small), 68)
+        XCTAssertEqual(Theme.listRowHeight(withSummary: true, textSize: .large), 92)
     }
 
     /// The summary row height must COVER its content plus the row padding — the
@@ -91,6 +92,26 @@ final class TextSizeTests: XCTestCase {
     /// are the most compact (rows separate by the sender's size + contrast, not
     /// whitespace), trailing is roomier, and leading is widest because it carries
     /// the unread-dot gutter.
+    /// The tightened rhythm (0.0.85) trims only the OUTER padding: the row is
+    /// exactly its content box plus the padding, and the padding is the gap
+    /// between conversations — no more than 4pt each side.
+    func testRowHeightIsContentPlusOuterPadding() {
+        XCTAssertEqual(Theme.listRowHeight(withSummary: true, textSize: .standard),
+                       Theme.listRowSummaryContentHeight + 2 * Theme.listRowVerticalPadding)
+        XCTAssertEqual(Theme.listRowHeight(withSummary: false, textSize: .standard),
+                       Theme.listRowPlainContentHeight + 2 * Theme.listRowVerticalPadding)
+        XCTAssertLessThanOrEqual(Theme.listRowVerticalPadding, 4)
+    }
+
+    /// An expanded child row shares the parent's fixed height and padding: its
+    /// sender + optional 11pt subject + two summary lines must fit too.
+    func testChildRowWithSubjectFitsTheRow() {
+        // 18 (15pt sender) + 3 + 14 (11pt subject) + 3 + 2×15 (summary lines).
+        let content: CGFloat = 18 + 3 + 14 + 3 + 30
+        XCTAssertGreaterThanOrEqual(Theme.listRowHeight(withSummary: true, textSize: .standard),
+                                    content + 2 * Theme.listRowVerticalPadding)
+    }
+
     func testRowMarginHierarchy() {
         XCTAssertLessThan(Theme.listRowVerticalPadding, Theme.listRowTrailingInset,
                           "top/bottom are the most compact margin")

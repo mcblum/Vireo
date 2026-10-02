@@ -5,9 +5,11 @@ import Foundation
 /// 0.0.76). A design pass flagged that an isolated number beside a row
 /// ("Transactional 89") has no obvious meaning on its own.
 ///
-/// `.unread` is what every count in the app is today — accounts, groups,
-/// Nests, and Flocks all sum `UnreadCounter`'s per-item unread counts — so it
-/// renders as the accent-filled capsule that already existed. `.total` exists
+/// `.unread` is what the mailbox counts are — a scope's Inbox, Nests, and
+/// Flocks all come from `UnreadCounter`'s per-item unread counts — so it
+/// renders as the accent-filled capsule. Snoozed/Fallen/Scheduled/Reminders
+/// count PRESENCE (how many are waiting there, read or not), so they are
+/// `.total` (2026-10-02 — they used to borrow the unread pill). `.total` exists
 /// so a future all-messages count (a Folder row, say) doesn't have to invent a
 /// second component: it renders as a plain muted number instead, so the two
 /// meanings are never visually interchangeable — "if different row kinds
@@ -28,16 +30,16 @@ enum SidebarCountKind: Equatable {
         }
     }
 
-    /// A short, lowercase caption for a SECTION header whose rows all badge
-    /// this kind — "Nests · unread" — so a Flock/Nest row's number reads as
-    /// self-explanatory without a hover (reviewer note, 0.0.76: "89" alone on
-    /// a Flock row didn't say what it counted). Only sections whose rows all
-    /// share one `badgeKind` use this (Nests/Flocks); Accounts/Folders mix
-    /// counts per row today and don't take it.
-    var sectionCaption: String {
-        switch self {
-        case .unread: return "unread"
-        case .total:  return "total"
-        }
+    /// Whether a row whose trailing count is `count` gets a BOLD label
+    /// (2026-10-02, the sidebar-state pass: "use bold labels for unread
+    /// destinations"). Only an `.unread` count above zero does — a `.total`
+    /// (Snoozed, Fallen, Scheduled, Reminders count presence, not unread mail)
+    /// never bolds, and neither does selection: the active row is carried by
+    /// its fill and accent icon, so weight means ONE thing — unread mail waits
+    /// there. This replaced the "NESTS · unread" header caption: the bold
+    /// label + accent pill now say "unread" on the row itself.
+    func emphasizesLabel(count: Int?) -> Bool {
+        guard self == .unread, let count else { return false }
+        return count > 0
     }
 }

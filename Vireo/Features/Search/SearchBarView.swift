@@ -6,15 +6,6 @@ import SwiftUI
 /// condition editor; this view is the bar's chrome around it, wired to the
 /// GLOBAL search state (AppState + SearchFieldModel).
 struct SearchBarView: View {
-    /// Narrow-column mode (see `ListColumnLayout`): the auxiliary buttons ({}
-    /// raw-query toggle, save menu, browse-filters) fold into ONE overflow menu
-    /// so the field keeps its minimum width instead of clipping under the
-    /// sidebar divider. Every folded action stays reachable from the menu.
-    var compact: Bool = false
-    /// Shorter field (tighter vertical padding) — the two-row narrow header
-    /// fits buttons + search inside the standard toolbar height.
-    var slim: Bool = false
-
     @EnvironmentObject var state: AppState
     @EnvironmentObject var searchField: SearchFieldModel
     @Environment(\.openWindow) private var openWindow
@@ -98,51 +89,25 @@ struct SearchBarView: View {
                 // stable label to query by.
                 .accessibilityIdentifier("search.clear")
             }
-            if compact {
-                overflowMenu(browse: editor.browseFilters)
-            } else {
-                rawModeButton
-                saveMenu
-                browseFiltersButton(browse: editor.browseFilters)
-            }
+            // ONE in-field affordance at every width (2026-10-02, "reduce
+            // toolbar competition"): the {} raw-query toggle, the save-as-Nest
+            // menu and Browse Filters used to be three icons in the field
+            // above narrow widths. They are the narrow layout's overflow menu
+            // everywhere now; ⇧⌘F still browses filters.
+            searchOptionsMenu(browse: editor.browseFilters)
         }
-        .padding(.horizontal, 8).padding(.vertical, slim ? 4 : 7)
+        // One header height (2026-10-02): the field is exactly as tall as the
+        // View chip, sync and compose beside it — never padding-derived.
+        .padding(.horizontal, 8)
+        .frame(height: Theme.headerControlHeight)
         .background(RoundedRectangle(cornerRadius: Theme.controlRadius).fill(.quaternary.opacity(0.5)))
     }
 
-    // MARK: - Trailing controls (full layout)
-
-    /// Chips ⇄ raw query (the Home Assistant model): with chips, one click
-    /// melts them into editable FRIENDLY query text; while that text is
-    /// pristine, a second click flips straight back to the chips. Once
-    /// edited, there's no reverse parse — the text is the interface.
-    private var rawModeButton: some View {
-        HoverIconButton(size: CGSize(width: 22, height: 22),
-                        disabled: rawModeDisabled,
-                        action: toggleRawMode) {
-            Image(systemName: "curlybraces")
-                .font(.caption)
-                .foregroundStyle(isRawMode || state.canUnmeltSearch ? Theme.accent : Color.secondary)
-        }
-        .help(state.canUnmeltSearch ? "Back to chips"
-              : isRawMode ? "Raw query mode — edited syntax can't go back to chips"
-              : "Edit as raw query")
-    }
+    // MARK: - The in-field options menu
 
     /// Save current view (Datadog model): with a saved search active, Save
     /// updates it in place, Save As… forks it, Revert discards bar edits.
     /// Otherwise it's just "pin this query to the sidebar".
-    private var saveMenu: some View {
-        HoverIconMenu(size: CGSize(width: 22, height: 22), help: saveMenuHelp) {
-            saveMenuItems
-        } label: {
-            Image(systemName: saveMenuIcon)
-                .font(.caption)
-                .foregroundStyle(saveMenuTint ?? Color.secondary)
-        }
-    }
-
-    /// Shared between the standalone save menu and the compact overflow menu.
     @ViewBuilder private var saveMenuItems: some View {
         if let name = state.activeSavedSearchName {
             Button("Save Changes to “\(name)”") { state.updateActiveSavedSearch() }
@@ -175,39 +140,27 @@ struct SearchBarView: View {
         .disabled(state.currentSearchQueryString.isEmpty)
     }
 
-    /// Browse the filter menu on demand (the old advanced-search panel is
-    /// gone — it was a lossy second interface that couldn't represent chip
-    /// groups; the dropdown IS the advanced search now).
-    private func browseFiltersButton(browse: @escaping () -> Void) -> some View {
-        HoverIconButton(size: CGSize(width: 22, height: 22), action: browse) {
-            Image(systemName: "slider.horizontal.3")
-                .font(.caption)
-                .foregroundStyle(Color.secondary)
-        }
-        .help("Browse filters (⇧⌘F)")
-        .keyboardShortcut("f", modifiers: [.command, .shift])
-    }
-
-    // MARK: - Compact overflow (narrow column)
-
-    /// The three auxiliary controls folded into one pull-down so the field keeps
-    /// `ListColumnLayout.searchFieldMinWidth` in a narrow column. Same actions,
-    /// same enable/disable rules — only the chrome collapses.
-    private func overflowMenu(browse: @escaping () -> Void) -> some View {
-        HoverIconMenu(size: CGSize(width: 22, height: 22), help: "More search actions") {
+    /// Search's own secondary actions in one pull-down: the {} raw-query
+    /// toggle (chips ⇄ friendly query text, Home Assistant model), the
+    /// save-as-Nest menu, and Browse Filters (the dropdown IS the advanced
+    /// search). Accent while it has something to say — raw mode, a melted
+    /// query that can go back to chips, or a nest with unsaved edits.
+    private func searchOptionsMenu(browse: @escaping () -> Void) -> some View {
+        HoverIconMenu(size: CGSize(width: 22, height: 22), help: searchOptionsHelp) {
             Button(rawModeMenuTitle, action: toggleRawMode)
                 .disabled(rawModeDisabled)
             Divider()
             saveMenuItems
             Divider()
             Button("Browse Filters…", action: browse)
+                .keyboardShortcut("f", modifiers: [.command, .shift])   // shows ⇧⌘F in the menu
         } label: {
             Image(systemName: "ellipsis")
                 .font(.caption)
-                .foregroundStyle(saveMenuTint ?? Color.secondary)
+                .foregroundStyle(searchOptionsTint ?? Color.secondary)
         }
         // A pull-down's key equivalents only fire while it's open, so ⇧⌘F rides
-        // an invisible stand-in for the folded browse-filters button.
+        // an invisible stand-in for the old browse-filters button.
         .background(
             Button("", action: browse)
                 .keyboardShortcut("f", modifiers: [.command, .shift])
@@ -215,6 +168,7 @@ struct SearchBarView: View {
                 .opacity(0)
                 .accessibilityHidden(true)
         )
+        .accessibilityIdentifier("search.options")
     }
 
     private var rawModeDisabled: Bool {
@@ -235,23 +189,21 @@ struct SearchBarView: View {
         state.searchChips.isEmpty && SearchSuggestionEngine.isRawQuerySyntax(searchField.text)
     }
 
-    private var saveMenuHelp: String {
-        guard let name = state.activeSavedSearchName else { return "Save as Nest" }
-        return state.activeSavedSearchIsDirty ? "Nest “\(name)” has unsaved changes" : "Nest “\(name)”"
+    private var searchOptionsHelp: String {
+        if let name = state.activeSavedSearchName, state.activeSavedSearchIsDirty {
+            return "Search options — Nest “\(name)” has unsaved changes"
+        }
+        if state.canUnmeltSearch { return "Search options — raw query (can go back to chips)" }
+        if isRawMode { return "Search options — raw query mode" }
+        return "Search options — raw query, save as Nest, browse filters (⇧⌘F)"
     }
 
-    /// With no nest active the menu is "Save as Nest…" — the bird. With one
-    /// active it's a Save/Save As/Revert menu, so it wears the standard save
-    /// glyph (SF has no floppy; square.and.arrow.down is the platform's save),
-    /// NOT the nest's own icon — that read as "this is the nest", not "save it".
-    private var saveMenuIcon: String {
-        state.activeSavedSearch == nil ? "bird" : "square.and.arrow.down"
-    }
-
-    /// Accent while there are unsaved changes — a quiet "you've diverged" cue.
-    private var saveMenuTint: Color? {
-        state.activeSavedSearch != nil && state.activeSavedSearchIsDirty
-            ? Theme.accent : nil
+    /// Accent while the menu has state worth a glance: unsaved nest edits,
+    /// raw-query mode, or a melted query that can still go back to chips —
+    /// the cues the standalone {} and save buttons used to carry.
+    private var searchOptionsTint: Color? {
+        let dirtyNest = state.activeSavedSearch != nil && state.activeSavedSearchIsDirty
+        return dirtyNest || isRawMode || state.canUnmeltSearch ? Theme.accent : nil
     }
 
     /// The {} button: chips → friendly raw text (and the Query Workbench opens in
