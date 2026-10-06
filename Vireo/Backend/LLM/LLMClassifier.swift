@@ -118,7 +118,10 @@ struct LLMClassifier: SpamClassifier {
         + MailKind.schemaValues.joined(separator: ", ") + ". " + kindDisambiguation
 
     /// Appended to the system prompt when summaries ride along in the spam call.
-    private static let summaryInstruction = """
+    /// Worked examples use <placeholders>, never values: a model with no facts
+    /// to report copied the old "$142.60 due July 28" verbatim (2026-10-04), and
+    /// a copied value reads as a real one (pinned in SummaryTruthTests).
+    static let summaryInstruction = """
 
 
     ALSO include a "summary": an Apple-style one-line preview for the READER. HARD LIMIT \
@@ -128,11 +131,13 @@ struct LLMClassifier: SpamClassifier {
     mention spam, phishing, legitimacy, domains, senders matching or mismatching, "free \
     provider", or why you decided anything — all of that belongs ONLY in "reason". A \
     reader must not be able to tell from the summary alone whether you flagged the message. \
-    ("Energy bill $142.60 due July 28" — NOT "Mismatch; energy bill due July 28".)
+    ("Energy bill <amount> due <date>" — NOT "Mismatch; energy bill due <date>". The \
+    <placeholders> stand for THIS message's own facts; never copy an example's wording or \
+    output a placeholder.)
     Lead with the SPECIFIC detail from the BODY — amounts, dates, order items, names, \
     deadlines, the action needed — NOT a paraphrase of the subject. \
     Also capture any important instruction or constraint ("replies go to an unmonitored mailbox", \
-    "action needed by Friday"). If the body truly adds nothing beyond the subject, give the single \
+    "action needed by <date>"). If the body truly adds nothing beyond the subject, give the single \
     most useful fact instead. Never just restate the subject, never include URLs, and use ONLY \
     facts present in the text — never invent or guess a date, amount, name, or number.
     """
@@ -400,7 +405,7 @@ struct LLMClassifier: SpamClassifier {
         return "\n\nThe user's summary STYLE preferences — follow them where they don't conflict with the rules above (the rules win):\n" + style
     }
 
-    private static let summarySystem = """
+    static let summarySystem = """
     You write a one-line preview of an email — like the on-device summaries Apple shows on \
     a phone, so the reader knows what it is without opening it. Reply with ONE JSON object \
     and NOTHING else: {"summary": "..."}.
@@ -408,13 +413,13 @@ struct LLMClassifier: SpamClassifier {
     - HARD LIMIT: 20 words. Aim for 8–15. One line — NEVER a paragraph, NEVER a \
     restatement of the message.
     - Telegraphic fragments beat full sentences: drop articles, subjects, and filler. \
-    "Invoice #482 due Friday; autopay off" — NOT "Your invoice #482 is due on Friday \
+    "Invoice <number> due <day>; autopay off" — NOT "Your invoice <number> is due on <day> \
     and autopay is currently turned off."
     - A semicolon may join at most two short facts. Pick the two MOST useful; discard the rest.
     - Lead with the SPECIFIC detail from the BODY: amounts, dates, order items, names, \
     deadlines, what action is needed. Do NOT just paraphrase the subject line.
     - Include a critical instruction or constraint when there is one — "replies \
-    unmonitored", "due Friday", "link expires 24h".
+    unmonitored", "due <day>", "link expires in <hours>".
     - If the body genuinely adds nothing beyond the subject, give the single most useful \
     fact instead (a due date, an amount, who it's from) — never simply repeat the subject.
     - Summarize ONLY what THIS message's sender wrote. Anything under "EARLIER IN THIS \
@@ -424,9 +429,11 @@ struct LLMClassifier: SpamClassifier {
     message belongs to THAT sender — do not report it as something this sender said.
     - Use ONLY facts present in the text. NEVER invent or guess a date, amount, name, or number.
     - No URLs, no marketing fluff, no "this email is about…".
-    Example: "New MyChart message from care team; replies unmonitored."
-    Example: "Class tonight 8:30; arrive 10 min early."
-    Example: "Drive 3 bad sectors up; back up and run Extended Test."
+    The examples below show the SHAPE only. Each <placeholder> stands for a fact from THIS \
+    message; never copy an example's wording, and never output a placeholder.
+    Example: "New patient-portal message from <sender>; replies unmonitored."
+    Example: "Class tonight <time>; arrive <minutes> early."
+    Example: "Drive <count> bad sectors up; back up and run <test>."
     """
     private static let summarySchema: [String: Any] = [
         "type": "object",
@@ -467,13 +474,13 @@ struct LLMClassifier: SpamClassifier {
         + "travel; \"Your rental car is booked\" -> travel; \"Your flight itinerary\" -> travel."
 
     /// The summary rules, shared verbatim by every prompt that produces one.
-    private static let summaryRules = """
+    static let summaryRules = """
 
     "summary" is an Apple-style one-line preview (~12-20 words; two short clauses \
     joined by a semicolon are fine). Lead with the SPECIFIC detail from the BODY — \
     amounts, dates, order items, names, deadlines, the action needed — NOT a \
     paraphrase of the subject. Capture any important instruction or constraint \
-    ("replies go to an unmonitored mailbox", "action needed by Friday"). Summarize \
+    ("replies go to an unmonitored mailbox", "action needed by <date>"). Summarize \
     ONLY what THIS message's sender wrote: anything under "EARLIER IN THIS THREAD" \
     (and any quoted earlier text in the body) is background — use it to resolve what \
     a reply refers to, never as this message's content, and attribute facts to the \
@@ -689,10 +696,17 @@ struct LLMClassifier: SpamClassifier {
     /// and one was voted spam. Quoted-printable needs nothing here: cleanBody
     /// already QP-decodes a single segment.
     static func singlePartBody(_ body: String, headers: String) -> String {
+        guard isSinglePartBase64(headers: headers) else { return body }
+        return decodedBase64(body) ?? body
+    }
+
+    /// A non-multipart message whose whole body is base64 — the shape that
+    /// reached the model as noise before 0.0.86 (and that Base64RejudgePass
+    /// finds among stored verdicts).
+    static func isSinglePartBase64(headers: String) -> Bool {
         let ctype = header("content-type", in: headers)?.lowercased() ?? ""
         let cte = header("content-transfer-encoding", in: headers)?.lowercased() ?? ""
-        guard !ctype.hasPrefix("multipart/"), cte.contains("base64") else { return body }
-        return decodedBase64(body) ?? body
+        return !ctype.hasPrefix("multipart/") && cte.contains("base64")
     }
 
     /// Turn a raw MIME body into clean, human-readable text the model can summarize.
@@ -973,8 +987,13 @@ struct LLMClassifier: SpamClassifier {
         s.range(of: instructionEchoPattern, options: [.regularExpression, .caseInsensitive]) != nil
     }
 
+    /// …and a prompt PLACEHOLDER returned as if it were content ("Energy bill
+    /// <amount> due <date>"): the worked examples use them so no example value
+    /// can be copied as a fact, and a model that copies the shape instead must
+    /// not reach the row either.
     private static let instructionEchoPattern =
         "\\b(response|output|reply|answer)\\s+format\\b"
+        + "|<(amount|date|day|time|number|count|minutes|hours|sender|test|name|item)>"
         + "|\\bjson\\s+(object|format|schema|response)\\b"
         + "|\\b(format(ted)?|respond|reply|answer)\\s+(in|as|with)\\s+json\\b"
         + "|\\bone-line\\s+preview\\b"

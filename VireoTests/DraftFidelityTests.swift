@@ -207,6 +207,7 @@ final class DraftStorePersistenceTests: XCTestCase {
         draft.attachments = [ComposeAttachment(filename: "deck.key", mimeType: "application/octet-stream",
                                                data: Data("bytes".utf8))]
         DraftStore().save(draft)
+        StoreWriter.shared.drainSynchronously()   // saves are queued (#21); the raw listing below is not
         let sidecar = tempSupport.appendingPathComponent("Drafts/\(draft.id.uuidString)-attachments")
         for f in try FileManager.default.contentsOfDirectory(atPath: sidecar.path) {
             try FileManager.default.removeItem(atPath: sidecar.appendingPathComponent(f).path)
@@ -222,6 +223,7 @@ final class DraftStorePersistenceTests: XCTestCase {
                                                data: Data("x".utf8))]
         DraftStore().save(draft)
         DraftStore().delete(draft.id)
+        StoreWriter.shared.drainSynchronously()   // deletes are queued (#21)
         let sidecar = tempSupport.appendingPathComponent("Drafts/\(draft.id.uuidString)-attachments")
         XCTAssertFalse(FileManager.default.fileExists(atPath: sidecar.path))
         XCTAssertTrue(DraftStore().loadAll().isEmpty)

@@ -1,7 +1,8 @@
 # Testing
 
-Five layers: three suites in `VireoTests/`, the XCUITest suite in
-`VireoUITests/`, and the in-app `--smoke` self-test:
+Six layers: three suites in `VireoTests/`, the performance tier in
+`VireoPerfTests/`, the XCUITest suite in `VireoUITests/`, and the in-app
+`--smoke` self-test:
 
 1. **Unit tests** (default) — 1,650+ pure input→answer tests. No network, no
    subprocesses, no setup. They run on every `xcodebuild … test`.
@@ -20,7 +21,12 @@ Five layers: three suites in `VireoTests/`, the XCUITest suite in
    shipped twice), the composer opens, every settings tab renders, signatures
    autosave, window floors hold, quit→relaunch survives. Deliberately not on
    the default scheme — real app launches are slow (~1–2 min for the suite).
-5. **In-app `--smoke` self-test** (`SmokeTest.swift`) — launch the app with
+5. **Performance tier** (`VireoPerfTests/`, own `VireoPerf` scheme) —
+   hot-path baselines and a main-thread budget harness over synthetic data
+   at the maintainer's scale. The ONE sanctioned timing-dependent suite, so
+   it never rides the default scheme and never gates CI. See "Performance
+   tier" below.
+6. **In-app `--smoke` self-test** (`SmokeTest.swift`) — launch the app with
    `--smoke` and it introspects its own menu bar / windows / Settings panes,
    prints `[smoke] PASS/FAIL` lines, and exits (~2s). Same "did the render layer
    silently break" class as the XCUITest suite, but with NO UI automation, NO TCC
@@ -76,6 +82,8 @@ scripts/integration-test.sh --server
 every branch push (and merge request): **unit-tests** (the full `VireoTests`
 suite, ad-hoc signed) and **clean-install-smoke** (build Release, stage the
 bundled helpers, assert the app is self-contained in a Homebrew-free env).
+A third, **perf-tests**, runs the performance tier on `release/*` and the
+default branch only, `allow_failure: true` — see "Performance tier" below.
 Deliberately absent: the Docker integration suite (no Docker on the runner —
 those tests self-skip), the XCUITest ui-smoke suite (steals the desktop; run it
 by hand — and see "This suite drifts" below for what that costs), and release
@@ -127,6 +135,72 @@ an unmerged or red tree.
 - **Bundled helpers:** `clean-install-smoke` stages the from-source helper
   prefix at `~/Code/Vireo/.tools/prefix` (provisioned on the runner), never
   Homebrew — see `Packaging/build-helpers.sh`.
+
+## Performance tier (`VireoPerfTests/`)
+
+Nothing caught a performance regression before users did (#16): the stall
+median sat at ~0.8–1 s for five releases. This tier pins the hot paths with
+**synthetic** data at the maintainer's scale — 90k messages / 88k threads,
+24 accounts, 17 labels, 30k contacts, 2,000 visible rows — built by
+`PerfFixtures` (deterministic, no RNG, no real mail/config/contacts) and fed
+through `FakeNotmuchIndex` stubs, so it measures the ENGINE, not notmuch.
+
+```bash
+xcodebuild -project Vireo.xcodeproj -scheme VireoPerf -configuration Debug \
+  -derivedDataPath build/dd -clonedSourcePackagesDirPath build/spm \
+  -destination 'platform=macOS' test 2>&1 | grep -E '\[perf\]|Executed'
+# one class: add -only-testing:VireoPerfTests/PerfContactsTests
+```
+
+| Class | Path |
+|---|---|
+| `PerfPostSyncCascadeTests` | the engine work one sync pass puts on main, in cascade order (folder index → badge recount → contacts top-up) — #13's pin |
+| `PerfPostSyncSegmentsTests` | the same tail one segment at a time (fold, recount, journal compare, contacts top-up with and without new people) — #13's attribution table |
+| `PerfListReloadTests` | `reload()`'s model half + `ThreadTableView.Coordinator.rebuild()` at 2,000 rows (no table drawing) |
+| `PerfListTableTests` | a REAL `ThreadTableView` in an offscreen window (`VireoTestSupport/ListTableHarness`): one commit through SwiftUI → `updateNSView` → table update → layout, spliced and FULL, plus printed per-segment attribution (#18) |
+| `PerfFolderIndexTests` | `FolderMembershipIndex.rebuildIndex()` over 88k threads |
+| `PerfContactsTests` | the off-main contacts merge, a republish's main-thread block, full + incremental scans, `ContactMatcher.match` per keystroke, 30k contacts |
+| `PerfSnippetTests` | SnippetStore prewarm of 90k rows; 2,000 missing previews fetched |
+| `PerfReaderLoadTests` | `ReaderView.load()`'s non-UI prep: thread read, classify, sanitize + linkify per message |
+| `PerfLaunchTests` | `AppState` construction as the owner launches it (launch work held by the first-paint gate), the held work's release (30k-contact warm start), and the store reads still done on main at launch — #24 |
+| `PerfBudgetHarnessTests` | the harness sees a deliberate block and ignores awaited off-main work |
+
+**The main-thread budget harness** (`MainThreadBudget.measure { … }`) runs
+the operation in-process while `MainThreadWatchdog.Monitor` — the same
+object behind the `main thread: STALLED` tripwire, with its threshold
+injected at 0 — heartbeats the main queue from a background thread every
+2 ms. It reports the LONGEST stretch the main thread was blocked (what users
+feel and what GlitchTip counts) plus wall time; `assertWithinBudget` prints a
+`[perf]` line and fails over budget. Awaited work on other actors does not
+count — only main-actor segments do. It waits for the hosted app's own launch
+work to go quiet before starting the clock. Use it for any "does this stall"
+question; use `measure(metrics: [XCTClockMetric(), XCTCPUMetric()])` +
+`medianMs` for pure synchronous cost.
+
+**Budgets.** Each test states its budget in ONE constant whose comment gives
+the measured baseline, the date and the factor (≈3×, floors 50 ms main /
+100 ms wall). The first baselines were **measured under load on 2026-10-06**
+(Debug, other agents building on the same Mac) — re-baseline on a quiet
+machine and edit the comment with the new numbers and date. Never loosen a
+budget to make a slow path pass: the tier exists to say "this got several
+times worse", and a budget raised to match the regression says nothing.
+
+**Why it is not in the default suite.** The project rule is no
+timing-dependent tests (results must not depend on host speed or load); perf
+budgets are the one sanctioned exception, and only because they run
+NON-gating: own target + own scheme (so `-scheme Vireo test`, and CI's
+`unit-tests`, never include them), and the CI `perf-tests` job is
+`allow_failure: true`, on `release/*` and the default branch only. A red
+`perf-tests` is a prompt to look at the `[perf]` lines in `perf.log`, not a
+blocked merge.
+
+**Known coverage limits.** AppState still holds a concrete `NotmuchClient`,
+so the post-sync test drives the cascade's ENGINES, not AppState's
+orchestration between them (hygiene retag, adoption, the workflow sweep, the
+version bumps' SwiftUI invalidation). Nothing here measures SwiftUI body
+re-evaluation of the real window or WebKit work (`PerfListTableTests` covers
+the message list's own table, not the views around it) — Instruments ▸ Points
+of Interest (`App/Signposts.swift`) is still the tool for those.
 
 ## What the fixture is
 
@@ -359,6 +433,17 @@ it installs:
 and restores all three afterwards. A test that sets its own override still wins:
 `testCaseWillStart` runs before `setUp`.
 
+**The host process itself** is isolated before any test code loads:
+`VireoLauncher.main` installs `TestHostIsolation` (a scratch profile under the
+temp dir, the shared isolated defaults suite, an in-memory keychain) ahead of
+the lock, the defaults write and the AppState the host builds — so that AppState
+loads an EMPTY config, and every seam (support dir, maildir, log, keychain,
+`AppDefaults.reset()`) falls back to that profile, never to real data, whenever
+a test's own override is nil (e.g. after its `tearDown`). In that host the macOS
+address book reads as denied and window-frame autosave is off; a host launched
+WITH `VIREO_DATA_DIR` (ui-smoke) is left as it was. `TestHostIsolationTests`
+proves all of it from inside the running host.
+
 **`AppDefaults.store`** exists because the defaults domain is the ONE piece of
 state no path override can relocate — CFPreferences resolves it through
 `cfprefsd` from the user record, not from `$HOME` or the environment. Before it,
@@ -425,7 +510,21 @@ present.
   notmuch config/DB, token files). Process-global statics: the scheme runs
   tests serially, and both are reset in tearDown.
 - `AppState.startAutoSync` no-ops under XCTest (the hosted app must not sync
-  the developer's real accounts underneath a test run).
+  the developer's real accounts underneath a test run). The decision is
+  `LaunchPlan.current` (role `.testHost`), which also keeps the hosted app
+  from binding the MCP listener or starting telemetry. The host's app state
+  is `TestHostIsolation`'s scratch profile (see "Test isolation" above), so
+  its `FirstPaintGate` stays open: the held tasks (contacts warm start, label
+  index) run against an empty profile.
+- `NotmuchIndexing` (#28) — the narrow protocol over the notmuch calls the
+  hot engines make (`UnreadCounter`, `FolderStore`, `FolderMembershipIndex`,
+  `ContactStore`, `SnippetStore`, plus the reader's thread load). Hand those
+  engines `FakeNotmuchIndex` (`VireoTestSupport/`): in-memory messages + tags,
+  a small query evaluator for the subset the engines emit (it THROWS on
+  anything else rather than guess), canned `stub…` answers for scale, and
+  every call recorded with its lane — so a test can assert "no gesture →
+  `.background`" as well as the answer. Keep real-notmuch (tier-2) tests for
+  behaviour that IS notmuch's: exclusions on `show`, birthtimes, lastmod.
 - `FolderStore.warmFolderCache(for:)` — the awaitable folder-cache warm.
   Production stays on the fire-and-forget `loadFolders` (never block on a
   scan); a test asserting on role-derived paths (trash/junk/sent) awaits this

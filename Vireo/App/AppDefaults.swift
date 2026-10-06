@@ -29,7 +29,9 @@ enum AppDefaults {
     /// resets it in `tearDown`.
     nonisolated(unsafe) static var store: UserDefaults = .standard
 
-    /// Restore production behaviour. Called from test teardown; harmless in the
-    /// app, which never moves off `.standard`.
-    static func resetToStandard() { store = .standard }
+    /// Restore this process's own store after a test swapped it: the XCTest
+    /// host's isolated suite (`TestHostIsolation`) when there is one — never
+    /// the real domain from inside a test host — else `.standard`. Called from
+    /// test teardown; the shipping app never moves off `.standard`.
+    static func reset() { store = TestHostIsolation.profile?.defaults ?? .standard }
 }

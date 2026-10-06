@@ -90,6 +90,7 @@ final class OutboxEngine {
             // for an item the current build didn't create. The Keychain is the fallback
             // that BOOTSTRAPS that file (first run), after which the file is authoritative.
             let url = MbsyncConfig.tokenURL(for: account)
+            // main-actor I/O: a few-byte file, read once per account per session (cached below).
             if let pw = (try? String(contentsOf: url, encoding: .utf8))?
                 .trimmingCharacters(in: .whitespacesAndNewlines), !pw.isEmpty {
                 passwordCache[account.username] = pw
@@ -97,6 +98,7 @@ final class OutboxEngine {
             }
             guard let pw = try Keychain.get(account: account.username, service: account.keychainService),
                   !pw.isEmpty else { throw AuthError.noCredential(account.username) }
+            // main-actor I/O: first-run bootstrap of a few-byte file, once per account.
             try? Self.writeCredentialFile(pw, to: url)   // seed the file so future ops skip the Keychain
             passwordCache[account.username] = pw
             return .login(password: pw)
@@ -112,11 +114,16 @@ final class OutboxEngine {
     /// prompt on every sync. OAuth accounts get a fresh access token; password
     /// accounts get the Keychain password (read by the app, which is silent — only
     /// `/usr/bin/security` was prompting). Files are written owner-only (0600).
+    ///
+    /// Runs before every sync, so its file work (mkdir/chmod, stats, writes)
+    /// happens off the main actor (#21).
     func prepareCredentialFiles(accounts: [Account], servers: [MailServer]) async throws {
         let dir = BundledTools.supportDirectory.appendingPathComponent("tokens", isDirectory: true)
-        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true,
-                                                 attributes: [.posixPermissions: 0o700])
-        try? FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: dir.path)   // lock an already-existing dir too
+        await Task.detached(priority: .utility) {
+            try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true,
+                                                     attributes: [.posixPermissions: 0o700])
+            try? FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: dir.path)   // lock an already-existing dir too
+        }.value
         for account in accounts {
             let url = MbsyncConfig.tokenURL(for: account)
             switch account.auth {
@@ -124,25 +131,28 @@ final class OutboxEngine {
                 guard let server = servers.first(where: { $0.name == account.server }),
                       let creds = oauthClient(for: server) else { continue }
                 let token = try await oauth.accessToken(email: account.address, clientID: creds.id, clientSecret: creds.secret)
-                try Self.writeCredentialFile(token, to: url)
+                try await Task.detached(priority: .utility) { try Self.writeCredentialFile(token, to: url) }.value
             case .password:
                 // The file persists between syncs (refreshed in saveAccount on a password
                 // change), so we touch the Keychain only to CREATE a missing one. After
                 // that mbsync reads the file — never the Keychain — so syncs stop prompting.
                 // Read off the main actor so the one-time create can't freeze the UI.
-                guard !FileManager.default.fileExists(atPath: url.path) else { continue }
+                let exists = await Task.detached(priority: .utility) {
+                    FileManager.default.fileExists(atPath: url.path)
+                }.value
+                guard !exists else { continue }
                 let acct = account.username, svc = account.keychainService
                 let pw = await Task.detached(priority: .utility) {
                     (try? Keychain.get(account: acct, service: svc)) ?? nil
                 }.value
                 guard let pw, !pw.isEmpty else { continue }   // missing password → that account's sync error
-                try Self.writeCredentialFile(pw, to: url)
+                try await Task.detached(priority: .utility) { try Self.writeCredentialFile(pw, to: url) }.value
             }
         }
     }
 
     /// Write a credential file atomically, then lock it to owner-only (0600).
-    static func writeCredentialFile(_ contents: String, to url: URL) throws {
+    nonisolated static func writeCredentialFile(_ contents: String, to url: URL) throws {
         try contents.write(to: url, atomically: true, encoding: .utf8)
         try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
     }
@@ -200,12 +210,30 @@ final class OutboxEngine {
     /// a failure just means the reply shows up after the next sync instead.
     @discardableResult
     func appendToLocalSent(raw: String, account: Account) async -> Bool {
-        let folders = FolderScanner.folders(accountMaildir: account.maildir)
-        let sent = account.folder(for: .sent)
+        let maildir = account.maildir, sentOverride = account.folder(for: .sent)
+        let root = MbsyncConfig.maildirRoot
+        // The folder scan walks the account's maildir, so it and the write run
+        // off main (#21).
+        let wrote = await Task.detached(priority: .userInitiated) {
+            Self.writeLocalSentCopy(raw: raw, accountMaildir: maildir, sentOverride: sentOverride,
+                                    maildirRoot: root)
+        }.value
+        guard wrote else { return false }
+        // Index + hygiene retag + cache clear + list bump — the same pass new
+        // mail takes, so the reader and thread pick the reply up right away.
+        await hooks.indexNewMail()
+        return true
+    }
+
+    /// The file half of `appendToLocalSent`. Never on main.
+    nonisolated static func writeLocalSentCopy(raw: String, accountMaildir: String, sentOverride: String?,
+                                               maildirRoot: String) -> Bool {
+        let folders = FolderScanner.folders(accountMaildir: accountMaildir)
+        let sent = sentOverride
             .flatMap { override in folders.first { $0.relativePath == override } }
             ?? folders.first { $0.common == .sent }
         guard let sent else { return false }   // no local Sent folder yet (fresh account)
-        let dir = "\(MbsyncConfig.maildirRoot)/\(sent.notmuchPath)/cur"
+        let dir = "\(maildirRoot)/\(sent.notmuchPath)/cur"
         guard FileManager.default.fileExists(atPath: dir) else { return false }
         // Maildir name: unique, already-read (:2,S). No ,U= — the channel's
         // `Push New` uploads the file on the next sync and stamps the UID.
@@ -213,9 +241,6 @@ final class OutboxEngine {
         guard let data = raw.data(using: .utf8) else { return false }
         do { try data.write(to: URL(fileURLWithPath: "\(dir)/\(name)")) }
         catch { DebugLog.log("local sent append failed: \(error.localizedDescription)"); return false }
-        // Index + hygiene retag + cache clear + list bump — the same pass new
-        // mail takes, so the reader and thread pick the reply up right away.
-        await hooks.indexNewMail()
         return true
     }
 

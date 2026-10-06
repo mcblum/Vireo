@@ -15,7 +15,7 @@ import Foundation
 /// meanings are never visually interchangeable — "if different row kinds
 /// count different things, make them look different."
 ///
-/// `SidebarRow` (`Features/Sidebar/SidebarView.swift`) is the only caller —
+/// `SidebarRow` (`Features/Sidebar/SidebarRow.swift`) is the only caller —
 /// extracted so the presentation rule is testable without hosting a view.
 enum SidebarCountKind: Equatable {
     case unread

@@ -35,7 +35,7 @@ struct MailFolder: Identifiable, Hashable {
     let icon: String
     let common: CommonFolder?     // nil = custom folder
 
-    var id: String { "folder:\(accountMaildir)/\(relativePath)" }
+    var id: String { route.rawString }   // the `.folder` route's wire form
     var notmuchPath: String { "\(accountMaildir)/\(relativePath)" }
     var isCommon: Bool { common != nil }
 

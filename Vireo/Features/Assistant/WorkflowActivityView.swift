@@ -367,7 +367,7 @@ private struct WorkflowReceiptView: View {
     /// (the one view that shows a message wherever a `move` filed it).
     private func openMessage() {
         dismiss()
-        state.revealMessage(entry.messageID, in: Self.markedSpam(entry) ? "spam" : "all")
+        state.revealMessage(entry.messageID, in: Self.markedSpam(entry) ? SidebarRoute.spam : .all)
     }
 
     /// Whether this receipt filed the message as spam (its `taken` line is the

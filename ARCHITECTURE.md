@@ -19,7 +19,7 @@ notmuch database.**
 ```
 ┌───────────────────────────────────────────────────────────────────────────┐
 │ L0  DISPLAY OVERLAYS                                        ~0 ms, main    │
-│     optimisticallyHidden / optimisticallyRead (MessageListView)            │
+│     optimisticallyHidden / optimisticallyRead (ThreadListModel / AppState) │
 │     Pure in-memory id-sets. A delete adds the id; the inbox never shows    │
 │     ids in the set. Un-delete removes it. No I/O of any kind.              │
 ├───────────────────────────────────────────────────────────────────────────┤
@@ -49,7 +49,7 @@ notmuch database.**
 
 ## Walkthrough: what happens when you press Delete
 
-1. **L0** — `MessageListView.dismiss()`: selection advances, the thread id joins
+1. **L0** — `ThreadListModel.dismiss()`: selection advances, the thread id joins
    `optimisticallyHidden`, the row disappears. Synchronous. (`veil: hid N row(s)`
    in ~/Library/Logs/Vireo/vireo.log.)
 2. **L1** — `AppState.trashWithMove`: one notmuch tag write
@@ -88,7 +88,8 @@ gained a *fresh* file physically inside an account's INBOX folder re-gains
 `inbox` (+`unread` when the copy is unseen). Three guards keep archived mail
 archived — the `vireo::unboxed` marker Vireo's own inbox-removing verbs stamp
 (tag-only archive, pending folder moves; it self-cleans once no INBOX file
-remains), APFS-birthtime freshness against the lastmod watermark (protects
+has remained for a grace of 15 minutes and two passes, so an INBOX copy still
+in flight when the message was moved can't arrive unmarked), APFS-birthtime freshness against the lastmod watermark (protects
 pre-marker history from vault/screening lastmod bumps), and a physical-path
 check that ignores Vault and All Mail copies. See the engine's header doc.
 
@@ -180,6 +181,17 @@ double-launching the SAME bundle, so `SingleInstanceLock` flocks a file in the
 support directory at launch; a second copy explains itself and quits. The lock
 is per data dir, so `--smoke`/test runs with `VIREO_DATA_DIR` never collide.
 
+The decision is made in `VireoLauncher.main` — the process entry point, BEFORE
+the SwiftUI app exists — and recorded as a `LaunchPlan` that every start-up
+with a side effect asks first. A refused copy never builds the app: no
+AppState (so no config re-save, notmuch, MCP listener, sync, IDLE, timers or
+workflows), no telemetry, no Sparkle; it runs a bare `NSApplication` that
+focuses the owner or shows the alert, then terminates. (Until 0.0.87 the
+refusal ran in `applicationDidFinishLaunching`, after all of that had
+started.) The XCTest host is exempt from the refusal but runs as a scaffold:
+no sync, no MCP listener, no telemetry. Launch-phase log lines carry the pid
+(`[pid 7425] Vireo 0.0.87 launched`) because they interleave two processes.
+
 ## Rules for new features (this is how it stays fixed)
 
 1. **A user action may touch L0 + one L1 tag write + an event publish + an
@@ -208,12 +220,34 @@ is per data dir, so `--smoke`/test runs with `VIREO_DATA_DIR` never collide.
    - `veil: hid N row(s)` — the keypress marker
    - `notmuch: interactive <cmd> took Nms` — any >300ms interactive call names
      its subcommand; this line appearing during your feature = you broke rule 2
-   - `list: rebuild N row(s) took Nms` — table rebuilds >50ms
+   - `list: rebuild N row(s) took Nms` — table rebuilds >50ms;
+     `list: spliced −R +I ~C` / `list: FULL rebuild — <reason>` name every
+     table update (a FULL one outside a folder switch or re-sort is a bug)
    - `ops: executing … / cancelled out …` — queue behavior
    - `reconcile: N thread(s) in Nms` / `splice: …` — should stay ~tens of ms
    - `main thread: STALLED ~Nms` — the MainThreadWatchdog heartbeat caught the
      main thread blocked. This is the catch-all: lanes and rules prevent the
      KNOWN sources, the watchdog catches whatever nobody thought to lane.
+     Durations are awake time (a sleep-paused clock; beats that straddle a
+     sleep/wake are discarded and logged as `main thread: beat spanned system
+     sleep`), and each stall report carries `last_operation` — the category of
+     the log line before it (`App/StallAttribution.swift`). The watchdog's
+     FIRST beat is sent before the main run loop exists, so it times the cold
+     start, not a stall: it logs `launch: run loop up at Nms (main thread busy
+     ~Nms before it)` instead (#24).
+   - `launch: first page on screen at Nms — starting N held launch task(s)` —
+     the frame holding the first list page committed; sync, IDLE, the MCP
+     bind, the contacts warm start and the label index were held for it
+     (`App/FirstPaintGate.swift`) and start now. Nothing a launch needs
+     before its first page belongs behind the gate; nothing it doesn't
+     belongs in front of it.
+   - **Instruments ▸ Points of Interest** — `App/Signposts.swift` intervals
+     name the usual suspects: `list reload`, `list splice` / `list FULL
+     rebuild` (the table update — see DESIGN.md ▸ Tables), `post-sync
+     cascade` (inside it: `index hygiene + adoption`, `index publish`,
+     `after-sync maintenance`, `after-sync reconciles`), `contacts
+     republish`, `folders index`, `reader thread load`, `workflow sweep`.
+     Line a recorded hang up against them.
 
 ## What is deliberately NOT on the queue
 

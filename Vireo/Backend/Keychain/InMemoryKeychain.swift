@@ -1,11 +1,13 @@
 import Foundation
-@testable import Vireo
 
 /// The `KeychainStore` the test bundle runs against, so no test can read, write
 /// or delete a real credential in the developer's login keychain.
 ///
-/// Lives in the TEST target on purpose — the shipping app has no use for it, and
-/// the seam it plugs into (`Keychain.storeOverride`) is nil in production.
+/// Lives in the APP target (it used to live in the test target) because the
+/// XCTest host needs one before any test code is loaded: `VireoLauncher`
+/// installs it as the test host's process-wide keychain
+/// (`TestHostIsolation`), ahead of the `AppState` the host builds. The shipping
+/// app never constructs one — `TestHostIsolation` is inert outside a test host.
 ///
 /// Locked rather than plain: the app touches the keychain from background work
 /// (sync, OAuth refresh), so even with serial tests a store reached from more

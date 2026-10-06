@@ -45,16 +45,14 @@ enum Telemetry {
     static private(set) var crashedLastRunEventID: String?
     static let crashedLastRunNotification = Notification.Name("VireoCrashedLastRun")
 
-    /// The user's stored opt-in (config.json `diagnostics.enabled`). Read from disk
-    /// so it's available at the very first line of `VireoApp.init()`, before AppState.
-    static var isOptedIn: Bool { ConfigFile.load().diagnostics?.enabled ?? false }
-
     /// Called once at launch, first thing in `VireoApp.init()` — before AppState is
     /// constructed, so a crash during app-state init is captured too (for opted-in
     /// users). No-op unless opted in AND a DSN is configured.
     static func startIfEnabled() {
-        guard isOptedIn else { return }
-        invasiveEnabled = ConfigFile.load().diagnostics?.invasive ?? false
+        // The user's stored opt-in, read from disk because AppState doesn't
+        // exist yet — once, not twice (#24): this runs on main before the app.
+        guard let diagnostics = ConfigFile.load().diagnostics, diagnostics.enabled else { return }
+        invasiveEnabled = diagnostics.invasive ?? false
         start()
     }
 
@@ -146,6 +144,9 @@ enum Telemetry {
             }
         }
         started = true
+        #if canImport(MetricKit)
+        HangDiagnosticsSubscriber.shared.subscribe()   // hang stacks, same opt-in (reportHangs)
+        #endif
         DebugLog.info("Telemetry: crash reporting enabled (opted in)")
         #endif
     }
@@ -154,9 +155,10 @@ enum Telemetry {
     /// MainThreadWatchdog). Only for opted-in users (SDK running), only for
     /// SERIOUS stalls, and rate-limited hard — this is a beta-fleet signal
     /// ("where does the UI hang for people?"), not a firehose. Carries the
-    /// duration and nothing else: no mail content, no context that could
-    /// identify what the user was reading.
-    static func reportStall(milliseconds: Int) {
+    /// duration and the `last_operation` category (StallAttribution — an
+    /// allow-listed code literal such as `sync` or `list`) and nothing else:
+    /// no mail content, no context that could identify what the user was reading.
+    static func reportStall(milliseconds: Int, lastOperation: String) {
         #if canImport(Sentry)
         // Invasive volunteers report lower and more often — they asked for it.
         let threshold = invasiveEnabled ? 500 : 700
@@ -170,6 +172,8 @@ enum Telemetry {
             scope.setExtra(value: milliseconds, key: "duration_ms")
             // Coarse bucket tag so GlitchTip can slice frequency by severity.
             scope.setTag(value: milliseconds >= 2000 ? ">=2s" : ">=700ms", key: "stall_bucket")
+            // What was running: a log CATEGORY, never a subject/sender/path.
+            scope.setTag(value: lastOperation, key: "last_operation")
             // The invasive payload: what the app was doing when it hung. CAN
             // contain subjects/senders (the activity log logs them) — which is
             // exactly why this ships default-OFF behind its own explicit toggle.
@@ -185,9 +189,36 @@ enum Telemetry {
     }
     private static var lastStallReport: Date?
 
+    /// MetricKit hang diagnostics (HangDiagnosticsSubscriber → HangDiagnostics):
+    /// the hung thread's real call-stack tree, which the watchdog's after-the-
+    /// fact hop cannot see. Same tier as crash reports — unsymbolicated binary
+    /// names + offsets, no mail content — so it needs only the main opt-in.
+    /// Bounded by HangDiagnostics (≤3 per daily delivery, ≤64 KB tree each).
+    static func reportHangs(_ bodies: [HangEventBody]) {
+        #if canImport(Sentry)
+        guard started else { return }
+        for body in bodies {
+            SentrySDK.capture(message: "main thread hang (MetricKit)") { scope in
+                scope.setLevel(.warning)
+                scope.setTag(value: "metrickit", key: "source")
+                scope.setTag(value: body.bucket, key: "hang_bucket")
+                scope.setExtra(value: body.durationMs, key: "duration_ms")
+                scope.setExtra(value: body.appBuild, key: "diagnostic_app_build")
+                scope.setExtra(value: body.callStackTreatment, key: "call_stack_treatment")
+                if let tree = body.callStackTreeJSON {
+                    scope.setExtra(value: tree, key: "call_stack_tree_json")
+                }
+            }
+        }
+        #endif
+    }
+
     private static func stop() {
         #if canImport(Sentry)
         guard started else { return }
+        #if canImport(MetricKit)
+        HangDiagnosticsSubscriber.shared.unsubscribe()
+        #endif
         SentrySDK.close()
         started = false
         DebugLog.info("Telemetry: crash reporting disabled")

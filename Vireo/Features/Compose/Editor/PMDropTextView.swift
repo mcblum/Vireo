@@ -175,6 +175,28 @@ final class PMDropTextView: NSTextView {
     @objc func pasteWithoutFormatting(_ sender: Any?) { imageController?.pasteWithoutFormatting() }
     @objc func removeFormatting(_ sender: Any?) { imageController?.removeFormatting() }
 
+    /// Keep Edit ▸ Paste without Formatting / Remove Formatting in step with
+    /// focus — they're enabled exactly while one of us is the key window's
+    /// first responder (PlainTextFocus), in the composer AND in Settings.
+    override func becomeFirstResponder() -> Bool {
+        let became = super.becomeFirstResponder()
+        PlainTextFocus.shared.refreshSoon()
+        return became
+    }
+
+    override func resignFirstResponder() -> Bool {
+        let resigned = super.resignFirstResponder()
+        PlainTextFocus.shared.refreshSoon()
+        return resigned
+    }
+
+    /// A focused editor torn out of its window (compose closed, Settings pane
+    /// switched) doesn't always resign first.
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        PlainTextFocus.shared.refreshSoon()
+    }
+
     override func validateMenuItem(_ item: NSMenuItem) -> Bool {
         switch item.action {
         case #selector(pasteWithoutFormatting(_:)):

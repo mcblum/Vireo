@@ -920,17 +920,29 @@ struct ComposeView: View {
             let f = draft.editorFrame
             // Body = inside the editor area but above the bottom attach band.
             let toBody = f.contains(location) && location.y < f.maxY - Self.attachBandHeight
-            for url in urls {
-                guard let data = try? Data(contentsOf: url) else { continue }
-                let mime = (try? url.resourceValues(forKeys: [.contentTypeKey]))?
-                    .contentType?.preferredMIMEType ?? "application/octet-stream"
-                if toBody, mime.hasPrefix("image/") {
-                    editor.insertImage(data: data, mimeType: mime)
-                } else {
-                    draft.attachments.append(ComposeAttachment(filename: url.lastPathComponent,
-                                                               mimeType: mime, data: data))
+            // Read the dropped files off main (#21) — attachments run to MBs —
+            // then insert them on main, in drop order.
+            Task { @MainActor in
+                let files = await Task.detached(priority: .userInitiated) { Self.readDroppedFiles(urls) }.value
+                for file in files {
+                    if toBody, file.mime.hasPrefix("image/") {
+                        editor.insertImage(data: file.data, mimeType: file.mime)
+                    } else {
+                        draft.attachments.append(ComposeAttachment(filename: file.name,
+                                                                   mimeType: file.mime, data: file.data))
+                    }
                 }
             }
+        }
+    }
+
+    /// Bytes + MIME type of each readable dropped file, in order. Never on main.
+    nonisolated private static func readDroppedFiles(_ urls: [URL]) -> [(name: String, mime: String, data: Data)] {
+        urls.compactMap { url in
+            guard let data = try? Data(contentsOf: url) else { return nil }
+            let mime = (try? url.resourceValues(forKeys: [.contentTypeKey]))?
+                .contentType?.preferredMIMEType ?? "application/octet-stream"
+            return (url.lastPathComponent, mime, data)
         }
     }
 

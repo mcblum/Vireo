@@ -8,15 +8,39 @@ import XCTest
 @MainActor
 final class IdleEngineTests: XCTestCase {
 
-    private static func engine(debounce: TimeInterval = 3,
+    private static func engine(window: ManualWindow? = nil,
                                requestScoped: @escaping @MainActor (Account) -> Void = { _ in },
                                requestFull: @escaping @MainActor () -> Void = {}) -> IdleEngine {
-        IdleEngine(hooks: .init(
+        let window = window ?? ManualWindow()
+        return IdleEngine(hooks: .init(
             configuration: { ([], []) },
             auth: { _, _ in .login(password: "unused") },
             requestScopedSync: requestScoped,
             requestFullSync: requestFull),
-            debounce: debounce)
+            coalesceWait: { _ in await window.wait() })
+    }
+
+    /// A coalesce window the test closes by hand: rings before `close()` are
+    /// in the window, the flush happens after it — no wall-clock sleeps, so
+    /// a loaded runner can't split or stretch a burst (#8: the promotion test
+    /// failed once under full-suite load on a fixed 0.4 s sleep).
+    /// A `close()` that lands before the engine's window task reaches
+    /// `wait()` is latched, so the ordering of the two never matters.
+    @MainActor
+    final class ManualWindow {
+        private var waiter: CheckedContinuation<Void, Never>?
+        private var latchedCloses = 0
+
+        func wait() async {
+            if latchedCloses > 0 { latchedCloses -= 1; return }
+            await withCheckedContinuation { waiter = $0 }
+        }
+
+        func close() {
+            guard let waiter else { latchedCloses += 1; return }
+            self.waiter = nil
+            waiter.resume()
+        }
     }
 
     private static func account(_ address: String) -> Account {
@@ -156,22 +180,32 @@ final class IdleEngineTests: XCTestCase {
     func test_pushBurst_coalescesIntoScopedRequests_perRingingAccount() async throws {
         var scoped: [String] = []
         var full = 0
-        let engine = Self.engine(debounce: 0.05,
-                                 requestScoped: { scoped.append($0.id) },
-                                 requestFull: { full += 1 })
+        // Every hook call fulfills the current expectation, so an extra call
+        // over-fulfills and fails instead of slipping by.
+        var flushed: XCTestExpectation?
+        let window = ManualWindow()
+        let engine = Self.engine(window: window,
+                                 requestScoped: { scoped.append($0.id); flushed?.fulfill() },
+                                 requestFull: { full += 1; flushed?.fulfill() })
 
         // One account ringing repeatedly inside the window = ONE scoped pass.
+        flushed = expectation(description: "first window flushed")
         engine.noteMailboxChanged(Self.account("a@b.c"))
         engine.noteMailboxChanged(Self.account("a@b.c"))
-        try await Task.sleep(for: .seconds(0.4))
+        window.close()
+        await fulfillment(of: [flushed!], timeout: 30)
         XCTAssertEqual(scoped, ["a@b.c"], "a same-account burst = one scoped INBOX sync")
         XCTAssertEqual(full, 0)
 
         // Two accounts (below the promotion threshold) = two scoped passes,
         // deterministic order; still no full sync.
+        let second = expectation(description: "second window flushed")
+        second.expectedFulfillmentCount = 2
+        flushed = second
         engine.noteMailboxChanged(Self.account("d@e.f"))
         engine.noteMailboxChanged(Self.account("a@b.c"))
-        try await Task.sleep(for: .seconds(0.4))
+        window.close()
+        await fulfillment(of: [second], timeout: 30)
         XCTAssertEqual(scoped, ["a@b.c", "a@b.c", "d@e.f"])
         XCTAssertEqual(full, 0)
     }
@@ -179,13 +213,16 @@ final class IdleEngineTests: XCTestCase {
     func test_multiAccountBurst_promotesToOneFullSync() async throws {
         var scoped = 0
         var full = 0
-        let engine = Self.engine(debounce: 0.05,
-                                 requestScoped: { _ in scoped += 1 },
-                                 requestFull: { full += 1 })
+        let flushed = expectation(description: "window flushed")
+        let window = ManualWindow()
+        let engine = Self.engine(window: window,
+                                 requestScoped: { _ in scoped += 1; flushed.fulfill() },
+                                 requestFull: { full += 1; flushed.fulfill() })
         engine.noteMailboxChanged(Self.account("a@x.y"))
         engine.noteMailboxChanged(Self.account("b@x.y"))
         engine.noteMailboxChanged(Self.account("c@x.y"))
-        try await Task.sleep(for: .seconds(0.4))
+        window.close()
+        await fulfillment(of: [flushed], timeout: 30)
         XCTAssertEqual(full, 1, "3+ distinct accounts in one window = ONE promoted full sync")
         XCTAssertEqual(scoped, 0, "no scoped passes when promoted")
     }

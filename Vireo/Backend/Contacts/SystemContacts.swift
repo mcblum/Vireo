@@ -26,13 +26,20 @@ actor SystemContacts {
     ].map { $0 as CNKeyDescriptor }
 
     /// Current authorization, without prompting.
-    nonisolated var authorization: CNAuthorizationStatus {
-        CNContactStore.authorizationStatus(for: .contacts)
+    nonisolated var authorization: CNAuthorizationStatus { Self.status }
+
+    /// The macOS address book's authorization — except in an XCTest host,
+    /// which reports `.denied`: the host is the real, signed app and inherits
+    /// its Contacts grant, so without this every `AppState` in a test run (the
+    /// host's own included) enumerated the developer's REAL address book, and
+    /// "Add to Contacts" could write to it (TestHostIsolation).
+    private static var status: CNAuthorizationStatus {
+        TestHostIsolation.isActive ? .denied : CNContactStore.authorizationStatus(for: .contacts)
     }
 
     /// Ask for Contacts access if we haven't decided yet. Returns whether we can read.
     func ensureAccess() async -> Bool {
-        switch CNContactStore.authorizationStatus(for: .contacts) {
+        switch Self.status {
         case .authorized: return true
         case .notDetermined:
             return (try? await store.requestAccess(for: .contacts)) ?? false
@@ -58,7 +65,7 @@ actor SystemContacts {
     /// trusted-sender allowlist. Enumerates ONLY when access is already granted, so
     /// building the allowlist at launch never triggers a permission prompt on its own.
     func allEmails() async -> Set<String> {
-        guard CNContactStore.authorizationStatus(for: .contacts) == .authorized else { return [] }
+        guard Self.status == .authorized else { return [] }
         let request = CNContactFetchRequest(keysToFetch: [CNContactEmailAddressesKey as CNKeyDescriptor])
         var out: Set<String> = []
         try? store.enumerateContacts(with: request) { contact, _ in
@@ -79,7 +86,7 @@ actor SystemContacts {
     /// nothing here can trigger a permission prompt on its own — the prompt is
     /// Settings' business (`ensureAccess`), not a side effect of typing.
     func allPeople() async -> [(name: String?, address: String)] {
-        guard CNContactStore.authorizationStatus(for: .contacts) == .authorized else { return [] }
+        guard Self.status == .authorized else { return [] }
         let request = CNContactFetchRequest(keysToFetch: [
             CNContactGivenNameKey, CNContactFamilyNameKey, CNContactEmailAddressesKey,
         ].map { $0 as CNKeyDescriptor })

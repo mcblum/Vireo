@@ -38,6 +38,7 @@ enum MbsyncConfig {
         if let dataDir = ProcessInfo.processInfo.environment["VIREO_DATA_DIR"], !dataDir.isEmpty {
             return ((dataDir as NSString).expandingTildeInPath as NSString).appendingPathComponent("Mail")
         }
+        if let floor = TestHostIsolation.profile?.maildirRoot { return floor }   // XCTest host scratch
         return (NSHomeDirectory() as NSString).appendingPathComponent("Mail")
     }
 

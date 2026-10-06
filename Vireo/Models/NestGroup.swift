@@ -22,7 +22,7 @@ struct NestGroup: Identifiable, Codable, Hashable {
         self.color = color
     }
 
-    /// Prefixed so a group's sidebar selection can't collide with a nest's
-    /// "saved:" id, an account group's "group:" id, or a smart-mailbox id.
-    var id: String { "nestgroup:\(name)" }
+    /// The wire form of `route` (`SidebarRoute.nestGroup`) — prefixed so it
+    /// can't collide with a nest's, an account group's, or a smart-mailbox id.
+    var id: String { route.rawString }
 }

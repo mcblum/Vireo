@@ -165,15 +165,15 @@ final class MCPNestToolsTests: XCTestCase {
     func test_saveNest_renameTo_keepsSidebarSelectionOnTheNest() async throws {
         let state = AppState()
         state.savedSearches = [SavedSearch(name: "Chewy", query: "tag:flagged")]
-        let id = state.savedSearches[0].id
-        state.sidebarSelection = id
+        let route = state.savedSearches[0].route
+        state.sidebarSelection = route
         _ = try await call("save_nest",
                            ["name": "Chewy", "query": "from:*chewy*", "replace": true,
                             "rename_to": "Pets"],
                            state: state)
-        XCTAssertEqual(state.sidebarSelection, id,
+        XCTAssertEqual(state.sidebarSelection, route,
                        "the uuid id is rename-stable — selection must not move")
-        XCTAssertEqual(state.savedSearches.first(where: { $0.id == state.sidebarSelection })?.name,
+        XCTAssertEqual(state.savedSearches.first(where: { $0.route == state.sidebarSelection })?.name,
                        "Pets", "and it still resolves to the renamed nest")
     }
 
@@ -374,9 +374,9 @@ final class MCPNestToolsTests: XCTestCase {
     func test_deleteNest_selectedInSidebar_selectionFallsBackToInbox() async throws {
         let state = AppState()
         state.savedSearches = [SavedSearch(name: "Medium", query: "tag:flagged")]
-        state.sidebarSelection = state.savedSearches[0].id
+        state.sidebarSelection = state.savedSearches[0].route
         _ = try await call("delete_nest", ["name": "Medium", "confirm": true], state: state)
-        XCTAssertEqual(state.sidebarSelection, "inbox",
+        XCTAssertEqual(state.sidebarSelection, .inbox,
                        "delete must ride the sidebar's own path, selection cleanup included")
     }
 

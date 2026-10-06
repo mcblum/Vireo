@@ -31,9 +31,15 @@ enum DebugLog {
     ///
     /// Recomputed only when the override actually changes: log lines are
     /// frequent, so the steady state is one optional comparison, not a mkdir.
+    ///
+    /// In an XCTest host with no override in force, the host's scratch profile
+    /// (`TestHostIsolation`) — never the real log.
     static var url: URL {
         let override = BundledTools.supportDirectoryOverride
-        if let cached, cached.override == override { return cached.url }
+        // Keyed on the floor too, so a resolution made before the launcher
+        // installed it can never pin the real log for the whole test run.
+        let key = override ?? TestHostIsolation.profile?.root
+        if let cached, cached.override == key { return cached.url }
 
         let dir: URL
         if let override {
@@ -42,6 +48,8 @@ enum DebugLog {
                   !env.isEmpty {
             dir = URL(fileURLWithPath: (env as NSString).expandingTildeInPath,
                       isDirectory: true)
+        } else if let floor = TestHostIsolation.profile?.root {
+            dir = floor                           // XCTest host scratch profile
         } else {
             dir = FileManager.default.urls(for: .libraryDirectory, in: .userDomainMask)[0]
                 .appendingPathComponent("Logs/Vireo", isDirectory: true)
@@ -50,7 +58,7 @@ enum DebugLog {
         // One-time cleanup of the pre-0.0.34 location — it could hold subject lines.
         try? FileManager.default.removeItem(atPath: "/tmp/vireo.log")
         let resolved = dir.appendingPathComponent("vireo.log")
-        cached = (override, resolved)
+        cached = (key, resolved)
         return resolved
     }
 
@@ -58,6 +66,7 @@ enum DebugLog {
         // Written in release too (not just DEBUG): the in-app log viewer reads this file,
         // and a diagnosable sync/TLS failure on a clean install is exactly when a user
         // needs it. Bounded so it can't grow without limit on a user's machine.
+        StallAttribution.note(logMessage: s)   // category only — see StallAttribution
         let line = "\(Date()) [\(level.rawValue)] \(s)\n"
         guard let data = line.data(using: .utf8) else { return }
         if let h = FileHandle(forWritingAtPath: url.path) {

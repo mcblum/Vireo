@@ -51,10 +51,10 @@ final class FolderStore: ObservableObject {
                                             _ old: String, _ new: String) -> Void
     }
 
-    private let notmuch: NotmuchClient
+    private let notmuch: any NotmuchIndexing
     private let hooks: Hooks
 
-    init(notmuch: NotmuchClient, hooks: Hooks) {
+    init(notmuch: any NotmuchIndexing, hooks: Hooks) {
         self.notmuch = notmuch
         self.hooks = hooks
         loadFolderOrder()
@@ -152,12 +152,14 @@ final class FolderStore: ObservableObject {
         persistFolderOrder()
     }
 
+    // main-actor I/O: a defaults write of a few hundred bytes — cfprefsd persists it asynchronously.
     private func persistFolderOrder() {
         if let data = try? JSONEncoder().encode(folderOrder) {
             AppDefaults.store.set(data, forKey: "folderOrder")
         }
     }
 
+    // main-actor I/O: a defaults read (in-memory after the first) — the sidebar's first paint needs it.
     private func loadFolderOrder() {
         if let data = AppDefaults.store.data(forKey: "folderOrder"),
            let decoded = try? JSONDecoder().decode([String: [String]].self, from: data) {
@@ -201,9 +203,7 @@ final class FolderStore: ObservableObject {
         }
         if let hidden = hiddenFolders[accountID] {
             hiddenFolders[accountID] = Set(Self.rekeyed(Array(hidden), from: old, to: new))
-            if let data = try? JSONEncoder().encode(hiddenFolders.mapValues(Array.init)) {
-                AppDefaults.store.set(data, forKey: "hiddenFolders")
-            }
+            persistHiddenFolders()
         }
         hooks.rekeyExternalPaths(accountID, accountMaildir, old, new)
     }
@@ -220,9 +220,7 @@ final class FolderStore: ObservableObject {
         var set = hiddenFolders[accountID] ?? []
         if hidden { set.insert(relativePath) } else { set.remove(relativePath) }
         hiddenFolders[accountID] = set.isEmpty ? nil : set
-        if let data = try? JSONEncoder().encode(hiddenFolders.mapValues(Array.init)) {
-            AppDefaults.store.set(data, forKey: "hiddenFolders")
-        }
+        persistHiddenFolders()
         guard pushToServer else { return }
         // Hide/Show on a CUSTOM folder IS unsubscribe/subscribe now — push it so
         // Postbox and every other client see the same list. Common folders stay
@@ -242,6 +240,14 @@ final class FolderStore: ObservableObject {
         }
     }
 
+    // main-actor I/O: a defaults write of a few hundred bytes — cfprefsd persists it asynchronously.
+    private func persistHiddenFolders() {
+        if let data = try? JSONEncoder().encode(hiddenFolders.mapValues(Array.init)) {
+            AppDefaults.store.set(data, forKey: "hiddenFolders")
+        }
+    }
+
+    // main-actor I/O: a defaults read (in-memory after the first) — the sidebar's first paint needs it.
     private func loadHiddenFolders() {
         if let data = AppDefaults.store.data(forKey: "hiddenFolders"),
            let decoded = try? JSONDecoder().decode([String: [String]].self, from: data) {
@@ -313,6 +319,7 @@ final class FolderStore: ObservableObject {
     func createFolder(in account: Account, named name: String) {
         guard let path = Self.validatedFolderPath(name) else { return }
         let root = "\(MbsyncConfig.maildirRoot)/\(account.maildir)"
+        // main-actor I/O: three mkdirs on a user gesture; the rescan just below must see them.
         let fm = FileManager.default
         for sub in ["cur", "new", "tmp"] {
             try? fm.createDirectory(atPath: "\(root)/\(path)/\(sub)", withIntermediateDirectories: true)
@@ -355,7 +362,8 @@ final class FolderStore: ObservableObject {
                       .freeText("(tag:spam or not tag:spam)"),
                       .freeText("(tag:deleted or not tag:deleted)")])
             : .folderContents(folder.notmuchPath)
-        return (try? await notmuch.count(query, lane: .background)) ?? 0
+        return (try? await notmuch.count(query, output: .messages, includeSnoozed: false,
+                                         lane: .background)) ?? 0
     }
 
     /// How many subfolders live under `folder` — the Delete confirm has to say
@@ -369,7 +377,8 @@ final class FolderStore: ObservableObject {
     /// Clear `unread` across every message in a folder.
     func markFolderRead(_ folder: MailFolder) {
         Task {
-            try? await notmuch.tag(remove: ["unread"], matching: "folder:\"\(folder.notmuchPath)\"")
+            try? await notmuch.tag(add: [], remove: ["unread"], matching: "folder:\"\(folder.notmuchPath)\"",
+                                  lane: .interactive)
             hooks.bumpInboxVersion()
             hooks.refreshUnreadCounts()
         }
@@ -413,9 +422,11 @@ final class FolderStore: ObservableObject {
                 try await IMAPClient(server: server)
                     .renameMailbox(folder.relativePath, to: newRel, username: account.username, auth: auth)
                 let root = "\(MbsyncConfig.maildirRoot)/\(folder.accountMaildir)"
+                let source = "\(root)/\(folder.relativePath)", target = "\(root)/\(newRel)"
                 do {
-                    try FileManager.default.moveItem(atPath: "\(root)/\(folder.relativePath)",
-                                                     toPath: "\(root)/\(newRel)")
+                    try await Task.detached(priority: .userInitiated) {   // off main (#21)
+                        try FileManager.default.moveItem(atPath: source, toPath: target)
+                    }.value
                 } catch {
                     DebugLog.log("rename folder: local move failed (mbsync may recreate the old name): \(error)")
                 }
@@ -510,7 +521,7 @@ final class FolderStore: ObservableObject {
             // is still alive on the server (see unexcludedFolderSelector).
             let ids = (try? await notmuch.messageIDs(
                 matching: Self.unexcludedFolderSelector(folder, recursive: false),
-                lane: .background)) ?? []
+                limit: nil, lane: .background)) ?? []
             if !ids.isEmpty {
                 hooks.publishPurge(ids, "emptied folder “\(folder.display)”")
             }
@@ -544,7 +555,7 @@ final class FolderStore: ObservableObject {
             // §2.3) — the local `removeItem` below is itself the byte-removal
             // here (no mbsync round-trip needed), so resolve ids BEFORE it.
             let ids = (try? await notmuch.messageIDs(
-                matching: Self.unexcludedFolderSelector(folder), lane: .background)) ?? []
+                matching: Self.unexcludedFolderSelector(folder), limit: nil, lane: .background)) ?? []
             if !ids.isEmpty {
                 hooks.publishPurge(ids, "deleted folder “\(folder.display)”")
             }
@@ -553,7 +564,9 @@ final class FolderStore: ObservableObject {
                     .deleteMailbox(folder.relativePath, username: account.username, auth: auth)
                 let path = "\(MbsyncConfig.maildirRoot)/\(folder.accountMaildir)/\(folder.relativePath)"
                 do {
-                    try FileManager.default.removeItem(atPath: path)
+                    try await Task.detached(priority: .userInitiated) {   // off main (#21)
+                        try FileManager.default.removeItem(atPath: path)
+                    }.value
                 } catch {
                     DebugLog.log("delete folder: local remove failed (mbsync may recreate it): \(error)")
                 }

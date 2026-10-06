@@ -54,6 +54,13 @@ enum BundledTools {
             try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
             return dir
         }
+        // XCTest host: the process-wide scratch profile (TestHostIsolation) —
+        // what a test that cleared its override, and the host's own AppState,
+        // resolve to instead of the developer's real support directory.
+        if let floor = TestHostIsolation.profile?.root {
+            try? FileManager.default.createDirectory(at: floor, withIntermediateDirectories: true)
+            return floor
+        }
         let base = FileManager.default
             .urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
         let dir = base.appendingPathComponent("Vireo", isDirectory: true)

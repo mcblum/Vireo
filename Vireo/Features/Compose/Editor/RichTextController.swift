@@ -4,11 +4,20 @@ import Combine
 /// Bridges SwiftUI (format bar, markdown shortcuts) to the live NSTextView.
 /// Owns formatting commands and publishes the active format at the caret so the
 /// toolbar can highlight what's on.
+///
+/// Split by concern (#9, the 800-line rule): inline images live in
+/// `RichTextController+Images.swift`, links and ⌘K entry in `+Links`, lists
+/// (Return/Backspace/Tab in an item, renumbering) in `+Lists`, the inline and
+/// block markdown shortcuts in `+Markdown`, and the slash menu in
+/// `SlashCommands.swift`. Stored state stays here (extensions can't hold it).
 @MainActor
 final class RichTextController: ObservableObject {
     weak var textView: NSTextView?
     private weak var draft: ComposeDraft?
-    private var isMutating = false
+    /// Set while a programmatic edit (`withEdit`) runs, so the text-change
+    /// funnel skips its shortcut/renumber passes. Read by the sibling
+    /// extension files (+Images, +Lists, +Markdown, +Links).
+    private(set) var isMutating = false
 
     @Published var activeInline: Set<InlineStyle> = []
     @Published var activeBlock: BlockStyle = .body
@@ -44,55 +53,20 @@ final class RichTextController: ObservableObject {
     // editor losing first responder to the entry field.
     @Published var linkEntryVisible = false
     @Published var linkEntryRect: CGRect?
-    private var linkTargetRange = NSRange(location: 0, length: 0)
+    var linkTargetRange = NSRange(location: 0, length: 0)
+
+    /// Redraw selection chrome when the selection moves on or off an image.
+    /// NSTextView only repaints the glyphs whose SELECTION highlighting changed
+    /// — the ring and corner grabs are our own paint on top, so without this
+    /// the old chrome lingers as partial stale lines around a deselected image.
+    var lastSelectedImageIndex: Int?
 
     init(draft: ComposeDraft? = nil) { self.draft = draft }
 
     /// Initial content to load when the text view is first created.
     var initialBody: NSAttributedString { draft?.body ?? NSAttributedString() }
 
-    // MARK: - Inline images
-
-    /// Width available to lay an image out in — the text container minus its
-    /// line-fragment padding. An image wider than this can't be reached by the
-    /// caret, so it's the ceiling for both insert and resize.
-    var editorContentWidth: CGFloat {
-        guard let tc = textView?.textContainer else { return InlineImageSizing.insertMaxWidth }
-        let usable = tc.size.width - tc.lineFragmentPadding * 2
-        return usable > 0 ? usable : InlineImageSizing.insertMaxWidth
-    }
-
-    /// Insert an image inline at the caret (shown in the body, sent as a `cid:`
-    /// related part).
-    func insertImage(data: Data, mimeType: String) {
-        guard let tv = textView, let ts = tv.textStorage,
-              let image = NSImage(data: data) else { return }
-        // NSImage.size, not pixels: it's dpi-aware, so a @2x screenshot lays
-        // out at its intended point size. The send-path scaler reasons in
-        // pixels separately (it decodes the rep itself).
-        let natural = image.size
-        let width = InlineImageSizing.insertWidth(naturalWidth: natural.width,
-                                                 containerWidth: editorContentWidth)
-        let attachment = NSTextAttachment()
-        attachment.attachmentCell = InlineImageCell(
-            image: image,
-            displaySize: InlineImageSizing.displaySize(forWidth: width, naturalSize: natural),
-            naturalSize: natural)
-
-        let run = NSMutableAttributedString(attachment: attachment)
-        let full = NSRange(location: 0, length: run.length)
-        // The run must carry the editor's text attributes: typing after an
-        // attachment inherits ITS attributes, and a run with no foregroundColor
-        // makes everything typed after the image default to black.
-        run.addAttributes(tv.typingAttributes.filter { $0.key != .attachment }, range: full)
-        let payload = PMInlineImage(cid: InlineImageAdoption.newCID(), mimeType: mimeType,
-                                    data: data, displayWidth: Int(width.rounded()))
-        run.addAttribute(.pmInlineImage, value: payload, range: full)
-        let sel = tv.selectedRange()
-        ts.replaceCharacters(in: sel, with: run)
-        tv.setSelectedRange(NSRange(location: sel.location + run.length, length: 0))
-        syncToDraft()
-    }
+    // MARK: - Compose assist (melted quote, rewrite target)
 
     /// Append a melted reply quote to the end of the body (0.0.55 "Edit as
     /// text"): the carried original's attribution + plain flattening as an
@@ -148,109 +122,6 @@ final class RichTextController: ObservableObject {
         return NSRange(location: location, length: min(max(0, range.length), maxLen))
     }
 
-    // MARK: - Inline image selection, resize, removal
-
-    /// The payload + drawing cell of the inline image at `index`, if there is one.
-    func inlineImage(at index: Int) -> (payload: PMInlineImage, cell: InlineImageCell)? {
-        guard let ts = textView?.textStorage, index >= 0, index < ts.length,
-              let payload = ts.attribute(.pmInlineImage, at: index, effectiveRange: nil) as? PMInlineImage,
-              let attachment = ts.attribute(.attachment, at: index, effectiveRange: nil) as? NSTextAttachment,
-              let cell = attachment.attachmentCell as? InlineImageCell else { return nil }
-        return (payload, cell)
-    }
-
-    /// Character index of the selected inline image — the selection is exactly
-    /// its one character. Drives the format-bar and context-menu image commands.
-    var selectedInlineImageIndex: Int? {
-        guard let sel = textView?.selectedRange(), sel.length == 1,
-              inlineImage(at: sel.location) != nil else { return nil }
-        return sel.location
-    }
-
-    /// Relayout at a new width mid-drag. Deliberately does NOT touch the payload
-    /// or the draft — a drag is one undoable edit, committed on mouse-up.
-    func previewInlineImageWidth(at index: Int, width: CGFloat) {
-        guard let tv = textView, let (_, cell) = inlineImage(at: index) else { return }
-        cell.displaySize = InlineImageSizing.displaySize(forWidth: width, naturalSize: cell.naturalSize)
-        cell.liveSizeLabel = "\(Int(width.rounded())) × \(Int(cell.displaySize.height))"
-        relayoutInlineImage(at: index, in: tv)
-    }
-
-    /// Commit a width to the payload so it survives save, reopen, and send.
-    func commitInlineImageWidth(at index: Int, width: CGFloat) {
-        guard let tv = textView, let ts = tv.textStorage,
-              let (payload, cell) = inlineImage(at: index) else { return }
-        cell.liveSizeLabel = nil
-        cell.displaySize = InlineImageSizing.displaySize(forWidth: width, naturalSize: cell.naturalSize)
-        withEdit(ts, tv) {
-            ts.addAttribute(.pmInlineImage, value: payload.withDisplayWidth(Int(width.rounded())),
-                            range: NSRange(location: index, length: 1))
-        }
-        relayoutInlineImage(at: index, in: tv)
-        syncToDraft()
-    }
-
-    func applyInlineImagePreset(_ preset: InlineImageSizing.Preset, at index: Int) {
-        guard let (_, cell) = inlineImage(at: index) else { return }
-        commitInlineImageWidth(at: index,
-                               width: InlineImageSizing.width(for: preset,
-                                                              naturalWidth: cell.naturalSize.width,
-                                                              containerWidth: editorContentWidth))
-    }
-
-    func removeInlineImage(at index: Int) {
-        guard let tv = textView, let ts = tv.textStorage, index < ts.length else { return }
-        let range = NSRange(location: index, length: 1)
-        guard tv.shouldChangeText(in: range, replacementString: "") else { return }
-        withEdit(ts, tv) { ts.replaceCharacters(in: range, with: "") }
-        tv.setSelectedRange(NSRange(location: index, length: 0))
-        syncToDraft()
-    }
-
-    /// Redraw selection chrome when the selection moves on or off an image.
-    /// NSTextView only repaints the glyphs whose SELECTION highlighting changed
-    /// — the ring and corner grabs are our own paint on top, so without this
-    /// the old chrome lingers as partial stale lines around a deselected image.
-    private var lastSelectedImageIndex: Int?
-
-    func imageSelectionChanged() {
-        let current = selectedInlineImageIndex
-        guard current != lastSelectedImageIndex, let tv = textView else { return }
-        let length = tv.textStorage?.length ?? 0
-        for index in [lastSelectedImageIndex, current].compactMap({ $0 }) where index < length {
-            relayoutInlineImage(at: index, in: tv)
-        }
-        lastSelectedImageIndex = current
-        (tv as? PMDropTextView)?.refreshImageCursorRects()
-    }
-
-    /// Convert attachments that arrived by ⌘V / Services / an RTF drag into real
-    /// inline images. Called after any pasteboard read — see InlineImageAdoption
-    /// for why this is a funnel rather than a per-entry-point interception.
-    func adoptPastedAttachments() {
-        guard !isMutating, let tv = textView, let ts = tv.textStorage else { return }
-        let containerWidth = editorContentWidth
-        var adopted = 0
-        withEdit(ts, tv) { adopted = InlineImageAdoption.adopt(in: ts, containerWidth: containerWidth) }
-        guard adopted > 0 else { return }
-        tv.layoutManager?.invalidateLayout(forCharacterRange: NSRange(location: 0, length: ts.length),
-                                           actualCharacterRange: nil)
-        syncToDraft()
-    }
-
-    private func relayoutInlineImage(at index: Int, in tv: NSTextView) {
-        let range = NSRange(location: index, length: 1)
-        tv.layoutManager?.invalidateLayout(forCharacterRange: range, actualCharacterRange: nil)
-        tv.layoutManager?.invalidateDisplay(forCharacterRange: range)
-        // The character-range invalidation covers the image's NEW rect only.
-        // Chrome drawn at the previous size — and any text that reflowed —
-        // lies outside it, and pixels where no glyph lives anymore are never
-        // repainted, which left a staircase of stale ring fragments tracing
-        // the drag path. Repaint the whole visible rect; it's user-gesture
-        // frequency, not a hot path.
-        tv.setNeedsDisplay(tv.visibleRect)
-    }
-
     // MARK: - Inline formatting
 
     func toggle(_ style: InlineStyle) {
@@ -273,69 +144,6 @@ final class RichTextController: ObservableObject {
             }
         }
         refresh()
-    }
-
-    /// Link the current selection (FormatBar path). No-op with no selection.
-    func applyLink(_ urlString: String) {
-        guard let tv = textView, tv.selectedRange().length > 0 else { return }
-        applyLink(urlString, range: tv.selectedRange())
-    }
-
-    /// Link an explicit range. With an empty range we insert the URL itself as the
-    /// linked text (Gmail's behavior when ⌘K is pressed with nothing selected).
-    func applyLink(_ urlString: String, range: NSRange) {
-        guard let tv = textView, let ts = tv.textStorage else { return }
-        let trimmed = urlString.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return }
-        let normalized = trimmed.contains("://") ? trimmed : "https://\(trimmed)"
-        guard let url = URL(string: normalized) else { return }
-        let linkAttrs: [NSAttributedString.Key: Any] = [
-            .link: url,
-            .foregroundColor: Theme.accentNSColor,   // brand violet/raspberry, not system blue
-            .underlineStyle: NSUnderlineStyle.single.rawValue,
-        ]
-        withEdit(ts, tv) {
-            if range.length == 0 {
-                let run = NSMutableAttributedString(string: trimmed, attributes: linkAttrs)
-                run.addAttribute(.font, value: EditorFont.body, range: NSRange(location: 0, length: run.length))
-                ts.replaceCharacters(in: range, with: run)
-                tv.setSelectedRange(NSRange(location: range.location + run.length, length: 0))
-            } else {
-                for (key, value) in linkAttrs { ts.addAttribute(key, value: value, range: range) }
-            }
-        }
-        refresh(); syncToDraft()
-    }
-
-    // MARK: - ⌘K link entry
-
-    /// ⌘K in the editor: capture the target range and surface the link field at the
-    /// caret. Returns true when handled (so the key event is swallowed).
-    @discardableResult
-    func beginLinkEntry() -> Bool {
-        guard let tv = textView else { return false }
-        dismissSlash()
-        linkTargetRange = tv.selectedRange()
-        linkEntryRect = caretRect(at: linkTargetRange.location)
-        linkEntryVisible = true
-        return true
-    }
-
-    /// Commit the link field against the range captured at ⌘K time.
-    func commitLinkEntry(_ urlString: String) {
-        let range = linkTargetRange
-        dismissLinkEntry()
-        applyLink(urlString, range: range)
-        textView?.window?.makeFirstResponder(textView)
-    }
-
-    func dismissLinkEntry() {
-        guard linkEntryVisible else { return }
-        linkEntryVisible = false
-        linkEntryRect = nil
-        // The entry field held keyboard focus — hand it back so Esc returns you
-        // to typing instead of leaving focus wherever the responder chain lands.
-        textView?.window?.makeFirstResponder(textView)
     }
 
     // MARK: - Plain text (0.0.86 — PlainFormatting)
@@ -445,105 +253,6 @@ final class RichTextController: ObservableObject {
         if !isMutating, let tv = textView { applyRenumber(around: tv.selectedRange().location) }
         updateSlashState()
         syncToDraft()
-    }
-
-    /// Typing a space at the end of a link ends the link (`LinkBoundary`).
-    /// Without this, AppKit's carry-forward of `typingAttributes` kept every
-    /// following word inside the `<a>` — see LinkBoundary for the why.
-    private func closeLinkOnWhitespace() {
-        guard !isMutating, let tv = textView, let ts = tv.textStorage else { return }
-        let sel = tv.selectedRange()
-        guard sel.length == 0, let range = LinkBoundary.runToClose(in: ts, caret: sel.location) else { return }
-        let block = currentBlock(at: range, in: ts)
-        withEdit(ts, tv) {
-            for key in LinkBoundary.linkAttributes { ts.removeAttribute(key, range: range) }
-            // Put the block's own ink back: removing `.foregroundColor` outright
-            // would fall through to the default, which is wrong in dark mode and
-            // wrong for a quote. Same restore `setBlock` performs.
-            ts.addAttribute(.foregroundColor, value: block.textColor, range: range)
-        }
-        var typing = tv.typingAttributes
-        for key in LinkBoundary.linkAttributes { typing.removeValue(forKey: key) }
-        typing[.foregroundColor] = block.textColor
-        tv.typingAttributes = typing
-    }
-
-    /// Inline markdown: when a closing delimiter is typed, wrap the run and
-    /// drop the delimiters. Inner content can't contain the delimiter char,
-    /// which avoids firing mid-typing (e.g. while building "**bold**").
-    private func applyInlineShortcut() {
-        guard !isMutating, let tv = textView, let ts = tv.textStorage else { return }
-        let sel = tv.selectedRange()
-        guard sel.length == 0, sel.location > 0 else { return }
-        let ns = tv.string as NSString
-        let para = ns.paragraphRange(for: NSRange(location: sel.location - 1, length: 0))
-        let prefixLen = sel.location - para.location
-        guard prefixLen > 1 else { return }
-        let line = ns.substring(with: NSRange(location: para.location, length: prefixLen))
-
-        let rules: [(String, InlineStyle)] = [
-            ("\\*\\*([^*]+)\\*\\*$", .bold),
-            ("~~([^~]+)~~$", .strikethrough),
-            ("(?<!\\*)\\*([^*]+)\\*$", .italic),
-            ("`([^`]+)`$", .code),
-        ]
-        for (pattern, style) in rules {
-            guard let re = try? NSRegularExpression(pattern: pattern) else { continue }
-            let lineNS = line as NSString
-            guard let m = re.firstMatch(in: line, range: NSRange(location: 0, length: lineNS.length)),
-                  m.range(at: 1).location != NSNotFound else { continue }
-            let inner = lineNS.substring(with: m.range(at: 1))
-            let startAbs = para.location + m.range.location
-            withEdit(ts, tv) {
-                ts.replaceCharacters(in: NSRange(location: startAbs, length: m.range.length), with: inner)
-                applyStyle(style, on: true, range: NSRange(location: startAbs, length: (inner as NSString).length), ts: ts)
-            }
-            tv.setSelectedRange(NSRange(location: startAbs + (inner as NSString).length, length: 0))
-            clearTypingStyles(tv)   // so following text isn't styled
-            return
-        }
-    }
-
-    private func applyStyle(_ style: InlineStyle, on: Bool, range: NSRange, ts: NSTextStorage) {
-        switch style {
-        case .bold:          setTrait(.boldFontMask, on: on, range: range, ts: ts)
-        case .italic:        setTrait(.italicFontMask, on: on, range: range, ts: ts)
-        case .underline:     setLine(.underlineStyle, on: on, range: range, ts: ts)
-        case .strikethrough: setLine(.strikethroughStyle, on: on, range: range, ts: ts)
-        case .code:          setCode(on: on, range: range, ts: ts)
-        case .link:          break
-        }
-    }
-
-    private func clearTypingStyles(_ tv: NSTextView) {
-        var attrs = tv.typingAttributes
-        let fm = NSFontManager.shared
-        if (attrs[.pmCode] as? Bool) == true {
-            attrs[.font] = EditorFont.body
-        } else if let f = attrs[.font] as? NSFont {
-            attrs[.font] = fm.convert(fm.convert(f, toNotHaveTrait: .boldFontMask), toNotHaveTrait: .italicFontMask)
-        }
-        attrs[.underlineStyle] = nil
-        attrs[.strikethroughStyle] = nil
-        attrs[.pmCode] = nil
-        attrs[.backgroundColor] = nil
-        tv.typingAttributes = attrs
-    }
-
-    private func applyBlockShortcut() {
-        guard !isMutating, let tv = textView, let ts = tv.textStorage, ts.length > 0 else { return }
-        let sel = tv.selectedRange()
-        let nsText = tv.string as NSString
-        let para = nsText.paragraphRange(for: NSRange(location: max(0, sel.location - 1), length: 0))
-        let line = nsText.substring(with: para)
-        for (prefix, block) in MarkdownShortcut.blockPrefixes where line.hasPrefix(prefix) {
-            withEdit(ts, tv) {
-                ts.replaceCharacters(in: NSRange(location: para.location, length: prefix.count), with: "")
-            }
-            tv.setSelectedRange(NSRange(location: para.location, length: 0))
-            setBlock(block)
-            break
-        }
     }
 
     func syncToDraft() {
@@ -709,193 +418,6 @@ final class RichTextController: ObservableObject {
          .pmBlock: BlockStyle.body.rawValue]
     }
 
-    /// Return inside a list. A non-empty item splits into a new item at the same
-    /// level (text after the caret moves down with it). An empty NESTED item backs
-    /// out one level (Notion); an empty top-level item leaves the list — its line
-    /// becomes the body line you keep typing on, so no blank list row is left.
-    private func continueOrExitList(block: BlockStyle, para: NSRange, lineText: String,
-                                    caret: Int, ts: NSTextStorage, tv: NSTextView) -> Bool {
-        guard let marker = ListMarker.parse(lineText) else { return false }
-        let level = ListRenumberer.level(of: ts, at: para.location)
-
-        if lineText.count == marker.length {                 // empty item
-            if level > 0 {
-                changeItemLevel(to: level - 1, paragraphAt: para.location)
-            } else {
-                withEdit(ts, tv) {
-                    ts.replaceCharacters(in: NSRange(location: para.location, length: marker.length), with: "")
-                }
-                tv.setSelectedRange(NSRange(location: para.location, length: 0))
-                setBlock(.body)   // also renumbers the (now shorter) run
-            }
-        } else {                                             // continue with a new item
-            let insertion = "\n" + ListMarker.prefix(isNumbered: marker.isNumbered,
-                                                     number: marker.number + 1, level: level)
-            withEdit(ts, tv) {
-                ts.replaceCharacters(in: NSRange(location: caret, length: 0), with: insertion)
-            }
-            let newCaret = caret + (insertion as NSString).length
-            tv.setSelectedRange(NSRange(location: newCaret, length: 0))
-            applyListStyle(block, level: level, toParagraphAt: newCaret)
-            renumberRuns(nearParagraphAt: newCaret)   // an item split mid-list shifts everything below
-        }
-        syncToDraft()
-        return true
-    }
-
-    /// Backspace with the caret at the start of a list item's TEXT (right after
-    /// the marker): a nested item backs out one level; a top-level item becomes a
-    /// plain paragraph with its text intact — Notion's model. A second Backspace
-    /// then merges into the previous line via normal deletion.
-    func handleDeleteBackward() -> Bool {
-        guard let tv = textView, tv.selectedRange().length == 0,
-              let ctx = caretListContext(),
-              tv.selectedRange().location == ctx.para.location + ctx.marker.length else { return false }
-        if ctx.level > 0 {
-            changeItemLevel(to: ctx.level - 1, paragraphAt: ctx.para.location)
-        } else {
-            guard let ts = tv.textStorage else { return false }
-            withEdit(ts, tv) {
-                ts.replaceCharacters(in: NSRange(location: ctx.para.location, length: ctx.marker.length), with: "")
-            }
-            tv.setSelectedRange(NSRange(location: ctx.para.location, length: 0))
-            setBlock(.body)   // also renumbers the remaining run
-        }
-        syncToDraft()
-        return true
-    }
-
-    // MARK: - List nesting (Tab / Shift-Tab)
-
-    /// Tab in a list item → one level deeper, capped one past the previous item's
-    /// level (Notion: the first item of a list can't nest). Swallows the Tab even
-    /// when nothing changes, so a literal \t never lands inside an item.
-    func handleTab() -> Bool {
-        guard let ctx = caretListContext() else { return false }
-        guard let tv = textView, let ts = tv.textStorage, ctx.para.location > 0 else { return true }
-        let ns = tv.string as NSString
-        let prevPara = ns.paragraphRange(for: NSRange(location: ctx.para.location - 1, length: 0))
-        guard isListParagraph(ts, prevPara) else { return true }
-        let prevLevel = ListRenumberer.level(of: ts, at: prevPara.location)
-        let target = min(ctx.level + 1, prevLevel + 1, ListMarker.maxLevel)
-        if target > ctx.level { changeItemLevel(to: target, paragraphAt: ctx.para.location) }
-        return true
-    }
-
-    /// Shift-Tab in a list item → back one level. A top-level item stays put —
-    /// Backspace at its start is the way out of the list.
-    func handleBacktab() -> Bool {
-        guard let ctx = caretListContext() else { return false }
-        if ctx.level > 0 { changeItemLevel(to: ctx.level - 1, paragraphAt: ctx.para.location) }
-        return true
-    }
-
-    /// Re-level one list item: rewrite its marker for the new depth, restyle the
-    /// paragraph, and let the renumber pass fix the numbering all around it.
-    private func changeItemLevel(to newLevel: Int, paragraphAt location: Int) {
-        guard let tv = textView, let ts = tv.textStorage else { return }
-        let ns = tv.string as NSString
-        let para = ns.paragraphRange(for: NSRange(location: min(location, ns.length), length: 0))
-        guard para.length > 0,
-              let marker = ListMarker.parse(ns.substring(with: para)),
-              let raw = ts.attribute(.pmBlock, at: para.location, effectiveRange: nil) as? String,
-              let block = BlockStyle(rawValue: raw) else { return }
-        let level = max(0, min(newLevel, ListMarker.maxLevel))
-        let newMarker = ListMarker.prefix(isNumbered: marker.isNumbered, number: 1, level: level)
-        var caret = tv.selectedRange().location
-        withEdit(ts, tv) {
-            ts.replaceCharacters(in: NSRange(location: para.location, length: marker.length), with: newMarker)
-        }
-        // Keep the caret at the same spot in the item's text across the marker swap.
-        let delta = (newMarker as NSString).length - marker.length
-        if caret >= para.location + marker.length { caret += delta }
-        else if caret > para.location { caret = para.location + (newMarker as NSString).length }
-        tv.setSelectedRange(NSRange(location: min(caret, ts.length), length: 0))
-        applyListStyle(block, level: level, toParagraphAt: para.location)
-        renumberRuns(nearParagraphAt: para.location)
-        syncToDraft()
-    }
-
-    /// Style one paragraph (and the caret's typing attributes) as a list item at
-    /// `level` — the paragraph-shape half of what the literal marker carries.
-    private func applyListStyle(_ block: BlockStyle, level: Int, toParagraphAt location: Int) {
-        guard let tv = textView, let ts = tv.textStorage else { return }
-        let ns = tv.string as NSString
-        let para = ns.paragraphRange(for: NSRange(location: min(location, ns.length), length: 0))
-        if para.length > 0 {
-            withEdit(ts, tv) {
-                ts.addAttribute(.paragraphStyle, value: block.paragraphStyle(level: level), range: para)
-                ts.addAttribute(.pmBlock, value: block.rawValue, range: para)
-                ts.addAttribute(.pmListLevel, value: level, range: para)
-            }
-        }
-        var typing = tv.typingAttributes
-        typing[.paragraphStyle] = block.paragraphStyle(level: level)
-        typing[.pmBlock] = block.rawValue
-        typing[.pmListLevel] = level
-        tv.typingAttributes = typing
-        refresh()
-    }
-
-    /// The caret's paragraph when it's a list item, with its parsed marker.
-    private func caretListContext() -> (para: NSRange, level: Int,
-                                        marker: (length: Int, isNumbered: Bool, number: Int))? {
-        guard let tv = textView, let ts = tv.textStorage else { return nil }
-        let ns = tv.string as NSString
-        guard ns.length > 0 else { return nil }
-        let caret = min(tv.selectedRange().location, ns.length)
-        let para = ns.paragraphRange(for: NSRange(location: caret, length: 0))
-        guard isListParagraph(ts, para),
-              let marker = ListMarker.parse(ns.substring(with: para)) else { return nil }
-        return (para, ListRenumberer.level(of: ts, at: para.location), marker)
-    }
-
-    private func isListParagraph(_ ts: NSTextStorage, _ para: NSRange) -> Bool {
-        guard para.length > 0,
-              let raw = ts.attribute(.pmBlock, at: para.location, effectiveRange: nil) as? String,
-              let b = BlockStyle(rawValue: raw) else { return false }
-        return b == .bulletList || b == .numberedList
-    }
-
-    // MARK: - List renumbering
-
-    /// Renumber the list run(s) touching the paragraph at `location` — the run
-    /// containing it plus the one starting just after it (an exit or outdent can
-    /// split one run into two).
-    private func renumberRuns(nearParagraphAt location: Int) {
-        guard let tv = textView else { return }
-        applyRenumber(around: location)
-        let ns = tv.string as NSString
-        guard location < ns.length else { return }
-        let para = ns.paragraphRange(for: NSRange(location: location, length: 0))
-        let next = para.location + para.length
-        if next < ns.length, next != location { applyRenumber(around: next) }
-    }
-
-    /// Apply the renumber pass around `location`, preserving the caret's position
-    /// relative to its item text while markers change length above it.
-    private func applyRenumber(around location: Int) {
-        guard !isMutating, let tv = textView, let ts = tv.textStorage else { return }
-        let edits = ListRenumberer.edits(in: ts, around: location)
-        guard !edits.isEmpty else { return }
-        var sel = tv.selectedRange()
-        withEdit(ts, tv) {
-            for e in edits.reversed() {
-                ts.replaceCharacters(in: e.range, with: e.replacement)
-                let newLen = (e.replacement as NSString).length
-                if sel.location >= e.range.location + e.range.length {
-                    sel.location += newLen - e.range.length
-                } else if sel.location > e.range.location {
-                    sel.location = e.range.location + newLen
-                }
-            }
-        }
-        sel.location = min(sel.location, ts.length)
-        sel.length = min(sel.length, ts.length - sel.location)
-        tv.setSelectedRange(sel)
-        syncToDraft()
-    }
-
     /// Make the editor first responder (e.g. cursor into the body on Reply).
     /// Focus the editor with the caret at the very top — for replies/forwards we
     /// top-post: the user types above the quoted message.
@@ -955,7 +477,7 @@ final class RichTextController: ObservableObject {
         isMutating = false
     }
 
-    private func setTrait(_ trait: NSFontTraitMask, on: Bool, range: NSRange, ts: NSTextStorage) {
+    func setTrait(_ trait: NSFontTraitMask, on: Bool, range: NSRange, ts: NSTextStorage) {
         let fm = NSFontManager.shared
         ts.enumerateAttribute(.font, in: range) { value, sub, _ in
             let font = (value as? NSFont) ?? EditorFont.body
@@ -964,12 +486,12 @@ final class RichTextController: ObservableObject {
         }
     }
 
-    private func setLine(_ key: NSAttributedString.Key, on: Bool, range: NSRange, ts: NSTextStorage) {
+    func setLine(_ key: NSAttributedString.Key, on: Bool, range: NSRange, ts: NSTextStorage) {
         if on { ts.addAttribute(key, value: NSUnderlineStyle.single.rawValue, range: range) }
         else  { ts.removeAttribute(key, range: range) }
     }
 
-    private func setCode(on: Bool, range: NSRange, ts: NSTextStorage) {
+    func setCode(on: Bool, range: NSRange, ts: NSTextStorage) {
         if on {
             ts.addAttribute(.pmCode, value: true, range: range)
             ts.addAttribute(.font, value: EditorFont.mono, range: range)
@@ -1014,7 +536,7 @@ final class RichTextController: ObservableObject {
         }
     }
 
-    private func currentBlock(at range: NSRange, in ts: NSTextStorage) -> BlockStyle {
+    func currentBlock(at range: NSRange, in ts: NSTextStorage) -> BlockStyle {
         guard ts.length > 0 else { return .body }
         let idx = min(range.location, ts.length - 1)
         let raw = ts.attribute(.pmBlock, at: idx, effectiveRange: nil) as? String

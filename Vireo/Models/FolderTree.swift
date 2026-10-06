@@ -24,7 +24,7 @@ struct FolderTreeNode: Identifiable, Hashable {
     /// Real folders keep their existing `folder:` id so every selection,
     /// reorder and drag path keeps working untouched. Synthetic nodes get their
     /// own scheme — there is no MailFolder to address.
-    var id: String { folder?.id ?? "vfolder:\(accountMaildir)/\(relativePath)" }
+    var id: String { route.rawString }
     var isSynthetic: Bool { folder == nil }
     var notmuchPath: String { "\(accountMaildir)/\(relativePath)" }
     var icon: String { folder?.icon ?? "folder" }

@@ -50,10 +50,10 @@ final class SnippetStore: ObservableObject {
     /// `revision` bump re-triggers the caller's rebuild, which re-requests.
     private(set) var prewarmTask: Task<Void, Never>?
     private var prewarmed = false
-    private let notmuch: NotmuchClient
+    private let notmuch: any NotmuchIndexing
     private let db: SnippetDB
 
-    init(notmuch: NotmuchClient) {
+    init(notmuch: any NotmuchIndexing) {
         self.notmuch = notmuch
         let support = BundledTools.supportDirectory
         let db = SnippetDB(url: support.appendingPathComponent("snippets.sqlite"))
@@ -64,17 +64,21 @@ final class SnippetStore: ObservableObject {
             // thread stalls the move exists to kill), rows INSERT OR IGNOREd,
             // then the JSON renamed `.imported` — rollback insurance for one
             // version, and the rename is what makes the import one-time.
-            if FileManager.default.fileExists(atPath: legacyURL.path) {
-                let healed = await Task.detached(priority: .utility) { () -> [String: String] in
-                    guard let data = try? Data(contentsOf: legacyURL),
-                          let stored = try? JSONDecoder().decode([String: String].self, from: data)
-                    else { return [:] }
-                    return Self.healed(stored)
-                }.value
+            // (#21: the existence check and the rename run off main too.)
+            let healed = await Task.detached(priority: .utility) { () -> [String: String]? in
+                guard FileManager.default.fileExists(atPath: legacyURL.path) else { return nil }
+                guard let data = try? Data(contentsOf: legacyURL),
+                      let stored = try? JSONDecoder().decode([String: String].self, from: data)
+                else { return [:] }
+                return Self.healed(stored)
+            }.value
+            if let healed {
                 await db.insertIgnoring(healed)
-                let importedURL = legacyURL.appendingPathExtension("imported")
-                try? FileManager.default.removeItem(at: importedURL)
-                try? FileManager.default.moveItem(at: legacyURL, to: importedURL)
+                await Task.detached(priority: .utility) {
+                    let importedURL = legacyURL.appendingPathExtension("imported")
+                    try? FileManager.default.removeItem(at: importedURL)
+                    try? FileManager.default.moveItem(at: legacyURL, to: importedURL)
+                }.value
             }
             var rows = await db.all()
             // One-time heal of rows stored before previews dropped quoted

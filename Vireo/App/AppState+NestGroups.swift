@@ -88,11 +88,13 @@ extension AppState {
         // against the pre-rename groups, where the old id is still valid).
         let merged = nestSidebarDisplayOrder
         nestGroups[i].name = trimmed
-        nestSidebarOrder = merged.map { $0 == "nestgroup:\(oldName)" ? "nestgroup:\(trimmed)" : $0 }
+        let oldID = SidebarRoute.nestGroup(oldName).rawString
+        let newID = SidebarRoute.nestGroup(trimmed).rawString
+        nestSidebarOrder = merged.map { $0 == oldID ? newID : $0 }
         for j in savedSearches.indices where savedSearches[j].group == oldName {
             savedSearches[j].group = trimmed
         }
-        if sidebarSelection == "nestgroup:\(oldName)" { sidebarSelection = "nestgroup:\(trimmed)" }
+        if sidebarSelection == .nestGroup(oldName) { sidebarSelection = .nestGroup(trimmed) }
         saveConfig()
     }
 
@@ -107,8 +109,9 @@ extension AppState {
             savedSearches[i].group = nil
         }
         nestGroups.removeAll { $0.name == name }
-        nestSidebarOrder = merged.flatMap { $0 == "nestgroup:\(name)" ? memberIDs : [$0] }
-        if sidebarSelection == "nestgroup:\(name)" { sidebarSelection = "inbox" }
+        let groupID = SidebarRoute.nestGroup(name).rawString
+        nestSidebarOrder = merged.flatMap { $0 == groupID ? memberIDs : [$0] }
+        if sidebarSelection == .nestGroup(name) { sidebarSelection = .inbox }
         saveConfig()
     }
 
@@ -127,7 +130,7 @@ extension AppState {
     func moveNestGroup(named name: String, toIndex index: Int) {
         guard nestGroups.contains(where: { $0.name == name }) else { return }
         nestSidebarOrder = Self.reorderedNestSidebarOrder(nestSidebarDisplayOrder,
-                                                          moving: "nestgroup:\(name)",
+                                                          moving: SidebarRoute.nestGroup(name).rawString,
                                                           toIndex: index)
         saveConfig()
     }

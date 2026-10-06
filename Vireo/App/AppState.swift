@@ -304,6 +304,8 @@ final class AppState: ObservableObject {
             // run after EVERY pass: they finish owed server work the
             // just-completed mbsync run may have exposed.
             if !scopedPass {
+                let maintenance = Signposts.begin("after-sync maintenance")   // #13 attribution
+                defer { Signposts.end(maintenance) }
                 self.refreshContactsAfterSync()   // date-scoped top-up (full rescan at most daily)
                 self.reconcileSubscriptions()     // sidebar auto-matches server subscriptions (LSUB)
                 // Arm arrival notifications at the first full sync's settle point
@@ -329,6 +331,8 @@ final class AppState: ObservableObject {
                     }
                 }
             }
+            let reconciles = Signposts.begin("after-sync reconciles")   // #13 attribution
+            defer { Signposts.end(reconciles) }
             await self.reconcileSpamRouting()    // retry spam moves that never reached the server
             await self.reconcileNotSpamRouting() // …and stranded not-spam rescues, the other direction
             await self.reconcileRestoreRouting() // …and undone deletes still stuck in Trash
@@ -376,28 +380,36 @@ final class AppState: ObservableObject {
         requestScopedSync: { [weak self] account in self?.syncEngine.syncScoped(account: account) },
         requestFullSync: { [weak self] in self?.syncEngine.refresh() }))
 
-    @Published var inboxVersion = 0   // bump → message list reloads (triage OR new mail)
-    @Published var mailArrived = 0    // bump ONLY when sync indexes new mail — lets the list
-                                      // tell "new mail" (whole re-query) from "you triaged"
-                                      // (reconcile just the touched threads). See indexNewMail.
+    /// The list signals — `inboxVersion` (bump → message list reloads, triage
+    /// OR new mail) and `mailArrived` (bump ONLY when sync indexes new mail, so
+    /// the list tells "new mail" from "you triaged") — live on their own
+    /// object (#13): a per-sync bump re-renders the three views that read
+    /// them, not every AppState observer. These are plain forwarders, NOT
+    /// published here; views observe `mailTicker`.
+    let mailTicker = MailTicker()
+    var inboxVersion: Int {
+        get { mailTicker.inboxVersion }
+        set { mailTicker.inboxVersion = newValue }
+    }
+    var mailArrived: Int {
+        get { mailTicker.mailArrived }
+        set { mailTicker.mailArrived = newValue }
+    }
 
-    // Selection / navigation. sidebarSelection is a stable id string
-    // ("inbox"/"unread"/… or an account address) → mapped to a query. Persisted,
-    // so the selected account/folder/nest survives a relaunch (a stale id — a
-    // deleted folder or nest — falls back to inbox via query(forSidebarID:)).
+    // Selection / navigation. sidebarSelection is a typed route (SidebarRoute:
+    // a built-in, an account, a folder, a nest …) → mapped to a query. Persisted
+    // as the route's wire string (same key, same strings as the String? era), so
+    // the selected account/folder/nest survives a relaunch (a stale id — a
+    // deleted folder or nest — falls back to inbox via query(for:)).
     // Selecting a saved search loads its definition into the search bar
     // (Datadog "current view" model); leaving one clears the bar.
-    @Published var sidebarSelection: String? = {
-        let stored = AppDefaults.store.string(forKey: "sidebarSelection") ?? "inbox"
-        // 0.0.53 rename: a store that was sitting in the nest when it was
-        // still called "purgatory" relaunches into the same nest, not inbox.
-        return stored == "purgatory" ? "fallen" : stored
-    }() {
+    @Published var sidebarSelection: SidebarRoute? =
+        SidebarRoute.restored(from: AppDefaults.store.string(forKey: "sidebarSelection")) {
         didSet {
-            AppDefaults.store.set(sidebarSelection, forKey: "sidebarSelection")
+            AppDefaults.store.set(sidebarSelection?.rawString, forKey: "sidebarSelection")
             guard oldValue != sidebarSelection else { return }
-            if let sel = sidebarSelection, sel.hasPrefix("saved:"),
-               let saved = savedSearches.first(where: { $0.id == sel }) {
+            if let sel = sidebarSelection,
+               let saved = savedSearches.first(where: { $0.route == sel }) {
                 loadSavedSearch(saved)
             } else if activeSavedSearch != nil {
                 activeSavedSearch = nil
@@ -533,6 +545,10 @@ final class AppState: ObservableObject {
     /// message-list load commits — see `dismissLaunchOverlayWhenReady()`.
     @Published var showLaunchOverlay = true
     private let launchedAt = Date()
+    /// Launch work the first paint doesn't need waits here until the first
+    /// list page is on screen (#24) — see `FirstPaintGate`. Not published:
+    /// nothing renders from it.
+    let firstPaintGate: FirstPaintGate
     private var launchOverlayShownAt: Date?
     private var launchOverlayReadySignaled = false
 
@@ -555,6 +571,7 @@ final class AppState: ObservableObject {
     func dismissLaunchOverlayWhenReady() {
         guard !launchOverlayReadySignaled else { return }
         launchOverlayReadySignaled = true
+        openFirstPaintGate()
         let minShow: TimeInterval = 2.4   // full draw (1.6s) + a hold beat; tune here
         let shownAt = launchOverlayShownAt ?? launchedAt
         let remaining = max(0, minShow - Date().timeIntervalSince(shownAt))
@@ -562,6 +579,18 @@ final class AppState: ObservableObject {
             try? await Task.sleep(nanoseconds: UInt64(remaining * 1_000_000_000))
             showLaunchOverlay = false
         }
+    }
+
+    /// The first list page is committed — or the splash stopped waiting (no
+    /// accounts, the hard timeout): open the first-paint gate once that frame
+    /// is on screen, and log when, so a launch reads in one line.
+    private func openFirstPaintGate() {
+        guard !firstPaintGate.isOpen else { return }
+        firstPaintGate.onOpen = { held in
+            DebugLog.info(LaunchLog.firstPaint(atMs: LaunchLog.millisecondsSinceProcessStart(),
+                                               heldTasks: held))
+        }
+        firstPaintGate.openAfterNextFrame()
     }
 
     /// Compose/draft state (open panel draft, minimized pills, windowed
@@ -623,9 +652,10 @@ final class AppState: ObservableObject {
             bumpInboxVersion: { [weak self] in self?.inboxVersion += 1 },
             refreshMail: { [weak self] in self?.refreshMail() },
             refreshUnreadCounts: { [weak self] in self?.refreshUnreadCounts() },
+            // FolderStore speaks folder ids (the route wire form) — decode at the boundary.
             remapSelection: { [weak self] from, to in
-                guard let self, self.sidebarSelection == from else { return }
-                self.sidebarSelection = to ?? "inbox"
+                guard let self, self.sidebarSelection?.rawString == from else { return }
+                self.sidebarSelection = to.flatMap(SidebarRoute.init(rawString:)) ?? .inbox
             },
             publishPurge: { [weak self] ids, reason in
                 self?.mailEvents.send(.purged(messageIDs: ids, reason: reason, source: .user))
@@ -808,14 +838,16 @@ final class AppState: ObservableObject {
     // Optional local-LLM assistant. Off by default; the spam baseline works
     // without it. When enabled, an LLMClassifier joins the spam pipeline and every
     // call is recorded to `llmActivity` (the auditable Assistant view).
-    @Published var llm: LLMConfig = ConfigFile.load().llm ?? .default {
+    /// Seeded in `init` from the one launch read of config.json (#24).
+    @Published var llm: LLMConfig {
         didSet { saveConfig(); rebuildSpamFilter() }
     }
     let llmActivity = LLMActivityLog()
     // The MCP server (agents connect to Vireo) — opt-in, loopback-only. The
     // config drives the listener directly: toggling in Settings (or the JSON
     // editor) starts/stops it live.
-    @Published var mcpConfig: MCPConfig = ConfigFile.load().mcp ?? .default {
+    /// Seeded in `init` from the one launch read of config.json (#24).
+    @Published var mcpConfig: MCPConfig {
         didSet {
             guard mcpConfig != oldValue else { return }
             saveConfig()
@@ -828,7 +860,8 @@ final class AppState: ObservableObject {
     /// Crash/error reporting opt-in (config.json `diagnostics`). Off by default;
     /// toggling in Settings ▸ Diagnostics starts/stops the reporter live. Telemetry
     /// also starts once at launch (VireoApp.init) for a user who already opted in.
-    @Published var diagnostics: DiagnosticsConfig = ConfigFile.load().diagnostics ?? .default {
+    /// Seeded in `init` from the one launch read of config.json (#24).
+    @Published var diagnostics: DiagnosticsConfig {
         didSet {
             guard diagnostics != oldValue else { return }
             saveConfig()
@@ -844,7 +877,7 @@ final class AppState: ObservableObject {
         Telemetry.invasiveContextProvider = { [weak self] in
             guard let self else { return [:] }
             return [
-                "view": self.sidebarSelection ?? "none",
+                "view": self.sidebarSelection?.rawString ?? "none",
                 "query": self.effectiveQuery.string,
                 "sync": String(describing: self.syncEngine.status),
                 "background_work": self.syncActivity.backgroundWork ?? "none",
@@ -955,7 +988,19 @@ final class AppState: ObservableObject {
     /// the reader banner's pop-out landing on that message's review detail.
     @Published var requestedAssistantPane: AssistantPaneRequest? = nil
 
-    init() {
+    /// `firstPaintGate`: injectable so the perf tier can build an owner-shaped
+    /// AppState (launch work held) inside the test host, where the default
+    /// gate is open.
+    init(firstPaintGate: FirstPaintGate? = nil) {
+        self.firstPaintGate = firstPaintGate ?? .forCurrentLaunch()
+        // ONE read of config.json for the whole launch (#24). The three
+        // published settings below used to self-initialize with their own
+        // `ConfigFile.load()` each, and `loadConfig` read it a fourth time —
+        // four whole-file reads + decodes on main before the first frame.
+        let launchConfig = ConfigFile.load()
+        _llm = Published(initialValue: launchConfig.llm ?? .default)
+        _mcpConfig = Published(initialValue: launchConfig.mcp ?? .default)
+        _diagnostics = Published(initialValue: launchConfig.diagnostics ?? .default)
         // Debounce live typing into the query layer. Synchronous didSet hook:
         // programmatic setters rely on schedule-then-commitSearchTextNow ordering.
         searchField.onChange = { [weak self] text in self?.scheduleSearchDebounce(for: text) }
@@ -966,7 +1011,11 @@ final class AppState: ObservableObject {
         // A clean install has no notmuch config, so the very first list query (and every
         // command after) would fail until a sync wrote one. Ensure it up front.
         BundledTools.ensureNotmuchConfig()
-        loadConfig(); loadContacts(); rebuildSpamFilter()   // folder order/hidden load in FolderStore.init
+        loadConfig(launchConfig); rebuildSpamFilter()   // folder order/hidden load in FolderStore.init
+        // The contacts warm start (cache decode, a ~20k-row merge and its
+        // publish, the address book) feeds autocomplete and screening, not
+        // the first page — it waits for the first paint (#24).
+        self.firstPaintGate.whenOpen { [weak self] in self?.loadContacts() }
         subscribeToMailEvents()
 
         // Launch lands on the unified view, not the persisted selection (Matt's
@@ -975,8 +1024,8 @@ final class AppState: ObservableObject {
         // Mid-session persistence stays — the didSet still writes, so in-app
         // navigation state survives everything short of a relaunch.
         sidebarSelection = accounts.count > 1
-            ? "gfolder:\(CommonFolder.inbox.rawValue):\(Self.allAccountsName)"
-            : "inbox"
+            ? .groupFolder(.inbox, group: Self.allAccountsName)
+            : .inbox
 
         // First-run wizard: fresh installs (no accounts, never completed) get the
         // guided setup. Existing users are backfilled so the wizard never appears
@@ -991,8 +1040,11 @@ final class AppState: ObservableObject {
         // Build the label index once at launch. The steady-state trigger is a
         // CHANGED reindex, and a quiet startup reports none — without this the
         // list would show no label pills until the next message arrived.
-        // Background lane, so it never delays the first paint.
-        if !accounts.isEmpty { membershipIndex.refresh() }
+        // Background lane — and held until the first page is on screen (#24):
+        // its main-actor fold and publish re-render every row's pills.
+        if !accounts.isEmpty {
+            self.firstPaintGate.whenOpen { [weak self] in self?.membershipIndex.refresh() }
+        }
 
         // Launch-splash fallbacks: with no accounts there's no list load to wait for,
         // and the hard timeout keeps a hung first query from stranding the overlay.
@@ -1158,9 +1210,13 @@ final class AppState: ObservableObject {
 
     // MARK: - Config
 
-    func loadConfig() {
-        let existed = FileManager.default.fileExists(atPath: ConfigFile.url.path)
-        let cfg = ConfigFile.load()
+    /// `preloaded`: the launch's single config read (init passes it); nil
+    /// reads config.json now.
+    // main-actor I/O: launch config read — first paint needs accounts; ordered behind pending saves.
+    func loadConfig(_ preloaded: MailConfig? = nil) {
+        let configURL = ConfigFile.url
+        let existed = StoreWriter.shared.readSynchronously { FileManager.default.fileExists(atPath: configURL.path) }
+        let cfg = preloaded ?? ConfigFile.load()
         let hadBuiltinServer = cfg.servers.contains { MailServer.isBuiltinName($0.name) }
         servers = cfg.servers.filter { !MailServer.isBuiltinName($0.name) }   // iCloud/Yahoo/AOL are implicit built-ins
         accounts = cfg.accounts
@@ -1218,26 +1274,37 @@ final class AppState: ObservableObject {
         // A restored nest selection must re-activate: the property initializer
         // (UserDefaults) doesn't fire didSet, and the nests weren't loaded yet
         // anyway. A selection stored by a pre-uuid Vireo is name-keyed
-        // ("saved:<Name>") — remap it onto the nest's uuid id (the
+        // (`.saved(<Name>)`) — remap it onto the nest's uuid route (the
         // purgatory→fallen shape). A nest that no longer exists falls back to
         // the inbox.
-        if let sel = sidebarSelection, sel.hasPrefix("saved:") {
-            let legacyName = String(sel.dropFirst("saved:".count))
-            if let saved = savedSearches.first(where: { $0.id == sel })
-                ?? savedSearches.first(where: { $0.name == legacyName }) {
-                if sidebarSelection != saved.id {
-                    sidebarSelection = saved.id   // didSet re-persists + loads the nest
+        if let sel = sidebarSelection, case .saved = sel {
+            if let saved = sel.resolvedNest(in: savedSearches) {
+                if sidebarSelection != saved.route {
+                    sidebarSelection = saved.route   // didSet re-persists + loads the nest
                 } else {
                     loadSavedSearch(saved)   // equal value: didSet won't fire — activate directly
                 }
             } else {
-                sidebarSelection = "inbox"
+                sidebarSelection = .inbox
             }
         }
         // mcpConfig self-initialized from disk (like `llm`); the listener still
-        // needs a kick — property init can't touch self.
-        applyMCPServerState()
+        // needs a kick — property init can't touch self. Only the store's owner
+        // binds it: the XCTest host loaded the developer's REAL config and would
+        // otherwise grab their MCP port beside the running app (LaunchPlan).
+        // Bound once the first page is on screen (#24): the bind (and, with
+        // auth on, a Keychain read for the token) is not first-paint work.
+        if LaunchPlan.current.startsMCPListener {
+            firstPaintGate.whenOpen { [weak self] in self?.bindMCPListenerAtLaunch() }
+        }
         installInvasiveContextProvider()
+    }
+
+    /// The launch-time listener kick, run when the first-paint gate opens.
+    /// A Settings change while the gate was closed may already have bound
+    /// it — then the current config IS the previous one, and nothing rebinds.
+    private func bindMCPListenerAtLaunch() {
+        applyMCPServerState(previous: mcpServer.isRunning ? mcpConfig : nil)
     }
 
     private var currentConfig: MailConfig {
@@ -1474,11 +1541,22 @@ final class AppState: ObservableObject {
         // the integration suite redirects the maildir/support roots to temp dirs
         // (MbsyncConfig.maildirRootOverride et al.), and a live sync racing those
         // overrides would cross wires between the real store and the fixture.
-        if ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] != nil { return }
+        // The decision lives on LaunchPlan (test host → nothing starts).
+        guard LaunchPlan.current.startsBackgroundWork else { return }
         // `--smoke` boots the real app to introspect its menus/windows, then exits in
         // ~2s (see SmokeTest). It must NOT sync the user's live accounts underneath.
         if SmokeTest.isActive { return }
         autoSyncStarted = true
+        // Sync, IDLE, the timers and the catch-up passes all wait for the
+        // first list page (#24): they started from this `.task` — before the
+        // list's first query — and the first sync's 24 mbsync channels and
+        // IDLE connects ran alongside the first render.
+        firstPaintGate.whenOpen { [weak self] in self?.startBackgroundLaunchWork() }
+    }
+
+    /// The launch orchestration `startAutoSync` arms, run when the first
+    /// page is on screen.
+    private func startBackgroundLaunchWork() {
         dockBadge.start()               // unread count on the Dock icon (Settings ▸ Notifications)
         restoreDrafts()                 // bring back any drafts left from last session
         syncEngine.refresh()            // first sync as soon as the client opens
@@ -1586,9 +1664,13 @@ final class AppState: ObservableObject {
                                                     userInfo: ["draftID": draft.id, "empty": true])
                     return
                 }
-                let ok = self?.draftStore.save(draft) ?? false
-                NotificationCenter.default.post(name: .composeDraftDidSave, object: nil,
-                                                userInfo: ["draftID": draft.id, "success": ok, "date": Date()])
+                // The write lands on the store writer's queue (#21); the
+                // caption updates when it has actually succeeded or failed.
+                let id = draft.id
+                self?.draftStore.save(draft) { ok in
+                    NotificationCenter.default.post(name: .composeDraftDidSave, object: nil,
+                                                    userInfo: ["draftID": id, "success": ok, "date": Date()])
+                }
             }
     }
 
@@ -1645,6 +1727,7 @@ final class AppState: ObservableObject {
         // fails or races, gating on `changed` left the stale inbox row until the
         // next NEW mail arrived — half an hour, in the 2026-07-22 field find.
         // Idempotent + indexed, so the steady-state pass is a cheap no-op.
+        let hygiene = Signposts.begin("index hygiene + adoption")   // #13 attribution
         let retagged = await retagAfterIndex()   // inbox hygiene + spam mirror + bogofilter (all fast)
         // Inbox adoption (the hygiene strip's symmetric half): a fresh file
         // joining an ALREADY-INDEXED message gets no `new.tags`, so a known
@@ -1653,6 +1736,7 @@ final class AppState: ObservableObject {
         // move coming home — re-gains `inbox` (+`unread`) here. Runs after
         // hygiene, watermarked, cheap no-op steady-state.
         let adopted = await inboxAdoption.reconcile()
+        Signposts.end(hygiene)
         // Label pills for the list (0.0.74). Hooked to the INDEX, not to a
         // successful sync: folder membership changes when notmuch reindexes,
         // and hanging this off afterSync meant an account that couldn't reach
@@ -1671,8 +1755,10 @@ final class AppState: ObservableObject {
             // its own tag writes, never by a model, a webhook, or a backlog.
             await sweepWorkflows()
             await notmuch.clearThreadCache()
+            let publish = Signposts.begin("index publish")
             mailArrived += 1              // new mail → the list does a full re-query (not a scoped reconcile)
             inboxVersion += 1              // surface new mail NOW — never blocked on the LLM
+            Signposts.end(publish)
         } else if retagged || adopted {
             // Quiet reindex but hygiene corrected tags (e.g. an externally-moved
             // message dropped out of the inbox) — the list must re-query to show it.
@@ -1727,8 +1813,12 @@ final class AppState: ObservableObject {
         // the list already shows the mail; verdict badges fill in when it finishes.
         // Runs even on a quiet pass (cheap no-op when nothing is unreviewed) so a pass
         // halted by a model outage retries on the next sync tick, as documented there.
-        // Self-guards against overlap + an unreachable model.
-        Task { await self.assistant.catchUpAssistant() }
+        // Self-guards against overlap + an unreachable model. The one-time heals of
+        // stored results follow it, so this sync's new mail is classified first.
+        Task {
+            await self.assistant.catchUpAssistant()
+            await self.assistant.healStoredResultsIfNeeded()
+        }
         // Human/automated screening (the tags behind `is:human`) also runs detached —
         // the first pass backfills the whole index (tens of thousands of header reads),
         // and even steady-state it must never delay new mail appearing. Runs on quiet
@@ -1952,7 +2042,7 @@ final class AppState: ObservableObject {
 
     func deleteGroup(_ name: String) {
         groups.removeAll { $0.name == name }   // members fall back to top level
-        if sidebarSelection == "group:\(name)" { sidebarSelection = "inbox" }
+        if sidebarSelection == .group(name) { sidebarSelection = .inbox }
         saveConfig()
     }
 
@@ -1962,7 +2052,7 @@ final class AppState: ObservableObject {
               !groups.contains(where: { $0.name == trimmed }),
               let i = groups.firstIndex(where: { $0.name == oldName }) else { return }
         groups[i].name = trimmed
-        if sidebarSelection == "group:\(oldName)" { sidebarSelection = "group:\(trimmed)" }
+        if sidebarSelection == .group(oldName) { sidebarSelection = .group(trimmed) }
         saveConfig()
     }
 
@@ -1975,13 +2065,14 @@ final class AppState: ObservableObject {
     func deleteAccount(_ address: String) {
         guard let account = accounts.first(where: { $0.id == address }) else { return }
         Keychain.delete(account: account.username, service: account.keychainService)
-        try? FileManager.default.removeItem(at: MbsyncConfig.tokenURL(for: account))   // its plaintext credential file
+        // main-actor I/O: one unlink, and the plaintext credential must be gone before this returns.
+        try? FileManager.default.removeItem(at: MbsyncConfig.tokenURL(for: account))
         outbox.clearPasswordCache(username: account.username)
         let maildirPath = "\(MbsyncConfig.maildirRoot)/\(account.maildir)"
         let vaultPrefix = "\(MbsyncConfig.maildirRoot)/\(VaultKeeper.vaultDirName)/\(account.maildir)/"
         for i in groups.indices { groups[i].accounts.removeAll { $0 == address } }
         accounts.removeAll { $0.id == address }
-        if sidebarSelection == address { sidebarSelection = "inbox" }
+        if sidebarSelection == .account(address) { sidebarSelection = .inbox }
         saveConfig()
         // Delete downloaded mail and reindex so its messages leave the list.
         Task {
@@ -1993,13 +2084,16 @@ final class AppState: ObservableObject {
             if !ids.isEmpty {
                 self.mailEvents.send(.purged(messageIDs: ids, reason: "account “\(account.address)” deleted", source: .user))
             }
-            if let vaultPaths = try? await self.vaultStore.deleteVaultRows(vaultPathPrefix: vaultPrefix) {
-                for path in vaultPaths { try? FileManager.default.removeItem(atPath: path) }
-            }
+            let vaultPaths = (try? await self.vaultStore.deleteVaultRows(vaultPathPrefix: vaultPrefix)) ?? []
             // The account is gone for good — no tombstone can ever be honored
             // for these ids again, so drop them rather than let them linger.
             if !ids.isEmpty { try? await self.vaultStore.dropTombstones(ids) }
-            try? FileManager.default.removeItem(atPath: maildirPath)
+            // A whole account's mail — tens of thousands of files — so the
+            // unlinks run off main (#21); the reindex below waits for them.
+            await Task.detached(priority: .utility) {
+                for path in vaultPaths { try? FileManager.default.removeItem(atPath: path) }
+                try? FileManager.default.removeItem(atPath: maildirPath)
+            }.value
             try? await sync.reindex()
             inboxVersion += 1
         }
@@ -2073,9 +2167,9 @@ final class AppState: ObservableObject {
     /// Map the current sidebar selection to a notmuch query.
     var selectedQuery: NotmuchQuery { queryBuilder.selectedQuery }
 
-    /// Map any sidebar item id to its notmuch query (so actions can target a
+    /// Map any sidebar route to its notmuch query (so actions can target a
     /// right-clicked row, not just the active selection).
-    func query(forSidebarID id: String?) -> NotmuchQuery { queryBuilder.query(forSidebarID: id) }
+    func query(for route: SidebarRoute?) -> NotmuchQuery { queryBuilder.query(for: route) }
 
     /// True when a sidebar selection shows spam mail: the smart Spam view, an
     /// account's junk-ROLE folder ([Gmail]/Spam, Junk, …), or a group's common
@@ -2083,8 +2177,8 @@ final class AppState: ObservableObject {
     /// offered in EVERY spam context, not just the smart view (field find
     /// 2026-07-15: in the Gmail account's Spam FOLDER the menu offered "Mark as
     /// Spam" instead, and rescuing was impossible from there).
-    func isSpamContext(_ id: String?) -> Bool {
-        QueryBuilder.isSpamContext(id, junkPaths: junkFolderPaths())
+    func isSpamContext(_ route: SidebarRoute?) -> Bool {
+        QueryBuilder.isSpamContext(route, junkPaths: junkFolderPaths())
     }
 
     /// True when a sidebar selection shows trashed mail: an account's trash-ROLE
@@ -2093,15 +2187,15 @@ final class AppState: ObservableObject {
     /// instead of Trash — trashing what's already in the Trash is meaningless,
     /// and this catches EXTERNALLY-trashed mail too (moved there by another
     /// client, so it carries no local `deleted` tag for `isTrashed` to see).
-    func isTrashContext(_ id: String?) -> Bool {
-        QueryBuilder.isTrashContext(id, trashPaths: trashFolderPaths())
+    func isTrashContext(_ route: SidebarRoute?) -> Bool {
+        QueryBuilder.isTrashContext(route, trashPaths: trashFolderPaths())
     }
 
     /// Mark every unread message under a sidebar item read, in a single notmuch pass —
     /// independent of how many rows the message list has loaded (so it clears the
     /// whole badge, not just the visible page).
-    func markAllRead(sidebarID: String) {
-        markRead(matching: query(forSidebarID: sidebarID).and(.tag("unread")), label: sidebarID)
+    func markAllRead(route: SidebarRoute) {
+        markRead(matching: query(for: route).and(.tag("unread")), label: route.rawString)
     }
 
     /// Mark the inbox(es) of the given accounts read — matches what the account/group
@@ -2312,7 +2406,7 @@ final class AppState: ObservableObject {
                                text: searchText, groupOps: searchGroupOps)
         savedSearches.append(nest)
         saveConfig()
-        sidebarSelection = nest.id   // didSet loads it back as active
+        sidebarSelection = nest.route   // didSet loads it back as active
         refreshUnreadCounts()
         return true
     }
@@ -2321,7 +2415,7 @@ final class AppState: ObservableObject {
         guard let nest = savedSearches.first(where: { $0.name == name }) else { return }
         savedSearches.removeAll { $0.uuid == nest.uuid }
         if activeSavedSearch == nest.uuid { activeSavedSearch = nil; clearSearch() }
-        if sidebarSelection == nest.id { sidebarSelection = "inbox" }
+        if sidebarSelection == nest.route { sidebarSelection = .inbox }
         saveConfig()
     }
 
@@ -2479,7 +2573,7 @@ final class AppState: ObservableObject {
     /// search — the same view the rule watches.
     func revealSearch(_ query: String) {
         clearSearch()
-        sidebarSelection = "all"
+        sidebarSelection = .all
         searchText = query
         commitSearchTextNow()
     }
@@ -3402,6 +3496,12 @@ final class AppState: ObservableObject {
     /// strip (clearFreshArrivalMarkers) clears `vireo::fresh` only up to here,
     /// so an arrival landing mid-tick keeps its marker for the next window.
     var workflowLastArrivalRev: Int?
+    /// Messages the FULL arrival pass acted on since the last strip. Their
+    /// own actions (a tag, an llm-gated tag, a move) re-stamp lastmod ABOVE
+    /// `workflowLastArrivalRev`, so the revision bound alone left exactly the
+    /// processed arrivals marked — and one retag later they read as arrivals
+    /// to every workflow that had not seen them. The strip clears these by id.
+    var workflowProcessedSinceStrip: Set<String> = []
     /// A workflow tick arrived while a pass was running — re-run when it ends.
     var workflowRerunRequested = false
     /// The revision where "new mail" begins for arrival notifications. `nil`
@@ -3576,10 +3676,10 @@ final class AppState: ObservableObject {
     func advanceSelection(pastThreadID id: String) { selection.advanceSelection(pastThreadID: id) }
     /// Open a message from the Assistant view: select it (the reader loads it) and
     /// scroll the list to it. Pass `in:` to first switch the sidebar to the mailbox
-    /// that holds the message (e.g. "spam" for one that's already been moved), so it
+    /// that holds the message (e.g. `.spam` for one that's already been moved), so it
     /// actually appears in the list to be highlighted — just like inbox reveals.
-    func revealMessage(_ id: String, in sidebarID: String? = nil) {
-        if let sidebarID, sidebarSelection != sidebarID { sidebarSelection = sidebarID }
+    func revealMessage(_ id: String, in route: SidebarRoute? = nil) {
+        if let route, sidebarSelection != route { sidebarSelection = route }
         selectThread(id)   // clears any sub-message focus + selects the thread
         selection.revealTick += 1
     }
@@ -3861,11 +3961,11 @@ final class AppState: ObservableObject {
                        isFlagged: effectiveIsFlagged(m),
                        isDraft: m.isDraft,
                        inSpamContext: isSpamContext(sidebarSelection),
-                       inSnoozedContext: sidebarSelection == "snoozed",
+                       inSnoozedContext: sidebarSelection == .snoozed,
                        // Message state OR view context: a Trash-folder view shows
                        // externally-trashed mail with no local `deleted` tag.
                        isTrashed: m.isTrashed || isTrashContext(sidebarSelection),
-                       isFallen: m.tags.contains(FallenEngine.fallenTag) || sidebarSelection == "fallen",
+                       isFallen: m.tags.contains(FallenEngine.fallenTag) || sidebarSelection == .fallen,
                        scope: scope,
                        hasKnownSubscription: sub != nil,
                        isUnsubscribed: sub?.unsubscribed == true,
@@ -3896,13 +3996,15 @@ final class AppState: ObservableObject {
     /// selection genuinely may span accounts and the menu falls back to
     /// per-account submenus.
     var accountMaildirInContext: String? {
-        guard let sel = sidebarSelection else { return nil }
-        if let account = accounts.first(where: { $0.id == sel }) { return account.maildir }
-        for prefix in ["folder:", "vfolder:"] where sel.hasPrefix(prefix) {
-            let maildir = String(sel.dropFirst(prefix.count).prefix { $0 != "/" })
-            if accounts.contains(where: { $0.maildir == maildir }) { return maildir }
+        switch sidebarSelection {
+        case .account(let id)?:
+            return accounts.first(where: { $0.id == id })?.maildir
+        case .folder?, .vfolder?:
+            let maildir = sidebarSelection?.folderMaildir
+            return accounts.contains(where: { $0.maildir == maildir }) ? maildir : nil
+        default:
+            return nil
         }
-        return nil
     }
 
     /// The custom folders that could serve as labels for a message, resolved
@@ -3927,9 +4029,9 @@ final class AppState: ObservableObject {
                        isFlagged: t.isFlagged,
                        isDraft: t.isDraftOnly,
                        inSpamContext: isSpamContext(sidebarSelection),
-                       inSnoozedContext: sidebarSelection == "snoozed",
+                       inSnoozedContext: sidebarSelection == .snoozed,
                        isTrashed: t.tags.contains("deleted") || isTrashContext(sidebarSelection),
-                       isFallen: t.tags.contains(FallenEngine.fallenTag) || sidebarSelection == "fallen",
+                       isFallen: t.tags.contains(FallenEngine.fallenTag) || sidebarSelection == .fallen,
                        scope: .thread,
                        count: count,
                        hasKnownSubscription: sub != nil,
@@ -4069,7 +4171,11 @@ final class AppState: ObservableObject {
             let panel = NSSavePanel()
             panel.nameFieldStringValue = att.filename
             guard panel.runModal() == .OK, let url = panel.url else { return }
-            try? data.write(to: url)
+            await Task.detached(priority: .userInitiated) {   // off main (#21): attachments run to MBs
+                do { try data.write(to: url) } catch {
+                    DebugLog.log("save attachment failed: \(error.localizedDescription)")
+                }
+            }.value
         }
     }
 
@@ -4088,11 +4194,11 @@ final class AppState: ObservableObject {
             // message turns `…:2,` into `…:2,S`), so a ParsedMessage's filenames can
             // be dead by the time the user exports. Filter by existence, then always
             // fall back to a fresh notmuch lookup before giving up.
-            var paths = knownFiles.filter { FileManager.default.fileExists(atPath: $0) }
+            var paths = await Self.existingFiles(knownFiles)
             if paths.isEmpty {
-                paths = (try? await notmuch.files(matching: NotmuchClient.idTerm(messageID))) ?? []
+                paths = await Self.existingFiles((try? await notmuch.files(matching: NotmuchClient.idTerm(messageID))) ?? [])
             }
-            guard let source = paths.first(where: { FileManager.default.fileExists(atPath: $0) }) else {
+            guard let source = paths.first else {
                 DebugLog.log("export .eml: no maildir file for id=\(messageID)")
                 let alert = NSAlert()
                 alert.messageText = "Couldn't export this message"
@@ -4105,9 +4211,19 @@ final class AppState: ObservableObject {
             panel.nameFieldStringValue = Self.emlFilename(for: subject)
             if let eml = UTType(filenameExtension: "eml") { panel.allowedContentTypes = [eml] }
             guard panel.runModal() == .OK, let url = panel.url else { return }
-            do { try Data(contentsOf: URL(fileURLWithPath: source)).write(to: url) }
-            catch { DebugLog.log("export .eml failed: \(error.localizedDescription)") }
+            await Task.detached(priority: .userInitiated) {   // off main (#21)
+                do { try Data(contentsOf: URL(fileURLWithPath: source)).write(to: url) }
+                catch { DebugLog.log("export .eml failed: \(error.localizedDescription)") }
+            }.value
         }
+    }
+
+    /// The paths that still exist, stat'ed off main (#21).
+    nonisolated static func existingFiles(_ paths: [String]) async -> [String] {
+        guard !paths.isEmpty else { return [] }
+        return await Task.detached(priority: .userInitiated) {
+            paths.filter { FileManager.default.fileExists(atPath: $0) }
+        }.value
     }
 
     /// Export the current selection (File ▸ Save As…): the sub-message singled
@@ -4142,8 +4258,11 @@ final class AppState: ObservableObject {
     /// resolves (not yet synced, or the file was removed).
     func rawSource(forMessageID id: String) async -> RawMessageSource.Content? {
         let paths = (try? await notmuch.files(matching: NotmuchClient.unexcludedSelector(forMessageID: id))) ?? []
-        guard let path = paths.first(where: { FileManager.default.fileExists(atPath: $0) }) else { return nil }
-        return RawMessageSource.load(path: path)
+        // Stat + read the whole message file off main (#21) — it can be MBs.
+        return await Task.detached(priority: .userInitiated) { () -> RawMessageSource.Content? in
+            guard let path = paths.first(where: { FileManager.default.fileExists(atPath: $0) }) else { return nil }
+            return RawMessageSource.load(path: path)
+        }.value
     }
 
     // MARK: - Compose
@@ -4708,11 +4827,11 @@ final class AppState: ObservableObject {
         Task {
             guard let paths = try? await notmuch.files(matching: NotmuchClient.idTerm(mid), lane: lane),
                   !paths.isEmpty else { return }
-            var maildirCopies = false
-            for p in paths where p.hasPrefix("\(MbsyncConfig.maildirRoot)/") {
-                maildirCopies = true
-                try? FileManager.default.removeItem(atPath: p)
-            }
+            let doomed = paths.filter { $0.hasPrefix("\(MbsyncConfig.maildirRoot)/") }
+            let maildirCopies = !doomed.isEmpty
+            await Task.detached(priority: .utility) {   // off main (#21)
+                for p in doomed { try? FileManager.default.removeItem(atPath: p) }
+            }.value
             // The index knew these files — whether we just removed them or a
             // sync already renamed/moved them from under us, the index is
             // stale either way: reindex unconditionally, or the ghost keeps

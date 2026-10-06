@@ -9,7 +9,9 @@ final class SidebarScopeTests: XCTestCase {
     private let groups: Set<String> = ["All Accounts", "Family"]
 
     private func scope(_ sel: String?) -> SidebarScope? {
-        SidebarScope.from(selection: sel, accountIDByMaildir: maildirs, groupNames: groups)
+        // Through the wire codec on purpose: these pin the persisted strings.
+        SidebarScope.from(selection: sel.flatMap(SidebarRoute.init(rawString:)),
+                          accountIDByMaildir: maildirs, groupNames: groups)
     }
 
     func testGroupInboxSelectionIsThatGroup() {

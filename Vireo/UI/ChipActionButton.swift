@@ -6,7 +6,7 @@ import AppKit
 /// better as icon + text than as a bare icon (a labeled action sitting beside
 /// icon-only siblings, a quiet secondary control that shouldn't visually
 /// compete with a `.borderedProminent` primary). Same shape as the reader's
-/// private `HoverChipButton` (`Features/Reader/ReaderView.swift`) — this is
+/// `HoverChipButton` (`Features/Reader/ReaderToolbarControls.swift`) — this is
 /// the promoted `UI/` version (STYLEGUIDE ▸ "need something that doesn't
 /// exist yet? spec it first"), used by the compose top bar's "Close" and the
 /// footer's demoted "Discard" (0.0.76). Named differently from the reader's

@@ -762,8 +762,7 @@ enum MCPTools {
         let orderedNests: [SavedSearch] = {
             var out: [SavedSearch] = []
             for id in mergedOrder {
-                if id.hasPrefix("nestgroup:") {
-                    let name = String(id.dropFirst("nestgroup:".count))
+                if let name = SidebarRoute(rawString: id)?.nestGroupName {
                     out += state.savedSearches.filter { $0.group == name }
                 } else if let nest = state.savedSearches.first(where: { $0.id == id }) {
                     out.append(nest)
@@ -1691,12 +1690,14 @@ enum MCPTools {
 
     /// Decode a workflow from a tools/call JSON object via the same tolerant
     /// Codable path config.json uses — one schema, one truth.
+    // main-actor I/O: in-memory JSON of one workflow — no file is touched.
     private static func decodeWorkflow(_ dict: [String: Any]) throws -> Workflow {
         let data = try JSONSerialization.data(withJSONObject: dict)
         do { return try JSONDecoder().decode(Workflow.self, from: data) }
         catch { throw MCPToolError("workflow does not decode: \(error)") }
     }
 
+    // main-actor I/O: in-memory JSON of one workflow — no file is touched.
     private static func encodedDictionary(_ workflow: Workflow) -> [String: Any] {
         guard let data = try? JSONEncoder().encode(workflow),
               let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return [:] }

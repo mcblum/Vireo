@@ -78,7 +78,7 @@ final class AbuseReportEngineTests: XCTestCase {
         let reportStore = store ?? AbuseReportStore()
         let captured = submissions!
         let engine = AbuseReportEngine(
-            notmuch: NotmuchClient(),
+            notmuch: FakeNotmuchIndex(),
             store: reportStore,
             hooks: .init(
                 accounts: { [account] in [account] },

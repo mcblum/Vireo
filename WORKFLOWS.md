@@ -135,7 +135,11 @@ v1 shipped ONE trigger; the enum exists so more slot in without migration.
   Consequences: mass retags of any origin can never impersonate arrivals;
   and an adoption re-inboxing a KNOWN message no longer fires
   `messageReceived` (it isn't new to the store — the spec's own words).
-  Nest notifications consume the same marker (NestNotifier).
+  Nest notifications consume the same marker (NestNotifier). The strip
+  clears markers up to the pass's revision AND, by id, every message the
+  pass acted on — a firing's own tag lands above that revision (0.0.87 CI
+  find: otherwise the handled arrival kept its marker and one later retag
+  read as an arrival to a newly enabled workflow).
 - **Two-phase since 0.0.57 (no-flash filing; whole-firing shape owner-ruled
   2026-08-03).** Phase one is the *visibility sweep*: the same arrival pass
   run inline inside the index tick BEFORE the `inboxVersion` bump, so a

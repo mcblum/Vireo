@@ -63,11 +63,12 @@ final class SenderKindStore: ObservableObject {
 
     private func save() {
         let slugs = rules.reduce(into: [String: String]()) { $0[$1.key] = $1.value.rawValue }
-        try? JSONEncoder().encode(slugs).write(to: storeURL)
+        StoreWriter.shared.write(slugs, to: storeURL)   // off main, in order (#21)
     }
 
+    // main-actor I/O: launch-only read of a small store, ordered behind pending writes.
     private func load() {
-        guard let data = try? Data(contentsOf: storeURL),
+        guard let data = StoreWriter.shared.readSynchronously(storeURL),
               let slugs = try? JSONDecoder().decode([String: String].self, from: data) else { return }
         rules = slugs.reduce(into: [:]) { dict, pair in
             if let k = MailKind(rawValue: pair.value), k.nestable { dict[pair.key] = k }

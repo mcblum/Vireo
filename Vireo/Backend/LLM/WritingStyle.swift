@@ -208,7 +208,7 @@ enum WritingStyleAnalyzer {
 @MainActor
 final class WritingStyleEngine: ObservableObject {
 
-    private let notmuch: NotmuchClient
+    private let notmuch: any NotmuchIndexing
     private let store: AssistStore
     private let config: () -> LLMConfig
     @Published private(set) var sketches: [String: WritingStyleSketch] = [:]
@@ -224,7 +224,7 @@ final class WritingStyleEngine: ObservableObject {
     nonisolated static let modelSampleCount = 8
     nonisolated static let modelSampleChars = 600
 
-    init(notmuch: NotmuchClient, store: AssistStore = AssistStore(),
+    init(notmuch: any NotmuchIndexing, store: AssistStore = AssistStore(),
          config: @escaping () -> LLMConfig = { .default }) {
         self.notmuch = notmuch
         self.store = store
@@ -345,6 +345,7 @@ final class WritingStyleEngine: ObservableObject {
     /// One-shot import from the short-lived `writing-style.json` cache (the
     /// pre-SQLite home, 2026-08-15 morning builds only) — read, migrate,
     /// remove.
+    // main-actor I/O: one failed open in practice — the file existed only in 2026-08-15 morning builds.
     private func importLegacyJSONIfPresent() {
         let url = BundledTools.supportDirectory.appendingPathComponent("writing-style.json")
         guard let data = try? Data(contentsOf: url),

@@ -15,22 +15,23 @@ enum SingleInstanceLock {
     private static var fd: Int32 = -1
     private(set) static var acquired = true
 
-    /// Try to own the mail store. Call FIRST in VireoApp.init, before anything
-    /// touches the maildir or index. The lock releases automatically when the
-    /// process exits (flock semantics) — no cleanup, no stale-lock problem.
+    /// Try to own the mail store. Called FIRST in `VireoLauncher.main`, before
+    /// anything touches the maildir, index, config or network — the launcher
+    /// turns the answer into a `LaunchPlan` and logs it (with the pid). The
+    /// lock releases automatically when the process exits (flock semantics) —
+    /// no cleanup, no stale-lock problem.
     @discardableResult
     static func acquire() -> Bool {
         let url = BundledTools.supportDirectory.appendingPathComponent(".vireo-instance.lock")
         fd = open(url.path, O_CREAT | O_RDWR, 0o644)
         guard fd >= 0 else { return true }   // can't even open → don't brick the app
         acquired = flock(fd, LOCK_EX | LOCK_NB) == 0
-        if !acquired { DebugLog.warn("launch: another Vireo owns this mail store — refusing to run") }
         return acquired
     }
 
-    /// Yield to the copy that owns the store — called from
-    /// applicationDidFinishLaunching (needs a live NSApp; VireoApp.init is too
-    /// early). If the owner is findable, FOCUS it and exit silently — standard
+    /// Yield to the copy that owns the store — the refused process's only work
+    /// (`RefusedLaunch`, from applicationDidFinishLaunching: it needs a live
+    /// NSApp). Nothing else has started by then. If the owner is findable, FOCUS it and exit silently — standard
     /// single-instance behavior, and what a notification click through
     /// LaunchServices should feel like (field case 2026-07-08: clicking a
     /// reminder banner launched the installed copy beside a running dev build
@@ -44,7 +45,7 @@ enum SingleInstanceLock {
             .runningApplications(withBundleIdentifier: Bundle.main.bundleIdentifier ?? "")
             .first(where: { $0 != me }) {
             owner.activate()
-            DebugLog.log("launch: yielded to the running Vireo (pid \(owner.processIdentifier))")
+            DebugLog.info(LaunchLog.yielded(to: owner.processIdentifier))
             NSApp.terminate(nil)
             return
         }
@@ -58,6 +59,7 @@ enum SingleInstanceLock {
         first if you meant to use this one.
         """
         alert.addButton(withTitle: "Quit")
+        NSApp.activate(ignoringOtherApps: true)   // a bare NSApplication; bring the alert forward
         alert.runModal()
         NSApp.terminate(nil)
     }

@@ -118,6 +118,35 @@ final class SummaryTruthTests: XCTestCase {
         XCTAssertFalse(LLMClassifier.summaryEchoesInstructions("Class tonight 8:30; arrive 10 min early"))
     }
 
+    // MARK: - The prompts' worked examples
+
+    /// The only figures a summary prompt may carry are its length budget. A
+    /// worked example with a value in it ("Energy bill $142.60 due July 28") is
+    /// a fact a model with nothing to report copies verbatim — and since 0.0.86
+    /// the grounding check then drops it, so the message got no summary at all.
+    func test_summaryPrompts_carryNoCopyableFigures() {
+        let budget: Set<String> = ["8", "12", "15", "20"]
+        for (name, prompt) in [("inline", LLMClassifier.summaryInstruction),
+                               ("summary-only", LLMClassifier.summarySystem),
+                               ("metadata", LLMClassifier.summaryRules)] {
+            let stray = LLMClassifier.figures(in: prompt).subtracting(budget)
+            XCTAssertTrue(stray.isEmpty, "the \(name) summary prompt states figures \(stray.sorted())")
+        }
+    }
+
+    func test_summaryInstruction_keepsTheAnalysisFirewall() {
+        let prompt = LLMClassifier.summaryInstruction
+        XCTAssertTrue(prompt.contains("The summary describes what the MESSAGE SAYS — never your analysis of it."))
+        XCTAssertTrue(prompt.contains(#"NOT "Mismatch; energy bill due <date>""#),
+                      "the counter-example that teaches the firewall stays")
+    }
+
+    func test_aPlaceholderReturnedAsTheSummaryIsDropped() {
+        XCTAssertNil(LLMClassifier.cleanSummary("Energy bill <amount> due <date>"))
+        XCTAssertTrue(LLMClassifier.summaryEchoesInstructions("Class tonight <time>; arrive early"))
+        XCTAssertFalse(LLMClassifier.summaryEchoesInstructions("Rate under 5% < last year's; renews Friday"))
+    }
+
     // MARK: - Figures must come from the message
 
     private func msg(_ snippet: String, subject: String = "Receipt") -> LLMClassifier.Extracted {

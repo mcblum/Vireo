@@ -80,9 +80,10 @@ remedy is the **numbered-cuts program** — engines extracted one responsibility
 a time on a single consistent pattern (SyncEngine #1, AssistantEngine #2,
 TriageEngine #3, FolderStore #4, SpamPipeline #5, OutboxEngine #6, ReminderEngine
 #7, ContactStore #8, UnreadCounter #9, UnsubscribeEngine #10, plus
-SearchFieldModel, SnippetStore, SelectionModel, and UndoModel — the last two
-carry the per-click message-selection churn and the undo stack/toast, so a click
-or a delete invalidates only their own observers). The rules that keep it spare:
+SearchFieldModel, SnippetStore, SelectionModel, UndoModel and MailTicker — the
+last three carry the per-click message-selection churn, the undo stack/toast,
+and the per-sync `inboxVersion`/`mailArrived` bumps, so a click, a delete or a
+finished sync invalidates only their own observers). The rules that keep it spare:
 
 1. **New subsystems start as engines, never as AppState methods.** Build a class
    in `Backend/` (or `App/` for UI-adjacent models) with a **hooks struct** for
@@ -205,7 +206,7 @@ Each interactive row MUST:
 **Use the shared components** rather than re-rolling this:
 
 - `HoverRow` (`UI/HoverRow.swift`) — list rows with optional trailing controls.
-- `SidebarRow` (`Features/Sidebar/SidebarView.swift`) — the sidebar's variant.
+- `SidebarRow` (`Features/Sidebar/SidebarRow.swift`) — the sidebar's variant.
 - `HoverIconButton` (`UI/HoverIconButton.swift`) — icon buttons (always a faint
   background so the hit box is clear; hover deepens it; pointer cursor).
 
@@ -219,11 +220,20 @@ feel, factor it into a shared component instead of copying the modifiers.
 instant scrolling regardless of row count.
 
 - **Every scrollable list MUST be backed by `NSTableView`** — never SwiftUI
-  `List` or `LazyVStack`. Two shared implementations, both in
-  `Features/MessageList/MessageListView.swift`:
+  `List` or `LazyVStack`. Two shared implementations, in
+  `Features/MessageList/ThreadTableView.swift` and `NativeList.swift`:
   - **`ThreadTableView`** — the message list. Fixed `rowHeight` (no per-row
     measurement), a flat row model rebuilt *only* when data changes (never on
     selection/scroll), native selection + keyboard. Built for 50k+ rows.
+    **A data change is spliced, never `reloadData()`'d** (#18,
+    `ThreadListRows.swift`): the new model is diffed against the old by row id
+    and applied as row removes/inserts plus in-place reloads of the rows whose
+    content changed. `reloadData()` tears down and re-hosts every visible
+    SwiftUI cell — 70–100 ms for 20 rows, the 300–850 ms `list: FULL rebuild`
+    stalls in the field — whatever the size of the change. A change too big
+    to splice (folder switch, re-sort) reconfigures the on-screen cells in
+    place instead. Badges, label pills and the read/flag/bell overlays reload
+    only the rows whose value moved.
   - **`NativeList<Item, Row>`** — the generic component for every other list
     (assistant activity log, subscriptions). Self-sizes rows to their hosted
     SwiftUI content (fine for small lists), reuses row views, renders full-width.

@@ -72,6 +72,10 @@ final class IdleEngine {
     /// Coalescing window: a burst of pushes (one message fanned into
     /// EXISTS+FETCH, or five arrivals in two seconds) = ONE sync request.
     private let debounce: TimeInterval
+    /// How the coalesce window waits out `debounce`. Production sleeps; tests
+    /// inject a window they close by hand, so "these rings fell in one
+    /// window" never depends on how loaded the host is.
+    private let coalesceWait: @MainActor (TimeInterval) async -> Void
     /// DONE + re-IDLE cadence. RFC 2177 lets servers drop an idle connection
     /// after 29 minutes; re-issuing every 25 keeps well inside that.
     private let reIdleInterval: TimeInterval
@@ -80,9 +84,13 @@ final class IdleEngine {
     private var observers: [NSObjectProtocol] = []
     private(set) var isRunning = false
 
-    init(hooks: Hooks, debounce: TimeInterval = 3, reIdleInterval: TimeInterval = 25 * 60) {
+    init(hooks: Hooks, debounce: TimeInterval = 3, reIdleInterval: TimeInterval = 25 * 60,
+         coalesceWait: @escaping @MainActor (TimeInterval) async -> Void = {
+             try? await Task.sleep(for: .seconds($0))
+         }) {
         self.hooks = hooks
         self.debounce = debounce
+        self.coalesceWait = coalesceWait
         self.reIdleInterval = reIdleInterval
     }
 
@@ -254,7 +262,7 @@ final class IdleEngine {
         DebugLog.log("idle: \(account.address) server push — sync in \(Int(debounce))s")
         coalesceTask = Task { @MainActor [weak self] in
             guard let self else { return }
-            try? await Task.sleep(for: .seconds(self.debounce))
+            await self.coalesceWait(self.debounce)
             self.coalesceTask = nil
             guard !Task.isCancelled else { return }
             self.flushRings()

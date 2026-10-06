@@ -70,7 +70,9 @@ final class FirstRunSeedTests: XCTestCase {
         XCTAssertTrue(newMailRules(in: state).isEmpty,
                       "a fresh install must NOT notify on new mail — the user opts in")
         // The once-ever first-run gate still fires: config.json is written so a
-        // later launch is an "existing install".
+        // later launch is an "existing install". (Config saves land on the
+        // store writer's queue since #21 — let it drain before looking.)
+        StoreWriter.shared.drainSynchronously()
         XCTAssertTrue(FileManager.default.fileExists(atPath: ConfigFile.url.path))
         XCTAssertEqual(ConfigFile.load().workflows.filter(\.isPipelineShaped).count, 0)
     }

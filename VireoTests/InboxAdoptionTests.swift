@@ -75,9 +75,18 @@ final class InboxAdoptionTests: XCTestCase {
         _ = try await Subprocess.run(BundledTools.path(for: "notmuch"), ["new"], env: BundledTools.childEnvironment)
     }
 
+    /// The marker-grace clock the engine reads; tests advance it by hand.
+    private var clock = Date(timeIntervalSince1970: 1_800_000_000)
+
     private func engine(notmuch: NotmuchClient) -> InboxAdoptionEngine {
         InboxAdoptionEngine(notmuch: notmuch,
-                            hooks: .init(inboxFolderClause: { "folder:\"acct/INBOX\"" }))
+                            hooks: .init(inboxFolderClause: { "folder:\"acct/INBOX\"" },
+                                         now: { [unowned self] in self.clock }))
+    }
+
+    /// Past the marker grace's time bound.
+    private func advancePastGrace() {
+        clock += InboxAdoptionEngine.MarkerGrace.minimumAge + 60
     }
 
     private func hasTag(_ notmuch: NotmuchClient, id: String, _ tag: String) async throws -> Bool {
@@ -275,6 +284,10 @@ final class InboxAdoptionTests: XCTestCase {
         try FileManager.default.removeItem(atPath: inboxPath)
         try await notmuchNew()
         _ = await eng.reconcile()
+        let markerInGrace = try await hasTag(notmuch, id: id, InboxAdoptionEngine.unboxedTag)
+        XCTAssertTrue(markerInGrace, "the marker must outlive the move by the grace period")
+        advancePastGrace()
+        _ = await eng.reconcile()
 
         let markerAfterMove = try await hasTag(notmuch, id: id, InboxAdoptionEngine.unboxedTag)
         XCTAssertFalse(markerAfterMove, "the marker must self-clean once no INBOX file remains")
@@ -289,5 +302,90 @@ final class InboxAdoptionTests: XCTestCase {
         XCTAssertTrue(adopted)
         let inbox = try await hasTag(notmuch, id: id, "inbox")
         XCTAssertTrue(inbox, "a post-cleanup arrival must adopt normally")
+    }
+
+    /// #7, the 2026-10-04 Medium-digest race: the message's All Mail copy is
+    /// moved BEFORE its INBOX copy has synced down, so there is no INBOX file
+    /// when the marker is stamped. The marker must survive until the late
+    /// INBOX copy arrives (and is not re-inboxed), and still clear eventually
+    /// once that copy is gone too.
+    func test_moveBeforeInboxCopyArrives_lateCopyNotReinboxed_markerEventuallyClears() async throws {
+        let id = "late-inbox-copy@vireo.test"
+        try writeMessage(folder: "Archive", messageID: id)
+        try await notmuchNew()
+        let notmuch = NotmuchClient()
+        let eng = engine(notmuch: notmuch)
+        await eng.reconcile()   // prime
+
+        // moveToFolder's optimistic strip — no INBOX file exists yet.
+        try? await notmuch.tag(add: [InboxAdoptionEngine.unboxedTag], remove: ["inbox", "unread"],
+                               matching: NotmuchClient.idTerm(id))
+        _ = await eng.reconcile()
+        let markerBeforeCopy = try await hasTag(notmuch, id: id, InboxAdoptionEngine.unboxedTag)
+        XCTAssertTrue(markerBeforeCopy, "no INBOX file YET is not proof the move is done")
+
+        // 26 s later the INBOX copy lands (the field case's timing).
+        clock += 26
+        try writeMessage(folder: "INBOX", box: "new", messageID: id)
+        try await notmuchNew()
+        let adopted = await eng.reconcile()
+        XCTAssertFalse(adopted)
+        let inbox = try await hasTag(notmuch, id: id, "inbox")
+        XCTAssertFalse(inbox, "a late INBOX copy of a moved message must not be re-inboxed")
+
+        // Long after, the marker holds while the INBOX copy is still local…
+        advancePastGrace()
+        _ = await eng.reconcile()
+        let markerWithCopy = try await hasTag(notmuch, id: id, InboxAdoptionEngine.unboxedTag)
+        XCTAssertTrue(markerWithCopy, "the marker must persist while a file sits in INBOX")
+
+        // …and clears a grace after the server expunges it.
+        let current = try await notmuch.files(matching: NotmuchClient.unexcludedSelector(forMessageID: id))
+        let inboxPath = try XCTUnwrap(current.first { $0.contains("/INBOX/") })
+        try FileManager.default.removeItem(atPath: inboxPath)
+        try await notmuchNew()
+        _ = await eng.reconcile()
+        advancePastGrace()
+        _ = await eng.reconcile()
+        let markerAfter = try await hasTag(notmuch, id: id, InboxAdoptionEngine.unboxedTag)
+        XCTAssertFalse(markerAfter, "the marker must eventually self-clean")
+        let inboxAfter = try await hasTag(notmuch, id: id, "inbox")
+        XCTAssertFalse(inboxAfter)
+    }
+
+    // MARK: - Marker grace (pure)
+
+    func test_markerGrace_needsBothTimeAndASecondPass() {
+        typealias G = InboxAdoptionEngine.MarkerGrace
+        let t0 = Date(timeIntervalSince1970: 1_000)
+
+        // First sighting never settles, however late.
+        let first = G.step([:], eligible: ["a"], now: t0)
+        XCTAssertEqual(first.settled, [])
+        XCTAssertEqual(first.sightings["a"], .init(firstSeen: t0, passes: 1))
+
+        // A second pass inside the time bound (an IDLE burst) does not settle.
+        let quick = G.step(first.sightings, eligible: ["a"], now: t0 + 30)
+        XCTAssertEqual(quick.settled, [])
+        XCTAssertEqual(quick.sightings["a"], .init(firstSeen: t0, passes: 2))
+
+        // Past the time bound on a later pass → settled and forgotten.
+        let late = G.step(quick.sightings, eligible: ["a"], now: t0 + G.minimumAge)
+        XCTAssertEqual(late.settled, ["a"])
+        XCTAssertNil(late.sightings["a"])
+    }
+
+    func test_markerGrace_reappearingInboxCopyRestartsTheGrace() {
+        typealias G = InboxAdoptionEngine.MarkerGrace
+        let t0 = Date(timeIntervalSince1970: 1_000)
+        let first = G.step([:], eligible: ["a", "b"], now: t0)
+        // "a" gained an INBOX file (not eligible) → forgotten; "b" carries on.
+        let gap = G.step(first.sightings, eligible: ["b"], now: t0 + 60)
+        XCTAssertNil(gap.sightings["a"])
+        XCTAssertEqual(gap.sightings["b"]?.passes, 2)
+        // "a" eligible again much later: a fresh first sighting, not settled.
+        let again = G.step(gap.sightings, eligible: ["a", "b"], now: t0 + G.minimumAge + 60)
+        XCTAssertEqual(again.settled, ["b"])
+        XCTAssertEqual(again.sightings["a"], .init(firstSeen: t0 + G.minimumAge + 60, passes: 1))
     }
 }

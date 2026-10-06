@@ -31,7 +31,7 @@ final class SnippetStoreSQLiteTests: XCTestCase {
         if let tempSupport { try? FileManager.default.removeItem(at: tempSupport) }
     }
 
-    private func makeStore() -> SnippetStore { SnippetStore(notmuch: NotmuchClient()) }
+    private func makeStore() -> SnippetStore { SnippetStore(notmuch: FakeNotmuchIndex()) }
 
     /// Poll until `condition` holds (async work like the HTML flatten lands
     /// on its own schedule) — bounded so a regression fails, never hangs.

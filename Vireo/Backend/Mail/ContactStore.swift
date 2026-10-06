@@ -26,16 +26,41 @@ final class ContactStore: ObservableObject {
 
     private let book = ContactBookStore()
 
-    /// Recompute the published list from the three sources. Merging by lowercased
-    /// address means someone in your address book who also writes to you is ONE
-    /// row carrying both their real name and their correspondence rank.
-    private func republish() {
-        var byAddress: [String: Contact] = [:]
-        for contact in harvested + addressBook + userCreated.map(ContactBookStore.asContact) {
-            let key = contact.address.lowercased()
-            byAddress[key] = byAddress[key].map { $0.merged(with: contact) } ?? contact
+    /// Bumped by every `republish()`; only the newest one may publish (#20).
+    /// The merge runs off main, so two republishes can finish out of order —
+    /// without this, an older merge landing last would overwrite a newer list
+    /// (a contact you just deleted coming back).
+    private var publishGeneration = 0
+    /// The serial cache writer: encode + write off main, saves in order.
+    let cacheWriter = ContactCacheWriter()
+    /// The scan in flight (or last run). Scans chain on it so two never
+    /// interleave — the second one sees the first's committed harvest and
+    /// stamps (launch's full scan + the first sync's top-up used to run two
+    /// whole-store passes side by side).
+    private var scanChain: Task<Void, Never>?
+
+    /// Recompute the published list from the three sources (#20: merge + sort
+    /// off main; only the final assignment, equality-guarded, runs here).
+    /// Internal (not private) so the perf suite can time it in isolation.
+    func republish() async {
+        let signpost = Signposts.begin("contacts republish")
+        defer { Signposts.end(signpost) }
+        publishGeneration += 1
+        let generation = publishGeneration
+        let (harvested, addressBook, userCreated, current) = (harvested, addressBook, userCreated, contacts)
+        let merged: [Contact]? = await ContactIndexBuilder.offMain {
+            let out = ContactIndexBuilder.merged(harvested: harvested, addressBook: addressBook,
+                                                 userCreated: userCreated)
+            return out == current ? nil : out
         }
-        contacts = byAddress.values.sorted(by: Contact.outranks)
+        // A newer republish started while this one merged: it owns the publish.
+        guard generation == publishGeneration, let merged else { return }
+        contacts = merged
+    }
+
+    /// Fire-and-forget republish for the synchronous edit paths.
+    private func scheduleRepublish() {
+        Task { await republish() }
     }
 
     /// Re-read the macOS address book. Silent no-op without access — the
@@ -47,14 +72,14 @@ final class ContactStore: ObservableObject {
             Contact(address: $0.address, name: $0.name, seenCount: 0,
                     lastSeen: now, source: .addressBook)
         }
-        republish()
+        await republish()
     }
 
     // MARK: - Vireo's own contacts
 
     func loadUserCreated() {
         userCreated = book.load()
-        republish()
+        scheduleRepublish()
     }
 
     /// Add or edit one of Vireo's own contacts. Returns false when the address
@@ -70,14 +95,14 @@ final class ContactStore: ObservableObject {
                                              added: Date())
         userCreated = book.upsert(person, into: userCreated)
         book.save(userCreated)
-        republish()
+        scheduleRepublish()
         return true
     }
 
     func deleteContact(address: String) {
         userCreated = book.removing(address, from: userCreated)
         book.save(userCreated)
-        republish()
+        scheduleRepublish()
     }
 
     /// Whether an address is one of Vireo's own (the only kind it can edit).
@@ -98,11 +123,11 @@ final class ContactStore: ObservableObject {
         var rebuildSpamFilter: @MainActor () -> Void
     }
 
-    private let notmuch: NotmuchClient
+    private let notmuch: any NotmuchIndexing
     private let senderRules: SenderRuleStore
     private let hooks: Hooks
 
-    init(notmuch: NotmuchClient, senderRules: SenderRuleStore, hooks: Hooks) {
+    init(notmuch: any NotmuchIndexing, senderRules: SenderRuleStore, hooks: Hooks) {
         self.notmuch = notmuch
         self.senderRules = senderRules
         self.hooks = hooks
@@ -145,41 +170,66 @@ final class ContactStore: ObservableObject {
     }
 
     func load() {
-        Task {
-            // Warm start from cache first (guarded so a refresh never clobbers
-            // a fresher in-memory list with stale disk data).
-            if harvested.isEmpty,
-               let data = try? Data(contentsOf: contactsCacheURL),
-               let cached = try? JSONDecoder().decode([Contact].self, from: data),
-               !cached.isEmpty {
-                harvested = cached
-            }
-            // The other two sources cost nothing to prime and make autocomplete
-            // useful before any scan finishes.
-            loadUserCreated()
-            await refreshAddressBook()
-            // The derived trust set must prime even when no scan runs — the
-            // screener and spam filter wait on it. Reconstructable from the
-            // cache: emailed correspondents persist as seenCount >= 100.
-            await rebuildDerivedTrust()
-            if harvested.isEmpty || isFullScanDue {
-                await fullScan()
-            } else {
-                await incrementalScan()
-            }
+        Task { await enqueueScan { await self.launchPass() } }
+    }
+
+    /// Launch: warm start, the two cheap sources, derived trust, then the
+    /// scan. Runs as the first link of the scan chain, so no post-sync top-up
+    /// can merge onto an empty harvest while the cache is still being read.
+    private func launchPass() async {
+        // Warm start from cache first (guarded so a refresh never clobbers
+        // a fresher in-memory list with stale disk data). Read + decode of
+        // the ~2.3 MB file run on the cache writer's queue, off main.
+        if harvested.isEmpty,
+           let cached = await cacheWriter.load(from: contactsCacheURL),
+           harvested.isEmpty, !cached.isEmpty {
+            harvested = cached
+        }
+        // The other two sources cost nothing to prime and make autocomplete
+        // useful before any scan finishes.
+        loadUserCreated()
+        await refreshAddressBook()
+        // The derived trust set must prime even when no scan runs — the
+        // screener and spam filter wait on it. Reconstructable from the
+        // cache: emailed correspondents persist as seenCount >= 100.
+        await rebuildDerivedTrust()
+        if harvested.isEmpty || isFullScanDue {
+            await fullScan()
+        } else {
+            await incrementalScan()
         }
     }
 
     /// Post-sync top-up: fold in correspondents from mail newer than the last
     /// scan. Milliseconds, not the old whole-index minute.
     func refreshAfterSync() {
-        Task {
-            if isFullScanDue {
-                await fullScan()
+        Task { await scanAfterSync() }
+    }
+
+    /// The awaitable body of `refreshAfterSync` — the full scan when it is
+    /// due, else the incremental top-up. Production stays fire-and-forget;
+    /// tests and the perf suite await this to observe the pass end to end.
+    func scanAfterSync() async {
+        await enqueueScan {
+            // Decided when the scan STARTS, so a pass queued behind a full
+            // scan sees its stamp and tops up instead of repeating it.
+            if self.isFullScanDue {
+                await self.fullScan()
             } else {
-                await incrementalScan()
+                await self.incrementalScan()
             }
         }
+    }
+
+    /// Run `body` after every scan already queued or running (see `scanChain`).
+    private func enqueueScan(_ body: @escaping @MainActor () async -> Void) async {
+        let prior = scanChain
+        let task = Task {
+            await prior?.value
+            await body()
+        }
+        scanChain = task
+        await task.value
     }
 
     /// People you've actually written to (recipients of mail from your accounts)
@@ -209,12 +259,14 @@ final class ContactStore: ObservableObject {
         // background read (the list reload's sent-dates query included), leaving
         // freshly-launched lists without summaries/badges for the whole pass.
         async let timesEmailed = (try? await notmuch.recipientCounts(of: sentQuery, lane: .background)) ?? [:]
-        async let allRaw = (try? await notmuch.addresses(lane: .background)) ?? []
-        let out = Self.harvest(await allRaw, timesEmailed: await timesEmailed)
+        async let allRaw = (try? await notmuch.addresses(.anyOf([]), lane: .background)) ?? []
+        let all = await allRaw, emailedCounts = await timesEmailed
+        let out = await ContactIndexBuilder.offMain { Self.harvest(all, timesEmailed: emailedCounts) }
         guard !out.isEmpty else { return }   // scan failure must not wipe the warm cache
         harvested = out
-        republish()
-        try? JSONEncoder().encode(out).write(to: contactsCacheURL)
+        cacheWriter.save(out, to: contactsCacheURL)   // queued now: FIFO with every later save
+        await republish()
+        await cacheWriter.flush()                     // the scan ends with its cache on disk
         AppDefaults.store.set(Date(), forKey: Self.fullScanAtKey)
         AppDefaults.store.set(Date(), forKey: Self.watermarkKey)
         AppDefaults.store.set(Self.harvestVersion, forKey: Self.harvestVersionKey)
@@ -263,15 +315,21 @@ final class ContactStore: ObservableObject {
         let dateTerm = NotmuchQuery.freeText("date:@\(Int(since.timeIntervalSince1970))..")
         async let emailedRaw = (try? await notmuch.recipients(of: sentQuery.and(dateTerm), lane: .background)) ?? []
         async let foundRaw = (try? await notmuch.addresses(dateTerm, lane: .background)) ?? []
-        let emailed = Set((await emailedRaw).map { $0.address.lowercased() })
+        let emailed = await emailedRaw
         let found = await foundRaw
         AppDefaults.store.set(Date(), forKey: Self.watermarkKey)
         guard !found.isEmpty || !emailed.isEmpty else { return }
-        let merged = AppState.mergedContacts(existing: harvested, found: found, emailed: emailed)
-        guard merged != harvested else { return }   // resights only — nothing to publish
+        // Merge + diff off main. Scans are chained (`chainScan`), so nothing
+        // else writes `harvested` while this one is out — the base is current.
+        let base = harvested
+        let topped = await ContactIndexBuilder.offMain {
+            ContactIndexBuilder.toppedUp(base, found: found, emailed: emailed)
+        }
+        guard let merged = topped else { return }   // resights only — nothing to publish
         harvested = merged
-        republish()
-        try? JSONEncoder().encode(merged).write(to: contactsCacheURL)
+        cacheWriter.save(merged, to: contactsCacheURL)
+        await republish()
+        await cacheWriter.flush()
         await rebuildDerivedTrust()
     }
 
@@ -279,7 +337,8 @@ final class ContactStore: ObservableObject {
     /// the people you'd never want auto-spammed. Derived (not persisted);
     /// recomputed from the contact list, so a cache warm-start primes it too.
     private func rebuildDerivedTrust() async {
-        let emailed = Set(harvested.filter { $0.seenCount >= 100 }.map { $0.address.lowercased() })
+        let harvested = harvested
+        let emailed = await ContactIndexBuilder.offMain { ContactIndexBuilder.emailedAddresses(harvested) }
         let book = await systemContacts.allEmails()
         senderRules.setDerived(emailed.union(book))
         hooks.rebuildSpamFilter()
@@ -330,13 +389,14 @@ final class ContactStore: ObservableObject {
     /// Seam for tests (a scratch notmuch store). nil when the address can't be
     /// queried or notmuch fails — the card then omits the line rather than
     /// guess.
-    nonisolated static func correspondence(with address: String, notmuch: NotmuchClient,
+    nonisolated static func correspondence(with address: String, notmuch: any NotmuchIndexing,
                                            lane: NotmuchClient.Lane) async -> ContactCorrespondence? {
         guard let query = correspondenceQuery(for: address) else { return nil }
         // Snoozed mail is still mail you share. The search's thread timestamp
         // is the newest MATCHED message, not a later reply from someone else.
-        async let count = notmuch.count(query, includeSnoozed: true, lane: lane)
-        async let newest = notmuch.search(query, limit: 1, includeSnoozed: true, lane: lane)
+        async let count = notmuch.count(query, output: .messages, includeSnoozed: true, lane: lane)
+        async let newest = notmuch.search(query, limit: 1, offset: nil, sort: .newestFirst,
+                                          includeSnoozed: true, lane: lane)
         do {
             return ContactCorrespondence(count: try await count, lastMessage: try await newest.first?.date)
         } catch {

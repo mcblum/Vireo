@@ -6,14 +6,23 @@ import CryptoKit
 /// restored on next launch. **Phase 1: local only** — one file per draft id under
 /// Application Support/Vireo/Drafts. (Syncing drafts to the server's Drafts
 /// mailbox is a later phase; the mbsync file-sync model needs dedup care first.)
+///
+/// **Off the main actor (GitLab #21).** `save`/`delete` capture a value
+/// snapshot on the caller (main) and do the hashing, sidecar writes, JSON
+/// encode and record write on `StoreWriter`'s serial queue — in order, so a
+/// delete can never be overtaken by an earlier save. `exists`/`loadAll` first
+/// let every enqueued write land, so they always see the latest save.
 struct DraftStore {
+    /// The drafts directory, NOT created — creation happens on the writer's
+    /// queue (`write`) or behind the drain (`loadAll`), never as a side effect
+    /// of computing a path on main.
     private var dir: URL {
-        let d = BundledTools.supportDirectory.appendingPathComponent("Drafts", isDirectory: true)
-        try? FileManager.default.createDirectory(at: d, withIntermediateDirectories: true)
-        return d
+        BundledTools.supportDirectory.appendingPathComponent("Drafts", isDirectory: true)
     }
 
-    private func url(_ id: UUID) -> URL { dir.appendingPathComponent("\(id.uuidString).json") }
+    private static func url(_ id: UUID, in dir: URL) -> URL {
+        dir.appendingPathComponent("\(id.uuidString).json")
+    }
 
     /// A serializable snapshot of a draft. The body round-trips as a KEYED
     /// ARCHIVE, not RTF: RTF silently drops custom attribute keys (pmBlock,
@@ -80,17 +89,20 @@ struct DraftStore {
         var file: String
     }
 
-    private func attachmentsDir(_ id: UUID) -> URL {
+    private static func attachmentsDir(_ id: UUID, in dir: URL) -> URL {
         dir.appendingPathComponent("\(id.uuidString)-attachments", isDirectory: true)
     }
 
-    /// Returns whether the write actually succeeded — driven by
-    /// `ComposeSaveStatusModel` so the composer's "Saved to Drafts" caption
-    /// is never a guess. `@discardableResult`: every pre-existing call site
-    /// (minimize, pop-out, window-close, `saveAllDrafts`, …) fires-and-forgets
-    /// exactly as before.
-    @discardableResult
-    func save(_ draft: ComposeDraft) -> Bool {
+    /// Snapshot the draft now, write it on the store writer's queue.
+    /// `completion` (on main) gets whether the write actually succeeded —
+    /// it drives `ComposeSaveStatusModel`, so the composer's "Saved to
+    /// Drafts" caption is never a guess. Every other call site (minimize,
+    /// pop-out, window-close, `saveAllDrafts`, …) fires-and-forgets.
+    ///
+    /// The body's keyed archive is still built here, on the caller: it reads
+    /// the live attributed string (inline image attachments included), which
+    /// belongs to the editor on main.
+    func save(_ draft: ComposeDraft, completion: (@MainActor @Sendable (Bool) -> Void)? = nil) {
         let rec = Record(id: draft.id, to: draft.to, cc: draft.cc, bcc: draft.bcc,
                          toLists: draft.toLists.isEmpty ? nil : draft.toLists,
                          ccLists: draft.ccLists.isEmpty ? nil : draft.ccLists,
@@ -105,12 +117,26 @@ struct DraftStore {
                          scheduledFor: draft.scheduledAt,
                          sendFailure: draft.sendError,
                          htmlBody: draft.htmlBody,
-                         attachments: saveAttachmentSidecars(draft))
+                         attachments: nil)
+        let attachments = draft.attachments
+        let dir = self.dir
+        StoreWriter.shared.perform {
+            let ok = Self.write(rec, attachments: attachments, in: dir)
+            if let completion { Task { @MainActor in completion(ok) } }
+        }
+    }
+
+    /// The queue half of `save`: sidecars, then the record. Never on main.
+    private static func write(_ record: Record, attachments: [ComposeAttachment], in dir: URL) -> Bool {
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        var rec = record
+        rec.attachments = saveAttachmentSidecars(attachments, in: attachmentsDir(rec.id, in: dir))
         guard let data = try? JSONEncoder().encode(rec) else { return false }
         do {
-            try data.write(to: url(draft.id), options: .atomic)
+            try data.write(to: url(rec.id, in: dir), options: .atomic)
             return true
         } catch {
+            DebugLog.warn("drafts: save failed — \(error.localizedDescription)")
             return false
         }
     }
@@ -119,8 +145,10 @@ struct DraftStore {
     /// composer appearance, to seed `ComposeSaveStatusModel` honestly for a
     /// resumed draft (a reopened pill, a synced-down server draft) instead of
     /// claiming "Not saved yet" for something that already has a copy.
+    /// One stat, after every enqueued save/delete has landed.
     func exists(_ id: UUID) -> Bool {
-        FileManager.default.fileExists(atPath: url(id).path)
+        let path = Self.url(id, in: dir).path
+        return StoreWriter.shared.readSynchronously { FileManager.default.fileExists(atPath: path) }
     }
 
     /// Write each staged attachment's bytes beside the record and prune
@@ -130,17 +158,17 @@ struct DraftStore {
     /// keystroke — and the index-renumber collision the review found (delete
     /// attachment 0, attachment 1 shifts onto its old sidecar name and keeps
     /// the OLD bytes) cannot exist: names never depend on position.
-    private func saveAttachmentSidecars(_ draft: ComposeDraft) -> [AttachmentRecord]? {
+    private static func saveAttachmentSidecars(_ attachments: [ComposeAttachment],
+                                               in adir: URL) -> [AttachmentRecord]? {
         let fm = FileManager.default
-        let adir = attachmentsDir(draft.id)
-        guard !draft.attachments.isEmpty else {
+        guard !attachments.isEmpty else {
             try? fm.removeItem(at: adir)
             return nil
         }
         try? fm.createDirectory(at: adir, withIntermediateDirectories: true)
         var records: [AttachmentRecord] = []
         var kept = Set<String>()
-        for att in draft.attachments {
+        for att in attachments {
             let digest = SHA256.hash(data: att.data).prefix(8)
                 .map { String(format: "%02x", $0) }.joined()
             let name = "\(digest)-\(att.filename.replacingOccurrences(of: "/", with: "_"))"
@@ -159,13 +187,21 @@ struct DraftStore {
         return records
     }
 
+    /// Ordered behind every earlier save of the same draft (#21).
     func delete(_ id: UUID) {
-        try? FileManager.default.removeItem(at: url(id))
-        try? FileManager.default.removeItem(at: attachmentsDir(id))
+        let record = Self.url(id, in: dir), sidecars = Self.attachmentsDir(id, in: dir)
+        StoreWriter.shared.perform {
+            try? FileManager.default.removeItem(at: record)
+            try? FileManager.default.removeItem(at: sidecars)
+        }
     }
 
-    /// Reconstruct every persisted draft (e.g. on launch).
+    /// Reconstruct every persisted draft (e.g. on launch). Synchronous, after
+    /// every enqueued save/delete has landed: launch restores pills from it,
+    /// and MCP's draft listing reads it.
     func loadAll() -> [ComposeDraft] {
+        StoreWriter.shared.drainSynchronously()
+        let dir = self.dir
         guard let files = try? FileManager.default.contentsOfDirectory(
             at: dir, includingPropertiesForKeys: nil) else { return [] }
         return files.filter { $0.pathExtension == "json" }.compactMap { f in
@@ -191,7 +227,7 @@ struct DraftStore {
             draft.sendError = rec.sendFailure
             draft.htmlBody = rec.htmlBody
             if let atts = rec.attachments {
-                let adir = attachmentsDir(rec.id)
+                let adir = Self.attachmentsDir(rec.id, in: dir)
                 // Zero-byte attachments are legal — only a MISSING sidecar
                 // drops one, and a scheduled send with any sidecar missing is
                 // PARKED (error set → the engine never fires it) rather than

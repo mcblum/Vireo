@@ -53,8 +53,8 @@ targets:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: io.nationalmachine.vireo
         SWIFT_VERSION: "5.10"
-        MARKETING_VERSION: "0.0.86"
-        CURRENT_PROJECT_VERSION: "86"   # CFBundleVersion — bump every release; Sparkle compares it
+        MARKETING_VERSION: "0.0.87"
+        CURRENT_PROJECT_VERSION: "87"   # CFBundleVersion — bump every release; Sparkle compares it
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
         # Brand accent (violet on light, raspberry on dark) for every `Color.accentColor`
         # usage app-wide — selection, buttons, sidebar, links. See AccentColor.colorset.
@@ -153,6 +153,8 @@ targets:
     sources:
       - path: VireoTests
         excludes: [Fixtures]
+      # In-memory doubles shared with VireoPerfTests (FakeNotmuchIndex — #28).
+      - path: VireoTestSupport
       # Real .eml messages that regressed in the wild, bundled so tests replay them.
       - path: VireoTests/Fixtures
         buildPhase: resources
@@ -168,6 +170,33 @@ targets:
         # boilerplate. 236 test files and no shared base class — anything opt-in
         # would be forgotten by the next new test. See that file for why the
         # defaults domain is the one thing no path override can relocate.
+        INFOPLIST_KEY_NSPrincipalClass: TestBundleObserver
+        CODE_SIGN_STYLE: Manual
+        CODE_SIGN_IDENTITY: "Vireo Dev"
+
+  # Performance tier (#16): hot-path baselines and a main-thread budget
+  # harness over SYNTHETIC data at the maintainer's scale (90k messages,
+  # 24 accounts, 30k contacts, 2,000 rows). Its own target AND scheme
+  # (VireoPerf) so the default `-scheme Vireo test` — and CI's gating
+  # unit-tests job — never runs it: perf budgets are the one sanctioned
+  # timing-dependent test, and they run NON-gating in the `perf-tests` job.
+  # Shares the bundle-wide isolation (TestBundleObserver; InMemoryKeychain now
+  # lives in the app target for TestHostIsolation) and the in-memory index with
+  # VireoTests. See TESTING.md ▸ Performance tier.
+  VireoPerfTests:
+    type: bundle.unit-test
+    platform: macOS
+    sources:
+      - path: VireoPerfTests
+      - path: VireoTestSupport
+      - path: VireoTests/TestBundleObserver.swift
+    dependencies:
+      - target: Vireo
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: io.nationalmachine.vireo.perftests
+        SWIFT_VERSION: "5.10"
+        GENERATE_INFOPLIST_FILE: YES
         INFOPLIST_KEY_NSPrincipalClass: TestBundleObserver
         CODE_SIGN_STYLE: Manual
         CODE_SIGN_IDENTITY: "Vireo Dev"
@@ -211,6 +240,20 @@ schemes:
       config: Debug
       targets:
         - VireoTests
+
+  # Performance tier only (#16) — `xcodebuild -scheme VireoPerf test`. Never
+  # on the default scheme; CI runs it in the non-gating `perf-tests` job.
+  VireoPerf:
+    build:
+      targets:
+        Vireo: all
+        VireoPerfTests: [test]
+    run:
+      config: Debug
+    test:
+      config: Debug
+      targets:
+        - VireoPerfTests
 
   # UI smoke tests only — slow (real app launches), so they don't ride the
   # default scheme. `xcodebuild -scheme VireoUITests test` or scripts/ui-smoke.sh.

@@ -26,6 +26,8 @@ final class DefaultsIsolationTests: XCTestCase {
         "VireoTests/TestBundleObserver.swift",
         // Asserts writes are ABSENT from the real domain.
         "VireoTests/DefaultsIsolationTests.swift",
+        // Asserts the test host's own store is NOT the real domain.
+        "VireoTests/TestHostIsolationTests.swift",
     ]
 
     /// Scanned directories. The TEST target is included deliberately: a test

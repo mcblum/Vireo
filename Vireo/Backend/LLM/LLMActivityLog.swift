@@ -96,14 +96,18 @@ final class LLMActivityLog: ObservableObject {
             // ran on the main thread at every launch before 0.0.64), rows
             // upserted, then the JSON renamed `.imported` — rollback insurance
             // for one version, and the rename makes the import one-time.
-            if FileManager.default.fileExists(atPath: legacyURL.path) {
-                let imported = await Task.detached(priority: .utility) {
-                    Self.decodeAndHeal(try? Data(contentsOf: legacyURL)).entries
-                }.value
+            // (#21: the existence check and the rename run off main too.)
+            let imported = await Task.detached(priority: .utility) { () -> [String: LLMActivity]? in
+                guard FileManager.default.fileExists(atPath: legacyURL.path) else { return nil }
+                return Self.decodeAndHeal(try? Data(contentsOf: legacyURL)).entries
+            }.value
+            if let imported {
                 await db.upsert(imported)
-                let importedURL = legacyURL.appendingPathExtension("imported")
-                try? FileManager.default.removeItem(at: importedURL)
-                try? FileManager.default.moveItem(at: legacyURL, to: importedURL)
+                await Task.detached(priority: .utility) {
+                    let importedURL = legacyURL.appendingPathExtension("imported")
+                    try? FileManager.default.removeItem(at: importedURL)
+                    try? FileManager.default.moveItem(at: legacyURL, to: importedURL)
+                }.value
             }
             // One-shot leaked-summary heal (after the import, so legacy rows are
             // covered too) — see VerdictDB.healLeakedSummaries.
@@ -278,6 +282,22 @@ final class LLMActivityLog: ObservableObject {
         persistRows([mid])
     }
 
+    /// Drop the stored summary on many entries at once — the summary heal
+    /// (`SummaryHealPass`). One revision bump and one batched row write for the
+    /// whole page, where `setSummary(nil)` per row would bump and write N times.
+    /// The row falls back to its body snippet; summarize-on-view refills it.
+    func clearSummaries(_ mids: [String]) {
+        let changed = mids.filter { byMessage[$0]?.summary != nil }
+        guard !changed.isEmpty else { return }
+        for mid in changed { byMessage[mid]?.summary = nil }
+        let set = Set(changed)
+        for i in recent.indices where recent[i].messageID.map(set.contains) == true {
+            recent[i].summary = nil
+        }
+        revision += 1
+        persistRows(changed)
+    }
+
     /// Fill an entry's empty from/subject (the `setUserDecision` placeholder
     /// path — deciding on never-reviewed mail used to leave a blank row).
     /// `from`/`subject` are lets on `LLMActivity`, so the entry is rebuilt.
@@ -393,8 +413,8 @@ final class LLMActivityLog: ObservableObject {
         queued.removeAll()
         processing.removeAll()
         revision += 1
-        try? FileManager.default.removeItem(at: storeURL)
-        try? FileManager.default.removeItem(at: storeURL.appendingPathExtension("imported"))
+        // main-actor I/O: explicit user reset — two unlinks of legacy files that are usually absent.
+        for legacy in [storeURL, storeURL.appendingPathExtension("imported")] { try? FileManager.default.removeItem(at: legacy) }
         let id = UUID()
         let db = self.db
         pendingWrites[id] = Task { [weak self] in

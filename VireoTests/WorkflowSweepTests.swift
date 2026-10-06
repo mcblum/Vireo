@@ -527,6 +527,15 @@ final class FreshArrivalMarkerTests: XCTestCase {
         XCTAssertEqual(try String(contentsOf: url, encoding: .utf8), migrated)
     }
 
+    func test_freshStripSelector_boundsByRevision_plusProcessedIDs() {
+        XCTAssertEqual(AppState.freshStripSelector(throughRevision: 42, processedIDs: []),
+                       "tag:\(NotmuchClient.freshTag) and lastmod:..42")
+        XCTAssertEqual(AppState.freshStripSelector(throughRevision: 42, processedIDs: ["a@x", "b\"q@x"]),
+                       "tag:\(NotmuchClient.freshTag) and (lastmod:..42 or "
+                       + "\(NotmuchClient.idTerm("a@x")) or \(NotmuchClient.idTerm("b\"q@x")))",
+                       "processed arrivals are stripped by id, wherever their own actions moved lastmod")
+    }
+
     func test_arrivalFires_thenRetagStormCannotImpersonateArrivals() async throws {
         try await notmuchNew()
         let state = AppState()
@@ -546,6 +555,15 @@ final class FreshArrivalMarkerTests: XCTestCase {
         try await notmuchNew()
         await state.runWorkflows()
         XCTAssertEqual(state.workflowActivity.entries.count, 1, "the real arrival fires")
+
+        // Pin the production ordering: A's own tag verb is a detached
+        // interactive write, and the strip is a background write that parks
+        // until interactive work is idle — so in the app the firing's retag
+        // lands BEFORE the strip and lifts the message's lastmod above the
+        // pass's revision. Left to the scheduler this test raced it (green on
+        // a fast Mac, red on the CI runner, pipeline 3939). Retag explicitly
+        // so the bound is exercised every run, whichever way the race falls.
+        try await state.notmuch.tag(add: ["fired-echo"], matching: NotmuchClient.idTerm(mid))
 
         // The tick's tail strips the marker once consumers have run.
         await state.clearFreshArrivalMarkers()

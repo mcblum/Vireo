@@ -60,11 +60,12 @@ final class SenderOverrideStore: ObservableObject {
     // MARK: - Persistence
 
     private func save() {
-        try? JSONEncoder().encode(overrides).write(to: storeURL)
+        StoreWriter.shared.write(overrides, to: storeURL)   // off main, in order (#21)
     }
 
+    // main-actor I/O: launch-only read of a small store, ordered behind pending writes.
     private func load() {
-        guard let data = try? Data(contentsOf: storeURL),
+        guard let data = StoreWriter.shared.readSynchronously(storeURL),
               let stored = try? JSONDecoder().decode([String: Verdict].self, from: data) else { return }
         overrides = stored
     }

@@ -299,6 +299,7 @@ struct TemplatesSettings: View {
 
     // MARK: - Import / export (.vireotemplate, ruled 2026-07-30)
 
+    // main-actor I/O: one template (KBs) to the file the user just chose in a modal save panel.
     private func exportTemplate(_ template: Template) {
         let panel = NSSavePanel()
         panel.nameFieldStringValue = template.name + ".vireotemplate"
@@ -310,6 +311,7 @@ struct TemplatesSettings: View {
         try? data.write(to: url)
     }
 
+    // main-actor I/O: the template file(s) the user just picked in a modal open panel (KBs each).
     private func importTemplatePanel() {
         let panel = NSOpenPanel()
         panel.allowsMultipleSelection = true

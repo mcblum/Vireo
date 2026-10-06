@@ -28,11 +28,19 @@ enum Keychain {
     /// it: `SecItemDelete` of a missing item succeeds silently, so the failure
     /// mode is a mail account that simply stops authenticating later.
     ///
-    /// `TestBundleObserver` installs a fresh in-memory store for every test.
+    /// `TestBundleObserver` installs a fresh in-memory store for every test,
+    /// and the XCTest host process falls back to its own in-memory store
+    /// (`TestHostIsolation`) whenever this is nil — so neither a test nor the
+    /// host's AppState can reach the login keychain.
     nonisolated(unsafe) static var storeOverride: KeychainStore?
 
+    /// The store calls are served from instead of the login keychain, if any.
+    private static var isolatedStore: KeychainStore? {
+        storeOverride ?? TestHostIsolation.profile?.keychain
+    }
+
     static func set(_ secret: String, account: String, service: String) throws {
-        if let storeOverride {
+        if let storeOverride = isolatedStore {
             try storeOverride.set(secret, account: account, service: service)
             return
         }
@@ -50,7 +58,7 @@ enum Keychain {
     }
 
     static func get(account: String, service: String) throws -> String? {
-        if let storeOverride {
+        if let storeOverride = isolatedStore {
             return try storeOverride.get(account: account, service: service)
         }
         let query: [String: Any] = [
@@ -70,7 +78,7 @@ enum Keychain {
     }
 
     static func delete(account: String, service: String) {
-        if let storeOverride {
+        if let storeOverride = isolatedStore {
             storeOverride.delete(account: account, service: service)
             return
         }

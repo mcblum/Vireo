@@ -81,6 +81,7 @@ struct DiagnosticsSettings: View {
     private func generateBundle() {
         let panel = NSSavePanel()
         panel.nameFieldStringValue = "Vireo-Troubleshooting-\(Self.bundleStamp()).zip"
+        // main-actor I/O: a path lookup, no file access.
         panel.directoryURL = FileManager.default.urls(for: .desktopDirectory, in: .userDomainMask).first
         panel.title = "Save Troubleshooting Bundle"
         guard panel.runModal() == .OK, let dest = panel.url else { return }

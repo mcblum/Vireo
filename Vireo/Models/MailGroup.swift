@@ -10,7 +10,7 @@ struct MailGroup: Identifiable, Codable, Hashable {
     var icon: String?
     var color: String?
 
-    /// Prefixed so a group's sidebar selection can't collide with an account
-    /// address or a smart-mailbox id.
-    var id: String { "group:\(name)" }
+    /// The wire form of `route` (`SidebarRoute.group`) — prefixed so it can't
+    /// collide with an account address or a smart-mailbox id.
+    var id: String { route.rawString }
 }

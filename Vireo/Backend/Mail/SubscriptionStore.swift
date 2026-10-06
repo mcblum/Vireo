@@ -83,15 +83,14 @@ final class SubscriptionStore: ObservableObject {
 
     func remove(_ key: String) { items[key.lowercased()] = nil; revision += 1; persist() }
 
+    // main-actor I/O: launch-only read of a small store, ordered behind pending writes.
     private func load() {
-        guard let data = try? Data(contentsOf: storeURL) else { return }
+        guard let data = StoreWriter.shared.readSynchronously(storeURL) else { return }
         let dec = JSONDecoder(); dec.dateDecodingStrategy = .iso8601
         if let stored = try? dec.decode([String: Subscription].self, from: data) { items = stored }
     }
 
     private func persist() {
-        let enc = JSONEncoder(); enc.dateEncodingStrategy = .iso8601
-        guard let data = try? enc.encode(items) else { return }
-        try? data.write(to: storeURL, options: .atomic)
+        StoreWriter.shared.write(items, to: storeURL, iso8601Dates: true)   // off main, in order (#21)
     }
 }

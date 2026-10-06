@@ -129,7 +129,7 @@ final class SpamPipeline {
         // disk. A bogus clause matching nothing would make `tag:inbox and not (…)`
         // match EVERYTHING and nuke every inbox tag. (A filesystem check, not a
         // notmuch count, so spam/deleted exclusions can't skew it.)
-        let fm = FileManager.default
+        let fm = FileManager.default   // main-actor I/O: one stat per account (a handful), once per index pass
         let inboxDirsExist = hooks.accounts().contains {
             fm.fileExists(atPath: "\(MbsyncConfig.maildirRoot)/\($0.maildir)/INBOX/cur")
         }
@@ -354,7 +354,8 @@ final class SpamPipeline {
         let rescreenAtKey = "screenerStrangerRescreenAt"
         let knownHash = AppState.stableHash(of: knownSenders)
         if AppDefaults.store.string(forKey: knownHashKey) != knownHash {
-            switch Self.strangerRescreenPlan(previous: loadKnownSenderSnapshot(), current: knownSenders) {
+            let previous = await loadKnownSenderSnapshot()
+            switch Self.strangerRescreenPlan(previous: previous, current: knownSenders) {
             case .none:
                 // Same set, different hash can't happen (the hash is stable) —
                 // but a stale hash against an unchanged snapshot just settles.
@@ -555,14 +556,27 @@ final class SpamPipeline {
         BundledTools.supportDirectory.appendingPathComponent("screener-known-senders.txt")
     }
 
-    private func loadKnownSenderSnapshot() -> Set<String>? {
-        guard let raw = try? String(contentsOf: knownSenderSnapshotURL, encoding: .utf8) else { return nil }
-        return Set(raw.split(separator: "\n").map(String.init))
+    /// Read + split off main (#21) — the set is every known sender, thousands
+    /// of lines. Flushing the store writer first orders it after any save.
+    private func loadKnownSenderSnapshot() async -> Set<String>? {
+        let url = knownSenderSnapshotURL
+        await StoreWriter.shared.flush()
+        return await Task.detached(priority: .utility) { () -> Set<String>? in
+            guard let raw = try? String(contentsOf: url, encoding: .utf8) else { return nil }
+            return Set(raw.split(separator: "\n").map(String.init))
+        }.value
     }
 
+    /// Sort + join + write on the store writer's queue (#21).
     private func saveKnownSenderSnapshot(_ set: Set<String>) {
-        try? set.sorted().joined(separator: "\n")
-            .write(to: knownSenderSnapshotURL, atomically: true, encoding: .utf8)
+        let url = knownSenderSnapshotURL
+        StoreWriter.shared.perform {
+            do {
+                try set.sorted().joined(separator: "\n").write(to: url, atomically: true, encoding: .utf8)
+            } catch {
+                DebugLog.warn("screener: known-sender snapshot not saved — \(error.localizedDescription)")
+            }
+        }
     }
 
     /// Record the user's screening verdict for a sender ("Treat sender as

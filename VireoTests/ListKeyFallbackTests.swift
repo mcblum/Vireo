@@ -3,7 +3,7 @@ import XCTest
 
 /// Pins the guard set of the window-level triage-key fallback — the monitor that
 /// makes R/E/#/… work when the reader (not the message list) holds focus.
-/// See ListKeyFallback in MessageListView.swift.
+/// See ListKeyFallback in ThreadTableCells.swift.
 final class ListKeyFallbackTests: XCTestCase {
 
     private func decide(_ chars: String,

@@ -86,22 +86,29 @@ struct MailConfig: Codable {
 enum ConfigFile {
     static var url: URL { BundledTools.supportDirectory.appendingPathComponent("config.json") }
 
+    private static let outputFormatting: JSONEncoder.OutputFormatting = [.prettyPrinted, .sortedKeys,
+                                                                         .withoutEscapingSlashes]
+
     private static var encoder: JSONEncoder {
         let e = JSONEncoder()
-        e.outputFormatting = [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]
+        e.outputFormatting = outputFormatting
         return e
     }
 
+    /// Reads through the store writer, so a load right after a `save` sees it.
     static func load() -> MailConfig {
-        guard let data = try? Data(contentsOf: url),
+        guard let data = StoreWriter.shared.readSynchronously(url),
               let cfg = try? JSONDecoder().decode(MailConfig.self, from: data) else {
             return .seed
         }
         return cfg
     }
 
+    /// Encodes and writes on the store writer's serial queue (#21): this ran
+    /// on main for every `saveConfig()` — ~60 call sites, including every
+    /// settings edit — pretty-printing signatures and templates each time.
     static func save(_ cfg: MailConfig) {
-        try? encoder.encode(cfg).write(to: url)
+        StoreWriter.shared.write(cfg, to: url, outputFormatting: outputFormatting)
     }
 
     static func jsonString(_ cfg: MailConfig) -> String {

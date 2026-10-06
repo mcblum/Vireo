@@ -223,7 +223,7 @@ struct AssistantPanel: View {
                               onReveal: { entry in
                                   if let mid = entry.messageID {
                                       // Already-moved mail lives in Spam — switch there so it can be highlighted.
-                                      state.revealMessage(mid, in: entry.applied == true ? "spam" : "inbox")
+                                      state.revealMessage(mid, in: entry.applied == true ? SidebarRoute.spam : .inbox)
                                   }
                               },
                               onApprove: { state.approveFlagged($0) },
@@ -1235,7 +1235,7 @@ private struct AssistantLogView: View {
                 TextPillButton(title: live ? "\u{25CF} Live" : "\u{25CF} Paused",
                                tint: live ? .green : .secondary, filled: true) {
                     live.toggle()
-                    if live { load() }   // catch up NOW, not at the next tick
+                    if live { Task { await load() } }   // catch up NOW, not at the next tick
                 }
                 .help(live ? "Following the log — click to pause" : "Paused — click to follow")
                 Text("\(filtered.count)").font(.caption2).foregroundStyle(.tertiary)
@@ -1251,11 +1251,11 @@ private struct AssistantLogView: View {
         }
         .task {   // tail while the tab is open; cancelled when it closes
             while !Task.isCancelled {
-                if live { load() }
+                if live { await load() }
                 try? await Task.sleep(for: .seconds(2))
             }
         }
-        .onChange(of: source) { load() }   // switch source without waiting for the next tick
+        .onChange(of: source) { Task { await load() } }   // switch source without waiting for the next tick
     }
 
     @ViewBuilder private var content: some View {
@@ -1308,17 +1308,15 @@ private struct AssistantLogView: View {
         .help(tip)
     }
 
-    private func load() {
-        let raw = (try? String(contentsOfFile: source.path, encoding: .utf8)) ?? ""
-        // Blank lines (both files end with a trailing newline) would float to the
-        // top once reversed — drop them for both sources.
-        let all = raw.split(separator: "\n", omittingEmptySubsequences: false)
-            .map(String.init).filter { !$0.isEmpty }
-        let limit = source == .llm ? Self.llmTailLimit : Self.tailLimit
-        // Newest first: both files append chronologically, so display the tail
-        // reversed — the latest entry is what you opened the log to see.
-        let tail = Array((all.count > limit ? Array(all.suffix(limit)) : all).reversed())
-        guard tail != lines else { return }
+    /// Runs every 2 s while the tab is open, over a log of up to MBs — so the
+    /// read and split happen off main (#21); main only assigns the tail.
+    private func load() async {
+        let current = source
+        let path = current.path
+        let limit = current == .llm ? Self.llmTailLimit : Self.tailLimit
+        let tail = await Task.detached(priority: .utility) { Self.tailLines(ofFile: path, limit: limit) }.value
+        // A source switch mid-read: that read's result is stale.
+        guard current == source, tail != lines else { return }
         lines = tail
         // Pretty-print new LLM entries once (here), not per render/keystroke — keeps the
         // viewer snappy as the log grows.
@@ -1329,6 +1327,19 @@ private struct AssistantLogView: View {
             prettyCache = cache
         }
     }
+    /// The newest `limit` non-empty lines of `path`, newest first. Pure file
+    /// read + split; never on main.
+    nonisolated private static func tailLines(ofFile path: String, limit: Int) -> [String] {
+        let raw = (try? String(contentsOfFile: path, encoding: .utf8)) ?? ""
+        // Blank lines (both files end with a trailing newline) would float to the
+        // top once reversed — drop them for both sources.
+        let all = raw.split(separator: "\n", omittingEmptySubsequences: false)
+            .map(String.init).filter { !$0.isEmpty }
+        // Newest first: both files append chronologically, so display the tail
+        // reversed — the latest entry is what you opened the log to see.
+        return Array((all.count > limit ? Array(all.suffix(limit)) : all).reversed())
+    }
+
     private func copyLog() {
         // Copy what's shown: pretty blocks for the LLM log, raw lines for the system log.
         // (The raw JSONL file is still one click away via Copy path.)
@@ -1345,6 +1356,7 @@ private struct AssistantLogView: View {
         flash("Path copied")
     }
     private func clearLog() {
+        // main-actor I/O: explicit click; truncates one file (an atomic write of zero bytes).
         try? "".write(toFile: source.path, atomically: true, encoding: .utf8)
         lines = []
         flash("Cleared")

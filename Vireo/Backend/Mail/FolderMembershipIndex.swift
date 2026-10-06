@@ -40,7 +40,7 @@ final class FolderMembershipIndex: ObservableObject {
     /// where the sidebar selection says nothing about where a given row lives.
     @Published private(set) var accountsByThread: [String: Set<String>] = [:]
 
-    private let notmuch: NotmuchClient
+    private let notmuch: any NotmuchIndexing
     private let folders: () -> [MailFolder]
     /// Warms the per-account folder caches before the index reads them. At
     /// launch the caches are COLD (they fill asynchronously off the main
@@ -57,7 +57,7 @@ final class FolderMembershipIndex: ObservableObject {
     /// a subprocess storm behind a burst of label ops.
     private var refreshAgain = false
 
-    init(notmuch: NotmuchClient, folders: @escaping () -> [MailFolder],
+    init(notmuch: any NotmuchIndexing, folders: @escaping () -> [MailFolder],
          warmFolders: @escaping () async -> Void,
          allAccountMaildirs: @escaping () -> [String]) {
         self.notmuch = notmuch
@@ -84,37 +84,142 @@ final class FolderMembershipIndex: ObservableObject {
         return all.filter { $0.isUserFolder && paths.contains($0.notmuchPath) }
     }
 
+    /// Bumped by every `refresh()` pass. A pass publishes only if it is still
+    /// the newest one when its fold comes back, so a slow, stale fold can never
+    /// overwrite the result of a later pass. Today the coalescing above already
+    /// serializes passes; the counter keeps that true if it ever stops being so.
+    private var generation = 0
+
     /// Rebuild the map. Background lane, coalesced, best-effort — a failed
     /// folder simply contributes nothing rather than failing the pass.
+    ///
+    /// GitLab #19: the queries AND the fold of ~88k thread ids into the two
+    /// dictionaries (plus the equality check against what is published) run in
+    /// a detached task over value-typed inputs. The main actor only reads the
+    /// folder list going in and assigns the finished maps coming out.
     func refresh() {
         guard !refreshing else { refreshAgain = true; return }
         refreshing = true
+        generation &+= 1
+        let pass = generation
         Task {
             defer {
                 refreshing = false
                 if refreshAgain { refreshAgain = false; refresh() }
             }
-            await warmFolders()
-            let labels = folders().filter(\.isUserFolder)
-            guard !labels.isEmpty else { byThread = [:]; accountsByThread = [:]; return }
-            var built: [String: Set<String>] = [:]
-            for label in labels {
-                let ids = (try? await notmuch.threadIDs(matching: "folder:\"\(label.notmuchPath)\"")) ?? []
-                for id in ids { built[id, default: []].insert(label.notmuchPath) }
-            }
-            byThread = built
-
-            // …and which account each thread belongs to, one query per account.
-            // The Label menu needs this in a unified view: the sidebar names no
-            // account there, and a ThreadSummary carries no account of its own.
-            var accounts: [String: Set<String>] = [:]
-            for maildir in Set(labels.map(\.accountMaildir)).union(allAccountMaildirs()) {
-                let ids = (try? await notmuch.threadIDs(matching: "path:\(maildir)/**")) ?? []
-                for id in ids { accounts[id, default: []].insert(maildir) }
-            }
-            accountsByThread = accounts
-            DebugLog.log("folders: indexed \(labels.count) folder(s) over \(built.count) thread(s); "
-                         + "\(accounts.count) thread(s) mapped to accounts")
+            await rebuildIndex(pass: pass)
         }
+    }
+
+    /// One full pass — `refresh()`'s body without the coalescing, awaitable
+    /// for tests and the perf suite. Production callers use `refresh()`.
+    func rebuildIndex() async {
+        generation &+= 1
+        await rebuildIndex(pass: generation)
+    }
+
+    /// GitLab #19: the queries AND the fold of ~88k thread ids into the two
+    /// dictionaries (plus the equality check against what is published) run in
+    /// a detached task over value-typed inputs. The main actor only reads the
+    /// folder list going in and assigns the finished maps coming out — and only
+    /// if `pass` is still the newest generation.
+    private func rebuildIndex(pass: Int) async {
+        let signpost = Signposts.begin("folders index")
+        defer { Signposts.end(signpost) }
+        await warmFolders()
+        let labels = folders().filter(\.isUserFolder)
+        guard !labels.isEmpty else {
+            guard pass == generation else { return }
+            if !byThread.isEmpty { byThread = [:] }
+            if !accountsByThread.isEmpty { accountsByThread = [:] }
+            return
+        }
+        let request = ScanRequest(
+            labelPaths: labels.map(\.notmuchPath),
+            accountMaildirs: Array(Set(labels.map(\.accountMaildir)).union(allAccountMaildirs())).sorted(),
+            published: Snapshot(byThread: byThread, accountsByThread: accountsByThread))
+        let notmuch = self.notmuch
+        let result = await Task.detached(priority: .utility) {
+            await Self.scan(request, notmuch: notmuch)
+        }.value
+        guard pass == generation else { return }
+        // The only main-actor work: two assignments, each skipped when the
+        // detached task found the map unchanged.
+        if let changed = result.byThread { byThread = changed }
+        if let changed = result.accountsByThread { accountsByThread = changed }
+        DebugLog.log("folders: indexed \(labels.count) folder(s) over \(result.threadCount) thread(s); "
+                     + "\(result.accountThreadCount) thread(s) mapped to accounts")
+    }
+
+    // MARK: - Off-main scan + fold (pure, nonisolated)
+
+    /// The two published maps, as one value for the equality check.
+    struct Snapshot: Equatable, Sendable {
+        var byThread: [String: Set<String>]
+        var accountsByThread: [String: Set<String>]
+    }
+
+    /// Everything the scan needs, captured on the main actor as plain values.
+    struct ScanRequest: Sendable {
+        let labelPaths: [String]
+        let accountMaildirs: [String]
+        /// What is published right now — the scan returns nil for a map that
+        /// came out identical, so an unchanged pass publishes nothing.
+        let published: Snapshot
+    }
+
+    /// The scan's answer: nil means "unchanged, don't publish".
+    struct ScanResult: Sendable {
+        let byThread: [String: Set<String>]?
+        let accountsByThread: [String: Set<String>]?
+        let threadCount: Int
+        let accountThreadCount: Int
+    }
+
+    /// One query result: the key every id in `ids` is filed under (a label
+    /// path or an account maildir).
+    struct Group: Sendable, Equatable {
+        let key: String
+        let ids: [String]
+    }
+
+    /// Runs the background-lane queries and the fold. Never on the main actor:
+    /// `rebuildIndex` calls it from a detached task.
+    nonisolated static func scan(_ request: ScanRequest, notmuch: any NotmuchIndexing) async -> ScanResult {
+        var labelGroups: [Group] = []
+        for path in request.labelPaths {
+            let ids = (try? await notmuch.threadIDs(matching: "folder:\"\(path)\"", lane: .background)) ?? []
+            labelGroups.append(Group(key: path, ids: ids))
+        }
+        // …and which account each thread belongs to, one query per account.
+        // The Label menu needs this in a unified view: the sidebar names no
+        // account there, and a ThreadSummary carries no account of its own.
+        var accountGroups: [Group] = []
+        for maildir in request.accountMaildirs {
+            let ids = (try? await notmuch.threadIDs(matching: "path:\(maildir)/**", lane: .background)) ?? []
+            accountGroups.append(Group(key: maildir, ids: ids))
+        }
+        return foldResult(labels: labelGroups, accounts: accountGroups, published: request.published)
+    }
+
+    /// Folds both query sets and diffs them against what is published. Pure.
+    nonisolated static func foldResult(labels: [Group], accounts: [Group], published: Snapshot) -> ScanResult {
+        let byThread = fold(labels)
+        let accountsByThread = fold(accounts)
+        return ScanResult(
+            byThread: byThread == published.byThread ? nil : byThread,
+            accountsByThread: accountsByThread == published.accountsByThread ? nil : accountsByThread,
+            threadCount: byThread.count,
+            accountThreadCount: accountsByThread.count)
+    }
+
+    /// id → every key whose group listed it. Pure: the 88k-id hot loop (#19).
+    nonisolated static func fold(_ groups: [Group]) -> [String: Set<String>] {
+        var built: [String: Set<String>] = [:]
+        built.reserveCapacity(groups.reduce(0) { $0 + $1.ids.count })
+        for group in groups {
+            for id in group.ids { built[id, default: []].insert(group.key) }
+        }
+        return built
     }
 }

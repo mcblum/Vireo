@@ -160,6 +160,9 @@ final class SavedSearchUUIDMigrationTests: XCTestCase {
     func test_loadConfig_persistsMintedUUIDs() throws {
         let state = AppState()
         let uuid = try XCTUnwrap(state.savedSearches.first?.uuid)
+        // The migration save rides the store writer's queue (#21); let it land
+        // before reading the raw file (CI read the pre-migration bytes, pipeline 3939).
+        StoreWriter.shared.drainSynchronously()
         // The migration save materialized the minted uuid on disk.
         let onDisk = try ConfigFile.parse(String(
             decoding: Data(contentsOf: tempRoot.appendingPathComponent("config.json")),
@@ -174,26 +177,26 @@ final class SavedSearchUUIDMigrationTests: XCTestCase {
         let nest = try XCTUnwrap(state.savedSearches.first)
         // A selection stored by a pre-uuid Vireo (init lands on the inbox, so
         // drive loadConfig's migration directly — same code path as launch).
-        state.sidebarSelection = "saved:Old"
+        state.sidebarSelection = .saved("Old")   // the legacy name-keyed form
         state.loadConfig()
-        XCTAssertEqual(state.sidebarSelection, nest.id, "name-keyed selection remaps onto the uuid id")
+        XCTAssertEqual(state.sidebarSelection, nest.route, "name-keyed selection remaps onto the uuid id")
         XCTAssertEqual(state.activeSavedSearchName, "Old", "the remapped nest is ACTIVE, not just selected")
     }
 
     func test_unknownLegacySelection_fallsBackToInbox() {
         let state = AppState()
-        state.sidebarSelection = "saved:Nope"
+        state.sidebarSelection = .saved("Nope")
         state.loadConfig()
-        XCTAssertEqual(state.sidebarSelection, "inbox")
+        XCTAssertEqual(state.sidebarSelection, .inbox)
     }
 
     func test_renamingSelectedNest_keepsSelectionAndActiveState() throws {
         let state = AppState()
         let nest = try XCTUnwrap(state.savedSearches.first)
-        state.sidebarSelection = nest.id   // didSet loads it as active
+        state.sidebarSelection = nest.route   // didSet loads it as active
         XCTAssertEqual(state.activeSavedSearchName, "Old")
         state.renameSavedSearch("Old", to: "New")
-        XCTAssertEqual(state.sidebarSelection, nest.id,
+        XCTAssertEqual(state.sidebarSelection, nest.route,
                        "the uuid id is rename-stable — no selection rewrite needed")
         XCTAssertEqual(state.activeSavedSearchName, "New",
                        "active state follows the rename (the old name-keyed state went stale here)")

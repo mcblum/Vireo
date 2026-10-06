@@ -234,28 +234,13 @@ final class VaultRetentionSweeper {
             var rowsToDelete = chunk.filter { !present.contains($0) }
             gcCount += rowsToDelete.count
 
-            var unlinkedThisChunk = 0
-            for (id, files) in sets {
-                // Re-verified at delete time: any non-vault file → the message
-                // came back (server re-download, restore) → not ours to touch.
-                guard FallenEngine.isVaultOnly(files) else { continue }
-                // Belt and braces: a vault file whose inode has another link
-                // is shared with a LIVE maildir file notmuch hasn't told us
-                // about yet — skip the whole id, it isn't vault-only.
-                // (A failed stat means the file is already gone — nothing to
-                // unlink, safe to drop the row.)
-                guard !files.contains(where: { (Self.linkCount(ofFileAt: $0) ?? 1) > 1 }) else {
-                    sharedSkips += 1
-                    continue
-                }
-                // Unlink, then rows, adjacent (the honorTombstone/deleteForever
-                // template): a surviving row for a deleted file poisons
-                // knownInodes() the moment APFS reuses the inode.
-                for path in files { try? FileManager.default.removeItem(atPath: path) }
-                rowsToDelete.append(id)
-                prunedCount += 1
-                unlinkedThisChunk += 1
-            }
+            // Stats + unlinks off main (#21): a chunk is up to
+            // `effectiveChunkSize` messages' files.
+            let outcome = await Task.detached(priority: .utility) { Self.unlinkVaultOnly(sets) }.value
+            rowsToDelete += outcome.pruned
+            prunedCount += outcome.pruned.count
+            sharedSkips += outcome.sharedSkips
+            let unlinkedThisChunk = outcome.pruned.count
             if !rowsToDelete.isEmpty {
                 try? await vaultStore.deleteVaultRows(forMessageIDs: rowsToDelete)
             }
@@ -272,6 +257,35 @@ final class VaultRetentionSweeper {
             DebugLog.log("vault retention: pruned \(prunedCount) message(s) older than cutoff, " +
                          "GC'd \(gcCount) zero-file row set(s), skipped \(sharedSkips) shared-inode id(s)")
         }
+    }
+
+    /// For each id: unlink its files when every one is vault-only and
+    /// unshared; return the ids pruned and how many were skipped as shared.
+    /// Runs off main — it stats and unlinks every file in the chunk.
+    nonisolated static func unlinkVaultOnly(_ sets: [(id: String, files: [String])])
+        -> (pruned: [String], sharedSkips: Int) {
+        var pruned: [String] = [], sharedSkips = 0
+        for (id, files) in sets {
+            // Re-verified at delete time: any non-vault file → the message
+            // came back (server re-download, restore) → not ours to touch.
+            guard FallenEngine.isVaultOnly(files) else { continue }
+            // Belt and braces: a vault file whose inode has another link
+            // is shared with a LIVE maildir file notmuch hasn't told us
+            // about yet — skip the whole id, it isn't vault-only.
+            // (A failed stat means the file is already gone — nothing to
+            // unlink, safe to drop the row.)
+            guard !files.contains(where: { (linkCount(ofFileAt: $0) ?? 1) > 1 }) else {
+                sharedSkips += 1
+                continue
+            }
+            // Unlink, then rows, adjacent (the honorTombstone/deleteForever
+            // template): a surviving row for a deleted file poisons
+            // knownInodes() the moment APFS reuses the inode — the caller
+            // deletes the rows as soon as this returns.
+            for path in files { try? FileManager.default.removeItem(atPath: path) }
+            pruned.append(id)
+        }
+        return (pruned, sharedSkips)
     }
 
     /// `st_nlink` for one path, nil when the file no longer exists.

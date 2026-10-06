@@ -43,17 +43,13 @@ final class NotificationDelegate: NSObject, NSApplicationDelegate, UNUserNotific
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
-        // A second Vireo on the same mail store must not run (index/sync
-        // corruption) — the lock was checked in VireoApp.init; the alert needs
-        // a live NSApp, so the refusal happens here, before anything syncs.
-        // EXCEPT under XCTest: the unit-test HOST never syncs or writes the
-        // store (startAutoSync's guard), so it may coexist with the installed
-        // app — otherwise `xcodebuild test` dies whenever real Vireo is open.
-        let isTestHost = ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] != nil
-        if !SingleInstanceLock.acquired && !isTestHost { SingleInstanceLock.abortDuplicateLaunch(); return }
+        // No single-instance check here any more: a second Vireo on the same
+        // mail store never reaches this delegate — VireoLauncher refuses it
+        // before the SwiftUI app (and this object) is built (LaunchPlan).
         // Session marker — also forces DebugLog's lazy setup (0600 file creation +
         // legacy /tmp/vireo.log removal) to run at launch, not at some later first log.
-        DebugLog.info("Vireo \(Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "?") launched")
+        let version = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "?"
+        DebugLog.info(LaunchLog.launched(version: version))
         UNUserNotificationCenter.current().delegate = self
         NotificationCategory.registerAll()
         AppearanceMode.applyCurrent()   // pin light/dark before the window draws
@@ -93,9 +89,15 @@ final class NotificationDelegate: NSObject, NSApplicationDelegate, UNUserNotific
             // half was missed when the pane was cloned — review find).
             Self.state?.flushSignatureBodySave()
             Self.state?.flushTemplateBodySave()
-            guard let state = Self.state, !state.pendingSends.isEmpty else { return .terminateNow }
+            guard let state = Self.state, !state.pendingSends.isEmpty else {
+                // Store saves (config, drafts, workflow state, …) are written
+                // off main since #21 — let the queued ones land before exit.
+                StoreWriter.shared.drainSynchronously()   // main-actor I/O: quit must not drop queued saves
+                return .terminateNow
+            }
             Task { @MainActor in
                 await state.flushPendingSends()
+                await StoreWriter.shared.flush()   // the flush re-saves failed drafts
                 sender.reply(toApplicationShouldTerminate: true)
             }
             return .terminateLater
@@ -162,13 +164,12 @@ final class NotificationDelegate: NSObject, NSApplicationDelegate, UNUserNotific
             NSApp.activate(ignoringOtherApps: true)
             if let nestID = userInfo["nestID"] as? String {
                 // Resolve defensively: nest ids are uuid-keyed, but a banner
-                // delivered by a pre-uuid Vireo carries "saved:<Name>" — match
-                // by id, then by legacy name; an unresolvable id is dropped
-                // (never set a selection nothing can answer to).
-                let legacyName = String(nestID.dropFirst("saved:".count))
-                if let nest = state.savedSearches.first(where: { $0.id == nestID })
-                    ?? state.savedSearches.first(where: { nestID.hasPrefix("saved:") && $0.name == legacyName }) {
-                    state.sidebarSelection = nest.id
+                // delivered by a pre-uuid Vireo carries a name-keyed route —
+                // match by id, then by legacy name (`resolvedNest`); an
+                // unresolvable id is dropped (never set a selection nothing
+                // can answer to).
+                if let nest = SidebarRoute(rawString: nestID)?.resolvedNest(in: state.savedSearches) {
+                    state.sidebarSelection = nest.route
                 }
                 return
             }
@@ -178,7 +179,7 @@ final class NotificationDelegate: NSObject, NSApplicationDelegate, UNUserNotific
             }
             if let messageID = userInfo["messageID"] as? String {
                 let kind = userInfo["kind"] as? String
-                state.revealMessage(messageID, in: kind == MailReminder.Kind.snooze.rawValue ? "inbox" : nil)
+                state.revealMessage(messageID, in: kind == MailReminder.Kind.snooze.rawValue ? SidebarRoute.inbox : nil)
             }
         }
     }

@@ -55,15 +55,14 @@ final class CalendarRSVPStore: ObservableObject {
 
     private static func key(_ uid: String) -> String { uid.lowercased() }
 
+    // main-actor I/O: launch-only read of a small store, ordered behind pending writes.
     private func load() {
-        guard let data = try? Data(contentsOf: storeURL) else { return }
+        guard let data = StoreWriter.shared.readSynchronously(storeURL) else { return }
         let dec = JSONDecoder(); dec.dateDecodingStrategy = .iso8601
         if let stored = try? dec.decode([String: Entry].self, from: data) { responses = stored }
     }
 
     private func persist() {
-        let enc = JSONEncoder(); enc.dateEncodingStrategy = .iso8601
-        guard let data = try? enc.encode(responses) else { return }
-        try? data.write(to: storeURL, options: .atomic)
+        StoreWriter.shared.write(responses, to: storeURL, iso8601Dates: true)   // off main, in order (#21)
     }
 }

@@ -259,8 +259,9 @@ final class WorkflowStateStore: ObservableObject {
         var backfillSettling: Bool?
     }
 
+    // main-actor I/O: launch-only read, before the engine's first tick; ordered behind pending writes.
     private func load() {
-        guard let data = try? Data(contentsOf: storeURL) else { return }
+        guard let data = StoreWriter.shared.readSynchronously(storeURL) else { return }
         if let decoded = try? JSONDecoder().decode(StoreFile.self, from: data) {
             marks = decoded.marks
             llmSpend = decoded.llmSpend ?? [:]
@@ -274,11 +275,12 @@ final class WorkflowStateStore: ObservableObject {
         seenSets = marks.mapValues { Set($0.seen) }
     }
 
+    /// Snapshot on main (value copies), encode + write on the store writer's
+    /// serial queue — this ran inline after every workflow firing (#21).
     private func persist() {
-        guard let data = try? JSONEncoder().encode(StoreFile(marks: marks, llmSpend: llmSpend,
-                                                             settledDBUUID: settledDBUUID,
-                                                             backfillSettling: backfillSettling))
-        else { return }
-        try? data.write(to: storeURL, options: .atomic)
+        StoreWriter.shared.write(StoreFile(marks: marks, llmSpend: llmSpend,
+                                           settledDBUUID: settledDBUUID,
+                                           backfillSettling: backfillSettling),
+                                 to: storeURL)
     }
 }

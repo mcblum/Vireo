@@ -28,7 +28,7 @@ final class ShortcutCatalogTests: XCTestCase {
         }
     }
 
-    /// Single-key triage must mirror MessageListView.handleTriageChar exactly.
+    /// Single-key triage must mirror ThreadListActions.handleTriageChar exactly.
     func testTriageSectionMatchesTheHandlerKeys() {
         let triage = section("Triage")
         XCTAssertEqual(keys(for: "Archive", in: triage), "E")

@@ -62,6 +62,8 @@ final class AssistantEngine: ObservableObject {
     private var requeuedErrorsThisLaunch = false
     /// See healDroppedRescues: dropped Not-Spam re-reviews heal once per launch.
     private var healedRescuesThisLaunch = false
+    /// See healStoredResultsIfNeeded: one heal run at a time.
+    private var healingStoredResults = false
     /// See catchUpAssistant: the spam-detection-off skip logs once per launch.
     private var loggedSpamDetectionOff = false
     /// See catchUpAssistant: the empty-window state logs once per launch.
@@ -231,9 +233,7 @@ final class AssistantEngine: ObservableObject {
     /// stands alone (the overwhelmingly common case — one notmuch lookup).
     private func threadContext(forFile file: String) async -> String? {
         guard let mid = MaildirMessage.messageID(fromFile: file) else { return nil }
-        let others = "thread:{\(NotmuchClient.idTerm(mid))} and not \(NotmuchClient.idTerm(mid))"
-        guard let files = try? await notmuch.files(matching: others, limit: 3, lane: .background), !files.isEmpty else { return nil }
-        return LLMClassifier.threadContext(files: files)
+        return await LLMClassifier.threadContext(messageID: mid, notmuch: notmuch)
     }
 
     // MARK: - Verdict persistence + healing
@@ -245,6 +245,13 @@ final class AssistantEngine: ObservableObject {
     /// so it can NEVER overwrite a user decision; `userDecided: true` writes
     /// unconditionally and stamps `llm-user` — the user's word is ground truth.
     func applyLLMTags(messageID mid: String, spam: Bool, userDecided: Bool = false) async {
+        await Self.applyLLMTags(notmuch: notmuch, messageID: mid, spam: spam, userDecided: userDecided)
+    }
+
+    /// The verdict-tag write itself — one L1 write on the background lane.
+    /// Static so every verdict, from any pass, lands through this one write.
+    nonisolated static func applyLLMTags(notmuch: NotmuchClient, messageID mid: String,
+                                         spam: Bool, userDecided: Bool = false) async {
         var add = ["llm-reviewed", spam ? "llm-spam" : "llm-ham"]
         if userDecided { add.append("llm-user") }
         try? await notmuch.tag(add: add, remove: [spam ? "llm-ham" : "llm-spam"],
@@ -526,6 +533,7 @@ final class AssistantEngine: ObservableObject {
     /// nothing but the disk: use the hint only while it exists, accept a
     /// notmuch path only if it EXISTS, and otherwise wait out the reindex with
     /// a bounded retry. nil only when the message is truly gone.
+    // main-actor I/O: one stat per candidate path (1–3), on a background assistant pass between awaits.
     func reviewFile(id: String, hint: String?, attempts: Int = 12,
                     retryDelay: Duration = .seconds(2.5)) async -> String? {
         for attempt in 0..<max(1, attempts) {
@@ -818,6 +826,39 @@ final class AssistantEngine: ObservableObject {
         // common case — re-query the whole list for tag changes it can't even show.
     }
 
+    // MARK: - One-time heals of stored results
+
+    /// Re-check what earlier versions STORED against fixes that only guard new
+    /// work: summaries that fail the 0.0.86 truth checks (`SummaryHealPass`),
+    /// and spam votes cast on an undecoded base64 body (`Base64RejudgePass`).
+    /// Called after each sync's catch-up; every pass is versioned, runs once per
+    /// install, and is a cheap no-op afterwards.
+    func healStoredResultsIfNeeded() async {
+        guard !healingStoredResults else { return }
+        healingStoredResults = true
+        defer { healingStoredResults = false }
+        await SummaryHealPass(notmuch: notmuch, log: llmActivity).runIfNeeded()
+        await rejudgeBase64VerdictsIfNeeded()
+    }
+
+    /// The re-judge needs the model, so it waits for one: configured, spam
+    /// detection on, nothing else holding the model box, and reachable. Any
+    /// unmet condition leaves the pass unstamped for a later sync. The user's
+    /// mode is kept for the record, but nothing is filed — a ham re-verdict
+    /// only clears `llm-spam` through the verdict-tag write.
+    private func rejudgeBase64VerdictsIfNeeded() async {
+        guard !Base64RejudgePass.isDone, llm.isConfigured, llm.spamDetection, !llmBusy else { return }
+        llmPreviewing = true   // the one busy gate, set before the first await
+        defer { llmPreviewing = false }
+        guard (try? await llm.makeClient().test()) != nil else { return }
+        let rules = senderRules
+        let result = await Base64RejudgePass(notmuch: notmuch, log: llmActivity).runIfNeeded(
+            classifier: classifier(mode: llm.mode),
+            skipSender: { rules.rule(for: $0) != nil || rules.contains($0) },
+            isReachable: { (try? await self.llm.makeClient().test()) != nil })
+        if let result, result.cleared > 0 { hooks.bumpInboxVersion() }
+    }
+
     // MARK: - Single-message paths
 
     /// The reader's Summarize / Re-summarize: one summary call for the shown
@@ -899,6 +940,7 @@ final class AssistantEngine: ObservableObject {
     /// so its DB always knows the live name). Falls back to the captured path so
     /// downstream failures stay attributable to a concrete file.
     func resolveReadableFile(messageID mid: String, captured: String) async -> String {
+        // main-actor I/O: a single stat of a known path.
         if FileManager.default.fileExists(atPath: captured) { return captured }
         guard let fresh = (try? await notmuch.firstFiles(forMessageIDs: [mid],
                                                          lane: .background))?.first?.file,

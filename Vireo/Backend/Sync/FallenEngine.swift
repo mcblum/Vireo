@@ -201,6 +201,15 @@ final class FallenEngine {
         DebugLog.log("fallen: retired \(stale.count) pre-rule Trash/Spam entr(ies) — vault copies kept")
     }
 
+    /// Unlink vault files off the main actor (#21); returns once they're gone,
+    /// so the sidecar-row delete that follows stays adjacent to the unlink.
+    nonisolated static func unlink(_ paths: [String]) async {
+        guard !paths.isEmpty else { return }
+        await Task.detached(priority: .utility) {
+            for path in paths { try? FileManager.default.removeItem(atPath: path) }
+        }.value
+    }
+
     /// One reconcile pass.
     func reconcile() async {
         await migrateLegacyTag()
@@ -314,7 +323,7 @@ final class FallenEngine {
         // `hardlinkBackToInbox`'s doc on `synchronize_flags` staleness —
         // discovered during Stage 3, applies equally here).
         if let files = try? await notmuch.files(matching: NotmuchClient.unexcludedSelector(forMessageID: id)) {
-            for path in Self.vaultFiles(among: files) { try? FileManager.default.removeItem(atPath: path) }
+            await Self.unlink(Self.vaultFiles(among: files))
         }
         try? await vaultStore.deleteVaultRows(forMessageID: id)
         try? await vaultStore.dropTombstones([id])
@@ -633,7 +642,7 @@ final class FallenEngine {
             // `hardlinkBackToInbox`'s doc) sidecar value, so a leftover file
             // synchronize_flags renamed after vaulting still gets unlinked.
             if let files = try? await notmuch.files(matching: NotmuchClient.unexcludedSelector(forMessageID: id)) {
-                for path in Self.vaultFiles(among: files) { try? FileManager.default.removeItem(atPath: path) }
+                await Self.unlink(Self.vaultFiles(among: files))
             }
             try? await vaultStore.deleteVaultRows(forMessageID: id)
         }

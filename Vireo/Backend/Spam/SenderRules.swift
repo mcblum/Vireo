@@ -147,12 +147,12 @@ final class SenderRuleStore: ObservableObject {
     private struct LegacyStored: Codable { var trusted: [String]; var blocked: [String] }
 
     private func save() {
-        let s = Stored(rules: rules, blocked: blocked.sorted())
-        try? JSONEncoder().encode(s).write(to: storeURL)
+        StoreWriter.shared.write(Stored(rules: rules, blocked: blocked.sorted()), to: storeURL)   // off main (#21)
     }
 
+    // main-actor I/O: launch-only read of a small store, ordered behind pending writes.
     private func load() {
-        guard let data = try? Data(contentsOf: storeURL) else { return }
+        guard let data = StoreWriter.shared.readSynchronously(storeURL) else { return }
         if let s = try? JSONDecoder().decode(Stored.self, from: data) {
             rules = s.rules
             blocked = Set(s.blocked)

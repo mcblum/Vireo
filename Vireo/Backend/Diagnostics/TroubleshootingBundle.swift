@@ -123,8 +123,36 @@ enum TroubleshootingBundle {
     // MARK: - Generation
 
     /// Assemble the bundle into `destination` (a .zip path the user chose).
+    /// The state report needs the app (main); every file step after it —
+    /// copies, the call-log strip, the `ditto` zip and its wait — runs off
+    /// main (#21): `waitUntilExit()` used to block the main thread for the
+    /// whole zip.
     static func generate(state: AppState, assistant: AssistantEngine,
                          destination: URL) async throws {
+        // State report (includes the live model probes — the slow part).
+        let report = await buildStateReport(state: state, assistant: assistant)
+        let support = BundledTools.supportDirectory
+        let inputs = BundleInputs(
+            formatVersion: formatVersion,
+            files: [("config.json", ConfigFile.url),
+                    ("vireo.log", DebugLog.url),
+                    ("llm-verdicts.json", support.appendingPathComponent("llm-verdicts.json"))],
+            callLog: support.appendingPathComponent("llm-calls.jsonl"))
+        await StoreWriter.shared.flush()   // copy the config as last saved, not as last queued
+        try await Task.detached(priority: .userInitiated) {
+            try writeBundle(report: report, inputs: inputs, destination: destination)
+        }.value
+    }
+
+    /// Paths and constants resolved on main for the off-main bundle writer.
+    private struct BundleInputs: Sendable {
+        let formatVersion: Int
+        let files: [(name: String, url: URL)]
+        let callLog: URL
+    }
+
+    nonisolated private static func writeBundle(report: StateReport, inputs: BundleInputs,
+                                                destination: URL) throws {
         let fm = FileManager.default
         let work = fm.temporaryDirectory.appendingPathComponent("vireo-bundle-\(UUID().uuidString)", isDirectory: true)
         try fm.createDirectory(at: work, withIntermediateDirectories: true)
@@ -133,36 +161,29 @@ enum TroubleshootingBundle {
         // 1. Manifest.
         let bundleInfo = Bundle.main.infoDictionary ?? [:]
         let manifest: [String: String] = [
-            "bundleFormat": String(formatVersion),
+            "bundleFormat": String(inputs.formatVersion),
             "generatedAt": ISO8601DateFormatter().string(from: Date()),
             "appVersion": bundleInfo["CFBundleShortVersionString"] as? String ?? "?",
             "appBuild": bundleInfo["CFBundleVersion"] as? String ?? "?",
             "macOS": ProcessInfo.processInfo.operatingSystemVersionString,
         ]
-        let enc = JSONEncoder()
-        enc.outputFormatting = [.prettyPrinted, .sortedKeys]
-        enc.dateEncodingStrategy = .iso8601
         try JSONSerialization.data(withJSONObject: manifest, options: [.prettyPrinted, .sortedKeys])
             .write(to: work.appendingPathComponent("manifest.json"))
 
-        // 2. State report (includes the live model probes — the slow part).
-        let report = await buildStateReport(state: state, assistant: assistant)
+        // 2. State report.
+        let enc = JSONEncoder()
+        enc.outputFormatting = [.prettyPrinted, .sortedKeys]
+        enc.dateEncodingStrategy = .iso8601
         try enc.encode(report).write(to: work.appendingPathComponent("state.json"))
 
         // 3. File copies. config.json holds no secrets (passwords live in
         //    Keychain); the log and verdict store carry sender names, subject
         //    lines, and AI summaries — disclosed in the pane and the doc.
-        let support = BundledTools.supportDirectory
-        for (name, url) in [("config.json", ConfigFile.url),
-                            ("vireo.log", DebugLog.url),
-                            ("llm-verdicts.json", support.appendingPathComponent("llm-verdicts.json"))] {
-            if fm.fileExists(atPath: url.path) {
-                try? fm.copyItem(at: url, to: work.appendingPathComponent(name))
-            }
+        for (name, url) in inputs.files where fm.fileExists(atPath: url.path) {
+            try? fm.copyItem(at: url, to: work.appendingPathComponent(name))
         }
         // 4. Model-call log, stripped to metadata (bodies/prompts removed).
-        let callLog = support.appendingPathComponent("llm-calls.jsonl")
-        if let raw = try? String(contentsOf: callLog, encoding: .utf8) {
+        if let raw = try? String(contentsOf: inputs.callLog, encoding: .utf8) {
             try strippedCallLog(raw).write(to: work.appendingPathComponent("llm-calls.metadata.jsonl"),
                                            atomically: true, encoding: .utf8)
         }
@@ -174,7 +195,7 @@ enum TroubleshootingBundle {
             try? fm.copyItem(at: guide, to: work.appendingPathComponent("AGENT-GUIDE.md"))
         }
         let readme = """
-        Vireo troubleshooting bundle (format \(formatVersion)). AGENT-GUIDE.md in this
+        Vireo troubleshooting bundle (format \(inputs.formatVersion)). AGENT-GUIDE.md in this
         zip documents every file and how to debug from it — start with state.json
         (live gates + connectivity probes + system/data-location facts), then
         vireo.log (grep "assistant:" and "llm:").

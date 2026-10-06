@@ -154,10 +154,12 @@ Commit messages follow conventional commits (`feat:`, `fix:`, `polish:`,
 ## Submitting changes
 
 Vireo's canonical repo is on starfish; `main` is protected there and every
-change — maintainers included — lands via a feature branch + a **merge
-request**, merged only after CI is green on the branch. CI runs on starfish's
-self-hosted macOS runner (`.gitlab-ci.yml`; see `TESTING.md` ▸ CI), squashed
-onto a linear `main`. (When Vireo open-sources, GitHub becomes the public home
+change — maintainers included — lands via a **merge request**, merged only
+after CI is green on the branch. Maintainers commit routine work onto the
+upcoming `release/X.Y.Z` branch and push in batches (one pipeline per batch);
+its MR squashes onto `main`. Only a major change gets its own branch off the
+release branch. CI runs on starfish's self-hosted macOS runner
+(`.gitlab-ci.yml`; see `TESTING.md` ▸ CI), squashed onto a linear `main`. (When Vireo open-sources, GitHub becomes the public home
 and pull requests + GitHub Actions come back — outside contributions then come
 in as below.)
 

@@ -152,8 +152,9 @@ final class MoveRetryStore {
     /// cases over time (0.0.74 added the label verbs), so a DOWNGRADE would
     /// otherwise hit one undecodable entry and silently drop every parked move
     /// with it — losing server work the user already believes is done.
+    // main-actor I/O: launch-only read of a small store, ordered behind pending writes.
     private func load() {
-        guard let data = try? Data(contentsOf: storeURL) else { return }
+        guard let data = StoreWriter.shared.readSynchronously(storeURL) else { return }
         if let decoded = try? JSONDecoder().decode(StoreFile.self, from: data) {
             entries = decoded.entries
             return
@@ -190,7 +191,6 @@ final class MoveRetryStore {
     }
 
     private func persist() {
-        guard let data = try? JSONEncoder().encode(StoreFile(entries: entries)) else { return }
-        try? data.write(to: storeURL, options: .atomic)
+        StoreWriter.shared.write(StoreFile(entries: entries), to: storeURL)   // off main, in order (#21)
     }
 }

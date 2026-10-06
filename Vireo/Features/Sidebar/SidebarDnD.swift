@@ -338,11 +338,14 @@ struct ReorderTailGapVisuals: ViewModifier {
 /// Pure string check, callable from anywhere.
 func isAccountDragID(_ id: String?) -> Bool {
     guard let id else { return false }
-    // NOTE: "nestgroup:" does NOT match the "nest:" prefix ("nestg…") — it
-    // needs its own exclusion or a dragged Nest-group header reads as an
-    // account drag.
-    return !id.hasPrefix("folder:") && !id.hasPrefix("nest:") && !id.hasPrefix("group:")
-        && !id.hasPrefix("nestgroup:")
+    // Folder, account-group and Nest-group rows drag their ROUTE id
+    // (`MailFolder.id`, `MailGroup.id`, `NestGroup.id`) — decoded by the route
+    // codec. NOTE: a Nest-group id does NOT match the "nest:" prefix
+    // ("nestg…") — it needs its own exclusion or a dragged Nest-group header
+    // reads as an account drag.
+    let route = SidebarRoute(rawString: id)
+    if route?.isFolder == true || route?.groupName != nil || route?.nestGroupName != nil { return false }
+    return !id.hasPrefix("nest:")
         && !id.hasPrefix("section:") && !id.hasPrefix("smart:") && !id.hasPrefix("option:")
         && !id.hasPrefix("template:") && !id.hasPrefix("tfolder:")
         && !id.hasPrefix("mlist:") && !id.hasPrefix("mlfolder:")
@@ -425,7 +428,7 @@ struct GroupRowDropDelegate: DropDelegate {
     let onMoveAccountIn: (String, DropContainer) -> Void
     let onMoveGroup: (String, DropContainer, Int) -> Void
 
-    private var isGroupDrag: Bool { drag.draggedID?.hasPrefix("group:") == true }
+    private var isGroupDrag: Bool { drag.draggedID.flatMap(SidebarRoute.init(rawString:))?.groupName != nil }
 
     func validateDrop(info: DropInfo) -> Bool {
         (isGroupDrag || isAccountDragID(drag.draggedID)) && info.hasItemsConforming(to: [.text])
@@ -459,7 +462,7 @@ struct GroupRowDropDelegate: DropDelegate {
         provider.loadObject(ofClass: NSString.self) { obj, _ in
             guard let s = obj as? String else { return }
             Task { @MainActor in
-                if s.hasPrefix("group:") {
+                if SidebarRoute(rawString: s)?.groupName != nil {
                     if !drag.isNoOp(target) {
                         withAnimation(SidebarDnD.spring) { onMoveGroup(s, target.container, target.index) }
                     }
@@ -488,10 +491,10 @@ struct NestGroupRowDropDelegate: DropDelegate {
     let onMoveNestIn: (String, String) -> Void          // (nest drag id, group name)
     let onMoveGroup: (String, DropContainer, Int) -> Void
 
-    private var isGroupDrag: Bool { drag.draggedID?.hasPrefix("nestgroup:") == true }
+    private var isGroupDrag: Bool { drag.draggedID.flatMap(SidebarRoute.init(rawString:))?.nestGroupName != nil }
     private var isNestDrag: Bool {
         guard let id = drag.draggedID else { return false }
-        return id.hasPrefix("nest:") && !id.hasPrefix("nestgroup:")
+        return id.hasPrefix("nest:") && SidebarRoute(rawString: id)?.nestGroupName == nil
     }
 
     func validateDrop(info: DropInfo) -> Bool {
@@ -526,7 +529,7 @@ struct NestGroupRowDropDelegate: DropDelegate {
         provider.loadObject(ofClass: NSString.self) { obj, _ in
             guard let s = obj as? String else { return }
             Task { @MainActor in
-                if s.hasPrefix("nestgroup:") {
+                if SidebarRoute(rawString: s)?.nestGroupName != nil {
                     if !drag.isNoOp(target) {
                         withAnimation(SidebarDnD.spring) { onMoveGroup(s, target.container, target.index) }
                     }

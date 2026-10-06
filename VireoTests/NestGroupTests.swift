@@ -242,12 +242,12 @@ final class NestGroupStateTests: XCTestCase {
 
     func test_rename_remapsMembership_andSelection() {
         let state = seeded()
-        state.sidebarSelection = "nestgroup:Work"
+        state.sidebarSelection = .nestGroup("Work")
         state.renameNestGroup("Work", to: "Job")
         XCTAssertEqual(state.nestGroups.map(\.name), ["Job"])
         XCTAssertEqual(state.savedSearches.filter { $0.group == "Job" }.count, 2,
                        "name-keyed membership follows the rename")
-        XCTAssertEqual(state.sidebarSelection, "nestgroup:Job",
+        XCTAssertEqual(state.sidebarSelection, .nestGroup("Job"),
                        "a selected group follows its rename (the pre-uuid renameSavedSearch shape)")
     }
 
@@ -261,12 +261,12 @@ final class NestGroupStateTests: XCTestCase {
 
     func test_delete_returnsMembersToTopLevel_neverDeletesNests() {
         let state = seeded()
-        state.sidebarSelection = "nestgroup:Work"
+        state.sidebarSelection = .nestGroup("Work")
         state.deleteNestGroup("Work")
         XCTAssertTrue(state.nestGroups.isEmpty)
         XCTAssertEqual(state.savedSearches.count, 3, "nests always survive their group")
         XCTAssertTrue(state.savedSearches.allSatisfy { $0.group == nil })
-        XCTAssertEqual(state.sidebarSelection, "inbox")
+        XCTAssertEqual(state.sidebarSelection, .inbox)
     }
 
     func test_setStyle_andClear() {
@@ -364,7 +364,7 @@ final class NestGroupStateTests: XCTestCase {
 
     func test_groupSelection_unionsMemberCompiledQueries() {
         let state = seeded()
-        let q = state.query(forSidebarID: "nestgroup:Work").string
+        let q = state.query(for: .nestGroup("Work")).string
         XCTAssertTrue(q.contains("tag:flagged") && q.contains("tag:unread"),
                       "both members' stored compiled queries must appear: \(q)")
         XCTAssertTrue(q.contains(" OR "), "the group view is the members' union: \(q)")
@@ -373,7 +373,7 @@ final class NestGroupStateTests: XCTestCase {
     func test_groupUnion_respectsMemberInboxOnly() {
         let state = seeded()
         state.savedSearches[0].inboxOnly = true
-        let q = state.query(forSidebarID: "nestgroup:Work").string
+        let q = state.query(for: .nestGroup("Work")).string
         XCTAssertTrue(q.contains("tag:inbox"),
                       "an Inbox Only member keeps its narrowing inside its union arm: \(q)")
     }
@@ -381,19 +381,19 @@ final class NestGroupStateTests: XCTestCase {
     func test_emptyGroup_resolvesToNeverMatching_notInbox() {
         let state = seeded()
         _ = state.createNestGroup(named: "Empty")
-        let q = state.query(forSidebarID: "nestgroup:Empty").string
+        let q = state.query(for: .nestGroup("Empty")).string
         XCTAssertEqual(q, "id:vireo-empty-nest-group",
                        "an existing member-less group shows an EMPTY list (the Reminders idiom), not the inbox")
     }
 
     func test_staleGroupSelection_fallsBackToInbox() {
         let state = seeded()
-        XCTAssertEqual(state.query(forSidebarID: "nestgroup:Gone").string, "tag:inbox",
+        XCTAssertEqual(state.query(for: .nestGroup("Gone")).string, "tag:inbox",
                        "a deleted group's id follows the stale-selection rule")
     }
 
     func test_groupIDs_areNeverSpamOrTrashContexts() {
-        XCTAssertFalse(QueryBuilder.isSpamContext("nestgroup:Work", junkPaths: ["a/Junk"]))
-        XCTAssertFalse(QueryBuilder.isTrashContext("nestgroup:Work", trashPaths: ["a/Trash"]))
+        XCTAssertFalse(QueryBuilder.isSpamContext(SidebarRoute(rawString: "nestgroup:Work"), junkPaths: ["a/Junk"]))
+        XCTAssertFalse(QueryBuilder.isTrashContext(SidebarRoute(rawString: "nestgroup:Work"), trashPaths: ["a/Trash"]))
     }
 }

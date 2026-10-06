@@ -58,15 +58,14 @@ final class AbuseReportStore: ObservableObject {
         persist()
     }
 
+    // main-actor I/O: launch-only read of a small store, ordered behind pending writes.
     private func load() {
-        guard let data = try? Data(contentsOf: storeURL) else { return }
+        guard let data = StoreWriter.shared.readSynchronously(storeURL) else { return }
         let dec = JSONDecoder(); dec.dateDecodingStrategy = .iso8601
         if let stored = try? dec.decode([AbuseReport].self, from: data) { reports = stored }
     }
 
     private func persist() {
-        let enc = JSONEncoder(); enc.dateEncodingStrategy = .iso8601
-        guard let data = try? enc.encode(reports) else { return }
-        try? data.write(to: storeURL, options: .atomic)
+        StoreWriter.shared.write(reports, to: storeURL, iso8601Dates: true)   // off main, in order (#21)
     }
 }

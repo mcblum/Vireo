@@ -1,7 +1,7 @@
 import Foundation
 
 /// Notmuch query mapping, extracted from AppState (decomposition cut #12a):
-/// sidebar item id → query, the effective-query assembly (search narrowing,
+/// sidebar route → query, the effective-query assembly (search narrowing,
 /// quick filters, the all-mail scope clause), the spam/trash context
 /// tests, and the pure selector-clause builders the triage verbs feed on.
 ///
@@ -18,10 +18,10 @@ struct QueryBuilder {
 
     let accounts: [Account]
     let savedSearches: [SavedSearch]
-    /// Nest groups (visual grouping; a `nestgroup:` selection unions the
+    /// Nest groups (visual grouping; a `.nestGroup` selection unions the
     /// members' stored compiled queries at resolve time — never stored).
     let nestGroups: [NestGroup]
-    let sidebarSelection: String?
+    let sidebarSelection: SidebarRoute?
     /// The saved search whose definition currently occupies the search bar (uuid-keyed).
     let activeSavedSearch: UUID?
     /// The search narrowing as the QUERY layer sees it — compiled chips +
@@ -45,7 +45,7 @@ struct QueryBuilder {
     /// Query a group's common folder by unioning each member's matching folder.
     private func query(forGroup group: MailGroup, common: CommonFolder) -> NotmuchQuery {
         // Junk/Trash views show their PHYSICAL contents — same exclusion lift as
-        // the per-account folder rows in query(forSidebarID:), or the group's
+        // the per-account folder rows in query(for:), or the group's
         // Junk/Trash item shows an empty pane over full folders.
         let liftExclusions = common == .junk || common == .trash
         let parts = group.accounts.flatMap { address in
@@ -62,112 +62,122 @@ struct QueryBuilder {
         // While a saved search's definition occupies the bar, the bar IS the
         // query — the scope must be all-mail, or edited chips would AND against
         // the stale stored snapshot. Action paths (badges, Mark All as Read) use
-        // query(forSidebarID:) directly and keep the stored snapshot.
+        // query(for:) directly and keep the stored snapshot.
         if let active = activeSavedSearch,
            let saved = savedSearches.first(where: { $0.uuid == active }),
-           sidebarSelection == saved.id {
+           sidebarSelection == saved.route {
             // A nest's terms live in the search bar; the scope is all mail —
             // unless the nest is marked Inbox Only, which narrows the scope.
             return saved.inboxOnly ? .tag("inbox") : .freeText("*")
         }
-        return query(forSidebarID: sidebarSelection)
+        return query(for: sidebarSelection)
     }
 
-    /// Map any sidebar item id to its notmuch query (so actions can target a
-    /// right-clicked row, not just the active selection).
-    func query(forSidebarID id: String?) -> NotmuchQuery {
-        // A specific account folder: "folder:<maildir>/<relpath>". Junk/Trash
-        // folder views show their PHYSICAL contents — their mail carries the
-        // very tags (`spam`/`deleted`) the standard exclusions strip, which is
-        // why clicking Spam used to show an empty pane over thousands of
-        // messages (2026-07-14). folderContents names both tags to lift that.
-        if let sel = id, sel.hasPrefix("folder:") {
-            let path = String(sel.dropFirst("folder:".count))
-            if junkPaths().contains(path) || trashPaths().contains(path) {
-                return .folderContents(path)
-            }
-            return .folder(path)
+    /// Map any sidebar route to its notmuch query (so actions can target a
+    /// right-clicked row, not just the active selection). nil, an unknown id
+    /// (the `.account` catch-all) and any route whose target is gone fall back
+    /// to the inbox — the deleted-folder/nest rule.
+    func query(for route: SidebarRoute?) -> NotmuchQuery {
+        guard let route else { return .inbox }
+        switch route {
+        case .folder(let path):          return folderQuery(path)
+        case .vfolder(let path):         return .path(path)
+        case .saved:                     return savedQuery(route)
+        case .kind(let kind):            return .tag(kind.tag)
+        case .nestGroup(let name):       return nestGroupQuery(name)
+        case .groupFolder(let common, let name):
+            return resolveGroup(name).map { query(forGroup: $0, common: common) } ?? .inbox
+        case .group(let name):           return groupQuery(name)
+        case .account(let id):           return accountQuery(id)
+        default:                         return builtInQuery(route)
         }
-        // A SYNTHETIC container (0.0.74): an IMAP `\Noselect` parent that holds
-        // subfolders but no maildir of its own, so there is nothing for
-        // `folder:` to match. `path:…/**` is recursive — "everything filed
-        // under Work" — which is the only honest reading of a row that has no
-        // mail of its own. A REAL parent deliberately stays non-recursive
-        // above: clicking "Work" in Gmail shows mail labelled Work, not
-        // Work/Clients.
-        if let sel = id, sel.hasPrefix("vfolder:") {
-            return .path(String(sel.dropFirst("vfolder:".count)))
+    }
+
+    /// A specific account folder, `.folder(path: <maildir>/<relpath>)`. Junk/Trash
+    /// folder views show their PHYSICAL contents — their mail carries the
+    /// very tags (`spam`/`deleted`) the standard exclusions strip, which is
+    /// why clicking Spam used to show an empty pane over thousands of
+    /// messages (2026-07-14). folderContents names both tags to lift that.
+    ///
+    /// (A SYNTHETIC container — `.vfolder`, 0.0.74 — is an IMAP `\Noselect`
+    /// parent that holds subfolders but no maildir of its own, so there is
+    /// nothing for `folder:` to match. `path:…/**` is recursive — "everything
+    /// filed under Work" — which is the only honest reading of a row that has
+    /// no mail of its own. A REAL parent deliberately stays non-recursive
+    /// here: clicking "Work" in Gmail shows mail labelled Work, not
+    /// Work/Clients.)
+    private func folderQuery(_ path: String) -> NotmuchQuery {
+        if junkPaths().contains(path) || trashPaths().contains(path) {
+            return .folderContents(path)
         }
-        // A saved search: its stored query IS the mailbox (narrowed to the
-        // inbox when the nest is marked Inbox Only — badges and Mark All as
-        // Read must agree with what the list shows).
-        if let sel = id, sel.hasPrefix("saved:"),
-           let saved = savedSearches.first(where: { $0.id == sel }) {
-            let base = NotmuchQuery.freeText(saved.query)
-            return saved.inboxOnly ? base.and(.tag("inbox")) : base
-        }
-        // A Flock: the built-in mail-kind nests. `kind:<slug>` → its `kind/<slug>`
-        // tag. Not a SavedSearch (undeletable, no chip/text definition), so — like
-        // Fallen/Snoozed — it gets its own arm instead of a stored entry.
-        if let sel = id, sel.hasPrefix("kind:"),
-           let kind = MailKind(rawValue: String(sel.dropFirst("kind:".count))) {
-            return .tag(kind.tag)
-        }
-        // A Nest group: the members' stored compiled queries, unioned at
-        // resolve time (each arm keeps its own Inbox Only narrowing, so the
-        // union agrees with the members' badges and Mark All as Read). An
-        // EXISTING but member-less group resolves to a never-matching id term
-        // (the Reminders empty-list idiom) — an empty list is the truthful
-        // view of an empty group; the inbox fallback below stays reserved for
-        // a STALE id (group deleted on another launch).
-        if let sel = id, sel.hasPrefix("nestgroup:") {
-            let name = String(sel.dropFirst("nestgroup:".count))
-            if nestGroups.contains(where: { $0.name == name }) {
-                let members = savedSearches.filter { $0.group == name }
-                guard !members.isEmpty else { return .freeText("id:vireo-empty-nest-group") }
-                return .anyOf(members.map { member in
-                    let base = NotmuchQuery.freeText(member.query)
-                    return member.inboxOnly ? base.and(.tag("inbox")) : base
-                })
-            }
-            return .inbox   // stale selection — the deleted-folder/nest rule
-        }
-        // A group's common folder, unioned across members: "gfolder:<Common>:<group>".
-        if let sel = id, sel.hasPrefix("gfolder:") {
-            let rest = sel.dropFirst("gfolder:".count)
-            if let colon = rest.firstIndex(of: ":"),
-               let common = CommonFolder(rawValue: String(rest[..<colon])),
-               let group = resolveGroup(String(rest[rest.index(after: colon)...])) {
-                return query(forGroup: group, common: common)
-            }
-        }
-        switch id {
-        case "unread":  return .tag("unread")
-        case "flagged": return .tag("flagged")
-        case "spam":    return .tag("spam")
-        case "snoozed": return .tag("snoozed")
+        return .folder(path)
+    }
+
+    /// A saved search: its stored query IS the mailbox (narrowed to the
+    /// inbox when the nest is marked Inbox Only — badges and Mark All as
+    /// Read must agree with what the list shows). A nest that no longer
+    /// exists falls back to the inbox.
+    private func savedQuery(_ route: SidebarRoute) -> NotmuchQuery {
+        guard let saved = savedSearches.first(where: { $0.route == route }) else { return .inbox }
+        let base = NotmuchQuery.freeText(saved.query)
+        return saved.inboxOnly ? base.and(.tag("inbox")) : base
+    }
+
+    /// A Nest group: the members' stored compiled queries, unioned at
+    /// resolve time (each arm keeps its own Inbox Only narrowing, so the
+    /// union agrees with the members' badges and Mark All as Read). An
+    /// EXISTING but member-less group resolves to a never-matching id term
+    /// (the Reminders empty-list idiom) — an empty list is the truthful
+    /// view of an empty group; the inbox fallback stays reserved for a
+    /// STALE id (group deleted on another launch).
+    private func nestGroupQuery(_ name: String) -> NotmuchQuery {
+        guard nestGroups.contains(where: { $0.name == name }) else { return .inbox }
+        let members = savedSearches.filter { $0.group == name }
+        guard !members.isEmpty else { return .freeText("id:vireo-empty-nest-group") }
+        return .anyOf(members.map { member in
+            let base = NotmuchQuery.freeText(member.query)
+            return member.inboxOnly ? base.and(.tag("inbox")) : base
+        })
+    }
+
+    /// An account group's all-mail view: its members' maildirs.
+    private func groupQuery(_ name: String) -> NotmuchQuery {
+        guard let group = resolveGroup(name) else { return .inbox }
+        let paths = group.accounts
+            .compactMap { addr in accounts.first(where: { $0.id == addr })?.maildir }
+            .map { NotmuchQuery.path($0) }
+        return paths.isEmpty ? .inbox : .anyOf(paths)
+    }
+
+    /// A bare account id → all of that account's mail; an unknown id → inbox.
+    private func accountQuery(_ id: String) -> NotmuchQuery {
+        guard let acct = accounts.first(where: { $0.id == id }) else { return .inbox }
+        return .path(acct.maildir)
+    }
+
+    /// The payload-free built-ins. A Flock (`.kind`) is not a SavedSearch
+    /// (undeletable, no chip/text definition), so — like Fallen/Snoozed — it
+    /// has its own arm above instead of a stored entry. Scheduled has no
+    /// notmuch view (MessageListView swaps in ScheduledListView) → inbox.
+    private func builtInQuery(_ route: SidebarRoute) -> NotmuchQuery {
+        switch route {
+        case .unread:  return .tag("unread")
+        case .flagged: return .tag("flagged")
+        case .spam:    return .tag("spam")
+        case .snoozed: return .tag("snoozed")
         // The built-in Fallen nest (BACKUPS.md §2.2) — not a SavedSearch
         // entry (it's not user-deletable/renamable and has no chip/text
         // definition), so it gets a `switch` arm like the other built-ins.
-        case "fallen": return .tag(FallenEngine.fallenTag)
-        case "reminders":
+        case .fallen:  return .tag(FallenEngine.fallenTag)
+        case .reminders:
             // Plain reminders touch no tags (by design), so the smart mailbox is
             // an id-list query straight from the store. Empty list → a term that
             // can never match (an empty freeText would mean "everything").
             let ids = reminderMessageIDs
             guard !ids.isEmpty else { return .freeText("id:vireo-no-pending-reminders") }
             return .freeText("(" + ids.sorted().map(NotmuchClient.idTerm).joined(separator: " or ") + ")")
-        case "all":     return .freeText("*")
-        case "inbox", .none: return .inbox
-        case .some(let id):
-            if id.hasPrefix("group:"), let group = resolveGroup(String(id.dropFirst("group:".count))) {
-                let paths = group.accounts
-                    .compactMap { addr in accounts.first(where: { $0.id == addr })?.maildir }
-                    .map { NotmuchQuery.path($0) }
-                return paths.isEmpty ? .inbox : .anyOf(paths)
-            }
-            if let acct = accounts.first(where: { $0.id == id }) { return .path(acct.maildir) }
-            return .inbox
+        case .all:     return .freeText("*")
+        default:       return .inbox
         }
     }
 
@@ -191,30 +201,31 @@ struct QueryBuilder {
         // All-mail nests are scoped to live mail, minus the Trash/Spam FOLDERS,
         // unless the query names a location explicitly — see `allMailScopeClause`
         // for why both halves are needed.
-        if let sel = sidebarSelection, sel.hasPrefix("saved:"),
-           let saved = savedSearches.first(where: { $0.id == sel }),
-           !saved.inboxOnly,
-           let scope = allMailScopeClause(unless: q.string) {
+        if isAllMailView, let scope = allMailScopeClause(unless: q.string) {
             q = q.and(.freeText(scope))
-        }
-        // Flocks are all-mail nests too, and the ONLY thing narrowing them is this
-        // guard — a `kind/*` tag survives the message's files, so without the live
-        // clause a Flock badges Vault ghosts over an empty inbox.
-        if let sel = sidebarSelection, sel.hasPrefix("kind:"),
-           let scope = allMailScopeClause(unless: q.string) {
-            q = q.and(.freeText(scope))
-        }
-        // A Nest-group union view is an all-mail view whenever any member is —
-        // same guard (a member's stray Trash-folder copy must not haunt the
-        // group any more than it may haunt the nest itself).
-        if let sel = sidebarSelection, sel.hasPrefix("nestgroup:") {
-            let name = String(sel.dropFirst("nestgroup:".count))
-            if savedSearches.contains(where: { $0.group == name && !$0.inboxOnly }),
-               let scope = allMailScopeClause(unless: q.string) {
-                q = q.and(.freeText(scope))
-            }
         }
         return q
+    }
+
+    /// Whether the selection is an all-mail view the live-scope guard applies to:
+    /// - a nest that isn't Inbox Only;
+    /// - a Flock — all-mail nests too, and the ONLY thing narrowing them is this
+    ///   guard: a `kind/*` tag survives the message's files, so without the live
+    ///   clause a Flock badges Vault ghosts over an empty inbox;
+    /// - a Nest-group union view whenever any member is all-mail (a member's
+    ///   stray Trash-folder copy must not haunt the group any more than it may
+    ///   haunt the nest itself).
+    private var isAllMailView: Bool {
+        switch sidebarSelection {
+        case .saved?:
+            return savedSearches.first(where: { $0.route == sidebarSelection }).map { !$0.inboxOnly } ?? false
+        case .kind?:
+            return true
+        case .nestGroup(let name)?:
+            return savedSearches.contains(where: { $0.group == name && !$0.inboxOnly })
+        default:
+            return false
+        }
     }
 
     /// The scope every all-mail view (nests, Flocks, nest groups) narrows to —
@@ -270,35 +281,23 @@ struct QueryBuilder {
 
     /// Pure core of `AppState.isSpamContext` (tests pin it): `junkPaths` = the
     /// accounts' junk-role folder paths.
-    nonisolated static func isSpamContext(_ id: String?, junkPaths: [String]) -> Bool {
-        guard let id else { return false }
-        if id == "spam" { return true }
-        if id.hasPrefix("folder:") {
-            return junkPaths.contains(String(id.dropFirst("folder:".count)))
+    nonisolated static func isSpamContext(_ route: SidebarRoute?, junkPaths: [String]) -> Bool {
+        switch route {
+        case .spam?:                       return true
+        case .folder(let path)?:           return junkPaths.contains(path)
+        case .groupFolder(let common, _)?: return common == .junk
+        default:                           return false
         }
-        if id.hasPrefix("gfolder:") {
-            let rest = id.dropFirst("gfolder:".count)
-            if let colon = rest.firstIndex(of: ":") {
-                return CommonFolder(rawValue: String(rest[..<colon])) == .junk
-            }
-        }
-        return false
     }
 
     /// Pure core of `AppState.isTrashContext` (tests pin it): `trashPaths` = the
     /// accounts' trash-role folder paths.
-    nonisolated static func isTrashContext(_ id: String?, trashPaths: [String]) -> Bool {
-        guard let id else { return false }
-        if id.hasPrefix("folder:") {
-            return trashPaths.contains(String(id.dropFirst("folder:".count)))
+    nonisolated static func isTrashContext(_ route: SidebarRoute?, trashPaths: [String]) -> Bool {
+        switch route {
+        case .folder(let path)?:           return trashPaths.contains(path)
+        case .groupFolder(let common, _)?: return common == .trash
+        default:                           return false
         }
-        if id.hasPrefix("gfolder:") {
-            let rest = id.dropFirst("gfolder:".count)
-            if let colon = rest.firstIndex(of: ":") {
-                return CommonFolder(rawValue: String(rest[..<colon])) == .trash
-            }
-        }
-        return false
     }
 
     /// Pure core (tests pin it) — the Not Spam rescue selector's spam-side arm;

@@ -30,7 +30,7 @@ final class ReplyBumpTests: XCTestCase {
         let all = MailGroup(name: AppState.allAccountsName, accounts: accounts.map(\.id))
         return QueryBuilder(
             accounts: accounts, savedSearches: [], nestGroups: [],
-            sidebarSelection: selection, activeSavedSearch: nil,
+            sidebarSelection: SidebarRoute(rawString: selection), activeSavedSearch: nil,
             searchTerms: search, listFilterTerms: [], reminderMessageIDs: [],
             resolveGroup: { $0 == AppState.allAccountsName ? all : nil },
             folders: { folders[$0] ?? [] },

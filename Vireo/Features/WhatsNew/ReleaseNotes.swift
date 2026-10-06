@@ -20,6 +20,23 @@ struct ReleaseNote: Identifiable {
 enum ReleaseNotes {
     static let all: [ReleaseNote] = [
         ReleaseNote(
+            version: "0.0.87",
+            date: "October 2026",
+            headline: "No more pausing after a sync, and a list that redraws only what changed",
+            changes: [
+                "Vireo no longer pauses for a moment after each sync. New mail lands without the window catching its breath, and updating your contacts happens in the background.",
+                "Deleting, archiving or reading mail no longer makes the message list hitch. Vireo redraws only the rows that changed instead of the whole list.",
+                "Vireo opens faster. Mail sync, instant-mail connections and contacts start after your inbox is on screen, not while it is being drawn.",
+                "A message you move out of your Inbox stays out, even when another copy of it arrives in the Inbox a few moments later.",
+                "AI summaries saved before the last update get the same check new ones do. Any that state something the email doesn\u{2019}t say are removed, and the message shows its own first lines until you open it and Vireo writes a fresh one.",
+                "Order emails the assistant couldn\u{2019}t read before, and wrongly marked as suspicious, are looked at again once. The spam flag comes off the ones that are fine.",
+                "AI summaries no longer borrow wording from Vireo\u{2019}s own instructions when an email has little to say.",
+                "Paste without Formatting (\u{21e7}\u{2318}V) and Remove Formatting (\u{2318}\\) in the Edit menu now also work in the signature and template editors in Settings.",
+                "A workflow no longer runs a second time on a message it already handled when that message\u{2019}s tags change later.",
+                "If a second copy of Vireo is opened by mistake, it quits straight away without starting anything, so it can\u{2019}t get in the way of the copy that\u{2019}s already running.",
+                "If you send crash reports, Vireo no longer counts the time your Mac was asleep as a freeze, and its reports now say what Vireo was busy with when it got stuck, so slowdowns get fixed faster.",
+            ]),
+        ReleaseNote(
             version: "0.0.86",
             date: "October 2026",
             headline: "Find people by name, and an unread count on the Dock",

@@ -103,11 +103,12 @@ final class ReaderViewMemoryStore: ObservableObject {
     // MARK: - Persistence
 
     private func save() {
-        try? JSONEncoder().encode(senderPrefs).write(to: storeURL)
+        StoreWriter.shared.write(senderPrefs, to: storeURL)   // off main, in order (#21)
     }
 
+    // main-actor I/O: launch-only read of a small store, ordered behind pending writes.
     private func load() {
-        guard let data = try? Data(contentsOf: storeURL),
+        guard let data = StoreWriter.shared.readSynchronously(storeURL),
               let stored = try? JSONDecoder().decode([String: ViewChoice].self, from: data) else { return }
         senderPrefs = stored
     }

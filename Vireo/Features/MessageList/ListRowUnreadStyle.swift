@@ -18,7 +18,7 @@ import SwiftUI
 /// (`ThreadSummary.markedRead()` / `ParsedMessage.markedRead()`), so marking a
 /// row read un-bolds it at once.
 ///
-/// `ThreadRow`/`ThreadChildRow` (`Features/MessageList/MessageListView.swift`)
+/// `ThreadRow`/`ThreadChildRow` (`Features/MessageList/ThreadRow.swift`, `ThreadChildRow.swift`)
 /// and `Theme.listSender` are the only callers — extracted so the rule is
 /// testable without hosting a view. See `ListRowUnreadStyleTests`.
 enum ListRowUnreadStyle: Equatable {

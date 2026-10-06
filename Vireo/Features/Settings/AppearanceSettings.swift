@@ -88,7 +88,7 @@ struct AppearanceSettings: View {
                     }
                 }
                 // The picker shows the EFFECTIVE mode: without assistant summaries
-                // the list falls back to body snippets (see MessageListView.
+                // the list falls back to body snippets (see ThreadListModel.
                 // bodyPreviewMode), so the row must say "First characters" — a
                 // selected-but-greyed "Message summary" was a lie both ways. The
                 // stored pref survives, so enabling summaries later restores it.

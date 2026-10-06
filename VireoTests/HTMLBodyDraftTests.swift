@@ -115,7 +115,7 @@ final class HTMLBodyDraftTests: XCTestCase {
         let store = DraftStore()
         let draft = ComposeDraft(subject: "Designed")
         draft.htmlBody = designed
-        XCTAssertTrue(store.save(draft))
+        store.save(draft)   // asynchronous since #21; loadAll waits for it
 
         let restored = try XCTUnwrap(store.loadAll().first { $0.id == draft.id })
         XCTAssertEqual(restored.htmlBody, designed)
@@ -127,7 +127,7 @@ final class HTMLBodyDraftTests: XCTestCase {
         let draft = ComposeDraft(subject: "Both",
                                  body: NSAttributedString(string: "the rich body"))
         draft.htmlBody = designed
-        XCTAssertTrue(store.save(draft))
+        store.save(draft)   // asynchronous since #21; loadAll waits for it
 
         let restored = try XCTUnwrap(store.loadAll().first { $0.id == draft.id })
         restored.htmlBody = nil

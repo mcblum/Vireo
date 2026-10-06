@@ -785,14 +785,14 @@ final class TriageEngine {
     /// already lacks is a no-op, and if the server somehow still had a copy in
     /// another folder, that folder's channel is untouched.
     private func purgeOrphanFiles(_ paths: [String]) async {
-        var removed = false
-        for p in paths where p.hasPrefix("\(MbsyncConfig.maildirRoot)/") {
-            if (try? FileManager.default.removeItem(atPath: p)) != nil {
-                removed = true
-                DebugLog.log("spam reconcile: purged local orphan (no server copy in its folder): \(p)")
-            }
+        let root = "\(MbsyncConfig.maildirRoot)/"
+        let purged = await Task.detached(priority: .utility) { () -> [String] in   // off main (#21)
+            paths.filter { $0.hasPrefix(root) && (try? FileManager.default.removeItem(atPath: $0)) != nil }
+        }.value
+        for p in purged {
+            DebugLog.log("spam reconcile: purged local orphan (no server copy in its folder): \(p)")
         }
-        guard removed else { return }
+        guard !purged.isEmpty else { return }
         await hooks.reindexAfterPurge()
     }
 

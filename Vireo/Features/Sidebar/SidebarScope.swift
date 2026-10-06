@@ -5,12 +5,11 @@ import SwiftUI
 /// while `gfolder:Inbox:All Accounts` is selected, an account while one of its
 /// folders is).
 ///
-/// This is NOT new state. The scope is encoded in `sidebarSelection` exactly
-/// as it always was (`gfolder:<Common>:<group>`, `folder:<maildir>/…`,
-/// `vfolder:…`, `group:<name>`, a bare account id); this type only reads it
-/// back out, so the Folders section (`folderContext`) and the ACCOUNTS rows'
-/// scope marking (`SidebarRowState.scope`) can never disagree about where you
-/// are. Query semantics are untouched — `QueryBuilder.query(forSidebarID:)` is
+/// This is NOT new state. The scope is encoded in the `sidebarSelection` route
+/// (`.groupFolder`, `.folder`, `.vfolder`, `.group`, `.account`); this type only
+/// reads it back out, so the Folders section (`folderContext`) and the ACCOUNTS
+/// rows' scope marking (`SidebarRowState.scope`) can never disagree about where
+/// you are. Query semantics are untouched — `QueryBuilder.query(for:)` is
 /// the only reader of the selection that decides what the list shows.
 enum SidebarScope: Hashable {
     /// A real account group, or the built-in "All Accounts" pseudo-group
@@ -19,35 +18,28 @@ enum SidebarScope: Hashable {
     /// One account, by `Account.id`.
     case account(String)
 
-    /// The scope a selection id implies, or nil for an UNSCOPED selection
+    /// The scope a selection implies, or nil for an UNSCOPED selection
     /// (a nest, a Flock, Snoozed, a smart mailbox — they search every account).
-    /// - `folder:` / `vfolder:` → the account owning the maildir (first path segment)
-    /// - `group:<name>` / `gfolder:<Common>:<name>` → that group, if it exists
-    /// - a bare account id → that account
+    /// - `.folder` / `.vfolder` → the account owning the maildir (first path segment)
+    /// - `.group(name)` / `.groupFolder(_, name)` → that group, if it exists
+    /// - `.account(id)` → that account, if it is configured
     ///
     /// - Parameters:
     ///   - accountIDByMaildir: maildir → account id, for every configured account.
     ///   - groupNames: every resolvable group name, INCLUDING "All Accounts".
-    static func from(selection: String?,
+    static func from(selection: SidebarRoute?,
                      accountIDByMaildir: [String: String],
                      groupNames: Set<String>) -> SidebarScope? {
-        guard let sel = selection else { return nil }
-        if accountIDByMaildir.values.contains(sel) { return .account(sel) }
-        for prefix in ["folder:", "vfolder:"] where sel.hasPrefix(prefix) {
-            let maildir = String(sel.dropFirst(prefix.count).prefix { $0 != "/" })
-            return accountIDByMaildir[maildir].map { .account($0) }
-        }
-        if sel.hasPrefix("group:") {
-            let name = String(sel.dropFirst("group:".count))
+        switch selection {
+        case .account(let id)?:
+            return accountIDByMaildir.values.contains(id) ? .account(id) : nil
+        case .folder?, .vfolder?:
+            return selection?.folderMaildir.flatMap { accountIDByMaildir[$0] }.map { .account($0) }
+        case .group(let name)?, .groupFolder(_, let name)?:
             return groupNames.contains(name) ? .group(name) : nil
+        default:
+            return nil
         }
-        if sel.hasPrefix("gfolder:") {
-            let rest = sel.dropFirst("gfolder:".count)
-            guard let colon = rest.firstIndex(of: ":") else { return nil }
-            let name = String(rest[rest.index(after: colon)...])
-            return groupNames.contains(name) ? .group(name) : nil
-        }
-        return nil
     }
 }
 

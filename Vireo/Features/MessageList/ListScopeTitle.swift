@@ -10,10 +10,9 @@ import Foundation
 /// `accounts`, `savedSearches`, `isExplicitSearch`, `searchText`) — no new
 /// `@Published` (DESIGN's "AppState stays spare"). `MessageListView` calls
 /// `title(...)` straight from its body, so the line updates the instant the
-/// sidebar selection or the search bar changes. The prefix vocabulary
-/// (`folder:`/`gfolder:`/`saved:`/`kind:`/`nestgroup:`/…) mirrors
-/// `QueryBuilder.query(forSidebarID:)` so the two never disagree about what a
-/// selection means.
+/// sidebar selection or the search bar changes. It switches over the same
+/// `SidebarRoute` cases `QueryBuilder.query(for:)` does, so the two never
+/// disagree about what a selection means.
 enum ListScopeTitle {
     /// One resolved scope: the mailbox/view name, and — when the view isn't
     /// already account-specific — the account scope narrowing it.
@@ -32,7 +31,7 @@ enum ListScopeTitle {
     /// be stale context from before the search started. A selected Nest also
     /// occupies the search bar, but `isExplicitSearch` (AppState) already
     /// excludes that case — it's still browsing, not searching.
-    static func title(sidebarSelection: String?, isExplicitSearch: Bool, searchText: String,
+    static func title(sidebarSelection: SidebarRoute?, isExplicitSearch: Bool, searchText: String,
                       accounts: [Account], savedSearches: [SavedSearch],
                       allAccountsLabel: String) -> String {
         if isExplicitSearch {
@@ -43,55 +42,42 @@ enum ListScopeTitle {
                     savedSearches: savedSearches, allAccountsLabel: allAccountsLabel).display
     }
 
-    /// The scope for any sidebar item id (not just the active selection) — kept
+    /// The scope for any sidebar route (not just the active selection) — kept
     /// separate from `title(...)` so tests can pin the resolved parts, not just
     /// the joined string.
-    static func scope(sidebarSelection id: String?, accounts: [Account],
+    static func scope(sidebarSelection route: SidebarRoute?, accounts: [Account],
                       savedSearches: [SavedSearch], allAccountsLabel: String) -> Scope {
-        if let sel = id, sel.hasPrefix("kind:"),
-           let kind = MailKind(rawValue: String(sel.dropFirst("kind:".count))) {
+        // nil selection, or any id this app doesn't recognize — QueryBuilder's
+        // own fallback (`query(for:)` → `.inbox`).
+        let inbox = Scope(mailboxName: "Inbox", accountScope: allAccountsLabel)
+        guard let route else { return inbox }
+        switch route {
+        case .kind(let kind):
             // Flocks are all-mail nests (QueryBuilder's allMailScopeClause guard) —
             // always account-unscoped.
             return Scope(mailboxName: kind.title, accountScope: allAccountsLabel)
-        }
-        if let sel = id, sel.hasPrefix("saved:"),
-           let saved = savedSearches.first(where: { $0.id == sel }) {
+        case .saved:
+            guard let saved = savedSearches.first(where: { $0.route == route }) else { return inbox }
             return Scope(mailboxName: saved.name, accountScope: allAccountsLabel)
-        }
-        if let sel = id, sel.hasPrefix("nestgroup:") {
-            return Scope(mailboxName: String(sel.dropFirst("nestgroup:".count)), accountScope: allAccountsLabel)
-        }
-        if let sel = id, sel.hasPrefix("gfolder:") {
-            let rest = sel.dropFirst("gfolder:".count)
-            if let colon = rest.firstIndex(of: ":") {
-                let common = String(rest[..<colon])
-                let group = String(rest[rest.index(after: colon)...])
-                return Scope(mailboxName: common, accountScope: group)
-            }
-        }
-        if let sel = id, sel.hasPrefix("folder:") {
-            return folderScope(path: String(sel.dropFirst("folder:".count)), accounts: accounts)
-        }
-        if let sel = id, sel.hasPrefix("vfolder:") {
-            return folderScope(path: String(sel.dropFirst("vfolder:".count)), accounts: accounts)
-        }
-        if let sel = id, sel.hasPrefix("group:") {
-            return Scope(mailboxName: "All Mail", accountScope: String(sel.dropFirst("group:".count)))
-        }
-        if let sel = id, let builtin = builtInTitle(sel) {
-            return Scope(mailboxName: builtin, accountScope: allAccountsLabel)
-        }
-        if let sel = id, let account = accounts.first(where: { $0.id == sel }) {
+        case .nestGroup(let name):
+            return Scope(mailboxName: name, accountScope: allAccountsLabel)
+        case .groupFolder(let common, let group):
+            return Scope(mailboxName: common.rawValue, accountScope: group)
+        case .folder(let path), .vfolder(let path):
+            return folderScope(path: path, accounts: accounts)
+        case .group(let name):
+            return Scope(mailboxName: "All Mail", accountScope: name)
+        case .account(let id):
             // Selecting an account bare shows all of ITS mail, not just its
             // inbox (QueryBuilder maps it to `.path(acct.maildir)`).
+            guard let account = accounts.first(where: { $0.id == id }) else { return inbox }
             return Scope(mailboxName: "All Mail", accountScope: account.displayName)
+        default:
+            return Scope(mailboxName: builtInTitle(route), accountScope: allAccountsLabel)
         }
-        // nil selection, or any id this app doesn't recognize — QueryBuilder's
-        // own default arm (`case "inbox", .none: return .inbox`).
-        return Scope(mailboxName: "Inbox", accountScope: allAccountsLabel)
     }
 
-    /// A `folder:`/`vfolder:` id's path is `<accountMaildir>/<relativePath…>` —
+    /// A `.folder`/`.vfolder` route's path is `<accountMaildir>/<relativePath…>` —
     /// resolve the owning account (the account-scope half) and tidy the leaf
     /// name through `MailFolder.canonicalize` the same way `MailFolder.classify`
     /// does ("INBOX" → "Inbox"), so a role folder reads identically here and in
@@ -103,20 +89,19 @@ enum ListScopeTitle {
         return Scope(mailboxName: leaf, accountScope: account?.displayName)
     }
 
-    /// The smart mailboxes and other built-in ids that carry no account/folder
-    /// prefix — always account-unscoped (they already span every account).
-    private static func builtInTitle(_ id: String) -> String? {
-        switch id {
-        case "inbox":     return "Inbox"
-        case "unread":    return "Unread"
-        case "flagged":   return "Flagged"
-        case "spam":      return "Spam"
-        case "all":       return "All Mail"
-        case "snoozed":   return "Snoozed"
-        case "reminders": return "Reminders"
-        case "scheduled": return "Scheduled"
-        case "fallen":    return "Fallen"
-        default:          return nil
+    /// The smart mailboxes and other built-in routes that carry no account/folder
+    /// payload — always account-unscoped (they already span every account).
+    private static func builtInTitle(_ route: SidebarRoute) -> String {
+        switch route {
+        case .unread:    return "Unread"
+        case .flagged:   return "Flagged"
+        case .spam:      return "Spam"
+        case .all:       return "All Mail"
+        case .snoozed:   return "Snoozed"
+        case .reminders: return "Reminders"
+        case .scheduled: return "Scheduled"
+        case .fallen:    return "Fallen"
+        default:         return "Inbox"
         }
     }
 }

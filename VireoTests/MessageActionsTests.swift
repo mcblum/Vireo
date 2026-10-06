@@ -131,7 +131,7 @@ final class MessageActionsTests: XCTestCase {
 
     func test_trashedMessage_flagsTheOracleForRestore() {
         let state = AppState()
-        state.sidebarSelection = "inbox"   // pin: the selection RESTORES across launches (and tests)
+        state.sidebarSelection = .inbox   // pin: the selection RESTORES across launches (and tests)
         let deleted = message(id: "d1", tags: ["deleted"])
         XCTAssertTrue(state.messageActions(for: deleted).isTrashed)
         let live = message(id: "d2", tags: ["inbox"])
@@ -150,8 +150,8 @@ final class MessageActionsTests: XCTestCase {
 
     func test_fallenContext_flagsTheOracle_viaTagOrViewContext() {
         let state = AppState()
-        state.sidebarSelection = "inbox"
-        addTeardownBlock { @MainActor in state.sidebarSelection = "inbox" }
+        state.sidebarSelection = .inbox
+        addTeardownBlock { @MainActor in state.sidebarSelection = .inbox }
 
         let fallen = message(id: "p1", tags: ["vireo::fallen"])
         XCTAssertTrue(state.messageActions(for: fallen).isFallen)
@@ -164,14 +164,14 @@ final class MessageActionsTests: XCTestCase {
         // The VIEW context alone (the Fallen nest) flags the oracle even
         // for a message snapshot that hasn't loaded the tag — same shape as
         // the trash-context test above.
-        state.sidebarSelection = "fallen"
+        state.sidebarSelection = .fallen
         XCTAssertTrue(state.messageActions(for: live).isFallen)
     }
 
     func test_fallenContext_flagsTheOracle_threadRowVariant() {
         let state = AppState()
-        state.sidebarSelection = "inbox"
-        addTeardownBlock { @MainActor in state.sidebarSelection = "inbox" }
+        state.sidebarSelection = .inbox
+        addTeardownBlock { @MainActor in state.sidebarSelection = .inbox }
         let fallen = ThreadSummary(threadID: "t1", topMessageID: "t1m", authors: "Someone",
                                         subject: "s", date: Date(timeIntervalSince1970: 1_784_200_000),
                                         dateRelative: "today", tags: ["vireo::fallen"], matched: 1, total: 1)
@@ -188,8 +188,8 @@ final class MessageActionsTests: XCTestCase {
         // a user goes to act on junk. A one-message thread's `topMessageID`
         // names the message unambiguously, so the verb belongs on the row.
         let state = AppState()
-        state.sidebarSelection = "inbox"
-        addTeardownBlock { @MainActor in state.sidebarSelection = "inbox" }
+        state.sidebarSelection = .inbox
+        addTeardownBlock { @MainActor in state.sidebarSelection = .inbox }
 
         func summary(total: Int) -> ThreadSummary {
             ThreadSummary(threadID: "t", topMessageID: "m", authors: "Spammer",
@@ -215,11 +215,11 @@ final class MessageActionsTests: XCTestCase {
 
     func test_trashContext_matchesTrashRoleFoldersAndGroupTrash() {
         let paths = ["work/Trash", "gmail/[Gmail]/Trash"]
-        XCTAssertTrue(QueryBuilder.isTrashContext("folder:gmail/[Gmail]/Trash", trashPaths: paths))
-        XCTAssertTrue(QueryBuilder.isTrashContext("gfolder:Trash:Personal", trashPaths: paths))
-        XCTAssertFalse(QueryBuilder.isTrashContext("folder:work/Receipts", trashPaths: paths))
-        XCTAssertFalse(QueryBuilder.isTrashContext("gfolder:Junk:Personal", trashPaths: paths))
-        XCTAssertFalse(QueryBuilder.isTrashContext("inbox", trashPaths: paths))
+        XCTAssertTrue(QueryBuilder.isTrashContext(SidebarRoute(rawString: "folder:gmail/[Gmail]/Trash"), trashPaths: paths))
+        XCTAssertTrue(QueryBuilder.isTrashContext(SidebarRoute(rawString: "gfolder:Trash:Personal"), trashPaths: paths))
+        XCTAssertFalse(QueryBuilder.isTrashContext(SidebarRoute(rawString: "folder:work/Receipts"), trashPaths: paths))
+        XCTAssertFalse(QueryBuilder.isTrashContext(SidebarRoute(rawString: "gfolder:Junk:Personal"), trashPaths: paths))
+        XCTAssertFalse(QueryBuilder.isTrashContext(SidebarRoute(rawString: "inbox"), trashPaths: paths))
         XCTAssertFalse(QueryBuilder.isTrashContext(nil, trashPaths: paths))
     }
 
@@ -228,10 +228,10 @@ final class MessageActionsTests: XCTestCase {
         // Externally-trashed mail carries no local `deleted` tag — the VIEW
         // context alone must flip the trash slot to Restore.
         let m = message(id: "x1", tags: [])
-        state.sidebarSelection = "gfolder:Trash:Personal"
+        state.sidebarSelection = .groupFolder(.trash, group: "Personal")
         // The selection persists via UserDefaults — put it back so it can't
         // leak into other tests (or the next run).
-        addTeardownBlock { @MainActor in state.sidebarSelection = "inbox" }
+        addTeardownBlock { @MainActor in state.sidebarSelection = .inbox }
         XCTAssertTrue(state.messageActions(for: m).isTrashed)
     }
 
@@ -350,7 +350,7 @@ final class MessageActionsTests: XCTestCase {
 
     func test_messageVariant_resolvesSubscriptionBySenderAddress() {
         let state = AppState()
-        state.sidebarSelection = "inbox"
+        state.sidebarSelection = .inbox
         state.subscriptions.record(Subscription(id: "a@b.c", senderName: "The List",
                                                 senderEmail: "a@b.c",
                                                 info: UnsubscribeInfo(httpURL: "https://b.c/unsub"),
@@ -371,7 +371,7 @@ final class MessageActionsTests: XCTestCase {
 
     func test_threadVariant_matchesAuthorName_singleSelectionOnly() {
         let state = AppState()
-        state.sidebarSelection = "inbox"
+        state.sidebarSelection = .inbox
         state.subscriptions.record(Subscription(id: "chewy@paws.example", senderName: "Chewy.com",
                                                 senderEmail: "chewy@paws.example",
                                                 info: UnsubscribeInfo(httpURL: "https://paws.example/u"),

@@ -69,12 +69,12 @@ struct SearchChipsStrip: View {
     // MARK: - Collapse (per-view, remembered)
 
     private var collapsed: Bool {
-        SearchStripVisibility.isHidden(in: hiddenViewsRaw, view: state.sidebarSelection)
+        SearchStripVisibility.isHidden(in: hiddenViewsRaw, view: state.sidebarSelection?.rawString)
     }
 
     private func toggleCollapsed() {
         hiddenViewsRaw = SearchStripVisibility.toggling(hiddenViewsRaw,
-                                                        view: state.sidebarSelection)
+                                                        view: state.sidebarSelection?.rawString)
     }
 
     /// Quiet corner control (top-trailing overlay) — small on purpose: it

@@ -119,17 +119,15 @@ final class WorkflowActivityLog: ObservableObject {
         Array(entries.lazy.filter { $0.workflowID == workflowID }.prefix(limit))
     }
 
+    // main-actor I/O: launch-only read of a small store, ordered behind pending writes.
     private func load() {
-        guard let data = try? Data(contentsOf: storeURL) else { return }
+        guard let data = StoreWriter.shared.readSynchronously(storeURL) else { return }
         let decoder = JSONDecoder()
         decoder.dateDecodingStrategy = .iso8601
         entries = (try? decoder.decode([Entry].self, from: data)) ?? []
     }
 
     private func persist() {
-        let encoder = JSONEncoder()
-        encoder.dateEncodingStrategy = .iso8601
-        guard let data = try? encoder.encode(entries) else { return }
-        try? data.write(to: storeURL, options: .atomic)
+        StoreWriter.shared.write(entries, to: storeURL, iso8601Dates: true)   // off main, in order (#21)
     }
 }

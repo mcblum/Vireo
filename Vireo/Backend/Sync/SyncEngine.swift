@@ -201,7 +201,10 @@ final class SyncEngine: ObservableObject {
         // full re-download is (a) attributable and (b) recoverable. Scoped
         // passes only snapshot the channel they touch; backUpTags is
         // internally throttled, so doorbell-frequency passes stay cheap.
-        let journals = SyncForensics.journalSnapshot(accounts: pulling)
+        // Directory listing + a stat per mailbox journal: off main (#13).
+        let journals = await Task.detached(priority: .utility) {
+            SyncForensics.journalSnapshot(accounts: pulling)
+        }.value
         await SyncForensics.backUpTags()
         // Vault pass BEFORE mbsync: hardlink any not-yet-vaulted message file
         // so this pass's `Expunge Near` can never outrun the copy (BACKUPS.md
@@ -224,8 +227,18 @@ final class SyncEngine: ObservableObject {
                                            pulling: pulling, box: box)
             indexer.cancel()
             _ = await indexer.value      // ensure no periodic reindex is mid-flight
+            let signpost = Signposts.begin("post-sync cascade")   // final index → afterSync
+            defer { Signposts.end(signpost) }
             await hooks.indexNewMail()   // final pass catches the tail
-            let anomalies = SyncForensics.compareJournals(before: journals, accounts: pulling)
+            // #13: the index pass just bumped the list signals (MailTicker) —
+            // let that render pass, the watchdog and any user input take
+            // their turn before the (off-main) journal compare and the status
+            // publishes, so the post-sync tail is several short main-thread
+            // stretches, not one long one ending in "sync: completed OK".
+            await Task.yield()
+            let anomalies = await Task.detached(priority: .utility) {
+                SyncForensics.compareJournals(before: journals, accounts: pulling)
+            }.value
             if !anomalies.isEmpty {
                 tagWipeSuspectedAt = Date()
                 await SyncForensics.postWipeSuspicionBanner(journalCount: anomalies.count)
@@ -244,6 +257,7 @@ final class SyncEngine: ObservableObject {
                              : "sync: scoped INBOX pass (\(pulling.first?.address ?? "?")) completed OK")
             }
             activity.progress = nil
+            await Task.yield()           // same, before afterSync's cascade starts
             await hooks.afterSync(box != nil, Set(report.succeeded))
         } catch {
             indexer.cancel()

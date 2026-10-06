@@ -40,12 +40,12 @@ final class UnreadCounter: ObservableObject {
         var allMailScope: @MainActor (_ unlessQuery: String) -> String?
     }
 
-    private let notmuch: NotmuchClient
+    private let notmuch: any NotmuchIndexing
     private let folders: FolderStore
     private let hooks: Hooks
     private var recountTask: Task<Void, Never>?
 
-    init(notmuch: NotmuchClient, folders: FolderStore, hooks: Hooks) {
+    init(notmuch: any NotmuchIndexing, folders: FolderStore, hooks: Hooks) {
         self.notmuch = notmuch
         self.folders = folders
         self.hooks = hooks
@@ -60,55 +60,65 @@ final class UnreadCounter: ObservableObject {
         recountTask = Task {
             try? await Task.sleep(for: .milliseconds(350))
             guard !Task.isCancelled else { return }
-            var groupOut: [String: Int] = [:]
-            for group in scope.groups {
-                if Task.isCancelled { return }
-                groupOut[group.name] = await unreadInboxCount(forAccounts: group.accounts)
-            }
-            guard !Task.isCancelled else { return }
-            if groupUnread != groupOut { groupUnread = groupOut }
-            var acctOut: [String: Int] = [:]
-            for account in scope.accounts {
-                if Task.isCancelled { return }
-                acctOut[account.id] = await unreadInboxCount(forAccounts: [account.id])
-            }
-            guard !Task.isCancelled else { return }
-            if accountUnread != acctOut { accountUnread = acctOut }
-            // Nests (saved searches) badge like any mailbox — counted against the
-            // stored compiled snapshot, consistent with Mark All as Read.
-            var nestOut: [String: Int] = [:]
-            for nest in scope.nests {
-                if Task.isCancelled { return }
-                let scopeClause = nest.inboxOnly
-                    ? " and tag:inbox"
-                    : (hooks.allMailScope(nest.query).map { " and \($0)" } ?? "")
-                nestOut[nest.name] = (try? await notmuch.count(.freeText("(\(nest.query))\(scopeClause) and tag:unread"), output: .threads, lane: .background)) ?? 0
-            }
-            guard !Task.isCancelled else { return }
-            if savedSearchUnread != nestOut { savedSearchUnread = nestOut }
-            // Flocks badge like all-mail nests — unread per kind, scoped to live
-            // maildirs with Trash/Spam/Sent excluded. The live half is load-bearing
-            // here: a `kind/*` tag outlives the message's files, so counting the tag
-            // alone badges Vault ghosts (BACKUPS.md §2.1) over an empty inbox.
-            // Skipped entirely when the assistant is off (no kind tags exist).
-            var kindOut: [String: Int] = [:]
-            if scope.countKinds {
-                for kind in MailKind.flocks {
-                    if Task.isCancelled { return }
-                    let base = "tag:\(kind.tag)"
-                    let scopeClause = hooks.allMailScope(base).map { " and \($0)" } ?? ""
-                    kindOut[kind.rawValue] = (try? await notmuch.count(.freeText("\(base)\(scopeClause) and tag:unread"), output: .threads, lane: .background)) ?? 0
-                }
-            }
-            guard !Task.isCancelled else { return }
-            if kindUnread != kindOut { kindUnread = kindOut }
-            let snoozed = (try? await notmuch.count(.tag("snoozed"), output: .threads, lane: .background)) ?? 0
-            guard !Task.isCancelled else { return }
-            if snoozedCount != snoozed { snoozedCount = snoozed }
-            let fallen = (try? await notmuch.count(.tag(FallenEngine.fallenTag), output: .threads, lane: .background)) ?? 0
-            guard !Task.isCancelled else { return }
-            if fallenCount != fallen { fallenCount = fallen }
+            await recount(scope)
         }
+    }
+
+    /// One recount pass — the debounced body of `refresh()`, awaitable for
+    /// tests and the perf suite. Every count is a background-lane call (no
+    /// user gesture), and every publish is equality-guarded. Cancellation-
+    /// aware: a newer `refresh()` cancelling the enclosing task stops it
+    /// between counts.
+    func recount(_ scope: Scope) async {
+        var groupOut: [String: Int] = [:]
+        for group in scope.groups {
+            if Task.isCancelled { return }
+            groupOut[group.name] = await unreadInboxCount(forAccounts: group.accounts)
+        }
+        guard !Task.isCancelled else { return }
+        if groupUnread != groupOut { groupUnread = groupOut }
+        var acctOut: [String: Int] = [:]
+        for account in scope.accounts {
+            if Task.isCancelled { return }
+            acctOut[account.id] = await unreadInboxCount(forAccounts: [account.id])
+        }
+        guard !Task.isCancelled else { return }
+        if accountUnread != acctOut { accountUnread = acctOut }
+        // Nests (saved searches) badge like any mailbox — counted against the
+        // stored compiled snapshot, consistent with Mark All as Read.
+        var nestOut: [String: Int] = [:]
+        for nest in scope.nests {
+            if Task.isCancelled { return }
+            let scopeClause = nest.inboxOnly
+                ? " and tag:inbox"
+                : (hooks.allMailScope(nest.query).map { " and \($0)" } ?? "")
+            let query = NotmuchQuery.freeText("(\(nest.query))\(scopeClause) and tag:unread")
+            nestOut[nest.name] = await threadCount(query)
+        }
+        guard !Task.isCancelled else { return }
+        if savedSearchUnread != nestOut { savedSearchUnread = nestOut }
+        // Flocks badge like all-mail nests — unread per kind, scoped to live
+        // maildirs with Trash/Spam/Sent excluded. The live half is load-bearing
+        // here: a `kind/*` tag outlives the message's files, so counting the tag
+        // alone badges Vault ghosts (BACKUPS.md §2.1) over an empty inbox.
+        // Skipped entirely when the assistant is off (no kind tags exist).
+        var kindOut: [String: Int] = [:]
+        if scope.countKinds {
+            for kind in MailKind.flocks {
+                if Task.isCancelled { return }
+                let base = "tag:\(kind.tag)"
+                let scopeClause = hooks.allMailScope(base).map { " and \($0)" } ?? ""
+                kindOut[kind.rawValue] = await threadCount(.freeText("\(base)\(scopeClause) and tag:unread"))
+            }
+        }
+        guard !Task.isCancelled else { return }
+        if kindUnread != kindOut { kindUnread = kindOut }
+        let snoozed = await threadCount(.tag("snoozed"))
+        guard !Task.isCancelled else { return }
+        if snoozedCount != snoozed { snoozedCount = snoozed }
+        let fallen = await threadCount(.tag(FallenEngine.fallenTag))
+        guard !Task.isCancelled else { return }
+        if fallenCount != fallen { fallenCount = fallen }
     }
 
     /// Unread count across the given accounts' INBOX folders. Returns 0 when none of
@@ -122,6 +132,13 @@ final class UnreadCounter: ObservableObject {
                 .map { NotmuchQuery.folder($0.notmuchPath) }
         }
         guard !parts.isEmpty else { return 0 }
-        return (try? await notmuch.count(NotmuchQuery.anyOf(parts).and(.tag("unread")), output: .threads, lane: .background)) ?? 0
+        return await threadCount(NotmuchQuery.anyOf(parts).and(.tag("unread")))
+    }
+
+    /// One badge's THREAD count. Background lane: badges recount on a timer
+    /// and after syncs/triage, never on a gesture's critical path. Failure
+    /// reads as 0 (a missing pill, not an error state).
+    private func threadCount(_ query: NotmuchQuery) async -> Int {
+        (try? await notmuch.count(query, output: .threads, includeSnoozed: false, lane: .background)) ?? 0
     }
 }

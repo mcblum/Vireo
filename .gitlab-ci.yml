@@ -39,6 +39,8 @@ before_script:
   - set -o pipefail
 
 # ── Unit tests ───────────────────────────────────────────────────────────────
+# The Vireo scheme runs VireoTests only. The performance tier (VireoPerfTests,
+# its own scheme) is excluded by construction — see `perf-tests` below.
 unit-tests:
   stage: test
   script:
@@ -125,6 +127,44 @@ ui-smoke:
       allow_failure: true      # elsewhere it is an on-demand check, not a gate
   script:
     - bash scripts/ui-smoke.sh
+
+# ── Performance tier (NON-gating) ────────────────────────────────────────────
+# VireoPerfTests (#16): hot-path baselines + the main-thread budget harness over
+# synthetic data at the maintainer's scale — see TESTING.md ▸ Performance tier.
+# The one sanctioned timing-dependent suite, so it never gates anything:
+# allow_failure, and `release` does not need it. A red job here is an orange
+# square to read (grep `[perf]` in the log / perf.log artifact), not a blocker.
+#
+# Release path only (release/* and the default branch), like ui-smoke: the
+# runner is the single shared macOS VM, and a release branch is when someone
+# is watching. The rules shape is ui-smoke's on purpose — every other job here
+# has no `rules:` and so is absent from MR pipelines; a rules list without the
+# leading merge_request_event → never would put this job ALONE in MR pipelines
+# with `needs: [unit-tests]` pointing at a job that isn't there, which GitLab
+# rejects as an invalid pipeline (the !66 breakage, see ui-smoke above).
+perf-tests:
+  stage: verify
+  tags: [macos]
+  needs: [unit-tests]
+  allow_failure: true
+  rules:
+    - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
+      when: never
+    - if: '$CI_COMMIT_BRANCH =~ /^release\// || $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH'
+      when: on_success
+    - when: never
+  script:
+    - xcodegen generate
+    - xcodebuild -project Vireo.xcodeproj -scheme VireoPerf -configuration Debug
+      -destination 'platform=macOS' -derivedDataPath build/dd-perf
+      CODE_SIGN_IDENTITY=- test 2>&1 | tee perf.log
+  after_script:
+    - grep -h '\[perf\]' perf.log || true
+  artifacts:
+    when: always
+    paths:
+      - perf.log
+    expire_in: 1 month
 
 # ── Release (automatic on main, when the version has moved) ──────────────────
 # The whole cut happens here: build, sign, notarize, staple, DMG, upload, and the

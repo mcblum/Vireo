@@ -38,18 +38,22 @@ import XCTest
 ///    XCTest runs `testCaseWillStart` before `setUp`.
 ///
 /// Everything is restored in `testCaseDidFinish`, so nothing leaks between
-/// tests either.
+/// tests either — restored to the host process's OWN scratch profile, which
+/// `VireoLauncher` installs before the host builds its AppState
+/// (`TestHostIsolation`, app target). The observer only isolates tests from
+/// each other; the launcher is what keeps the whole process off real data.
 @objc(TestBundleObserver)
 final class TestBundleObserver: NSObject, XCTestObservation {
 
-    /// ONE suite for the whole bundle, cleared before each test.
+    /// ONE suite for the whole bundle (and the host's own profile), cleared
+    /// before each test.
     ///
     /// Deliberately not a fresh suite per test: that leaves one plist per test
     /// behind in ~/Library/Preferences — `removeSuite(named:)` only unregisters
     /// the suite from the search list and `removePersistentDomain` empties the
     /// values without deleting the file, so a single run littered 160 of them.
     /// Clearing one domain gives the same isolation with one file.
-    private static let suiteName = "io.nationalmachine.vireo.tests.isolated"
+    private static let suiteName = TestHostIsolation.defaultsSuiteName
 
     private var scratchRoot: URL?
 
@@ -59,28 +63,31 @@ final class TestBundleObserver: NSObject, XCTestObservation {
     }
 
     func testCaseWillStart(_ testCase: XCTestCase) {
-        if let store = UserDefaults(suiteName: Self.suiteName) {
-            store.removePersistentDomain(forName: Self.suiteName)   // no bleed between tests
+        if let store = TestHostIsolation.isolatedDefaults() {   // emptied: no bleed between tests
             AppDefaults.store = store
-        } else {
-            // Better to run than to abort the suite, but this is exactly the
-            // condition the isolation exists to prevent — do not let it be quiet.
-            NSLog("[TestBundleObserver] could not open defaults suite %@; tests will "
-                  + "use the REAL defaults domain", Self.suiteName)
         }
+        // (A nil store was logged loudly by the helper: better to run than to
+        // abort the suite, but it is exactly what this isolation prevents.)
 
         Keychain.storeOverride = InMemoryKeychain()
 
-        let root = FileManager.default.temporaryDirectory
-            .appendingPathComponent("vireo-test-\(UUID().uuidString)", isDirectory: true)
-        try? FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        let root = TestHostIsolation.scratchDirectory(prefix: "vireo-test")
         scratchRoot = root
         BundledTools.supportDirectoryOverride = root
         MbsyncConfig.maildirRootOverride = root.appendingPathComponent("Mail", isDirectory: true).path
     }
 
     func testCaseDidFinish(_ testCase: XCTestCase) {
-        AppDefaults.resetToStandard()
+        // Store saves land on a background queue since #21: let this test's
+        // writes reach ITS scratch profile before the overrides are reset —
+        // otherwise a late write (or its failure log line) could land in the
+        // next test's profile.
+        StoreWriter.shared.drainSynchronously()
+        // Back to the PROCESS's own state — which in the test host is its
+        // scratch profile (TestHostIsolation), never the developer's real
+        // defaults, keychain, support directory or maildir. Anything still in
+        // flight after this resolves there.
+        AppDefaults.reset()
         Keychain.storeOverride = nil
         UserDefaults(suiteName: Self.suiteName)?.removePersistentDomain(forName: Self.suiteName)
         BundledTools.supportDirectoryOverride = nil

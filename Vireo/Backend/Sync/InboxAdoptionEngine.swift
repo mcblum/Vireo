@@ -28,8 +28,12 @@ import Foundation
 ///     inbox strip) stamp it, because both leave the file physically in the
 ///     INBOX maildir for a while (forever, for the tag-only archive). A
 ///     marked message is never adopted. The marker self-cleans once no
-///     inbox-folder file remains (the move landed / the copy was expunged),
-///     so a LATER genuine arrival adopts normally.
+///     inbox-folder file remains (the move landed / the copy was expunged)
+///     AND that has held for a grace period (`MarkerGrace`), so a LATER
+///     genuine arrival adopts normally — but an INBOX copy still in flight
+///     when the user moved the message (the 2026-10-04 Medium-digest race:
+///     All Mail copy moved before its INBOX copy synced down) can't arrive to
+///     an already-cleared marker and be re-inboxed.
 ///  2. **File freshness** — only files CREATED after the previous watermark
 ///     count (APFS birthtime, which survives the `synchronize_flags` flag
 ///     renames that churn mtime/ctime). This protects HISTORICAL tag-only
@@ -50,6 +54,10 @@ final class InboxAdoptionEngine {
         /// `FolderStore.inboxFolderClause()` — OR'd `folder:` terms for every
         /// account's INBOX. Empty when no accounts are configured.
         var inboxFolderClause: @MainActor () -> String
+        /// The marker grace clock (injectable for tests). Only the grace uses
+        /// it: the watermark date stays on the wall clock because guard 2
+        /// compares it against real file birthtimes.
+        var now: @MainActor () -> Date = { Date() }
     }
 
     /// The intentional-removal marker (guard 1). Stamped by `TriageEngine`'s
@@ -67,6 +75,10 @@ final class InboxAdoptionEngine {
 
     private let notmuch: NotmuchClient
     private let hooks: Hooks
+    /// Marked messages currently seen with no inbox-folder file → when that
+    /// was first seen and how many passes have seen it. In memory on purpose:
+    /// a restart only restarts the grace, which errs toward keeping the marker.
+    private var markerSightings: [String: MarkerGrace.Sighting] = [:]
 
     init(notmuch: NotmuchClient, hooks: Hooks) {
         self.notmuch = notmuch
@@ -110,14 +122,10 @@ final class InboxAdoptionEngine {
             return false
         }
         // Marker hygiene runs every pass (idempotent, tag-indexed): once a
-        // marked message has NO inbox-folder file left — the queued move
-        // landed, or the server expunged the copy — the marker's job is done;
-        // clearing it lets a later genuine arrival adopt. Exclusions lifted:
-        // moved mail can sit in Trash/Spam.
-        try? await notmuch.tag(remove: [Self.unboxedTag],
-                               matching: "tag:\(Self.unboxedTag) and not (\(inboxClause))"
-                                   + " and (tag:deleted or not tag:deleted) and (tag:spam or not tag:spam)",
-                               lane: .background)
+        // marked message has had NO inbox-folder file for the whole grace —
+        // the queued move landed, or the server expunged the copy — the
+        // marker's job is done; clearing it lets a later genuine arrival adopt.
+        await clearSettledMarkers(inboxClause: inboxClause)
         guard rev.revision > stored.lastmod else { return false }
 
         // ONE bulk files() over the whole candidate window — never a per-id
@@ -162,7 +170,69 @@ final class InboxAdoptionEngine {
         return adopted > 0
     }
 
+    /// Guard 1's self-cleaning, grace-gated. "No INBOX file right now" alone
+    /// is not proof the move is done: when a move beats the message's INBOX
+    /// copy down (mbsync fetched All Mail first, or the copy was in flight),
+    /// clearing at once let that copy arrive unmarked and get re-inboxed.
+    /// Exclusions lifted: moved mail can sit in Trash/Spam.
+    private func clearSettledMarkers(inboxClause: String) async {
+        let selector = "tag:\(Self.unboxedTag) and not (\(inboxClause))"
+        guard let eligible = try? await notmuch.unexcludedMessageIDs(matching: selector, lane: .background)
+        else { return }
+        let step = MarkerGrace.step(markerSightings, eligible: eligible, now: hooks.now())
+        markerSightings = step.sightings
+        let settled = step.settled
+        for start in stride(from: 0, to: settled.count, by: 200) {
+            let sel = AppState.idSelector(Array(settled[start..<min(start + 200, settled.count)]))
+            try? await notmuch.tag(remove: [Self.unboxedTag],
+                                   matching: "\(sel) and (tag:deleted or not tag:deleted)"
+                                       + " and (tag:spam or not tag:spam)",
+                                   lane: .background)
+        }
+    }
+
     // MARK: - Pure helpers (nonisolated — testable directly)
+
+    /// When an `unboxed` marker with no inbox-folder file may be cleared.
+    ///
+    /// Both bounds must pass. **Time** (`minimumAge`, 15 min = three default
+    /// 5-minute sync intervals): IDLE pushes can run passes seconds apart, so a
+    /// pass count alone could be spent before the in-flight copy lands (the
+    /// field case's INBOX copy came 26 s after the move). **Passes**
+    /// (`minimumPasses`, the first sighting plus one more): at least one full
+    /// sync must complete after the first sighting, so a long user-set
+    /// interval (up to 120 min) can't let wall time alone clear it before the
+    /// next sync has had its chance to bring the copy down. An INBOX copy that
+    /// does arrive drops the message out of `eligible`, which forgets its
+    /// sighting — the grace restarts once that copy is gone too.
+    enum MarkerGrace {
+        static let minimumAge: TimeInterval = 15 * 60
+        static let minimumPasses = 2
+
+        struct Sighting: Equatable, Sendable {
+            let firstSeen: Date
+            let passes: Int
+        }
+
+        /// One pass: `eligible` = marked ids with no inbox-folder file now.
+        /// Returns the next sightings (ids no longer eligible are forgotten)
+        /// and the ids whose marker may be cleared this pass.
+        static func step(_ sightings: [String: Sighting], eligible: [String],
+                         now: Date) -> (sightings: [String: Sighting], settled: [String]) {
+            var next: [String: Sighting] = [:]
+            var settled: [String] = []
+            for id in Set(eligible) {
+                let seen = sightings[id].map { Sighting(firstSeen: $0.firstSeen, passes: $0.passes + 1) }
+                    ?? Sighting(firstSeen: now, passes: 1)
+                if seen.passes >= minimumPasses, now.timeIntervalSince(seen.firstSeen) >= minimumAge {
+                    settled.append(id)
+                } else {
+                    next[id] = seen
+                }
+            }
+            return (next, settled.sorted())
+        }
+    }
 
     /// The candidate selector: messages notmuch touched inside the revision
     /// window that have an inbox-folder file but no `inbox` tag. Deliberately

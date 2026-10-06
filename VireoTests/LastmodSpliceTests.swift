@@ -1,7 +1,7 @@
 import XCTest
 @testable import Vireo
 
-/// Parsers behind the incremental new-mail splice (MessageListView.
+/// Parsers behind the incremental new-mail splice (ThreadListModel.
 /// spliceChangedThreads): the `notmuch count --lastmod` revision probe and the
 /// `--output=threads` changed-thread listing.
 final class LastmodSpliceTests: XCTestCase {

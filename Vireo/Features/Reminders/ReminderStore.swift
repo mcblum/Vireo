@@ -74,7 +74,7 @@ final class ReminderStore: ObservableObject {
     /// threads to the top while they're still unread-since-wake — a reminder's
     /// whole point is attention, and a woken thread buried at its original date
     /// defeats it. Sort overlay only; real message dates are never touched, and
-    /// reading the message lets the thread settle back (see MessageListView's
+    /// reading the message lets the thread settle back (see ThreadListModel's
     /// bump pass). Pruned after `wakeRetention`.
     @Published private(set) var recentWakes: [String: Date] = [:]
     static let wakeRetention: TimeInterval = 7 * 24 * 3600
@@ -86,14 +86,15 @@ final class ReminderStore: ObservableObject {
 
     /// Load + prune (entries older than the retention are dead weight — the
     /// unread-since-wake condition has long stopped applying).
+    // main-actor I/O: launch-only read of a small store, ordered behind pending writes.
     private func loadWakes() {
-        guard let data = try? Data(contentsOf: wakesURL),
+        guard let data = StoreWriter.shared.readSynchronously(wakesURL),
               let stored = try? JSONDecoder().decode([String: Date].self, from: data) else { return }
         recentWakes = stored.filter { Date().timeIntervalSince($0.value) < Self.wakeRetention }
     }
 
     private func saveWakes() {
-        try? JSONEncoder().encode(recentWakes).write(to: wakesURL)
+        StoreWriter.shared.write(recentWakes, to: wakesURL)   // off main, in order (#21)
     }
 
     func add(_ reminder: MailReminder) {
@@ -194,11 +195,12 @@ final class ReminderStore: ObservableObject {
     // MARK: - Persistence
 
     private func save() {
-        try? JSONEncoder().encode(items).write(to: storeURL)
+        StoreWriter.shared.write(items, to: storeURL)   // off main, in order (#21)
     }
 
+    // main-actor I/O: launch-only read of a small store, ordered behind pending writes.
     private func load() {
-        guard let data = try? Data(contentsOf: storeURL),
+        guard let data = StoreWriter.shared.readSynchronously(storeURL),
               let stored = try? JSONDecoder().decode([MailReminder].self, from: data) else { return }
         items = stored
     }

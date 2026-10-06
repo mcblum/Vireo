@@ -14,29 +14,29 @@ final class SpamContextTests: XCTestCase {
     // MARK: - isSpamContext
 
     func test_smartSpamViewIsSpamContext() {
-        XCTAssertTrue(QueryBuilder.isSpamContext("spam", junkPaths: junk))
+        XCTAssertTrue(QueryBuilder.isSpamContext(SidebarRoute(rawString: "spam"), junkPaths: junk))
     }
 
     func test_junkRoleFolderIsSpamContext() {
-        XCTAssertTrue(QueryBuilder.isSpamContext("folder:acct/[Gmail]/Spam", junkPaths: junk))
-        XCTAssertTrue(QueryBuilder.isSpamContext("folder:work/Junk", junkPaths: junk))
+        XCTAssertTrue(QueryBuilder.isSpamContext(SidebarRoute(rawString: "folder:acct/[Gmail]/Spam"), junkPaths: junk))
+        XCTAssertTrue(QueryBuilder.isSpamContext(SidebarRoute(rawString: "folder:work/Junk"), junkPaths: junk))
     }
 
     func test_ordinaryFolderIsNot() {
-        XCTAssertFalse(QueryBuilder.isSpamContext("folder:acct/INBOX", junkPaths: junk))
-        XCTAssertFalse(QueryBuilder.isSpamContext("folder:acct/Receipts", junkPaths: junk))
+        XCTAssertFalse(QueryBuilder.isSpamContext(SidebarRoute(rawString: "folder:acct/INBOX"), junkPaths: junk))
+        XCTAssertFalse(QueryBuilder.isSpamContext(SidebarRoute(rawString: "folder:acct/Receipts"), junkPaths: junk))
     }
 
     func test_groupCommonJunkIsSpamContext() {
-        XCTAssertTrue(QueryBuilder.isSpamContext("gfolder:Junk:Family", junkPaths: junk))
-        XCTAssertFalse(QueryBuilder.isSpamContext("gfolder:Trash:Family", junkPaths: junk))
+        XCTAssertTrue(QueryBuilder.isSpamContext(SidebarRoute(rawString: "gfolder:Junk:Family"), junkPaths: junk))
+        XCTAssertFalse(QueryBuilder.isSpamContext(SidebarRoute(rawString: "gfolder:Trash:Family"), junkPaths: junk))
     }
 
     func test_smartViewsAndNilAreNot() {
         XCTAssertFalse(QueryBuilder.isSpamContext(nil, junkPaths: junk))
-        XCTAssertFalse(QueryBuilder.isSpamContext("inbox", junkPaths: junk))
-        XCTAssertFalse(QueryBuilder.isSpamContext("unread", junkPaths: junk))
-        XCTAssertFalse(QueryBuilder.isSpamContext("saved:spamish", junkPaths: junk))
+        XCTAssertFalse(QueryBuilder.isSpamContext(SidebarRoute(rawString: "inbox"), junkPaths: junk))
+        XCTAssertFalse(QueryBuilder.isSpamContext(SidebarRoute(rawString: "unread"), junkPaths: junk))
+        XCTAssertFalse(QueryBuilder.isSpamContext(SidebarRoute(rawString: "saved:spamish"), junkPaths: junk))
     }
 
     // MARK: - notSpamClause (the rescue selector's spam-side arm)

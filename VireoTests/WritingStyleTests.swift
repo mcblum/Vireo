@@ -200,7 +200,7 @@ final class WritingStyleTests: XCTestCase {
             BundledTools.supportDirectoryOverride = previousOverride
             try? FileManager.default.removeItem(at: dir)
         }
-        let engine = WritingStyleEngine(notmuch: NotmuchClient(),
+        let engine = WritingStyleEngine(notmuch: FakeNotmuchIndex(),
                                         store: AssistStore(directory: dir))
         try body(dir, engine)
     }
@@ -249,7 +249,7 @@ final class WritingStyleTests: XCTestCase {
                          for: "matt@example.com")
         var off = LLMConfig()
         off.styleLearning = false
-        let engine = WritingStyleEngine(notmuch: NotmuchClient(), store: store,
+        let engine = WritingStyleEngine(notmuch: FakeNotmuchIndex(), store: store,
                                         config: { off })
         XCTAssertNil(engine.sketchLine(for: "matt@example.com"),
                      "the master switch must silence the sketch even when one is stored")

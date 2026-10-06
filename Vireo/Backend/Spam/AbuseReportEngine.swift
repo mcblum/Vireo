@@ -111,11 +111,11 @@ final class AbuseReportEngine: ObservableObject {
     @Published var pendingReport: Draft?
     @Published var prepareFailure: PrepareFailure?
 
-    private let notmuch: NotmuchClient
+    private let notmuch: any NotmuchIndexing
     private let store: AbuseReportStore
     private let hooks: Hooks
 
-    init(notmuch: NotmuchClient, store: AbuseReportStore, hooks: Hooks) {
+    init(notmuch: any NotmuchIndexing, store: AbuseReportStore, hooks: Hooks) {
         self.notmuch = notmuch
         self.store = store
         self.hooks = hooks
@@ -183,12 +183,18 @@ final class AbuseReportEngine: ObservableObject {
             prepareFailure = .noFile
             return
         }
-        guard let raw = try? Data(contentsOf: URL(fileURLWithPath: path)) else {
+        // The whole message (attachments included) plus a header parse —
+        // read off main (#21).
+        let read = await Task.detached(priority: .userInitiated) {
+            (raw: try? Data(contentsOf: URL(fileURLWithPath: path)),
+             evidence: SpamForensics.evidence(headersAt: path))
+        }.value
+        guard let raw = read.raw else {
             DebugLog.warn("abuse: file unreadable at \(path)")
             prepareFailure = .unreadable
             return
         }
-        guard let evidence = SpamForensics.evidence(headersAt: path) else {
+        guard let evidence = read.evidence else {
             prepareFailure = .unreadable
             return
         }
@@ -342,7 +348,7 @@ final class AbuseReportEngine: ObservableObject {
         // "couldn't read this message's file" (field find 2026-08-02). Same
         // selector "View Raw Source" already needed for exactly this reason.
         let selector = NotmuchClient.unexcludedSelector(forMessageID: messageID)
-        let files = (try? await notmuch.files(matching: selector, lane: lane)) ?? []
+        let files = (try? await notmuch.files(matching: selector, limit: nil, lane: lane)) ?? []
         return MaildirMessage.locatableFile(files)
     }
 

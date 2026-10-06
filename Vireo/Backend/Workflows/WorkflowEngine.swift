@@ -226,6 +226,8 @@ extension AppState {
             return
         }
         workflowRunInFlight = true
+        let signpost = Signposts.begin("workflow sweep")
+        defer { Signposts.end(signpost) }
         defer { workflowRunInFlight = false }
         await runWorkflowsPass(mode: .sweep)
     }
@@ -337,6 +339,10 @@ extension AppState {
         }
         if !matched.isEmpty {
             DebugLog.log("workflow\(mode == .sweep ? " sweep" : ""): \(matched.count) fresh message(s) to process")
+            // Only the pass hands ids to the strip: the sweep runs before it in
+            // the same tick (its verbs awaited, so below the pass's revision),
+            // and may stop short of a deferred workflow that still needs the marker.
+            if mode == .full { workflowProcessedSinceStrip.formUnion(matched) }
             let budget = WorkflowRunBudget(webhooks: Self.workflowTickWebhookCap,
                                            llm: Self.workflowTickLLMCap)
             // Run-level template overlay per workflow ({{count}}/{{matches}}
@@ -390,11 +396,27 @@ extension AppState {
     /// a message arriving mid-tick keeps its marker for the next window.
     /// Without the strip the marker would eventually cover the whole store
     /// and mean nothing.
+    ///
+    /// The revision bound alone is not enough: the pass's own verbs (detached
+    /// interactive writes, which the background strip yields to) re-stamp the
+    /// messages it fired on ABOVE that revision, so those are cleared by id.
     func clearFreshArrivalMarkers() async {
         guard let rev = workflowLastArrivalRev else { return }
+        let processed = workflowProcessedSinceStrip.sorted()
+        workflowProcessedSinceStrip = []
         try? await notmuch.tag(remove: [NotmuchClient.freshTag],
-                               matching: "tag:\(NotmuchClient.freshTag) and lastmod:..\(rev)",
+                               matching: Self.freshStripSelector(throughRevision: rev, processedIDs: processed),
                                lane: .background)
+    }
+
+    /// The strip's selector (pure, tested): every marker at or below the
+    /// pass's revision, plus the messages the pass processed wherever their
+    /// lastmod has since moved.
+    nonisolated static func freshStripSelector(throughRevision rev: Int, processedIDs: [String]) -> String {
+        let bound = "lastmod:..\(rev)"
+        guard !processedIDs.isEmpty else { return "tag:\(NotmuchClient.freshTag) and \(bound)" }
+        let ids = processedIDs.map { NotmuchClient.idTerm($0) }.joined(separator: " or ")
+        return "tag:\(NotmuchClient.freshTag) and (\(bound) or \(ids))"
     }
 
     /// The workflow's condition compiled to notmuch with the SEARCH BAR's

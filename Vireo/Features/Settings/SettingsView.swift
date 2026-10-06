@@ -732,17 +732,19 @@ private struct AssistantSettings: View {
         flockProgress = 0
         flockTesting = true
         defer { flockTesting = false }
+        // main-actor I/O: a path lookup; the eval's throwaway log is unlinked once at the end.
         let tmp = FileManager.default.temporaryDirectory
             .appendingPathComponent("flock-selftest-\(UUID().uuidString).json")
         let classifier = LLMClassifier(client: draft.makeClient(), log: LLMActivityLog(url: tmp))
         let result = await FlockEvalRunner.run(cases, using: classifier) { done, _ in
             flockProgress = done
         }
-        try? FileManager.default.removeItem(at: tmp)
+        try? FileManager.default.removeItem(at: tmp)   // main-actor I/O: one unlink after a minutes-long eval
         saveFlockRecord(FlockSelfTestRecord(result: result, backend: testedBackendLabel, date: Date()))
     }
 
     /// Load the persisted last self-test (if any) into view state on pane appear.
+    // main-actor I/O: decodes a one-record @AppStorage string — no file is touched.
     private func loadFlockRecord() {
         guard let data = flockSelfTestJSON.data(using: .utf8), !data.isEmpty,
               let rec = try? JSONDecoder().decode(FlockSelfTestRecord.self, from: data) else { return }
@@ -750,6 +752,7 @@ private struct AssistantSettings: View {
     }
 
     /// Show a new result and persist it (survives reopening Settings / relaunch).
+    // main-actor I/O: encodes a one-record @AppStorage string — no file is touched.
     private func saveFlockRecord(_ rec: FlockSelfTestRecord) {
         flockRecord = rec
         if let data = try? JSONEncoder().encode(rec), let json = String(data: data, encoding: .utf8) {

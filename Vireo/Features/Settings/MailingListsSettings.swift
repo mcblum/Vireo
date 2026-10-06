@@ -339,6 +339,7 @@ struct MailingListsSettings: View {
         // the panel service comes up, so a slow service can't freeze Vireo.
         panel.begin { response in
             guard response == .OK, let url = panel.urls.first else { return }
+            // main-actor I/O: the CSV the user just picked in the open panel — a roster, KBs.
             guard let text = try? String(contentsOf: url, encoding: .utf8),
                   let plan = MailingListImport.plan(from: text) else {
                 importSummary = "Couldn\u{2019}t read \u{201C}\(url.lastPathComponent)\u{201D} as a CSV."

@@ -13,7 +13,7 @@ docs for your task.
 | [STYLEGUIDE.md](STYLEGUIDE.md) | Building ANY UI. Component catalog — reuse or spec a new component there first. |
 | [SECURITY.md](SECURITY.md) | Anything that sends bytes off-machine or touches credentials. The egress table must stay truthful. |
 | [WORKFLOWS.md](WORKFLOWS.md) | Workflow engine, triggers, actions, templates. |
-| [TESTING.md](TESTING.md) | Writing/running tests. Isolation seams + traps (a bare `AppState()` loads the maintainer's REAL config — always use `supportDirectoryOverride`). |
+| [TESTING.md](TESTING.md) | Writing/running tests. Isolation seams + traps (since 0.0.87 the test host itself runs on a scratch profile, but a test still owns its own state only through `supportDirectoryOverride` — always set it). |
 | `internal/ROADMAP.md` | Planning/prioritizing. The current 3-month plan. **Maintainer-only — not in the public tree.** |
 | `internal/HANDOFF.md` | Session start. Current-release state + hard-won gotchas. **Maintainer-only — not in the public tree.** |
 
@@ -57,15 +57,25 @@ because a dev build beside the release corrupted state once).
 ## Release branches
 
 Version work lands on a **release branch**, never directly on `main`. For version
-`X.Y.Z`, cut `release/X.Y.Z` off `main` and push *that* branch; open its MR to
-`main` only when the version is ready to ship (merge → CI green → cut). When a
-version's changes want scoping into independent, separately-reviewable pieces,
-branch `feat/X.Y.Z-<slug>` off the release branch and merge each back into
-`release/X.Y.Z` — still nothing straight to `main`. `main` stays protected +
-FF-only; `release/X.Y.Z` is the integration point. Dotted versions match the
-tags/appcast/ReleaseNotes; sub-features live under `feat/` so they never collide
-with the `release/X.Y.Z` ref (a `release/X.Y.Z/...` child ref can't exist while
-`release/X.Y.Z` does).
+`X.Y.Z`, cut `release/X.Y.Z` off `main`. Routine work (fixes, polish, small
+features) is committed **straight onto `release/X.Y.Z`** and pushed **in batches,
+not per fix** — every pushed branch or push costs a pipeline on the single
+self-hosted macOS runner, and the release MR squashes anyway. Open the MR to
+`main` only when the version is ready to ship (merge → CI green → cut).
+
+Only something major enough to need isolating from the release (e.g. the
+`@Observable` migration of AppState) gets its own branch: `feat/X.Y.Z-<slug>`
+off the release branch, merged back into `release/X.Y.Z`. Nothing goes straight
+to `main`; it stays protected + FF-only, and `release/X.Y.Z` is the integration
+point. Dotted versions match the tags/appcast/ReleaseNotes; sub-branches live
+under `feat/` so they never collide with the `release/X.Y.Z` ref (a
+`release/X.Y.Z/...` child ref can't exist while `release/X.Y.Z` does).
+
+**`release/X.Y.Z` already checked out in another worktree?** Git refuses to check
+out a branch twice. Create a local branch from the remote one
+(`git switch -c wip/<slug> origin/release/X.Y.Z`), stack your commits there,
+`git rebase origin/release/X.Y.Z` when the release branch moves, and push with
+`git push origin HEAD:release/X.Y.Z`.
 
 ## The ten rules agents break most often
 
@@ -88,16 +98,19 @@ with the `release/X.Y.Z` ref (a `release/X.Y.Z/...` child ref can't exist while
 9. New code ships with tests, isolated via the seams in TESTING.md — never
    against real config/mail. Run the unit suite before declaring done.
 10. **Never commit to `main` — it is protected on starfish, the source of
-    truth.** Every change, including the maintainers', lands via a feature
-    branch + a **starfish merge request**, merged only after CI is green on
-    the branch. CI runs on starfish's own **self-hosted macOS runner** (a Tart
-    VM, tag `macos`); `.gitlab-ci.yml` is the pipeline. Branch
-    (`git switch -c <type>/<slug>`), commit, push to `origin` (starfish), open
-    the MR. MRs **squash to one commit** onto a **fast-forward-only** linear
-    `main` — put the full rationale in the MR description (the squash message
-    defaults to the MR title), and rebase if the branch falls behind. (GitHub
-    Actions was the stopgap CI while starfish had no runner — it returns when
-    Vireo open-sources.)
+    truth.** Every change, including the maintainers', lands on
+    `release/X.Y.Z` (see "Release branches": commit routine work straight
+    onto it, push in batches, not per fix) and reaches `main` only via a
+    **starfish merge request** from that branch, merged after CI is green.
+    A separate `feat/X.Y.Z-<slug>` branch is only for a major change that
+    needs isolating from the release. CI runs on starfish's own
+    **self-hosted macOS runner** (a Tart VM, tag `macos`); `.gitlab-ci.yml`
+    is the pipeline, and every push costs a run. MRs **squash to one
+    commit** onto a **fast-forward-only** linear `main` — put the full
+    rationale in the MR description (the squash message defaults to the MR
+    title), and rebase if the branch falls behind. (GitHub Actions was the
+    stopgap CI while starfish had no runner — it returns when Vireo
+    open-sources.)
 
 ## Conventions
 

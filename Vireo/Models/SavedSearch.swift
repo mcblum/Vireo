@@ -30,9 +30,8 @@ struct SavedSearch: Identifiable, Codable, Hashable {
     /// the minted uuid survives the session.
     var uuidWasMinted: Bool = false
 
-    /// Sidebar id — uuid-keyed, "saved:" prefix kept so the sidebarSelection
-    /// namespace stays structurally unchanged (same convention as "group:<name>").
-    var id: String { "saved:\(uuid.uuidString)" }
+    /// Sidebar id — uuid-keyed; the wire form of `route` (`SidebarRoute.saved`).
+    var id: String { route.rawString }
 
     init(uuid: UUID = UUID(), name: String, query: String, chips: [SearchChip] = [],
          text: String = "", groupOps: [String: String] = [:],
