@@ -469,24 +469,51 @@ struct ReaderView: View {
     /// mail, so an in-progress conversation picks up replies live.
     private func refreshOpenThread() async {
         guard let id = sourceID, !messages.isEmpty else { return }
-        if let thread = try? await state.notmuch.showThread(messageID: id), !thread.isEmpty {
+        let others = messages.reversed().map(\.id).filter { $0 != id }
+        switch await Self.openThreadRefresh(anchor: id, otherMembers: others,
+                                            show: { try await state.notmuch.showThread(messageID: $0) }) {
+        case .show(let thread):
             messages = await resolveEmbeddedMessages(resolveInlineImages(scopedToSolo(thread)))
-            return
+        case .keep:
+            // Tripwire: the purge/sync that broke the lookup reindexes and bumps
+            // inboxVersion, which lands back here with a readable thread.
+            DebugLog.warn("reader: open thread unreadable mid-refresh — kept on screen")
+        case .vanished:
+            guard sourceID == id else { return }   // selection moved during the lookups; don't dismiss the new one
+            advancePastCurrent()
         }
-        // The anchor id itself vanished from the index — a discarded draft
-        // whose file was just purged anchors the thread when the list keyed
-        // the row on it. Bailing here froze the ghost on screen ("Discard
-        // Draft does nothing", 2026-08-07): re-resolve through any other
-        // member of the displayed thread, and only a fully-vanished thread
-        // flows to the next conversation (the triage convention).
-        for member in messages.reversed() where member.id != id {
-            if let thread = try? await state.notmuch.showThread(messageID: member.id),
-               !thread.isEmpty {
-                messages = await resolveEmbeddedMessages(resolveInlineImages(scopedToSolo(thread)))
-                return
+    }
+
+    /// What a refresh of the open thread found. Pure decision seam for tests.
+    enum OpenThreadRefresh: Equatable { case show([ParsedMessage]), keep, vanished }
+
+    /// Re-resolve the open thread: through its anchor first, then — the anchor
+    /// id itself can vanish from the index (a discarded draft whose file was
+    /// just purged anchors the thread when the list keyed the row on it;
+    /// bailing there froze the ghost on screen, "Discard Draft does nothing",
+    /// 2026-08-07) — through any other member of the displayed thread. Only a
+    /// fully-vanished thread flows to the next conversation (the triage
+    /// convention).
+    ///
+    /// "Vanished" must be PROVEN: every member answered, and answered empty.
+    /// A lookup that throws proves nothing — sending a reply purges the
+    /// draft's maildir file and then reindexes, and between those two steps
+    /// `notmuch show` fails ("Error opening …: No such file") for EVERY member
+    /// of the thread. Reading that as absence dismissed the whole conversation
+    /// from the list the moment the reply went out (2026-10-04), so one
+    /// unreadable member keeps the thread on screen instead.
+    static func openThreadRefresh(anchor: String, otherMembers: [String],
+                                  show: (String) async throws -> [ParsedMessage]) async -> OpenThreadRefresh {
+        var unreadable = false
+        for id in [anchor] + otherMembers {
+            do {
+                let thread = try await show(id)
+                if !thread.isEmpty { return .show(thread) }
+            } catch {
+                unreadable = true
             }
         }
-        advancePastCurrent()
+        return unreadable ? .keep : .vanished
     }
 
     /// Fetch the bytes of every image the reader will show: inline parts the
@@ -848,9 +875,8 @@ struct ReaderView: View {
                             // verb: a selected conversation block (or collapsed
                             // sub-message focus) opens THAT message solo;
                             // otherwise the whole thread.
-                            TriageButton(systemName: "macwindow.on.rectangle",
-                                         help: actsOnSingleMessage ? "Open Message in New Window"
-                                                                   : "Open Thread in New Window") {
+                            TriageButton(side: Theme.headerControlHeight, systemName: "macwindow.on.rectangle",
+                                         help: MessageActions.readerLabel(.openInWindow)) {
                                 state.openMessageWindow?(MessageWindowRequest(messageID: m.id, solo: actsOnSingleMessage))
                             }
                         }
@@ -874,7 +900,7 @@ struct ReaderView: View {
             // the assistant setup (the AI tabs prompt you to enable it). Hidden only in the
             // standalone message window (which has no inspector).
             if !isWindow {
-                TriageButton(systemName: "sidebar.right", help: "Inspector",
+                TriageButton(side: Theme.headerControlHeight, systemName: "sidebar.right", help: "Inspector",
                              active: state.showAssistantDrawer) {
                     state.showAssistantDrawer.toggle()
                 }
@@ -1167,9 +1193,10 @@ struct ReaderView: View {
     @ViewBuilder private func fallenOverflowMenu(_ m: ParsedMessage) -> some View {
         let focused = actsOnSingleMessage
         let actions = state.messageActions(for: m)
-        TriageMenu(systemName: "ellipsis.circle", help: "More actions") {
+        TriageMenu(systemName: "ellipsis.circle", help: "More actions",
+                   side: Theme.headerControlHeight) {
             if !isWindow {
-                Button(focused ? "Open Message in New Window" : "Open Thread in New Window") {
+                Button(MessageActions.readerLabel(.openInWindow)) {
                     state.openMessageWindow?(MessageWindowRequest(messageID: m.id, solo: focused))
                 }
                 Divider()
@@ -1208,7 +1235,7 @@ struct ReaderView: View {
                                               includeFrequent: Bool) -> some View {
         let inSpam = state.isSpamContext(state.sidebarSelection)
         if !isWindow {
-            Button(focused ? "Open Message in New Window" : "Open Thread in New Window") {
+            Button(MessageActions.readerLabel(.openInWindow)) {
                 state.openMessageWindow?(MessageWindowRequest(messageID: m.id, solo: focused))
             }
             Divider()
@@ -1263,7 +1290,7 @@ struct ReaderView: View {
         }
         // Move to a folder — whole thread (conversation) or just the focused
         // message, mirroring archive/trash. Leaves the current view afterward.
-        Menu(focused ? "Move Message to Folder" : "Move Thread to Folder") {
+        Menu(MessageActions.readerLabel(.moveToFolder)) {
             MoveToFolderItems(state: state) { folder in
                 if focused { state.move(messageID: m.id, to: folder) }
                 else { state.moveThread(messageID: m.id, to: folder) }
@@ -1276,7 +1303,7 @@ struct ReaderView: View {
         // anywhere, and jumping away would misreport what just happened.
         let labelActions = state.messageActions(for: m)
         if labelActions.showsAddToFolder {
-            Menu(focused ? "Add Message to Folder" : "Add Thread to Folder") {
+            Menu(MessageActions.readerLabel(.addToFolder)) {
                 AddToFolderItems(state: state,
                            accountMaildirs: MessageFolders.locations(files: m.filenames).map(\.accountMaildir),
                            current: Set(labelActions.currentFolders)) { folder in
@@ -1311,7 +1338,7 @@ struct ReaderView: View {
         Button("Print…") { MessagePrinter.printCurrentMessage() }
         if includeFrequent {
             Divider()
-            Button(focused || messages.count == 1 ? "Archive Message" : "Archive Thread") {
+            Button(MessageActions.readerLabel(.archive)) {
                 if focused { state.archive(messageID: m.id) } else { state.archiveThread(messageID: m.id) }
                 advancePastCurrent()
             }
@@ -1323,7 +1350,7 @@ struct ReaderView: View {
                     advancePastCurrent()
                 }
             } else {
-                Button(focused || messages.count == 1 ? "Trash Message" : "Trash Thread") {
+                Button(MessageActions.readerLabel(.trash)) {
                     if focused { state.trash(messageID: m.id) } else { state.trashThread(messageID: m.id) }
                     advancePastCurrent()
                 }
@@ -1364,15 +1391,15 @@ struct ReaderView: View {
             // .showsTriage`. Always message-scoped, like the trash/restore
             // slot below: you restore/delete the copy you're looking at.
             HStack(spacing: 2) {
-                TriageButton(systemName: "arrow.uturn.backward", help: actions.restoreFallenLabel) {
+                TriageButton(side: Theme.headerControlHeight, systemName: "arrow.uturn.backward", help: actions.restoreFallenLabel) {
                     state.restoreFromFallen(messageID: m.id)
                     advancePastCurrent()
                 }
-                TriageButton(systemName: "folder", help: actions.restoreOriginalLabel) {
+                TriageButton(side: Theme.headerControlHeight, systemName: "folder", help: actions.restoreOriginalLabel) {
                     state.restoreFromFallenToOriginal(messageID: m.id)
                     advancePastCurrent()
                 }
-                TriageButton(systemName: "trash.slash", help: actions.deleteForeverLabel) {
+                TriageButton(side: Theme.headerControlHeight, systemName: "trash.slash", help: actions.deleteForeverLabel) {
                     deleteForeverTarget = [m.id]
                 }
             }
@@ -1392,7 +1419,7 @@ struct ReaderView: View {
             // `pop` increments only in the gesture closures (here + the More
             // menu) and only when flagging ON — the selection-change reseeds of
             // `flagged` can never replay it (STYLEGUIDE ▸ Motion).
-            TriageButton(systemName: flagged ? "star.fill" : "star",
+            TriageButton(side: Theme.headerControlHeight, systemName: flagged ? "star.fill" : "star",
                          help: flagged ? "Unflag" : "Flag", active: flagged, activeTint: Theme.flag,
                          pop: flagPop) {
                 flagged.toggle(); if flagged { flagPop += 1 }
@@ -1400,15 +1427,14 @@ struct ReaderView: View {
             }
             // Icon + label preview the resulting state: read shows a closed envelope
             // ("Mark as Unread"); unread shows an open one ("Mark as Read").
-            TriageButton(systemName: unread ? "envelope.open" : "envelope",
+            TriageButton(side: Theme.headerControlHeight, systemName: unread ? "envelope.open" : "envelope",
                          help: unread ? "Mark as Read" : "Mark as Unread") {
                 unread.toggle(); state.setUnread(unread, messageID: m.id)
             }
             // Conversation view → act on the whole thread; a focused sub-message →
             // act on just that message.
-            TriageButton(systemName: "archivebox",
-                         help: focused ? "Archive message"
-                             : (messages.count == 1 ? "Archive message (e)" : "Archive thread (e)")) {
+            TriageButton(side: Theme.headerControlHeight, systemName: "archivebox",
+                         help: focused ? "Archive" : "Archive (e)") {
                 if focused { state.archive(messageID: m.id) } else { state.archiveThread(messageID: m.id) }
                 advancePastCurrent()
             }
@@ -1418,21 +1444,20 @@ struct ReaderView: View {
             // isFallen never reaches here — `triageBar` branches to its own
             // collapsed bar before this function is ever called.
             if state.messageActions(for: m).isTrashed {
-                TriageButton(systemName: "arrow.uturn.backward", help: "Restore to Inbox") {
+                TriageButton(side: Theme.headerControlHeight, systemName: "arrow.uturn.backward", help: "Restore to Inbox") {
                     state.restore(messageID: m.id)
                     advancePastCurrent()
                 }
             } else {
-                TriageButton(systemName: "trash",
-                             help: focused ? "Trash message"
-                                 : (messages.count == 1 ? "Trash message (#)" : "Trash thread (#)")) {
+                TriageButton(side: Theme.headerControlHeight, systemName: "trash",
+                             help: focused ? "Trash" : "Trash (#)") {
                     if focused { state.trash(messageID: m.id) } else { state.trashThread(messageID: m.id) }
                     advancePastCurrent()
                 }
             }
             // Spam: in the Spam view this rescues (Not Spam); elsewhere it files to spam.
             let inSpam = state.isSpamContext(state.sidebarSelection)
-            TriageButton(systemName: inSpam ? "checkmark.shield" : "xmark.bin",
+            TriageButton(side: Theme.headerControlHeight, systemName: inSpam ? "checkmark.shield" : "xmark.bin",
                          help: inSpam ? "Not spam" : "Mark as spam") {
                 if inSpam { state.markNotSpam(messageID: m.id) } else { state.markSpam(messageID: m.id) }
                 advancePastCurrent()
@@ -2379,11 +2404,11 @@ private struct HoverChipButton: View {
             Group {
                 if iconOnly {
                     Label(title, systemImage: systemImage).labelStyle(.iconOnly)
-                        .frame(width: 24, height: 24)
+                        .frame(width: Theme.headerControlHeight, height: Theme.headerControlHeight)
                 } else {
                     Label(title, systemImage: systemImage)
                         .padding(.horizontal, 8)
-                        .frame(height: 24)
+                        .frame(height: Theme.headerControlHeight)
                 }
             }
             .background(RoundedRectangle(cornerRadius: Theme.controlRadius)
@@ -2430,14 +2455,14 @@ private struct MoreActionsChip<Content: View>: View {
                 if iconOnly {
                     Image(systemName: "ellipsis.circle")
                         .font(.system(size: 12, weight: .medium))
-                        .frame(width: 24, height: 24)
+                        .frame(width: Theme.headerControlHeight, height: Theme.headerControlHeight)
                 } else {
                     HStack(spacing: 3) {
                         Text("More").font(.callout)
                         Image(systemName: "chevron.down").font(.system(size: 9, weight: .semibold))
                     }
                     .padding(.horizontal, 8)
-                    .frame(height: 24)
+                    .frame(height: Theme.headerControlHeight)
                 }
             }
             .foregroundStyle(Color.secondary)
@@ -2445,10 +2470,13 @@ private struct MoreActionsChip<Content: View>: View {
                 .fill(hovering ? Color.secondary.opacity(0.18) : Color.secondary.opacity(0.06)))
             .contentShape(Rectangle())
         }
-        // .borderlessButton + explicit tint: the same combination TriageMenu
-        // uses so the menu's OWN chrome (not a bordered-button pill) shows —
-        // .button would substitute a system pill around our chip.
-        .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
+        // .button + .plain renders the label VERBATIM, chip included — the
+        // HoverIconMenu recipe. .borderlessButton substituted its own label
+        // chrome: the chip vanished and the chevron jumped in front of the
+        // word, so "More" sat boxless beside a row of boxed controls
+        // (2026-10-04).
+        .menuStyle(.button).buttonStyle(.plain)
+        .menuIndicator(.hidden).fixedSize()
         .tint(Color.secondary)
         .help("More actions")
         .accessibilityLabel("More actions")

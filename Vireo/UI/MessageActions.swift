@@ -236,8 +236,21 @@ struct MessageActions {
     /// Fallen (BACKUPS.md §2.3): removes the vault copy + sidecar rows too.
     var deleteForeverLabel: String { count > 1 ? "Delete \(count) Forever" : "Delete Forever" }
 
-    /// Toolbar tooltips — scope names what the verb acts on.
-    var archiveHelp: String { scope == .message ? "Archive message" : "Archive thread (e)" }
-    var trashHelp: String { scope == .message ? "Trash message" : "Trash thread (#)" }
-    var moveHelp: String { scope == .message ? "Move message to folder" : "Move thread to folder" }
+
+    /// Reader verbs, worded the same however much they act on.
+    enum ReaderVerb { case openInWindow, moveToFolder, addToFolder, archive, trash }
+
+    /// The reader's label for a verb: always the bare verb. It used to name
+    /// its target ("Open Thread in New Window", "Move Message to Folder"),
+    /// which read wrong on a single email and added nothing on a thread
+    /// (owner, 2026-10-04: just "Open in New Window").
+    static func readerLabel(_ verb: ReaderVerb) -> String {
+        switch verb {
+        case .openInWindow: return "Open in New Window"
+        case .moveToFolder: return "Move to Folder"
+        case .addToFolder:  return "Add to Folder"
+        case .archive:      return "Archive"
+        case .trash:        return "Trash"
+        }
+    }
 }

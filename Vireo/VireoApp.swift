@@ -138,6 +138,8 @@ struct VireoApp: App {
                 ViewMenuItems(state: state, selection: state.selection, assistant: state.assistant)
             }
             CommandGroup(after: .pasteboard) {
+                PlainTextCommands(compose: state.compose)
+                Divider()
                 FindMenuCommands(state: state, selection: state.selection,
                                  find: state.readerFind, compose: state.compose)
                 Divider()
@@ -385,6 +387,30 @@ private struct UndoRedoCommands: View {
 /// with a message open and compose down (the compose panel snapshot-swaps the
 /// reader's web view — see PMWebView.setCoveredByOverlay — so there's nothing
 /// live to search underneath it). Next/Previous mirror the bar's Enter/⇧Enter.
+/// Edit ▸ Paste without Formatting (⇧⌘V) / Remove Formatting (⌘\) — the
+/// composer's plain-text verbs (PlainFormatting). Sent down the responder
+/// chain, so they act on whichever composer's body has focus (panel or
+/// pop-out window) and do nothing anywhere else. ⌥⇧⌘V stays the system's
+/// Paste and Match Style.
+private struct PlainTextCommands: View {
+    // Observed directly — AppState's `composeDraft`/`windowedDrafts`
+    // forwarders are non-published (see ComposeModel).
+    @ObservedObject var compose: ComposeModel
+    private var isComposing: Bool { compose.composeDraft != nil || !compose.windowedDrafts.isEmpty }
+    var body: some View {
+        Button("Paste without Formatting") {
+            NSApp.sendAction(#selector(PMDropTextView.pasteWithoutFormatting(_:)), to: nil, from: nil)
+        }
+        .keyboardShortcut("v", modifiers: [.command, .shift])
+        .disabled(!isComposing)
+        Button("Remove Formatting") {
+            NSApp.sendAction(#selector(PMDropTextView.removeFormatting(_:)), to: nil, from: nil)
+        }
+        .keyboardShortcut("\\", modifiers: .command)
+        .disabled(!isComposing)
+    }
+}
+
 private struct FindMenuCommands: View {
     @ObservedObject var state: AppState
     @ObservedObject var selection: SelectionModel

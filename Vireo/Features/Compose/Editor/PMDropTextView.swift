@@ -167,6 +167,44 @@ final class PMDropTextView: NSTextView {
         return true
     }
 
+    // MARK: - Plain text (0.0.86)
+
+    /// Responder-chain actions: the context menu items below target them, and
+    /// Edit ▸ Paste without Formatting / Remove Formatting send them to nil so
+    /// they reach whichever composer has focus.
+    @objc func pasteWithoutFormatting(_ sender: Any?) { imageController?.pasteWithoutFormatting() }
+    @objc func removeFormatting(_ sender: Any?) { imageController?.removeFormatting() }
+
+    override func validateMenuItem(_ item: NSMenuItem) -> Bool {
+        switch item.action {
+        case #selector(pasteWithoutFormatting(_:)):
+            return isEditable && NSPasteboard.general.string(forType: .string) != nil
+        case #selector(removeFormatting(_:)):
+            return isEditable && selectedRange().length > 0
+        default:
+            return super.validateMenuItem(item)
+        }
+    }
+
+    /// The two items, right after the stock Paste (or at the end, if a future
+    /// AppKit drops it).
+    private func insertingPlainTextItems(into menu: NSMenu?) -> NSMenu? {
+        guard let menu, imageController != nil else { return menu }
+        let items = [
+            NSMenuItem(title: "Paste without Formatting",
+                       action: #selector(pasteWithoutFormatting(_:)), keyEquivalent: ""),
+            NSMenuItem(title: "Remove Formatting",
+                       action: #selector(removeFormatting(_:)), keyEquivalent: ""),
+        ]
+        var index = (menu.items.firstIndex { $0.action == #selector(paste(_:)) } ?? menu.items.count - 1) + 1
+        for item in items {
+            item.target = self
+            menu.insertItem(item, at: index)
+            index += 1
+        }
+        return menu
+    }
+
     // MARK: - Insert Template context menu (0.0.55)
 
     /// The commands backing the open context menu's Insert Template items
@@ -272,7 +310,7 @@ final class PMDropTextView: NSTextView {
         guard let hit = inlineImageHit(at: point),
               let controller = imageController,
               let (payload, cell) = controller.inlineImage(at: hit.index) else {
-            return appendingTemplateMenu(to: super.menu(for: event))
+            return appendingTemplateMenu(to: insertingPlainTextItems(into: super.menu(for: event)))
         }
         setSelectedRange(NSRange(location: hit.index, length: 1))
 

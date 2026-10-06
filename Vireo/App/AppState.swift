@@ -1140,8 +1140,8 @@ final class AppState: ObservableObject {
             if let i = index[key] {
                 var changed = false
                 if emailed.contains(key), out[i].seenCount < 100 { out[i].seenCount = 100; changed = true }
-                if out[i].name?.isEmpty != false, let name = a.name, !name.isEmpty {
-                    out[i].name = name; changed = true
+                if !Contact.isRealName(out[i].name, for: key), Contact.isRealName(a.name, for: key) {
+                    out[i].name = a.name; changed = true
                 }
                 // lastSeen moves only on a real change: bumping it on every
                 // resight made each sync's merge a guaranteed new array —
@@ -1479,6 +1479,7 @@ final class AppState: ObservableObject {
         // ~2s (see SmokeTest). It must NOT sync the user's live accounts underneath.
         if SmokeTest.isActive { return }
         autoSyncStarted = true
+        dockBadge.start()               // unread count on the Dock icon (Settings ▸ Notifications)
         restoreDrafts()                 // bring back any drafts left from last session
         syncEngine.refresh()            // first sync as soon as the client opens
         syncEngine.startTimer()
@@ -1890,6 +1891,9 @@ final class AppState: ObservableObject {
             },
             allMailScope: { [weak self] in self?.allMailScopeClause(unless: $0) }))
     func refreshUnreadCounts() { unreadCounter.refresh() }
+    /// The Dock icon's unread badge — mirrors the counter; started with the
+    /// app's timers in `startAutoSync` (so test hosts never touch the tile).
+    private(set) lazy var dockBadge = DockBadge(unread: DockBadge.allAccountsUnread(from: unreadCounter))
 
     /// Threads optimistically shown as read (the dot cleared the instant they're
     /// opened) while notmuch commits the tag in the background. The list applies this

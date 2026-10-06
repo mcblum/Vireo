@@ -26,13 +26,32 @@ struct Contact: Identifiable, Hashable, Codable {
     /// Rank score for autocomplete ordering (frequency, tie-broken by recency).
     ///
     /// The source boost settles ties between people you know differently.
-    /// Someone you actually correspond with still wins — `seenCount` is 100 for
-    /// anyone you have emailed, above every boost — but below that, a person
+    /// Someone you actually correspond with still wins — `seenCount` is 100
+    /// plus the number of your messages they were on, above every boost, so
+    /// the people you write to most lead — but below that, a person
     /// you deliberately typed into your own book should beat a name Vireo only
     /// ever saw in a Cc header, and someone in your address book should beat
     /// one it scraped.
     var rank: Double {
         Double(seenCount) + sourceBoost + lastSeen.timeIntervalSince1970 / 1_000_000_000
+    }
+
+    /// Someone you have sent mail to (the line derived trust reads too).
+    var isCorrespondent: Bool { seenCount >= 100 }
+
+    /// The published order: higher rank first, then by address. Rank ties are
+    /// the norm (everyone you have emailed scores the same), and without a
+    /// tiebreak their order came from a Dictionary — so which six people
+    /// autocomplete offered changed from one launch to the next.
+    static func outranks(_ a: Contact, _ b: Contact) -> Bool {
+        a.rank != b.rank ? a.rank > b.rank : a.address.lowercased() < b.address.lowercased()
+    }
+
+    /// A name worth showing and matching: not blank, and not just the address
+    /// repeated (mail clients write `"a@b.c" <a@b.c>` when they have nothing better).
+    static func isRealName(_ name: String?, for address: String) -> Bool {
+        guard let name = name?.trimmingCharacters(in: .whitespaces), !name.isEmpty else { return false }
+        return name.lowercased() != address.lowercased()
     }
 
     private var sourceBoost: Double {

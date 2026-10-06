@@ -338,6 +338,37 @@ final class RichTextController: ObservableObject {
         textView?.window?.makeFirstResponder(textView)
     }
 
+    // MARK: - Plain text (0.0.86 — PlainFormatting)
+
+    /// Paste the pasteboard's text with none of its own formatting, in the
+    /// caret's block. Through `insertText` so it's one undoable edit.
+    /// `pasteboard` is a seam: tests pass a private one, never the user's.
+    func pasteWithoutFormatting(from pasteboard: NSPasteboard = .general) {
+        guard let tv = textView, tv.isEditable,
+              let text = pasteboard.string(forType: .string), !text.isEmpty else { return }
+        dismissSlash()
+        let plain = NSAttributedString(string: PlainFormatting.normalizedLineEndings(text),
+                                       attributes: PlainFormatting.pasteAttributes(from: tv.typingAttributes))
+        tv.insertText(plain, replacementRange: tv.selectedRange())
+        tv.scrollRangeToVisible(tv.selectedRange())
+    }
+
+    /// Turn the selection back into plain body text. One replacement of the
+    /// touched paragraphs, so a single ⌘Z restores every style and marker.
+    func removeFormatting() {
+        guard let tv = textView, tv.isEditable, let ts = tv.textStorage else { return }
+        let range = tv.selectedRange()
+        guard range.length > 0 else { return }
+        let edit = PlainFormatting.removingFormatting(from: ts, in: range)
+        guard tv.shouldChangeText(in: edit.span, replacementString: edit.replacement.string) else { return }
+        withEdit(ts, tv) { ts.replaceCharacters(in: edit.span, with: edit.replacement) }
+        tv.setSelectedRange(edit.selection)
+        // Removing an item can split a numbered run — renumber what's left.
+        renumberRuns(nearParagraphAt: edit.span.location)
+        renumberRuns(nearParagraphAt: min(NSMaxRange(edit.selection), ts.length))
+        refresh(); syncToDraft()
+    }
+
     // MARK: - Block formatting
 
     func setBlock(_ block: BlockStyle) {

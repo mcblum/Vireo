@@ -64,7 +64,7 @@ Never hard-code these; reference `Theme`.
 | `Theme.radius` | 8 | Corner radius for **larger container surfaces** (incl. floating cards: slash palette, autocomplete). |
 | `Theme.cardRadius` | 12 | Corner radius for **large content cards** (conversation message blocks). |
 | `Theme.toolbarHeight` | 48 | Top toolbars (list search bar, reader action bar) — keeps cross-column dividers aligned. |
-| `Theme.headerControlHeight` | 28 | ONE height for every list-header control — search field, View `MenuChip`, its ✕, sync, compose — in the single-row header and the narrow/titlebar layouts. |
+| `Theme.headerControlHeight` | 28 | ONE height for every top-toolbar control: the list header (search field, View `MenuChip`, its ✕, sync, compose — single-row and narrow/titlebar layouts) AND the reader action bar (Reply / Reply All / Forward, the triage icons, More, the inspector toggle). |
 | `Theme.sidebarCountMinWidth` / `Theme.sidebarCountTrailingInset` | 22 / 10 | The sidebar's trailing count column: minimum slot width (two digits) and the trailing inset every `SidebarRow` shares. |
 | `Theme.bottomBarHeight` | 40 | Bottom bars (sidebar Settings row, list footer). |
 | `Theme.sidebarBottomInset` | 8 | Compensates for the Tahoe floating-sidebar inset. |
@@ -280,6 +280,11 @@ padding-derived), the View chip, its ✕, sync and compose (square
 sit in a centre-aligned `HStack` — in the single-row header and in the
 titlebar strip (narrowToolbarRow) alike — so they share one centre line. Never
 a per-view literal; change the token.
+The reader's action bar uses the SAME token (2026-10-04): its labeled reply
+chips, the `TriageButton` cluster (`side: Theme.headerControlHeight` — the
+component's 24pt default is for list rows), More and the inspector toggle
+were 24pt beside the list header's 28pt, and the strip read as two rows of
+controls that didn't quite line up.
 **Sync** (back 2026-10-02): a `HoverIconButton` `arrow.clockwise` in secondary
 beside compose — a small `ProgressView` (and disabled) while syncing; its
 tooltip names the last failure. The same verb is the menu bar's File ▸ Sync Now **⇧⌘N** (⌘R is Reply); all three take their

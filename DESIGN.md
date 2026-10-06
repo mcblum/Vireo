@@ -626,6 +626,9 @@ enforced at the resource, not by call-site discipline:
   is exactly how every prior regression started.
 - Background `tag` writes park BEFORE the write gate and never while holding it
   (priority inversion otherwise: user writes queue behind a parked background write).
+  Holding it, they still run as background — never marked interactive, which would
+  park every background read (the new-mail splice) behind the write. A bulk
+  background write goes in pages, so no single write holds the lock for seconds.
 - **Tripwire:** an interactive call slower than 300ms logs
   `notmuch: interactive <cmd> took Nms` to ~/Library/Logs/Vireo/vireo.log. If users report sluggish
   nav, that line names the contention — check it before theorizing.

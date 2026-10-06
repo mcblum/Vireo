@@ -10,6 +10,7 @@ struct NotificationSettings: View {
     @EnvironmentObject var state: AppState
     @State private var authorization: UNAuthorizationStatus?
     @State private var styleIsBanner: Bool?
+    @AppStorage(DockBadge.enabledKey) private var showDockBadge = true
 
     var body: some View {
         Form {
@@ -93,6 +94,12 @@ struct NotificationSettings: View {
                     Text("Nest notifications")
                     Tip("A banner posts when NEW unread mail starts matching a Nest. Also in each Nest's right-click menu.", icon: "bell")
                 }
+            }
+
+            Section("Dock") {
+                // DockBadge observes the same key — flipping this updates the
+                // icon at once.
+                Toggle("Show unread count on the Dock icon", isOn: $showDockBadge)
             }
 
             Section("System") {

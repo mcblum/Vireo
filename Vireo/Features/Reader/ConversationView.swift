@@ -126,16 +126,27 @@ struct ConversationView: View {
     /// Long enough for the blocks above to finish their first self-size.
     private static let revealSettleDelay: TimeInterval = 0.35
 
-    /// "to you", "to you, Katy", "to Katy + 3" — helps tell apart who each message went to.
     private func recipientLine(for m: ParsedMessage) -> String {
-        let mine = Set(state.accounts.map { $0.address.lowercased() })
-        let labels = m.to.map { addr -> String in
-            if mine.contains(addr.address.lowercased()) { return "you" }
-            return addr.display.split(separator: " ").first.map(String.init) ?? addr.display
+        Self.recipientLine(to: m.to, cc: m.cc,
+                           mine: Set(state.accounts.map { $0.address.lowercased() }))
+    }
+
+    /// "to you", "to you, Katy", "to Katy + 3" — helps tell apart who each message went to.
+    /// Copied people follow in the same shape ("to Luan · cc Aaron + 17"): a
+    /// reply-all to one person with a crowd on Cc read as "to Luan", a
+    /// private reply it was not.
+    /// Pure seam for tests; `mine` is the accounts' own addresses, lowercased.
+    nonisolated static func recipientLine(to: [EmailAddress], cc: [EmailAddress], mine: Set<String>) -> String {
+        func part(_ prefix: String, _ people: [EmailAddress]) -> String? {
+            let labels = people.map { addr -> String in
+                if mine.contains(addr.address.lowercased()) { return "you" }
+                return addr.display.split(separator: " ").first.map(String.init) ?? addr.display
+            }
+            guard !labels.isEmpty else { return nil }
+            if labels.count <= 2 { return "\(prefix) " + labels.joined(separator: ", ") }
+            return "\(prefix) " + labels[0] + " + \(labels.count - 1)"
         }
-        guard !labels.isEmpty else { return "" }
-        if labels.count <= 2 { return "to " + labels.joined(separator: ", ") }
-        return "to " + labels[0] + " + \(labels.count - 1)"
+        return [part("to", to), part("cc", cc)].compactMap { $0 }.joined(separator: " · ")
     }
 }
 

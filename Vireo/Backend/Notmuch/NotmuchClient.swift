@@ -125,15 +125,24 @@ actor NotmuchClient {
         let ops = add.map { "+\($0)" } + remove.map { "-\($0)" }
         // Background writes park BEFORE taking the write gate, so a screening /
         // retag tag-storm yields to a user mid-triage. Once the gate is HELD the
-        // run must not park again (hence .interactive below): parking while
-        // holding the mutex would make the user's own tag writes queue behind a
-        // background one for as long as interactive reads keep arriving.
+        // run must not park again: parking while holding the mutex would make
+        // the user's own tag writes queue behind a background one for as long
+        // as interactive reads keep arriving.
+        //
+        // …but it must not RUN as interactive either (it did until 0.0.86):
+        // that marks the interactive gate busy, so every background READ parks
+        // behind the write. A 22-second bulk stranger rescreen at launch held
+        // the new-mail splice's row fetches for its whole run — the sidebar's
+        // (interactive) counts showed new mail ~20s before the list did
+        // (field log 2026-10-05). So a held background write keeps its lane
+        // and simply skips the park (`heldWriteRun`).
         if case .background = lane { await gate.waitUntilInteractiveIdle() }
+        let held = Self.heldWriteRun(for: lane)
         try await NotmuchWriteGate.shared.withLock {
             var attempt = 0
             while true {
                 do {
-                    _ = try await self.run(["tag"] + ops + ["--", query], lane: .interactive)
+                    _ = try await self.run(["tag"] + ops + ["--", query], lane: held.lane, parks: held.parks)
                     return
                 } catch let error as NotmuchError where Self.isLockError(error) && attempt < 6 {
                     attempt += 1
@@ -142,6 +151,13 @@ actor NotmuchClient {
                 }
             }
         }
+    }
+
+    /// How a tag write runs once it holds the write gate: in its caller's lane
+    /// (a background write must not mark the interactive gate busy and park
+    /// every background read), and never parking (it holds the mutex).
+    nonisolated static func heldWriteRun(for lane: Lane) -> (lane: Lane, parks: Bool) {
+        (lane, false)
     }
 
     /// notmuch's single-writer lock error ("Unable to acquire database write
@@ -232,6 +248,26 @@ actor NotmuchClient {
         return try decodeAddresses(data)
     }
 
+    /// How many of the messages matching `query` each recipient is on, keyed
+    /// by lowercased address. Scoped to mail you sent this is "how often you
+    /// write to them" — what orders To: autocomplete among your
+    /// correspondents. Same empty-query rule as `recipients(of:)`.
+    func recipientCounts(of query: NotmuchQuery,
+                         lane: Lane = .interactive) async throws -> [String: Int] {
+        guard !query.string.isEmpty else { return [:] }
+        let data = try await run(["address", "--format=json", "--output=recipients",
+                                  "--output=count", query.string], lane: lane)
+        return try Self.recipientCounts(fromAddressJSON: data)
+    }
+
+    /// notmuch counts each distinct name/address pairing on its own row; a
+    /// person is the sum over their address.
+    static func recipientCounts(fromAddressJSON data: Data) throws -> [String: Int] {
+        struct Row: Decodable { let address: String; let count: Int? }
+        return try JSONDecoder().decode([Row].self, from: data)
+            .reduce(into: [:]) { $0[$1.address.lowercased(), default: 0] += max($1.count ?? 1, 1) }
+    }
+
     /// Raw RFC822 for a single message (used by the "Original" reader path).
     func raw(messageID: String) async throws -> Data {
         try await run(["show", "--format=raw", Self.idTerm(messageID)])
@@ -300,9 +336,12 @@ actor NotmuchClient {
     /// config excludes `deleted`/`spam`, so any query whose whole point is to
     /// enumerate condemned mail (the Fallen reconcile's Trash/Spam snapshot)
     /// must opt out or silently see a partial folder.
-    func unexcludedMessageIDs(matching selector: String, lane: Lane = .background) async throws -> [String] {
-        let data = try await run(["search", "--output=messages", "--format=json",
-                                  "--exclude=false", selector], lane: lane)
+    /// `limit` caps one page (a chunked bulk write walks the set page by page).
+    func unexcludedMessageIDs(matching selector: String, limit: Int? = nil,
+                              lane: Lane = .background) async throws -> [String] {
+        var args = ["search", "--output=messages", "--format=json", "--exclude=false"]
+        if let limit { args.append("--limit=\(limit)") }
+        let data = try await run(args + [selector], lane: lane)
         return try JSONDecoder().decode([String].self, from: data)
     }
 
@@ -920,11 +959,13 @@ actor NotmuchClient {
         }
     }
 
+    /// `parks: false` is only for a background call that already holds the
+    /// write gate (see `tag`) — everything else parks.
     private func run(_ args: [String], cancellable: Bool = false,
-                     lane: Lane = .interactive) async throws -> Data {
+                     lane: Lane = .interactive, parks: Bool = true) async throws -> Data {
         switch lane {
         case .background:
-            await gate.waitUntilInteractiveIdle()
+            if parks { await gate.waitUntilInteractiveIdle() }
             return try await Self.exec(binary, args, env: BundledTools.childEnvironment, cancellable: cancellable)
         case .interactive:
             await gate.beginInteractive()

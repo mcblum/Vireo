@@ -9,6 +9,9 @@ import AppKit
 /// Always shows a faint hit area, deepens on hover, and switches to the
 /// pointing-hand cursor — same contract as `HoverIconButton`, sized for a row.
 struct TriageButton: View {
+    /// Square hit box. 24 suits a list row; a toolbar passes
+    /// `Theme.headerControlHeight` so it lines up with its neighbours.
+    var side: CGFloat = 24
     let systemName: String
     let help: String
     /// When set, the icon renders in `activeTint` (e.g. an active flag).
@@ -32,7 +35,7 @@ struct TriageButton: View {
             Image(systemName: systemName)
                 .font(.system(size: 12, weight: .medium))
                 .iconPop(trigger: pop)
-                .frame(width: 24, height: 24)
+                .frame(width: side, height: side)
                 .foregroundStyle(foreground)
                 .background(RoundedRectangle(cornerRadius: Theme.controlRadius).fill(chipFill))
                 .contentShape(Rectangle())

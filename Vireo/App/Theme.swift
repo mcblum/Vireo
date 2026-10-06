@@ -28,10 +28,13 @@ enum Theme {
     /// to 1. Counts are NOT dimmed.
     static let sidebarInactiveScopeOpacity: Double = 0.78
 
-    /// ONE height for every control in the list header (2026-10-02): the
-    /// search field, the View `MenuChip`, its ✕ clear button, sync and
-    /// compose — in the single-row header AND the narrow/titlebar layouts —
-    /// so they share one centre line. Never a per-view literal.
+    /// ONE height for every control in the top toolbars: the list header
+    /// (2026-10-02 — the search field, the View `MenuChip`, its ✕ clear
+    /// button, sync and compose, in the single-row header AND the
+    /// narrow/titlebar layouts) and the reader's action bar beside it
+    /// (2026-10-04 — Reply / Reply All / Forward, the triage icons, More,
+    /// the inspector toggle), so the whole strip shares one centre line and
+    /// one box height. Never a per-view literal.
     static let headerControlHeight: CGFloat = 28
 
     // Corner radii — reference these, never a literal (see STYLEGUIDE.md).

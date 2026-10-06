@@ -98,6 +98,7 @@ struct ContactCardView: View {
     @Environment(\.dismiss) private var dismiss
 
     @State private var details: ContactDetails?
+    @State private var correspondence: ContactCorrespondence?
     @State private var copied = false
     @State private var working = false
 
@@ -116,6 +117,9 @@ struct ContactCardView: View {
         }
         .frame(width: 300)
         .task { details = await state.contactDetails(for: person) }
+        // Its own task: the count line fills in when the index answers, never
+        // holding the card behind it.
+        .task { correspondence = await state.contactStore.correspondence(with: person.address) }
     }
 
     // MARK: - Header
@@ -167,9 +171,9 @@ struct ContactCardView: View {
                 detailRow(icon: "phone", primary: phone.number,
                           secondary: phone.label.isEmpty ? nil : phone.label)
             }
-            if let count = d.messageCount {
+            if let summary = correspondence?.summary() {
                 Label {
-                    Text(correspondenceText(count: count, lastSeen: d.lastSeen))
+                    Text(summary)
                         .font(.caption).foregroundStyle(.secondary)
                 } icon: {
                     Image(systemName: "tray.full").font(.caption).foregroundStyle(.secondary)
@@ -268,13 +272,6 @@ struct ContactCardView: View {
             details = await state.contactDetails(for: person)   // re-fetch to flip to "Open in Contacts"
             working = false
         }
-    }
-
-    private func correspondenceText(count: Int, lastSeen: Date?) -> String {
-        let n = count == 1 ? "1 message" : "\(count) messages"
-        guard let lastSeen else { return n }
-        let f = RelativeDateTimeFormatter(); f.unitsStyle = .abbreviated
-        return "\(n) · last \(f.localizedString(for: lastSeen, relativeTo: Date()))"
     }
 
     /// Open the Contacts app to a specific person (best effort), else just launch it.

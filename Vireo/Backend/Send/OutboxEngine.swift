@@ -156,45 +156,67 @@ final class OutboxEngine {
                                         username: account.username, auth: auth)
         // OPTIMISTIC local copy first: the reply shows in the open conversation
         // NOW, not after the next sync round-trips the server's Sent copy.
-        await appendToLocalSent(raw: raw, account: account)
-        // Save a copy to the Sent folder via IMAP APPEND — but NOT on Gmail, which
-        // already stores sent mail server-side (a second copy would duplicate).
-        // Best-effort: the mail is already sent; a save failure only logs.
-        if !Self.serverAutoSavesSent(server) {
-            do {
-                try await IMAPClient(server: server)
-                    .saveToSent(rfc822: raw, folder: account.folder(for: .sent),
-                                username: account.username, auth: auth)
-            } catch {
-                DebugLog.log("save-to-Sent failed: \(error.localizedDescription)")
-            }
+        let wroteLocalCopy = await appendToLocalSent(raw: raw, account: account)
+        // Exactly ONE carrier puts the copy in the server's Sent folder (see
+        // sentCopyPlan). Best-effort: the mail is already sent; a save failure
+        // only logs.
+        guard Self.sentCopyPlan(serverAutoSavesSent: Self.serverAutoSavesSent(server),
+                                wroteLocalCopy: wroteLocalCopy) == .appendOverIMAP else { return }
+        do {
+            try await IMAPClient(server: server)
+                .saveToSent(rfc822: raw, folder: account.folder(for: .sent),
+                            username: account.username, auth: auth)
+        } catch {
+            DebugLog.log("save-to-Sent failed: \(error.localizedDescription)")
         }
+    }
+
+    /// Who carries a just-sent message into the server's Sent folder. Pure
+    /// decision seam for tests.
+    enum SentCopyPlan: Equatable {
+        /// The server stored it on SMTP submit (Gmail).
+        case serverKeepsIt
+        /// The optimistic local Sent file rides the next sync up.
+        case syncPushesLocalCopy
+        /// Nothing local to push — APPEND it ourselves.
+        case appendOverIMAP
+    }
+
+    /// The mbsync channel is `Sync Pull Push New …` (MbsyncConfig, since
+    /// 0.0.74), so a file written into the local Sent maildir IS uploaded on
+    /// the next sync. Appending the same bytes over IMAP as well stored every
+    /// non-Gmail send twice on the server — one copy with mbsync's X-TUID,
+    /// one without (2026-10-04). The APPEND is now only the fallback for a
+    /// send that left nothing local for sync to push.
+    nonisolated static func sentCopyPlan(serverAutoSavesSent: Bool, wroteLocalCopy: Bool) -> SentCopyPlan {
+        if serverAutoSavesSent { return .serverKeepsIt }
+        return wroteLocalCopy ? .syncPushesLocalCopy : .appendOverIMAP
     }
 
     /// Write the just-sent RFC822 into the account's LOCAL Sent maildir and
     /// index it, so the open conversation/thread updates immediately (the
     /// reply used to appear only after a full sync pulled the server's Sent
-    /// copy back down). When that copy does arrive, notmuch dedups by
-    /// Message-ID — two files, one message, the same shape as Gmail All Mail
-    /// duplicates. mbsync (pull channels) leaves the extra near-side file
-    /// alone. Best-effort: any failure just means the old behavior.
-    private func appendToLocalSent(raw: String, account: Account) async {
+    /// copy back down). Returns whether the file was written. Best-effort:
+    /// a failure just means the reply shows up after the next sync instead.
+    @discardableResult
+    func appendToLocalSent(raw: String, account: Account) async -> Bool {
         let folders = FolderScanner.folders(accountMaildir: account.maildir)
         let sent = account.folder(for: .sent)
             .flatMap { override in folders.first { $0.relativePath == override } }
             ?? folders.first { $0.common == .sent }
-        guard let sent else { return }   // no local Sent folder yet (fresh account)
+        guard let sent else { return false }   // no local Sent folder yet (fresh account)
         let dir = "\(MbsyncConfig.maildirRoot)/\(sent.notmuchPath)/cur"
-        guard FileManager.default.fileExists(atPath: dir) else { return }
-        // Maildir name: unique, already-read (:2,S). No ,U= — mbsync assigns
-        // UIDs only to messages it syncs; a local-only file is left alone.
+        guard FileManager.default.fileExists(atPath: dir) else { return false }
+        // Maildir name: unique, already-read (:2,S). No ,U= — the channel's
+        // `Push New` uploads the file on the next sync and stamps the UID.
         let name = "\(Int(Date().timeIntervalSince1970)).vireo\(UUID().uuidString.prefix(8)).local:2,S"
-        guard let data = raw.data(using: .utf8) else { return }
+        guard let data = raw.data(using: .utf8) else { return false }
         do { try data.write(to: URL(fileURLWithPath: "\(dir)/\(name)")) }
-        catch { DebugLog.log("local sent append failed: \(error.localizedDescription)"); return }
+        catch { DebugLog.log("local sent append failed: \(error.localizedDescription)"); return false }
         // Index + hygiene retag + cache clear + list bump — the same pass new
         // mail takes, so the reader and thread pick the reply up right away.
         await hooks.indexNewMail()
+        return true
     }
 
     /// Gmail (and Google Workspace) save sent mail automatically on SMTP submit,

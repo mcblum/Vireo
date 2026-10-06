@@ -380,9 +380,7 @@ final class SpamPipeline {
             case .full:
                 if AppState.shouldRescreenStrangers(last: AppDefaults.store.object(forKey: rescreenAtKey) as? Date) {
                     DebugLog.log("screen: known-set changed with no usable delta — bulk stranger rescreen")
-                    try? await notmuch.tag(remove: ["screened"],
-                                           matching: "tag:screened and not tag:automated and not tag:known",
-                                           lane: .background)
+                    await Self.clearStrangerScreening(notmuch: notmuch)
                     AppDefaults.store.set(knownHash, forKey: knownHashKey)
                     AppDefaults.store.set(Date(), forKey: rescreenAtKey)
                     saveKnownSenderSnapshot(knownSenders)
@@ -512,6 +510,36 @@ final class SpamPipeline {
         if added.isEmpty, removed.isEmpty { return .none }
         if added.count + removed.count > cap { return .full }
         return .delta(added: added.sorted(), removed: removed.sorted())
+    }
+
+    /// The `.full` rescreen: every screened stranger message loses `screened`
+    /// so the next passes re-screen it — in pages of `chunk` ids, one short tag
+    /// write each. As ONE `notmuch tag` over the whole selector it held the
+    /// write lock for 22s on Matt's 90k-message index (2026-10-05), and the
+    /// user's own archive/flag writes queue on that same lock. Unexcluded so
+    /// spam/trashed mail clears too, exactly as the single write did (`tag`
+    /// never applies the exclude_tags). Stops if a page fails to clear —
+    /// re-reading the same page forever is the one way this loop could spin.
+    nonisolated static func clearStrangerScreening(notmuch: NotmuchClient, chunk: Int = 500) async {
+        let selector = "tag:screened and not tag:automated and not tag:known"
+        var previous: [String] = []
+        while true {
+            let ids = (try? await notmuch.unexcludedMessageIDs(matching: selector, limit: chunk,
+                                                               lane: .background)) ?? []
+            guard !ids.isEmpty else { return }
+            guard ids != previous else {
+                DebugLog.log("screen: stranger rescreen page didn't clear — stopping (\(ids.count) id(s))")
+                return
+            }
+            previous = ids
+            do {
+                let page = "(" + ids.map(NotmuchClient.idTerm).joined(separator: " or ") + ")"
+                try await notmuch.tag(remove: ["screened"], matching: page, lane: .background)
+            } catch {
+                DebugLog.log("screen: stranger rescreen write failed — \(error.localizedDescription)")
+                return
+            }
+        }
     }
 
     /// `(from:"a" or from:"b")` — exact-address clause, lowercased like every

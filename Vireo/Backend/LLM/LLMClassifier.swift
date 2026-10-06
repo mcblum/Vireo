@@ -314,7 +314,9 @@ struct LLMClassifier: SpamClassifier {
             // the row falls back to the honest body snippet, and a rescue re-summarizes
             // on the clean path (reviewMessages) — so a false positive never wears its
             // indictment as a preview line.
-            var summary = Self.storableSummary(parsed.summary, isSpam: parsed.spam)
+            // …and never for a body with nothing to summarize (hasSummarizableBody).
+            var summary = Self.hasSummarizableBody(msg.snippet)
+                ? Self.storableSummary(parsed.summary, isSpam: parsed.spam) : nil
             // Per-MESSAGE summary: no thread context. Even quote-stripped, context
             // bleeds attribution on a small model ("Margaret's cell" on Corey's
             // number, seen live) — a row summary describes ONE message; only the
@@ -334,6 +336,9 @@ struct LLMClassifier: SpamClassifier {
                 DebugLog.info("llm: inline summary leaked analysis — re-summarizing on the clean prompt · \(msg.subject)")
                 summary = await generateSummary(msg, messageID: mid, using: client, threadContext: nil)
             }
+            // Per-message, so grounded in the message alone — never in the
+            // thread context the judging call was shown.
+            summary = Self.grounded(summary, in: msg, context: nil)
             // A non-spam message also carries a mail-KIND: the user's per-sender ruling
             // wins; else the model's pick from the closed set (validated at the boundary —
             // off-list output degrades to `.other`, never a junk tag). Spam mail has none.
@@ -533,7 +538,8 @@ struct LLMClassifier: SpamClassifier {
                 // assign a kind: a user's sender-Flock ruling wins; else the model,
                 // validated at the boundary (junk → `.other`).
                 if deterministic == nil { kind = MailKind.fromModel(obj["kind"] as? String) }
-                summary = summaries ? Self.cleanSummary(obj["summary"] as? String) : nil
+                summary = summaries && Self.hasSummarizableBody(msg.snippet)
+                    ? Self.grounded(Self.cleanSummary(obj["summary"] as? String), in: msg, context: nil) : nil
             }
         } catch {
             // A model decline is audited as "abstain", not "error" — same honesty
@@ -583,6 +589,9 @@ struct LLMClassifier: SpamClassifier {
     /// calls did this message cost?" needs ALL of them).
     private func generateSummary(_ msg: Extracted, messageID mid: String?, using client: any LLMChatting,
                                  threadContext: String? = nil) async -> String? {
+        // No call at all for an empty body — unless the reader's conversation
+        // summary passed the thread, which then carries the substance.
+        guard threadContext?.isEmpty == false || Self.hasSummarizableBody(msg.snippet) else { return nil }
         let started = Date()
         let attempt = await chatFittingWindow(system: Self.summarySystem + summaryStyleSuffix,
                                               msg: msg, threadContext: threadContext,
@@ -613,10 +622,10 @@ struct LLMClassifier: SpamClassifier {
                    let shorter = Self.cleanSummary(retryObj["summary"] as? String),
                    shorter.count < summary.count {
                     audit("summary", retry)
-                    return shorter
+                    return Self.grounded(shorter, in: msg, context: threadContext)
                 }
             }
-            return summary
+            return Self.grounded(summary, in: msg, context: threadContext)
         } catch {
             audit(error is LLMAbstainError ? "abstain" : "error", error.localizedDescription)
             return nil
@@ -668,7 +677,22 @@ struct LLMClassifier: SpamClassifier {
         // assistant log shows real text, not gibberish.
         let from = MIMEHeader.decode(header("from", in: headerBlock) ?? "(unknown)")
         let subject = MIMEHeader.decode(header("subject", in: headerBlock) ?? "(no subject)")
-        return Extracted(from: from, subject: subject, snippet: cleanBody(body))
+        return Extracted(from: from, subject: subject,
+                         snippet: cleanBody(singlePartBody(body, headers: headerBlock)))
+    }
+
+    /// A single-part message's body with its MESSAGE-level transfer encoding
+    /// undone. `bestPart` decodes per-part encodings, but a non-multipart
+    /// message declares its encoding in the headers split off above — so a
+    /// whole-body base64 html mail (Micro Center's order notices, 2026-10-04)
+    /// reached the model as base64 noise, was judged on From/Subject alone,
+    /// and one was voted spam. Quoted-printable needs nothing here: cleanBody
+    /// already QP-decodes a single segment.
+    static func singlePartBody(_ body: String, headers: String) -> String {
+        let ctype = header("content-type", in: headers)?.lowercased() ?? ""
+        let cte = header("content-transfer-encoding", in: headers)?.lowercased() ?? ""
+        guard !ctype.hasPrefix("multipart/"), cte.contains("base64") else { return body }
+        return decodedBase64(body) ?? body
     }
 
     /// Turn a raw MIME body into clean, human-readable text the model can summarize.
@@ -709,6 +733,12 @@ struct LLMClassifier: SpamClassifier {
     /// puts the real content there and leaves text/plain sparse or (seen in the wild) full
     /// of raw CSS — then falls back to text/plain, then the whole body. Per-part transfer
     /// encoding (quoted-printable / base64) is decoded.
+    ///
+    /// EXCEPT an html part the 48 KB read cut off: no boundary line follows it, so
+    /// it's only the head of the part. Micro Center's receipt (2026-10-04) put a
+    /// complete 29 KB text/plain first; the html after it was cut before the items,
+    /// the model saw only the preheader, and invented "$142.60 due July 28" for an
+    /// $879.07 purchase. A cut html part yields to a readable text/plain sibling.
     static func bestPart(_ raw: String) -> String {
         // Segment on MIME boundary lines ("--<token>", space-free). Non-multipart mail
         // has none → a single segment, which we just QP-decode and return.
@@ -724,7 +754,8 @@ struct LLMClassifier: SpamClassifier {
         guard segments.count > 1 else { return decodeQuotedPrintable(raw) }
 
         var html: String?, plain: String?
-        for seg in segments {
+        var htmlIsCut = false
+        for (index, seg) in segments.enumerated() {
             guard let blank = seg.firstIndex(of: "") else { continue }   // part headers ⏐ content
             let headers = seg[..<blank].map { $0.lowercased() }
             let ctype = headers.first { $0.hasPrefix("content-type:") } ?? ""
@@ -740,10 +771,13 @@ struct LLMClassifier: SpamClassifier {
                 guard let decoded = decodedBase64(content) else { continue }
                 content = decoded
             }
-            if ctype.contains("text/html"), html == nil { html = content }
-            else if ctype.contains("text/plain"), plain == nil { plain = content }
+            if ctype.contains("text/html"), html == nil {
+                html = content
+                htmlIsCut = index == segments.count - 1   // no boundary after it
+            } else if ctype.contains("text/plain"), plain == nil { plain = content }
         }
-        if let html, html.count > 20 { return html }
+        let plainIsReadable = (plain?.count ?? 0) > 20
+        if let html, html.count > 20, !(htmlIsCut && plainIsReadable) { return html }
         if let plain, plain.count > 20 { return plain }
         return decodeQuotedPrintable(raw)
     }
@@ -760,6 +794,8 @@ struct LLMClassifier: SpamClassifier {
         s = s.replacingOccurrences(of: "(?mi)^(content-(type|transfer-encoding|disposition|id)|mime-version)\\b.*$", with: " ", options: .regularExpression)
         // Remaining tags → spaces; decode HTML entities (named + numeric).
         s = s.replacingOccurrences(of: "<[^>]+>", with: " ", options: .regularExpression)
+        // …and a tag the 48 KB read cut in half (`<table width="100%" cellp`).
+        s = s.replacingOccurrences(of: "<[a-zA-Z/!][^>]*$", with: " ", options: .regularExpression)
         s = decodeEntities(s)
         // Kill invisible spacer chars (zero-width, soft-hyphen, BOM) that marketing mail
         // pads the preheader with — they otherwise ate the snippet budget.
@@ -924,7 +960,73 @@ struct LLMClassifier: SpamClassifier {
         var t = Substring(s ?? "")
         while let first = t.unicodeScalars.first, junk.contains(first) { t.removeFirst() }
         while let last = t.unicodeScalars.last, junk.contains(last) { t.removeLast() }
-        return t.isEmpty ? nil : String(t)
+        guard !t.isEmpty, !summaryEchoesInstructions(String(t)) else { return nil }
+        return String(t)
+    }
+
+    /// True when the "summary" is the model talking about its OUTPUT FORMAT
+    /// rather than the mail — Apple Intelligence, handed a body of just "Hi ,"
+    /// (2026-10-05), answered "response format in json" for both summary and
+    /// reason. Narrow phrases only: an email can honestly be about JSON
+    /// ("API now returns JSON"), but no email's preview is "reply format".
+    static func summaryEchoesInstructions(_ s: String) -> Bool {
+        s.range(of: instructionEchoPattern, options: [.regularExpression, .caseInsensitive]) != nil
+    }
+
+    private static let instructionEchoPattern =
+        "\\b(response|output|reply|answer)\\s+format\\b"
+        + "|\\bjson\\s+(object|format|schema|response)\\b"
+        + "|\\b(format(ted)?|respond|reply|answer)\\s+(in|as|with)\\s+json\\b"
+        + "|\\bone-line\\s+preview\\b"
+
+    /// Whether a body says enough to be worth a summary. "Hi ," (an email whose
+    /// sender sent nothing but a greeting and a signature) has nothing to
+    /// preview, and a model asked to summarize it fills the gap with
+    /// something — its own instructions, or an invented fact. Below this the
+    /// row shows the body itself, which is its own honest preview.
+    static func hasSummarizableBody(_ snippet: String) -> Bool {
+        snippet.split(whereSeparator: \.isWhitespace)
+            .filter { $0.contains { $0.isLetter || $0.isNumber } }
+            .count >= minimumSummarizableWords
+    }
+
+    private static let minimumSummarizableWords = 3
+
+    /// `summary`, or nil when it states a number the source never does. The
+    /// prompts' own worked example is "Energy bill $142.60 due July 28", and a
+    /// model that can't find facts copies it: Micro Center's $879.07 receipt
+    /// previewed as "$142.60 due July 28" (2026-10-04). Every figure in a
+    /// preview — amount, date, order number, time — must be one the message
+    /// (or the thread context it was shown) actually contains. A dropped
+    /// summary costs only the row falling back to the body snippet; an
+    /// invented amount on a receipt costs the user's trust in every summary.
+    static func grounded(_ summary: String?, in msg: Extracted, context: String?) -> String? {
+        guard let summary else { return nil }
+        let source = [msg.subject, msg.snippet, context ?? ""].joined(separator: "\n")
+        guard figures(in: summary).isSubset(of: figures(in: source, includingWholeParts: true)) else {
+            DebugLog.info("llm: summary states figures the message doesn't — dropped · \(msg.subject)")
+            return nil
+        }
+        return summary
+    }
+
+    /// The numbers in `s`, normalized so formatting can't split a match:
+    /// thousands commas dropped ("1,299.99" → "1299.99"), leading zeros dropped
+    /// ("10/05" → "10", "5"). `includingWholeParts` also admits the whole part
+    /// of each decimal, so a source's "$879.07" grounds a summary's "$879".
+    static func figures(in s: String, includingWholeParts: Bool = false) -> Set<String> {
+        let unbroken = s.replacingOccurrences(of: "(?<=\\d),(?=\\d{3}\\b)", with: "", options: .regularExpression)
+        guard let regex = try? NSRegularExpression(pattern: "\\d+(?:\\.\\d+)?") else { return [] }
+        var out = Set<String>()
+        for match in regex.matches(in: unbroken, range: NSRange(unbroken.startIndex..., in: unbroken)) {
+            guard let r = Range(match.range, in: unbroken) else { continue }
+            let parts = unbroken[r].split(separator: ".", maxSplits: 1)
+            let trimmed = String(parts[0].drop { $0 == "0" })
+            let whole = trimmed.isEmpty ? "0" : trimmed
+            out.insert(parts.count == 2 ? "\(whole).\(parts[1])" : whole)
+            if includingWholeParts, parts.count == 2 { out.insert(whole) }
+        }
+        return out
     }
 
     /// Coerce a JSON value into a Bool — accepts true bools, numbers, and common

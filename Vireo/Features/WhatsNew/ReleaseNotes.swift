@@ -20,6 +20,23 @@ struct ReleaseNote: Identifiable {
 enum ReleaseNotes {
     static let all: [ReleaseNote] = [
         ReleaseNote(
+            version: "0.0.86",
+            date: "October 2026",
+            headline: "Find people by name, and an unread count on the Dock",
+            changes: [
+                "Typing someone\u{2019}s name in To finds them. The people you write to most come first, and contacts keep their real names instead of turning into bare addresses.",
+                "Vireo\u{2019}s Dock icon shows how many unread conversations are waiting in your inboxes. Turn it off in Settings \u{25b8} Notifications.",
+                "New mail appears in the list as soon as the sidebar counts it, instead of up to 20 seconds later.",
+                "While writing, right-click for Paste without Formatting (\u{21e7}\u{2318}V) and Remove Formatting (\u{2318}\\), which turns the selected text back into plain text. Both are in the Edit menu too.",
+                "AI summaries only say what the email says. A receipt shows its real total, an email with nothing in it gets no summary instead of a made-up one, and order emails Vireo couldn\u{2019}t read before are read properly.",
+                "On Gmail, moving a message to a folder (by hand or with a workflow) always takes it out of your Inbox.",
+                "Mail sent from a non-Gmail account is saved once in Sent, not twice.",
+                "Replying from an open conversation no longer makes it disappear from the list.",
+                "Each message shows who was copied, not just who it was to: \u{201C}to Luan \u{00b7} cc Aaron + 17\u{201D}.",
+                "The contact card shows how many messages you\u{2019}ve really exchanged with someone, and when the last one was.",
+                "The reader\u{2019}s buttons line up with the list\u{2019}s controls, and its menus say simply \u{201C}Archive\u{201D}, \u{201C}Move to Folder\u{201D} and so on.",
+            ]),
+        ReleaseNote(
             version: "0.0.85",
             date: "October 2026",
             headline: "Replies rise to the top, and a calmer window",

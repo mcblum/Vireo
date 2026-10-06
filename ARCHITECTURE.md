@@ -156,7 +156,13 @@ triage reconcile, user tag writes) takes right-of-way; `.background` (sync
 retag pass, screening tag-storms, classifier, catch-up, reconcile queries,
 splice probes, the splice path's sent-dates) **parks in `InteractiveGate` until
 no interactive call is in flight**. Background tag writes park *before* the
-write gate, never while holding it (priority inversion otherwise). Corollary:
+write gate, never while holding it (priority inversion otherwise) — and, once
+holding it, still run on the BACKGROUND lane, unparked: until 0.0.86 they ran
+as interactive, which marked the gate busy and parked every background read
+for the write's whole run (a 22s bulk rescreen held the new-mail splice, so
+sidebar badges led the list by ~20s; `NotmuchClient.heldWriteRun`). Bulk
+background writes go in pages (`SpamPipeline.clearStrangerScreening`) so
+none holds the write lock long enough to stall a user's own writes. Corollary:
 an interactive path must never AWAIT a background-lane call — the full
 reload's own sent-dates query is interactive because it gates the user's first
 paint (awaited on the background lane it parked every typing-pause reload

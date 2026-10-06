@@ -77,6 +77,10 @@ enum ShortcutCatalog {
                 ShortcutEntry(action: "Slash menu (at a line start)", keys: "/"),
                 // PMDropTextView.performKeyEquivalent → linkHandler (LinkEntryField).
                 ShortcutEntry(action: "Add a link", keys: "⌘K"),
+                // VireoApp.swift PlainTextCommands (Edit menu) → PMDropTextView
+                // pasteWithoutFormatting / removeFormatting → PlainFormatting.
+                ShortcutEntry(action: "Paste without formatting", keys: "⇧⌘V"),
+                ShortcutEntry(action: "Remove formatting from the selection", keys: "⌘\\"),
                 // RichTextView doCommandBy insertTab/insertBacktab → handleTab/handleBacktab.
                 ShortcutEntry(action: "Indent / outdent list item", keys: "⇥ / ⇧⇥"),
                 // ComposeView's minimize chevron (.keyboardShortcut(.cancelAction)).

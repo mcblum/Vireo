@@ -336,6 +336,27 @@ actor IMAPClient {
     /// The STORE commands for a junk stamp, in order (clear the opposite, then
     /// set). Pure — the tests pin the wire strings, since a live assertion
     /// needs a server that permits custom keywords.
+    /// On Gmail, the command that takes moved messages out of the Inbox when the
+    /// move doesn't start there; nil everywhere else.
+    ///
+    /// Gmail folders are labels. A `UID MOVE` out of INBOX drops the Inbox
+    /// label; a move out of `[Gmail]/All Mail` (or any other label) only ADDS
+    /// the destination and leaves Inbox on. That happens whenever the All Mail
+    /// copy syncs down before the INBOX copy: the arrival workflow "File Medium"
+    /// moved a digest from All Mail on 2026-10-04, the server kept it in the
+    /// Inbox, and its INBOX copy then synced down and was re-inboxed. Vireo's
+    /// move always means "out of the Inbox" (`moveToFolder` strips the local
+    /// `inbox` tag), so the server must agree whichever copy we moved.
+    /// Not for a source of INBOX: there the move itself drops the label, and
+    /// stripping first would expunge the UIDs the move then needs.
+    nonisolated static func gmailInboxStrip(uidSet: String, sourceFolder: String, destination: String,
+                                            capabilities: Set<String>) -> String? {
+        guard capabilities.contains("X-GM-EXT-1"),
+              sourceFolder.caseInsensitiveCompare("INBOX") != .orderedSame,
+              destination.caseInsensitiveCompare("INBOX") != .orderedSame else { return nil }
+        return "UID STORE \(uidSet) -X-GM-LABELS (\\Inbox)"
+    }
+
     nonisolated static func junkStoreCommands(uidSet: String, keyword: JunkKeyword) -> [String] {
         ["UID STORE \(uidSet) -FLAGS.SILENT (\(keyword.clearFlag))",
          "UID STORE \(uidSet) +FLAGS.SILENT (\(keyword.setFlag))"]
@@ -468,6 +489,14 @@ actor IMAPClient {
                     DebugLog.log("imap: stamped \(stampingJunk.setFlag) on \(uids.count) msg in "
                                  + "\(folder) (server accepts custom keywords: \(permitted))")
                 }
+            }
+            if mode == .move,
+               let strip = Self.gmailInboxStrip(uidSet: set, sourceFolder: folder, destination: destination,
+                                                capabilities: await capabilities()) {
+                // Fail-open like the junk stamp: the move is the load-bearing
+                // half — but never silent.
+                do { _ = try await run(strip) }
+                catch { DebugLog.log("imap: Gmail \\Inbox strip REFUSED on \(folder) (\(uids.count) msg) — \(error.localizedDescription)") }
             }
             do {
                 try await relocate(set, to: dest, mode: mode)
