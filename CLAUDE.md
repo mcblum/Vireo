@@ -96,7 +96,9 @@ out a branch twice. Create a local branch from the remote one
 8. Never delete without a confirmation, and only ONE `.alert(item:)` per view
    node (stacked alerts silently drop all but the last on macOS).
 9. New code ships with tests, isolated via the seams in TESTING.md — never
-   against real config/mail. Run the unit suite before declaring done.
+   against real config/mail, and never dependent on timing (no sleep-then-assert;
+   see TESTING.md ▸ No test may depend on timing). Run the unit suite before
+   declaring done.
 10. **Never commit to `main` — it is protected on starfish, the source of
     truth.** Every change, including the maintainers', lands on
     `release/X.Y.Z` (see "Release branches": commit routine work straight

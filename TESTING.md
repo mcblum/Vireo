@@ -33,6 +33,26 @@ Six layers: three suites in `VireoTests/`, the performance tier in
    prompts, NO focus theft — so it's the **CI-safe everyday layer**. XCUITest stays
    for deep interaction flows on a VM/spare Mac.
 
+## No test may depend on timing
+
+A test must give the same result on a fast host, a slow host, and a host at
+load average 25. CI moved to a much faster Mac mini on 2026-10-04, and tests that
+quietly relied on a slow host went red. So these are banned:
+
+- a fixed sleep (or run-loop spin), then an assert;
+- "nothing happened within N ms" checks;
+- asserting a state *before* background work finishes, on the assumption it is slow;
+- condition waits with timeouts short enough to fail under load.
+
+Instead, wait on the actual condition (with a generous timeout, so it costs nothing
+on a fast host), use an expectation or completion signal, or hold the work behind a
+small test gate, assert, then release it.
+
+The only exception is a test whose *purpose* is to measure speed (a performance
+budget). Those are named as such and are never loosened to fix flakiness. Any other
+exception needs a strong, written reason in the test itself and the maintainer's OK.
+A flaky test is a bug to fix, not something to re-run.
+
 ## Running
 
 ```bash
