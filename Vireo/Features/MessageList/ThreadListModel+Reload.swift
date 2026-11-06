@@ -255,7 +255,7 @@ extension ThreadListModel {
             return true
         }
         guard let changed = try? await state.notmuch.changedThreadIDs(
-                  from: last.revision + 1, to: now.revision, limit: Self.spliceLimit + 1),
+                  from: last.revision + 1, limit: Self.spliceLimit + 1),
               changed.count <= Self.spliceLimit else { return nil }
         if Task.isCancelled { return true }   // a newer reload owns the retry
 

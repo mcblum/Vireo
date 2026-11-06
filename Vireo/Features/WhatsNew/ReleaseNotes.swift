@@ -20,6 +20,13 @@ struct ReleaseNote: Identifiable {
 enum ReleaseNotes {
     static let all: [ReleaseNote] = [
         ReleaseNote(
+            version: "0.0.88",
+            date: "November 2026",
+            headline: "Bug fixes",
+            changes: [
+                "Bug fixes",
+            ]),
+        ReleaseNote(
             version: "0.0.87",
             date: "October 2026",
             headline: "No more pausing after a sync, and a list that redraws only what changed",

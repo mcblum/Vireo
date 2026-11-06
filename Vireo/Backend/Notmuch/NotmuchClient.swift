@@ -298,12 +298,21 @@ actor NotmuchClient {
     /// excluded (spam/deleted) messages, so a thread that just left a view is
     /// still reported and the splice can remove its row. Ask for limit+1 and
     /// treat a full result as "window too big → do a full re-query instead".
-    func changedThreadIDs(from: Int, to: Int, limit: Int) async throws -> [String] {
+    func changedThreadIDs(from: Int, limit: Int) async throws -> [String] {
         let data = try await run(["search", "--output=threads", "--format=text",
                                   "--exclude=false", "--limit=\(limit)",
-                                  "lastmod:\(from)..\(to)"], lane: .background)
+                                  Self.changedSinceTerm(from: from)], lane: .background)
         return Self.parseThreadIDs(String(decoding: data, as: UTF8.self))
     }
+
+    /// Open-ended on purpose. A message's lastmod is its LATEST revision, so a
+    /// bounded `from..to` stops matching a message the moment anything retags it
+    /// past `to` — and the screen, workflow and assistant passes retag a new
+    /// arrival right after the tick that announces it. Bounded by the revision
+    /// probe, the arrival fell out of its own window, the window advanced, and its
+    /// row waited for the NEXT arrival's tick (field case 2026-11-06). A change past
+    /// the probe is simply seen twice; re-fetching a row is idempotent.
+    private nonisolated static func changedSinceTerm(from: Int) -> String { "lastmod:\(from).." }
 
     /// Thread ids whose mail lives in one folder — the cheap half of the label
     /// index (0.0.74). `--output=threads --format=text` is the lightest thing
