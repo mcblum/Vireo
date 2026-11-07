@@ -28,7 +28,39 @@
 # Homebrew tools otherwise. (GitHub Actions — .github/workflows/ci.yml — was the
 # stopgap CI while starfish had no macOS runner; it returns when Vireo open-sources.)
 
+# Pipelines run for merge requests, main and hand-pushed tags only — the house
+# rule every National Machine repo carries (configuration-management
+# docs/app-recipe/ci-pipelines.md). A push to a branch without an MR starts
+# nothing on the one shared Mac runner; open the MR (draft is fine) to get a
+# pipeline, and a branch with an MR gets the MR's pipeline alone rather than a
+# second, branch pipeline of the same jobs queued ahead of it. Bellbird's
+# variant: a tag whose message says "Released by CI" is a record of a cut, not
+# a request for one (Vireo's release job does not tag today; the rule is here
+# so the block stays identical across repos).
+workflow:
+  rules:
+    - if: '$CI_COMMIT_TAG && $CI_COMMIT_TAG_MESSAGE =~ /Released by CI/'
+      when: never
+    - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
+    - if: '$CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH'
+    - if: '$CI_COMMIT_TAG'
+    - when: never
+  # A newer push cancels the older pipeline's interruptible jobs even when one
+  # of its non-interruptible jobs (release) has already started.
+  auto_cancel:
+    on_new_commit: interruptible
+
 stages: [test, verify, release]
+
+# A job with no `rules:` defaults to only:[branches, tags] and never appears in
+# a merge-request pipeline. Now that the MR pipeline is the only pre-merge
+# pipeline, every job that gates a merge extends this.
+.mr-and-main:
+  rules:
+    - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
+    - if: '$CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH'
+    - if: '$CI_COMMIT_TAG'
+    - when: never
 
 default:
   tags: [macos]                 # only run where the Xcode/Homebrew toolchain lives
@@ -42,6 +74,7 @@ before_script:
 # The Vireo scheme runs VireoTests only. The performance tier (VireoPerfTests,
 # its own scheme) is excluded by construction — see `perf-tests` below.
 unit-tests:
+  extends: .mr-and-main
   stage: test
   script:
     - xcodegen generate
@@ -60,6 +93,7 @@ unit-tests:
 # (Packaging/build-tools-src.sh output, provisioned once on the runner VM) — NOT
 # Homebrew, whose binaries target the build machine's OS (see build-helpers.sh).
 clean-install-smoke:
+  extends: .mr-and-main
   stage: verify
   needs: [unit-tests]
   script:
@@ -105,26 +139,24 @@ ui-smoke:
   needs: [unit-tests]
   resource_group: runner-desktop
   rules:
-    # Never in a merge-request pipeline. Load-bearing, not tidiness: every other
-    # job here has no `rules:`, so it defaults to only:[branches,tags] and is
-    # absent from MR pipelines — but a `rules:` list ending in a bare
-    # `when: manual` DOES match merge_request_event. ui-smoke would then be the
-    # only job present while `needs: [unit-tests]` points at a job that is not,
-    # which is an invalid pipeline: GitLab fails it instantly with zero jobs and
-    # no yaml_errors. That broke every MR pipeline on !66 (3217 onward) while the
-    # branch pipelines stayed green, so the MR showed red for a config reason
-    # nothing in the job log explained. With this rule MR pipelines have no jobs
-    # at all and are simply "skipped", as they were before.
-    - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
-      when: never
-    # The release path: release/* branches AND the default branch, which is where
-    # the `release` job cuts from. Automatic on both — the runner is a VM nobody
-    # is looking at, and at concurrent = 1 nothing else can be on its desktop.
-    - if: '$CI_COMMIT_BRANCH =~ /^release\// || $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH'
+    # The release path, as before — release/* branches and the default branch,
+    # where `release` cuts from — translated for MR-only pipelines: a release/*
+    # branch gets no branch pipeline any more, so its MR pipeline carries the
+    # suite instead. Automatic on both: the runner is a VM nobody is looking
+    # at, and at concurrent = 1 nothing else can be on its desktop. Keep the
+    # `needs:` target (unit-tests) present in every pipeline this job joins,
+    # or GitLab fails the pipeline instantly with zero jobs (the !66 breakage).
+    - if: '$CI_PIPELINE_SOURCE == "merge_request_event" && $CI_MERGE_REQUEST_SOURCE_BRANCH_NAME =~ /^release\//'
       when: on_success
       allow_failure: false     # gates the release — see the note above
-    - when: manual
-      allow_failure: true      # elsewhere it is an on-demand check, not a gate
+    # Feature-branch MRs: an on-demand check, not a gate.
+    - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
+      when: manual
+      allow_failure: true
+    - if: '$CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH'
+      when: on_success
+      allow_failure: false
+    - when: never
   script:
     - bash scripts/ui-smoke.sh
 
@@ -135,22 +167,18 @@ ui-smoke:
 # allow_failure, and `release` does not need it. A red job here is an orange
 # square to read (grep `[perf]` in the log / perf.log artifact), not a blocker.
 #
-# Release path only (release/* and the default branch), like ui-smoke: the
+# Release path only (release/* MRs and the default branch), like ui-smoke: the
 # runner is the single shared macOS VM, and a release branch is when someone
-# is watching. The rules shape is ui-smoke's on purpose — every other job here
-# has no `rules:` and so is absent from MR pipelines; a rules list without the
-# leading merge_request_event → never would put this job ALONE in MR pipelines
-# with `needs: [unit-tests]` pointing at a job that isn't there, which GitLab
-# rejects as an invalid pipeline (the !66 breakage, see ui-smoke above).
+# is watching.
 perf-tests:
   stage: verify
   tags: [macos]
   needs: [unit-tests]
   allow_failure: true
   rules:
-    - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
-      when: never
-    - if: '$CI_COMMIT_BRANCH =~ /^release\// || $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH'
+    - if: '$CI_PIPELINE_SOURCE == "merge_request_event" && $CI_MERGE_REQUEST_SOURCE_BRANCH_NAME =~ /^release\//'
+      when: on_success
+    - if: '$CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH'
       when: on_success
     - when: never
   script:

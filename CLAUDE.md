@@ -17,6 +17,10 @@ docs for your task.
 | `internal/ROADMAP.md` | Planning/prioritizing. The current 3-month plan. **Maintainer-only — not in the public tree.** |
 | `internal/HANDOFF.md` | Session start. Current-release state + hard-won gotchas. **Maintainer-only — not in the public tree.** |
 
+House conventions for infra, CI, releases, mail, analytics, error tracking and
+branding: `~/.claude/context/app-recipe/README.md` — update it when you change
+one of those parts.
+
 **Ground truth for what has shipped:** `Vireo/Features/WhatsNew/ReleaseNotes.swift`
 (one entry per version, newest first).
 
