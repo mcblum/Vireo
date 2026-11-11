@@ -114,6 +114,24 @@ final class SpamPipeline {
         "tag:inbox and not (\(inboxClause)) and (tag:spam or not tag:spam) and (tag:deleted or not tag:deleted)"
     }
 
+    /// Marks a not-spam rescue VIREO still owes the server: the message is
+    /// cleared here but its file is still in a junk folder. The mirror of
+    /// `spam-routing`. Without it, "in a junk folder and not tagged spam" means
+    /// another client (or the server) put it there, and the mirror files it.
+    nonisolated static let rescueRoutingTag = "rescue-routing"
+
+    /// Junk-folder messages to file as spam: everything there except rescues in
+    /// flight and what is already filed and checked. Naming `tag:spam` lifts
+    /// notmuch's default exclusion. Pure so the tests can pin it.
+    nonisolated static func externalJunkQuery(junkClause: String) -> String {
+        "(\(junkClause)) and not tag:\(rescueRoutingTag) and not (tag:spam and tag:spam-checked)"
+    }
+
+    /// The tag plan for a junk-folder message: filed, out of the inbox, and any
+    /// open "is this spam?" question closed (the other client answered it).
+    nonisolated static let externalJunkTagPlan =
+        (add: ["spam", "spam-checked"], remove: ["inbox", "suspected-spam", ReplyRescue.serverSpamTag])
+
     /// Returns whether the user-visible passes (inbox hygiene, server-spam
     /// mirror) had anything to correct — the caller re-queries the list on a
     /// quiet sync only when they did.
@@ -157,19 +175,28 @@ final class SpamPipeline {
             rescued = rescuedFiles.count
             await hooks.enqueueIntents(TriageEngine.intents(from: rescuedFiles, kind: .rescueSpam))
         }
-        // 2. Mirror the server's spam decision — once per message (the `spam-checked`
-        //    marker also stops a just-rescued "Not Spam" message being re-flagged
-        //    before its file relocates out of the Spam folder).
+        // 2. Mirror the server's spam decision. A junk-folder message is spam
+        //    unless VIREO still owes the server its rescue (`rescue-routing`, set
+        //    by every Not Spam and by the reply rescue, spent in 2.1 once the file
+        //    is out of the junk folder). `spam-checked` must NOT gate this: every
+        //    classified inbox message carries it, so gating on it ignored mail
+        //    junked in another client, and the not-spam reconcile then moved that
+        //    mail back to INBOX (field report 2026-11-11).
         var mirrored = 0
         let junk = junkPaths
         if !junk.isEmpty {
             let q = junk.map { "folder:\"\($0)\"" }.joined(separator: " or ")
-            let mirrorQuery = "(\(q)) and not tag:spam-checked and (tag:spam or not tag:spam) and (tag:deleted or not tag:deleted)"
-            mirrored = (try? await notmuch.count(.freeText(mirrorQuery), includeSnoozed: true, lane: .background)) ?? 0
+            let external = Self.externalJunkQuery(junkClause: q)
+            mirrored = (try? await notmuch.count(.freeText("\(external) and (tag:deleted or not tag:deleted)"),
+                                                 includeSnoozed: true, lane: .background)) ?? 0
             do {
-                try await notmuch.tag(add: ["spam", "spam-checked"], remove: ["inbox"],
-                                      matching: "(\(q)) and not tag:spam-checked", lane: .background)
+                try await notmuch.tag(add: Self.externalJunkTagPlan.add, remove: Self.externalJunkTagPlan.remove,
+                                      matching: external, lane: .background)
             } catch { DebugLog.log("spam: server-spam mirror tag write FAILED (\(mirrored) pending): \(error)") }
+            // 2.1 A rescue whose file has left the junk folder is done.
+            try? await notmuch.tag(remove: [Self.rescueRoutingTag],
+                                   matching: "tag:\(Self.rescueRoutingTag) and not (\(q)) and (tag:spam or not tag:spam)",
+                                   lane: .background)
             // A junk-folder copy means any Vireo-owed spam move LANDED — clear the
             // routing marker. From here on, this message reappearing in an INBOX
             // folder means the server (another client's "Not spam") put it there,

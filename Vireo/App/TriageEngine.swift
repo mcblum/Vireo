@@ -467,8 +467,8 @@ final class TriageEngine {
             if spam {
                 // A user filing also resolves any heuristic suspicion — the marker's
                 // question ("is this spam?") was just answered.
-                try? await notmuch.tag(add: ["spam", "spam-checked", "spam-routing"],
-                                       remove: ["inbox", "suspected-spam", ReplyRescue.serverSpamTag], matching: selector)
+                try? await notmuch.tag(add: Self.userSpamTagPlan.add, remove: Self.userSpamTagPlan.remove,
+                                       matching: selector)
             } else {
                 // Not spam → clear the verdict; TRASHED mail stays trashed (field
                 // ruling 2026-07-17, extended 2026-07-22 to external deletes):
@@ -479,8 +479,8 @@ final class TriageEngine {
                 // untouched and `inbox` returns only to copies that are neither
                 // tag-deleted nor trash-located (a buried message with a stray
                 // `inbox` tag would fight the trash reconcile / hygiene pass).
-                try? await notmuch.tag(add: ["spam-checked"],
-                                       remove: ["spam", "spam-routing", "suspected-spam", ReplyRescue.serverSpamTag], matching: selector)
+                try? await notmuch.tag(add: Self.userNotSpamTagPlan.add, remove: Self.userNotSpamTagPlan.remove,
+                                       matching: selector)
                 try? await notmuch.tag(add: ["inbox"], matching: notDeleted)
             }
             // A USER decision is ground truth — set the `llm-reviewed` watermark (+ verdict
@@ -863,17 +863,34 @@ final class TriageEngine {
 
     // MARK: Stranded-routing selectors (pure query builders, pinned by tests)
 
+    /// A user's Mark as Spam: filed, the move owed to the server (`spam-routing`),
+    /// any suspicion answered, and no rescue owed any more.
+    nonisolated static let userSpamTagPlan =
+        (add: ["spam", "spam-checked", "spam-routing"],
+         remove: ["inbox", "suspected-spam", ReplyRescue.serverSpamTag, SpamPipeline.rescueRoutingTag])
+
+    /// A user's Not Spam: verdict cleared, and the move out of the junk folder
+    /// owed to the server (`rescue-routing`). `inbox` is added separately, only
+    /// to copies that are not trashed.
+    nonisolated static let userNotSpamTagPlan =
+        (add: ["spam-checked", SpamPipeline.rescueRoutingTag],
+         remove: ["spam", "spam-routing", "suspected-spam", ReplyRescue.serverSpamTag])
+
     /// Selector for rescued-but-stranded messages — the not-spam mirror of the
-    /// stranded-spam query below. A rescue tags `+spam-checked -spam`,
-    /// and that pair SURVIVES every retag pass even when the move to INBOX never
-    /// lands: hygiene (step 1) only strips `inbox`, and the server mirror
-    /// (step 2) skips anything `spam-checked`. So "in a junk folder, checked,
-    /// not spam" can only mean a rescue whose move is still owed to the server.
+    /// stranded-spam query below. Every rescue (Not Spam, its undo twin, the
+    /// reply rescue) tags `rescue-routing`, and the post-index pass clears it
+    /// once the file is out of the junk folder. So "in a junk folder, marked,
+    /// not spam" is a rescue whose move is still owed to the server.
+    ///
+    /// It must key off the marker, never `spam-checked`: every classified inbox
+    /// message is `spam-checked`, so the old "checked and not spam" form also
+    /// matched mail another client had just junked and moved it back to INBOX
+    /// (field report 2026-11-11).
     /// (`deleted` needs no exclusion: files() honors notmuch's exclude_tags.)
     static func strandedRescueSelector(junkPaths: [String]) -> String? {
         guard !junkPaths.isEmpty else { return nil }
         let clause = junkPaths.map { "folder:\"\($0)\"" }.joined(separator: " or ")
-        return "(\(clause)) and tag:spam-checked and not tag:spam"
+        return "(\(clause)) and tag:\(SpamPipeline.rescueRoutingTag) and not tag:spam"
     }
 
     /// Selector for spam filings VIREO still owes the server: tagged `spam` with
@@ -1299,7 +1316,8 @@ final class TriageEngine {
                                               kind: .addToFolder(folder: c.folder)) }
             })
         case .markSpam:                                          // undo mark-spam → not spam
-            try? await notmuch.tag(add: ["inbox", "spam-checked"], remove: ["spam", "spam-routing"], matching: sel)
+            try? await notmuch.tag(add: ["inbox", "spam-checked", SpamPipeline.rescueRoutingTag],
+                                   remove: ["spam", "spam-routing"], matching: sel)
             hooks.bumpInboxVersion()
             // rescueSpam is routeSpam's inverse — cancels a still-pending filing.
             await mailOps.enqueue(op.moves.flatMap { m in
@@ -1308,7 +1326,8 @@ final class TriageEngine {
             })
             retractRules(op, isSpam: true)
         case .markNotSpam:                                       // undo mark-not-spam → spam
-            try? await notmuch.tag(add: ["spam", "spam-checked", "spam-routing"], remove: ["inbox"], matching: sel)
+            try? await notmuch.tag(add: ["spam", "spam-checked", "spam-routing"],
+                                   remove: ["inbox", SpamPipeline.rescueRoutingTag], matching: sel)
             hooks.bumpInboxVersion()
             await mailOps.enqueue(op.moves.flatMap { m in
                 m.messageIDs.map { MailIntent(accountMaildir: m.accountMaildir, messageID: $0,

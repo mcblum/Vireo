@@ -295,7 +295,7 @@ enum TroubleshootingBundle {
 
         // Tag counts — numbers only. Each named tag lifts its own exclusion.
         var tagCounts: [String: Int] = [:]
-        for tag in ["inbox", "unread", "spam", "suspected-spam", ReplyRescue.serverSpamTag, "spam-checked", "spam-routing",
+        for tag in ["inbox", "unread", "spam", "suspected-spam", ReplyRescue.serverSpamTag, "spam-checked", "spam-routing", SpamPipeline.rescueRoutingTag,
                     "llm-reviewed", "llm-error", "llm-spam", "llm-ham", "llm-user",
                     "screened", "snoozed", "deleted"] {
             tagCounts[tag] = (try? await state.notmuch.count(.freeText("tag:\(tag)"),

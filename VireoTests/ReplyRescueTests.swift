@@ -92,7 +92,8 @@ final class ReplyRescueTests: XCTestCase {
         // Back in the inbox, VISIBLY flagged (the existing suspected marker +
         // server provenance), checked so the mirror skips it — and NOT ham.
         XCTAssertEqual(Set(ReplyRescue.tagPlan.add),
-                       ["inbox", "suspected-spam", "spam-checked", ReplyRescue.serverSpamTag])
+                       ["inbox", "suspected-spam", "spam-checked", ReplyRescue.serverSpamTag,
+                        SpamPipeline.rescueRoutingTag])
         XCTAssertEqual(Set(ReplyRescue.tagPlan.remove), ["spam", "spam-routing"])
         XCTAssertFalse(ReplyRescue.tagPlan.add.contains("llm-ham"))
     }

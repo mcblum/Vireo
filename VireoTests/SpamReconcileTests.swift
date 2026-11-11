@@ -13,14 +13,14 @@ final class SpamReconcileTests: XCTestCase {
         XCTAssertNil(TriageEngine.strandedRescueSelector(junkPaths: []))
     }
 
-    func test_selector_matchesCheckedButNotSpamInJunkFolder() {
+    func test_selector_matchesOnlyMarkedRescuesInJunkFolder() {
         let sel = TriageEngine.strandedRescueSelector(junkPaths: ["work/Spam"])
-        XCTAssertEqual(sel, "(folder:\"work/Spam\") and tag:spam-checked and not tag:spam")
+        XCTAssertEqual(sel, "(folder:\"work/Spam\") and tag:rescue-routing and not tag:spam")
     }
 
     func test_selector_orJoinsMultipleAccountsAndQuotesSpaces() {
         let sel = TriageEngine.strandedRescueSelector(junkPaths: ["work/Spam", "gmail/[Gmail]/Spam"])
-        XCTAssertEqual(sel, "(folder:\"work/Spam\" or folder:\"gmail/[Gmail]/Spam\") and tag:spam-checked and not tag:spam")
+        XCTAssertEqual(sel, "(folder:\"work/Spam\" or folder:\"gmail/[Gmail]/Spam\") and tag:rescue-routing and not tag:spam")
     }
 
     // MARK: stranded-spam / external-rescue selectors (the move-it-back war fix)

@@ -34,7 +34,41 @@ actor NotmuchClient {
         if let limit { args.append("--limit=\(limit)") }   // nil = no cap (whole mailbox)
         args.append(Self.excluding(query, includeSnoozed: includeSnoozed))
         let data = try await run(args, lane: lane)
-        return try decodeSearch(data)
+        let threads = try decodeSearch(data)
+        // Offset pages and oldest-first callers get notmuch's order verbatim.
+        guard sort == .newestFirst, (offset ?? 0) == 0 else { return threads }
+        return await datingUndated(threads, query: query, limit: limit,
+                                   includeSnoozed: includeSnoozed, lane: lane)
+    }
+
+    /// Date mail that has no `Date:` header by its arrival, and pull such
+    /// threads back into a capped window (see `UndatedMail`). The extra search
+    /// runs only when the window is capped — an uncapped result already holds
+    /// every matching thread — and never for a single-row fetch (`limit: 1`,
+    /// the splice's per-thread re-read, which can't have cut anything off).
+    private func datingUndated(_ threads: [ThreadSummary], query: NotmuchQuery, limit: Int?,
+                               includeSnoozed: Bool, lane: Lane) async -> [ThreadSummary] {
+        let capped = limit.map { $0 > 1 && threads.count >= $0 } ?? false
+        var extras: [ThreadSummary] = []
+        if capped {
+            let undated = "(\(Self.excluding(query, includeSnoozed: includeSnoozed))) and \(UndatedMail.clause)"
+            do {
+                extras = try decodeSearch(try await run(["search", "--format=json", "--sort=newest-first", undated], lane: lane))
+            } catch {
+                DebugLog.warn("undated: search failed, capped window may miss undated mail: \(error)")
+            }
+        }
+        let ids = (threads.filter { UndatedMail.isUndated($0.date) } + extras).map(\.topMessageID)
+        guard !ids.isEmpty else { return threads }
+        var arrivals: [String: Date] = [:]
+        do {
+            for pair in try await fileSets(forMessageIDs: ids, lane: lane, excludeHidden: false) {
+                if let date = UndatedMail.arrivalDate(files: pair.files) { arrivals[pair.id] = date }
+            }
+        } catch {
+            DebugLog.warn("undated: file lookup failed for \(ids.count) message(s): \(error)")
+        }
+        return UndatedMail.merging(window: threads, extras: extras, arrivals: arrivals, capped: capped)
     }
 
     /// Wrap a query with the standard exclusions: trashed mail is never shown;
@@ -485,6 +519,10 @@ actor NotmuchClient {
         if out.cc.isEmpty {
             let cc = EmailAddress.parseList(headers["cc"])
             if !cc.isEmpty { out = out.with(cc: cc) }
+        }
+        // No `Date:` header → notmuch says 1970; show when it arrived instead.
+        if UndatedMail.isUndated(out.date), let arrival = UndatedMail.arrivalDate(headers: headers) {
+            out.date = arrival
         }
         out.deliveredTo = EmailAddress.parseList(headers["delivered-to"])
         out.unsubscribe = UnsubscribeInfo(listUnsubscribe: headers["list-unsubscribe"],

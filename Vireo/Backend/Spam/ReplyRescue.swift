@@ -35,10 +35,12 @@ struct ReplyRescue {
     nonisolated static let serverSpamTag = "server-spam"
 
     /// The tag plan for a rescued SERVER filing: back in the inbox, visibly
-    /// flagged, checked (the mirror and classifiers leave it alone), and nothing
-    /// owed toward Spam.
+    /// flagged, checked (the classifiers leave it alone), nothing owed toward
+    /// Spam, and the move back to INBOX owed (`rescue-routing`, which is what
+    /// makes the mirror leave it alone while its file is still in Spam).
     nonisolated static let tagPlan =
-        (add: ["inbox", "suspected-spam", "spam-checked", serverSpamTag], remove: ["spam", "spam-routing"])
+        (add: ["inbox", "suspected-spam", "spam-checked", serverSpamTag, SpamPipeline.rescueRoutingTag],
+         remove: ["spam", "spam-routing"])
 
     /// Bound per pass — new junk arrivals are few; a backlog drains over passes.
     nonisolated static let perPassLimit = 200

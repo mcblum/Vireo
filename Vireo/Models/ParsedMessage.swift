@@ -14,7 +14,7 @@ struct ParsedMessage: Identifiable, Hashable {
     /// identity on reply.
     var deliveredTo: [EmailAddress] = []
     let subject: String
-    let date: Date
+    var date: Date
     var tags: [String]
 
     /// The body we display. `isHTML` picks the render path: web view vs. plain.
