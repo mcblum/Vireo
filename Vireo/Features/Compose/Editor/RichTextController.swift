@@ -32,8 +32,24 @@ final class RichTextController: ObservableObject {
     /// Height of the editor's VISIBLE area when the menu opened. Drives the
     /// palette's below/above placement — see SlashCommandMenu.
     @Published var slashViewportHeight: CGFloat = 0
+    /// Width of the editor's visible area, so a caret-anchored popup opened
+    /// mid-line can stay inside it.
+    @Published var slashViewportWidth: CGFloat = 0
     /// Character index of the "/" that opened the menu (what we delete on commit).
     var slashLocation = 0
+    /// The menu was opened mid-sentence by "/em…" — only insert-at-caret
+    /// commands (the emoji picker) are offered there. See SlashTrigger.
+    var slashInlineOnly = false
+
+    // MARK: Emoji picker state (driven by EmojiPicker.swift; rendered by
+    // EmojiPickerMenu). Its search field holds focus while it is open; the
+    // editor's caret stays where the emoji will land.
+    @Published var emojiVisible = false
+    @Published var emojiQuery = ""
+    @Published var emojiSelection = 0
+    @Published var emojiCaretRect: CGRect?
+    /// Caret index the picker was opened at (where the emoji is inserted).
+    var emojiLocation = 0
     /// Dynamic insert-content commands for the slash menu — compose templates
     /// (0.0.55). Injected by the surface that owns the controller: ComposeView
     /// sets it (the controller stays AppState-free); the Signature/Template

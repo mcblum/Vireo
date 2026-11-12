@@ -5,11 +5,13 @@ import AppKit
 /// make this easier to predict"). Order here is display order.
 enum SlashCommandGroup: String, CaseIterable {
     case formatting
+    case insert
     case templates
 
     var label: String {
         switch self {
         case .formatting: return "Formatting"
+        case .insert: return "Insert"
         case .templates: return "Templates"
         }
     }
@@ -78,7 +80,8 @@ extension RichTextController {
     /// insert-content commands (compose templates — composer-only, via
     /// `slashTemplateProvider`), templates ordered after formatting.
     var allSlashCommands: [SlashCommand] {
-        Self.slashCommands + (slashTemplateProvider?() ?? [])
+        if slashInlineOnly { return [Self.emojiSlashCommand] }
+        return Self.slashCommands + [Self.emojiSlashCommand] + (slashTemplateProvider?() ?? [])
     }
 
     /// Commands matching the current query (prefix/substring on any keyword,
@@ -268,9 +271,12 @@ extension RichTextController {
             lineStart -= 1
         }
         let textBeforeSlash = ns.substring(with: NSRange(location: lineStart, length: slashIdx - lineStart))
-        guard SlashTrigger.shouldOpen(textBefore: textBeforeSlash) else { dismissSlash(); return }
-
         let query = ns.substring(with: NSRange(location: i, length: caret - i))
+        let atBlockStart = SlashTrigger.shouldOpen(textBefore: textBeforeSlash)
+        guard atBlockStart || SlashTrigger.shouldOpenInline(textBefore: textBeforeSlash, query: query) else {
+            dismissSlash(); return
+        }
+        slashInlineOnly = !atBlockStart
         let wasVisible = slashVisible
         slashLocation = slashIdx
         if slashQuery != query || !wasVisible { slashSelection = 0 }   // reset highlight as query narrows
@@ -279,7 +285,9 @@ extension RichTextController {
         // The VISIBLE editor height, not the text view's — the body can be far
         // taller than the viewport once a quoted original is in it. The menu
         // needs this to decide whether it fits below the caret.
-        slashViewportHeight = textView?.enclosingScrollView?.contentView.bounds.height ?? 0
+        let viewport = textView?.enclosingScrollView?.contentView.bounds.size ?? .zero
+        slashViewportHeight = viewport.height
+        slashViewportWidth = viewport.width
         slashVisible = true
     }
 

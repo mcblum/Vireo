@@ -176,6 +176,7 @@ private struct SignatureEditor: View {
                         .allowsHitTesting(false)
                 }
                 SlashCommandMenu(controller: controller)
+                EmojiPickerMenu(controller: controller)
                 LinkEntryField(controller: controller)
             }
         }

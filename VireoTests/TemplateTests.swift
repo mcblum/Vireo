@@ -192,8 +192,12 @@ final class TemplateSlashMenuTests: XCTestCase {
         XCTAssertTrue(titles.contains("Invoice Reminder"))
     }
 
-    func testNilProviderMeansBlockCommandsOnly() {
+    /// The Signature/Template editors leave the provider nil: the block
+    /// commands and the emoji picker, never a template.
+    func testNilProviderMeansNoTemplateCommands() {
         let controller = RichTextController(draft: nil)
-        XCTAssertEqual(controller.allSlashCommands.count, RichTextController.slashCommands.count)
+        XCTAssertEqual(controller.allSlashCommands.map(\.id),
+                       RichTextController.slashCommands.map(\.id) + [RichTextController.emojiSlashCommand.id])
+        XCTAssertFalse(controller.allSlashCommands.contains { $0.group == .templates })
     }
 }

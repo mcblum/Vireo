@@ -14,6 +14,12 @@ struct AutoFocusTextField: NSViewRepresentable {
     @Binding var text: String
     var onSubmit: () -> Void = {}
     var onCancel: () -> Void = {}
+    /// First refusal on every editing command (arrows, Tab, Backspace…).
+    /// Return true to swallow it; false falls through to onSubmit/onCancel and
+    /// then the field's own handling.
+    var onCommand: (Selector) -> Bool = { _ in false }
+    /// The field stopped being the first responder (a click elsewhere).
+    var onEndEditing: () -> Void = {}
 
     func makeCoordinator() -> Coordinator { Coordinator(self) }
 
@@ -54,7 +60,10 @@ struct AutoFocusTextField: NSViewRepresentable {
             parent.text = field.stringValue
         }
 
+        func controlTextDidEndEditing(_ obj: Notification) { parent.onEndEditing() }
+
         func control(_ control: NSControl, textView: NSTextView, doCommandBy selector: Selector) -> Bool {
+            if parent.onCommand(selector) { return true }
             switch selector {
             case #selector(NSResponder.insertNewline(_:)):   parent.onSubmit(); return true
             case #selector(NSResponder.cancelOperation(_:)): parent.onCancel(); return true

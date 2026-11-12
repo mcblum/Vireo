@@ -72,7 +72,8 @@ struct SlashCommandMenu: View {
             })
             // Anchor relative to the "/" caret. Origin matches the editor
             // overlay's top-leading; rect is in editor-content coordinates.
-            .offset(x: rect.minX,
+            .offset(x: EmojiPickerMenu.originX(caretMinX: rect.minX, menuWidth: 270,
+                                               available: controller.slashViewportWidth),
                     y: Self.originY(caretMinY: rect.minY, caretMaxY: rect.maxY,
                                     menuHeight: height,
                                     available: controller.slashViewportHeight))

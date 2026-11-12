@@ -877,7 +877,7 @@ struct ComposeView: View {
                 // Discovery cue (design review, 0.0.76): the slash menu has no
                 // other hint it exists — the empty state is the one moment
                 // every composer session passes through, so it carries the tip.
-                Text("Write your message… Type / for formatting and templates")
+                Text("Write your message… Type / for formatting, emoji and templates")
                     .foregroundStyle(.tertiary).font(Theme.body)
                     .padding(.horizontal, 25).padding(.vertical, 18)
                     .allowsHitTesting(false)
@@ -886,6 +886,7 @@ struct ComposeView: View {
             // top-leading, which is the coordinate space the controller reports
             // caret rects in.
             SlashCommandMenu(controller: editor)
+            EmojiPickerMenu(controller: editor)
             LinkEntryField(controller: editor)
         }
         // Record the editor area's frame in the panel's coordinate space so the

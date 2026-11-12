@@ -482,7 +482,7 @@ Constrained, Notion/Obsidian-style: a small format vocabulary
     "cd /usr/local" or "see notes /projectname" stays plain text). Pure rule:
     `SlashTrigger.shouldOpen(textBefore:)`.
   - **Grouping + search** (0.0.76): every command carries a
-    `SlashCommandGroup` (`.formatting`, `.templates` — display order, with a
+    `SlashCommandGroup` (`.formatting`, `.insert`, `.templates` — display order, with a
     small section header per group) and a `keywords` list covering common
     synonyms ("bullet" also matches "bullets"/"ul"/"list"; "quote" also
     matches "blockquote"/"cite"; a template's keywords derive from its name +
@@ -492,6 +492,20 @@ Constrained, Notion/Obsidian-style: a small format vocabulary
     when the title already says everything (no "Bulleted List / Unordered
     list" restatements) — a template row's subtitle instead carries a short
     body preview (`TemplatePreview`, first ~3 lines).
+  - **Emoji picker** (0.0.89): `/emoji` is the one command in the `.insert`
+    group (between formatting and templates). It opens `EmojiPickerMenu` at
+    the caret: an ordinary search field that TAKES FOCUS (`AutoFocusTextField`
+    — select all, delete and paste act on the search, never on the message)
+    over an 8-column grid. Keys are mapped by the pure
+    `EmojiPickerKeyAction`: arrows walk the grid, Return/Tab insert, Esc or a
+    delete on an empty search closes and returns focus to the editor. Browse
+    view leads with "Frequently used" (`EmojiUsageStore`, per Mac); search is
+    word-prefix over Unicode names plus a small alias table (`EmojiSearch`),
+    usage breaking ties. The catalog is built from the OS's Unicode data, so
+    there are no skin-tone variants or multi-person sequences. It is also the
+    one exception to the trigger boundary: `/em`…`/emoji` after a space
+    mid-sentence offers Emoji and nothing else
+    (`SlashTrigger.shouldOpenInline`, two letters minimum).
 - **⌘K** → link the selection (or insert the URL), `LinkEntryField.swift`. Links use the
   **brand accent** (`#7c4585` in outbound HTML), never system blue.
   - **A space ends the link** (`LinkBoundary`, 0.0.81). AppKit rebuilds

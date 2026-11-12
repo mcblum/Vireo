@@ -30,4 +30,15 @@ enum SlashTrigger {
     static func shouldOpen(textBefore: String) -> Bool {
         textBefore.allSatisfy { $0.isWhitespace }
     }
+
+    /// The one mid-sentence exception (0.0.89): an emoji belongs in the middle
+    /// of a line, so "/em", "/emo", "/emoj", "/emoji" typed after a space
+    /// offers the emoji picker (and nothing else). Two letters minimum, so a
+    /// path like "cd /etc" never flashes a menu.
+    static let inlineCommand = "emoji"
+    static func shouldOpenInline(textBefore: String, query: String) -> Bool {
+        guard let last = textBefore.last, last.isWhitespace else { return false }
+        let q = query.lowercased()
+        return q.count >= 2 && inlineCommand.hasPrefix(q)
+    }
 }

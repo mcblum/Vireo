@@ -116,6 +116,7 @@ struct RichTextView: NSViewRepresentable {
             parent.controller.refresh()
             parent.controller.imageSelectionChanged()   // repaint image ring/grabs
             parent.controller.updateSlashState()   // moving the caret away closes the menu
+            parent.controller.updateEmojiState()   // …and the emoji picker
         }
         func textView(_ textView: NSTextView, doCommandBy commandSelector: Selector) -> Bool {
             let c = parent.controller

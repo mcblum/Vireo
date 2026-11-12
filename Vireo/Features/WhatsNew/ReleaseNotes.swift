@@ -20,6 +20,15 @@ struct ReleaseNote: Identifiable {
 enum ReleaseNotes {
     static let all: [ReleaseNote] = [
         ReleaseNote(
+            version: "0.0.89",
+            date: "November 2026",
+            headline: "An emoji picker, and junk mail that stays junked",
+            changes: [
+                "Type /emoji in a message to open an emoji picker. Search by name, move with the arrow keys, and press Return to insert. The ones you use most are listed first.",
+                "Mail you mark as junk on your phone or another mail app now stays junked. Vireo used to move it back to your Inbox.",
+                "A message with no date no longer goes missing from the list while still counting as unread. It is listed by when it arrived.",
+            ]),
+        ReleaseNote(
             version: "0.0.88",
             date: "November 2026",
             headline: "Bug fixes",
