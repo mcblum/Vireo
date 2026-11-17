@@ -62,19 +62,22 @@ a client, the book club: one click gets you back to what matters.
 ### Less formatting. More conversation.
 
 Reader view sanitizes and reflows incoming HTML into consistent typography.
-Switch to Original when you need the sender's layout. Remote content stays
-blocked until you choose to load it.
+Designed emails open in Original, with the sender's layout. Flip either one and
+Vireo remembers that sender's choice. Remote content stays blocked until you
+choose to load it.
 
 Write with a focused composer: Markdown shortcuts, attachments, signatures,
 reusable templates, and separate compose windows when you need more room. Type
-`/` anywhere in the body for formatting and your saved templates, without
-reaching for the toolbar.
+`/` anywhere in the body for formatting, emoji, and your saved templates, without
+reaching for the toolbar. When plain text isn't enough, edit the message as HTML
+with a live preview beside the code, and save designs as templates.
 
 ![Vireo's dark-mode composer writing a new message beside the open conversation, with the slash-command menu open below the cursor showing formatting options: bulleted and numbered lists, block quote, headings, code block, plain text and small print.](docs/screenshots/compose-dark.webp)
 
 ### Make the routine parts easier.
 
 - **Bring accounts together.** Group personal and work accounts without juggling windows.
+- **Write to anyone.** Recipient suggestions come from your mail, your Mac's Contacts (if you allow it, read-only and local), and people you add yourself. Drag a recipient between To, Cc, and Bcc.
 - **Triage from the keyboard.** Move through messages, reply, archive, and flag without reaching for a menu.
 - **Come back at the right time.** Snooze conversations, set reminders, and schedule replies. Send Later requires Vireo to be running; overdue messages send at next launch.
 - **Build your own rules.** Workflows match incoming mail and take actions such as filing, tagging, flagging, and notifying. [Explore workflows →](WORKFLOWS-GUIDE.md)
