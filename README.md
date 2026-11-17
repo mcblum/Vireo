@@ -165,3 +165,4 @@ for build and distribution details.
 **Give your inbox a better nest.** [Download Vireo](https://dearvireo.com/download) ·
 [Visit the website](https://dearvireo.com) ·
 [Browse releases](https://starfish.nationalmachine.io/vireo/releases/-/releases)
+
