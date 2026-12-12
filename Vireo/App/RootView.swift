@@ -538,7 +538,8 @@ struct RootView: View {
             ZStack(alignment: .trailing) {
                 Color.black.opacity(0.18)
                     .onTapGesture { state.minimizeCompose() }
-                    .transition(.opacity)
+                    // Inert while fading out too — see `composeScrimFade`.
+                    .transition(.composeScrimFade)
 
                 GeometryReader { geo in
                     ComposePanelFrame(draft: draft, size: geo.size)
@@ -547,7 +548,8 @@ struct RootView: View {
                         // (ComposePanelFrame.everWide) resets with the identity.
                         .id(draft.id)
                 }
-                .transition(.move(edge: .trailing))
+                // Inert while leaving — see `composePanelSlide`.
+                .transition(.composePanelSlide)
                 // The compose subtree can't receive drops inside an overlay (an
                 // embedded NSViewRepresentable breaks SwiftUI drop hit-testing),
                 // so the panel's drop target lives here, outside it. "composeDrop"
@@ -658,5 +660,41 @@ private struct RootSheets: ViewModifier {
             // The abuse-report review sheet (0.0.57), on its own node for the
             // same reason — one sheet-family modifier per node.
             .background { AbuseReportSheetHost() }
+    }
+}
+
+/// The compose panel's exit: slide out to the trailing edge, and stop taking
+/// clicks the moment it starts leaving. A view animating out stays
+/// hit-testable for the whole transition, and its body is frozen at its last
+/// render, so a condition inside the panel can't switch itself off. Send sits
+/// in the panel's bottom-right corner, so a click there during the slide-out
+/// pressed Send again and delivered the message twice (owner report,
+/// 2026-12-12). In a removal transition the view goes from `identity` to
+/// `active`, and a non-animatable value like hit-testing takes the `active`
+/// value as soon as the removal starts. Insertion stays a plain move: the
+/// panel is clickable from the moment it starts arriving.
+private struct HitTestingGate: ViewModifier {
+    let isEnabled: Bool
+    func body(content: Content) -> some View { content.allowsHitTesting(isEnabled) }
+}
+
+extension AnyTransition {
+    /// The scrim behind the panel: same rule. A click on the fading scrim
+    /// would otherwise be swallowed and minimize whatever draft is open by
+    /// then, instead of reaching the control underneath.
+    static var composeScrimFade: AnyTransition {
+        .asymmetric(
+            insertion: .opacity,
+            removal: .opacity.combined(
+                with: .modifier(active: HitTestingGate(isEnabled: false),
+                                identity: HitTestingGate(isEnabled: true))))
+    }
+
+    static var composePanelSlide: AnyTransition {
+        .asymmetric(
+            insertion: .move(edge: .trailing),
+            removal: .move(edge: .trailing).combined(
+                with: .modifier(active: HitTestingGate(isEnabled: false),
+                                identity: HitTestingGate(isEnabled: true))))
     }
 }

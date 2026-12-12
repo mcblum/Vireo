@@ -20,6 +20,14 @@ struct ReleaseNote: Identifiable {
 enum ReleaseNotes {
     static let all: [ReleaseNote] = [
         ReleaseNote(
+            version: "0.0.90",
+            date: "December 2026",
+            headline: "No more sending the same email twice",
+            changes: [
+                "Clicking again right after Send no longer sends your message twice. While the composer slides away it ignores clicks, and a message that is already sending can't be sent a second time.",
+                "Opening a draft that is still sending no longer gives you a copy to edit that won't be sent. Vireo tells you to click Undo if you want to change it.",
+            ]),
+        ReleaseNote(
             version: "0.0.89",
             date: "November 2026",
             headline: "An emoji picker, and junk mail that stays junked",

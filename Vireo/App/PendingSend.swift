@@ -42,6 +42,11 @@ final class PendingSend: ObservableObject, Identifiable {
     /// time — the crash-safe ordering that prevents a relaunch double-send.
     let isScheduledFire: Bool
     @Published var phase: Phase = .counting
+    /// Why opening this draft from the list/reader did nothing while it's
+    /// held or in flight (see `AppState.editDraft`). Rendered by SendToast in
+    /// the window-level send slot, so it shows in every layout — the list
+    /// column's notice overlay is gone when only the reader is visible.
+    @Published var editBlockedNotice: UndoModel.Notice?
     /// The hold timer; cancelled by Undo and by the quit-flush.
     var countdown: Task<Void, Never>?
 

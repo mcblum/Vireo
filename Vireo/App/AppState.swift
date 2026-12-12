@@ -4655,6 +4655,18 @@ final class AppState: ObservableObject {
     /// front SwiftUI windows itself); nil when the slide-in panel handled it.
     @discardableResult
     func editDraft(_ m: ParsedMessage) -> UUID? {
+        // A held or in-flight send owns this draft: its synced copy can still
+        // show in the list until the send discards it. Opening it would give
+        // a second editor on a message that's already going out — edits lost
+        // (queueSend ignores the same UUID) or, for a foreign draft opened
+        // under a fresh UUID, a second send. Undo on the toast is the way
+        // back into the draft while the hold is open.
+        if let pending = pendingSend(forDraftMessageID: m.id) {
+            pending.editBlockedNotice = UndoModel.Notice(text: pending.canUndo
+                ? "This message is sending \u{2014} click Undo to edit it."
+                : "This message is already being sent.")
+            return nil
+        }
         if let live = liveComposeSession(forDraftMessageID: m.id) {
             if windowedDrafts[live.id] != nil { return live.id }
             if composeDraft?.id != live.id { reopen(live) }
@@ -4744,6 +4756,16 @@ final class AppState: ObservableObject {
     /// The live compose session that owns a draft message, if any: matched by
     /// the UUID a Vireo-authored Message-ID embeds, or by the foreign original
     /// a session was opened from.
+    /// The held or in-flight send that owns a draft message, matched the same
+    /// way as `liveComposeSession`: by embedded UUID or foreign origin.
+    func pendingSend(forDraftMessageID mid: String) -> PendingSend? {
+        let uuid = DraftOpener.draftUUID(fromMessageID: mid)
+        return pendingSends.first { pending in
+            guard let d = pending.draft else { return false }
+            return d.id == uuid || d.origin?.messageID == mid
+        }
+    }
+
     private func liveComposeSession(forDraftMessageID mid: String) -> ComposeDraft? {
         let uuid = DraftOpener.draftUUID(fromMessageID: mid)
         func owns(_ d: ComposeDraft) -> Bool { d.id == uuid || d.origin?.messageID == mid }
@@ -4989,6 +5011,16 @@ final class AppState: ObservableObject {
     /// during the hold restores it as a pill instead of losing the mail.
     func queueSend(_ outgoing: Mailer.Outgoing, account: Account, draft: ComposeDraft,
                    isScheduledFire: Bool = false) {
+        // One draft, one send. A second Send for a draft that is already held
+        // or in flight is a no-op: the compose panel stays hit-testable while
+        // it slides out, so a click landing where Send just was (or a double
+        // ⌘↩) queued a second hold and delivered the message twice (owner
+        // report, 2026-12-12). Undo removes the pending, so Undo → Send still
+        // works; a sent draft is discarded, so its id never comes back.
+        guard !pendingSends.contains(where: { $0.id == draft.id }) else {
+            DebugLog.log("send: ignored duplicate queueSend for draft \(draft.id)")
+            return
+        }
         draft.sendError = nil
         if composeDraft?.id == draft.id { composeDraft = nil }
         windowedDrafts[draft.id] = nil          // its window auto-closes (ComposeWindowView)

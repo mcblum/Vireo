@@ -10,6 +10,23 @@ struct SendToast: View {
     let onUndo: () -> Void
 
     var body: some View {
+        VStack(spacing: 8) {
+            // A blocked "Edit Draft" on this message (AppState.editDraft) —
+            // shown here, in the window-level slot, so it's visible from the
+            // reader too. Unlike the capsule below it survives the hold: an
+            // edit attempt while SMTP is in flight still gets its answer.
+            if let notice = pending.editBlockedNotice {
+                NoticeToast(notice: notice, onDismiss: {
+                    if pending.editBlockedNotice?.id == notice.id { pending.editBlockedNotice = nil }
+                })
+                .transition(.move(edge: .bottom).combined(with: .opacity))
+            }
+            sentCapsule
+        }
+        .animation(.spring(response: 0.32, dampingFraction: 0.86), value: pending.editBlockedNotice?.id)
+    }
+
+    @ViewBuilder private var sentCapsule: some View {
         // Visible ONLY during the undo hold. The toast already said "sent!" the
         // moment Send was clicked — re-showing it undo-less when SMTP actually
         // fires read as a confusing second notification (beta feedback), so the
