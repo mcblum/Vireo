@@ -25,8 +25,7 @@
 #       --token <glrt-…> --executor shell \
 #       --env PATH=/opt/homebrew/bin:/opt/homebrew/sbin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin
 # The --env PATH is load-bearing: job shells are non-login and won't find the
-# Homebrew tools otherwise. (GitHub Actions — .github/workflows/ci.yml — was the
-# stopgap CI while starfish had no macOS runner; it returns when Vireo open-sources.)
+# Homebrew tools otherwise. GitHub hosts the filtered public source export.
 
 # Pipelines run for merge requests, main and hand-pushed tags only — the house
 # rule every National Machine repo carries (configuration-management
@@ -51,6 +50,18 @@ workflow:
     on_new_commit: interruptible
 
 stages: [test, verify, release]
+
+# Publish the filtered source independently of binary release cuts.
+sync-public-source:
+  stage: release
+  rules:
+    - if: '$CI_PIPELINE_SOURCE == "push" && $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH'
+  needs: []
+  variables:
+    GIT_DEPTH: "0"
+  resource_group: public-source
+  script:
+    - bash internal/sync-public-ci.sh
 
 # A job with no `rules:` defaults to only:[branches, tags] and never appears in
 # a merge-request pipeline. Now that the MR pipeline is the only pre-merge

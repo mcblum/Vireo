@@ -1,5 +1,7 @@
 # Contributing to Vireo
 
+For help using the app, see [Vireo Docs](https://dearvireo.com/docs/).
+
 Vireo is a fast, minimalist macOS email client — a thin SwiftUI shell over
 `mbsync` (IMAP sync) and `notmuch` (search). This guide gets you from a fresh
 clone to a running Debug build, and explains how to test and submit changes.
