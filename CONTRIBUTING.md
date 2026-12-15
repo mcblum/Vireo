@@ -3,7 +3,6 @@
 Vireo is a fast, minimalist macOS email client — a thin SwiftUI shell over
 `mbsync` (IMAP sync) and `notmuch` (search). This guide gets you from a fresh
 clone to a running Debug build, and explains how to test and submit changes.
-
 Vireo is licensed under the GNU General Public License v3.0 (see [LICENSE](LICENSE)). By contributing, you agree that your
 contributions are licensed under the same terms.
 
@@ -30,7 +29,7 @@ No Apple Developer account or paid membership is needed for a Debug build.
 ## Build from source
 
 ```bash
-git clone <repo-url> && cd Vireo
+git clone https://github.com/mcblum/Vireo.git && cd Vireo
 brew install xcodegen isync notmuch
 
 xcodegen generate    # produces Vireo.xcodeproj from project.yml
@@ -108,7 +107,7 @@ caveats (UserDefaults, Keychain, "Set as Default").
 Four layers, from cheapest to heaviest (full details in **`TESTING.md`**):
 
 ```bash
-# 1. Unit tests (1,600+ pure logic tests — no network, no Docker, no setup)
+# 1. Unit tests (1,700+ pure logic tests — no network, no Docker, no setup)
 xcodegen generate
 xcodebuild -project Vireo.xcodeproj -scheme Vireo -configuration Debug \
   -derivedDataPath build/dd -clonedSourcePackagesDirPath build/spm \
@@ -153,15 +152,19 @@ Commit messages follow conventional commits (`feat:`, `fix:`, `polish:`,
 
 ## Submitting changes
 
-Vireo's canonical repo is on starfish; `main` is protected there and every
-change — maintainers included — lands via a **merge request**, merged only
-after CI is green on the branch. Maintainers commit routine work onto the
-upcoming `release/X.Y.Z` branch and push in batches (one pipeline per batch);
-its MR squashes onto `main`. Only a major change gets its own branch off the
-release branch. CI runs on starfish's self-hosted macOS runner
-(`.gitlab-ci.yml`; see `TESTING.md` ▸ CI), squashed onto a linear `main`. (When Vireo open-sources, GitHub becomes the public home
-and pull requests + GitHub Actions come back — outside contributions then come
-in as below.)
+Open issues and pull requests in Vireo's [public GitHub repository](https://github.com/mcblum/Vireo).
+
+- **Bugs and feature ideas:** [open an issue](https://github.com/mcblum/Vireo/issues).
+  Include your Vireo and macOS versions, your provider (Gmail, iCloud, Fastmail,
+  self-hosted…), steps to reproduce, and what you expected. Strip private mail
+  and credentials from screenshots and logs (`~/Library/Logs/Vireo/vireo.log`).
+- **Security issues:** don't open a public issue. Email
+  [security@nationalmachine.io](mailto:security@nationalmachine.io); see
+  [SECURITY.md](SECURITY.md).
+- **Larger changes:** open an issue first so we can agree on scope before you
+  spend the time.
+
+To send a fix:
 
 1. Fork the repo and branch from `main`.
 2. Make the change; add or update tests for anything behavioral.
@@ -170,15 +173,32 @@ in as below.)
    `Vireo.xcodeproj` — it's gitignored).
 4. Open a pull request with a conventional-commit-style title and a
    short description of *why*, not just *what*. Screenshots or a short
-   recording for anything visual.
+   recording for anything visual, and say which test layers you ran.
 5. Expect review against `DESIGN.md`/`ARCHITECTURE.md` — pointing at the rule
    you followed speeds things up.
 
-> **CI runner notes:** CI runs on a self-hosted macOS runner (Xcode 26 SDK on
-> macOS 15). A macOS-26-only API compiles there but crashes at runtime, so gate
-> it with a runtime skip (`guard #available(macOS 26, *) else { throw XCTSkip }`)
-> — `@available` alone won't stop XCTest from invoking it. Big SwiftUI modifier
-> chains can also blow the runner's type-check budget; split them up. Details in
+### How a pull request reaches `main`
+
+The GitHub repository is a published copy. Development, CI and releases run
+on the maintainers' private GitLab instance, where `main` is protected and
+every change, maintainers' included, lands through a merge request that is
+merged only after its pipeline is green.
+
+- **GitHub pull requests don't run CI.** The pipeline (`.gitlab-ci.yml`) runs
+  on a self-hosted macOS runner that only sees the private repository, so the
+  checks in step 3 are your evidence. Say what you ran.
+- **Maintainers merge accepted changes in GitLab.** The changes appear on
+  GitHub `main` when the updated source is published.
+- **History is linear and squashed.** Merge requests squash to one commit on a
+  fast-forward-only `main`. A clear PR description helps maintainers prepare
+  the squash commit.
+
+> **CI runner notes:** the runner is a macOS 15 VM with the Xcode 26 SDK, so
+> it's stricter than a typical local build in two ways. A macOS-26-only API
+> compiles there but crashes at runtime: gate it with a runtime skip
+> (`guard #available(macOS 26, *) else { throw XCTSkip }`), since `@available`
+> alone won't stop XCTest from invoking it. And large SwiftUI modifier chains
+> can blow the runner's smaller type-check budget; split them up. Details in
 > `TESTING.md`'s CI section.
 
 ## What makes a good first contribution
@@ -186,11 +206,11 @@ in as below.)
 Small, verifiable, and inside the existing architecture:
 
 - A unit test reproducing a bug you hit (even without the fix).
-- A starter-sized wishlist item (e.g. numbered lists in compose, contact
-  frequency ranking, `tag:attachment` wiring) — or anything labeled
-  "good first issue" on GitHub.
-- Porting a manual step from the maintainer release checklist onto the Dovecot fixture
-  (`scripts/integration-test.sh`) — explicitly wanted.
+- Anything labeled
+  ["good first issue"](https://github.com/mcblum/Vireo/labels/good%20first%20issue)
+  on GitHub.
+- More coverage on the Dovecot fixture (`scripts/integration-test.sh`) for
+  sync, move, trash and draft paths you rely on — explicitly wanted.
 - Docs fixes where these instructions didn't match reality.
 
 Avoid, as a first PR: new UI surfaces (high `DESIGN.md` bar), anything in the

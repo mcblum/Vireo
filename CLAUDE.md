@@ -49,12 +49,9 @@ If you must cut by hand (the runner VM is down), run
 `Packaging/preflight-release.sh` FIRST — it checks in ~2s what
 `make-release.sh` otherwise discovers after 20 minutes of notarization — and
 never cut from an unmerged or red tree.
-**New worktree checklist — two gitignored secrets must be hand-copied in
-before building or cutting from it** (from an established worktree, e.g.
-`~/Code/Vireo`): `Vireo/Resources/oauth-client.json` (the embedded Gmail
-OAuth client — 0.0.65 shipped without it and Gmail token refresh died;
-`make-release.sh` and the smoke test now hard-fail when it's absent) and
-`Packaging/release.env` (upload host for `gitlab-release.sh`).
+For manual publishing, configure `Packaging/release.env` as described in
+Packaging. Keep `Vireo/Resources/oauth-client.json` out of release worktrees.
+`make-release.sh` rejects an embedded Google OAuth client in public builds.
 Never launch a second Vireo against the real maildir (SingleInstanceLock exists
 because a dev build beside the release corrupted state once).
 
@@ -114,9 +111,8 @@ out a branch twice. Create a local branch from the remote one
     is the pipeline, and every push costs a run. MRs **squash to one
     commit** onto a **fast-forward-only** linear `main` — put the full
     rationale in the MR description (the squash message defaults to the MR
-    title), and rebase if the branch falls behind. (GitHub Actions was the
-    stopgap CI while starfish had no runner — it returns when Vireo
-    open-sources.)
+    title), and rebase if the branch falls behind. GitHub hosts the public
+    source export and accepts issues and pull requests. CI runs on Starfish.
 
 ## Conventions
 

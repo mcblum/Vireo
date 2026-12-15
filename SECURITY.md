@@ -99,9 +99,8 @@ exhaustively below.**
   0.0.40, has no server in the loop — model calls never leave the Mac.)
 - **Google, if you use Gmail OAuth.** The OAuth flow talks to
   `accounts.google.com` / `oauth2.googleapis.com` (`Backend/Auth/OAuthService.swift`).
-  The embedded OAuth "client secret" ships in the app bundle — this is normal
-  and expected for desktop apps (PKCE provides the actual security; see
-  `OAUTH.md`).
+  Gmail OAuth uses the Google OAuth client you configure and protects the
+  authorization code exchange with PKCE. See [OAUTH.md](OAUTH.md).
 
 ---
 
@@ -261,11 +260,9 @@ What's inside the app you download, and how it gets there:
 - **Crash symbolication** — release dSYMs are uploaded from the build machine
   to the self-hosted GlitchTip (`Packaging/make-release.sh`). This is a
   build-time upload of debug symbols, not anything from users' machines.
-- **Embedded Google OAuth client** — `Vireo/Resources/oauth-client.json`
-  ships in official builds. The "client secret" in it is not a real secret
-  for a native app (Google's own position; PKCE carries the security — see
-  `OAUTH.md`). Forks can omit it or supply their own per server in
-  Settings ▸ Servers.
+- **Google OAuth client** — official releases require your own client
+  configuration to use Gmail OAuth. Custom builds can embed a default client
+  using `Vireo/Resources/oauth-client.json`. See [OAUTH.md](OAUTH.md).
 
 ---
 

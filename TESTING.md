@@ -116,9 +116,8 @@ users run, while the newer SDK still builds everything.
 
 **Where things live:** starfish (`origin`) is the source of truth — `main` is
 protected there, and every change lands via a **starfish merge request** whose
-pipeline is the CI evidence. No GitHub push is in the loop anymore; GitHub
-Actions was the stopgap while starfish had no macOS runner, and returns when
-Vireo open-sources.
+pipeline is the CI evidence. GitHub hosts the public source export and
+accepts issues and pull requests. GitHub pull requests have no CI pipeline.
 
 **Merge mechanics (ruled 2026-08-01): squash by default, fast-forward only.**
 MRs squash to one commit on a linear `main` (the squash checkbox is pre-ticked;

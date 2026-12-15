@@ -14,7 +14,11 @@ A native, open-source email client for macOS. Fast search, calmer reading, and m
   <a href="https://github.com/mcblum/Vireo/issues">Report an issue</a>
 </p>
 
-<p align="center"><sub>macOS 14+ · Apple Silicon · Beta · GPL-3.0</sub></p>
+<p align="center">
+  <a href="https://github.com/mcblum/Vireo/releases"><img alt="Latest release" src="https://img.shields.io/github/v/release/mcblum/Vireo?include_prereleases&sort=semver&label=release&color=4c7a5a"></a>
+  <img alt="macOS 14 Sonoma or later, Apple Silicon" src="https://img.shields.io/badge/macOS-14%2B%20%C2%B7%20Apple%20Silicon-555?logo=apple&logoColor=white">
+  <a href="LICENSE"><img alt="License: GPL-3.0" src="https://img.shields.io/badge/license-GPL--3.0-555"></a>
+</p>
 
 <img src="docs/screenshots/inbox-dark.webp" alt="Vireo in dark mode: account groups and saved searches on the left, messages in the middle, and a readable design conversation on the right." width="1200">
 
@@ -30,7 +34,9 @@ The source is here to inspect, change, and build for yourself.
 
 **[Download Vireo for macOS](https://dearvireo.com/download)** and drag it into
 Applications. The signed, notarized release includes its mail and search engines;
-no Homebrew or Terminal setup is needed. Updates arrive through Sparkle.
+no Homebrew or Terminal setup is needed. Updates arrive through Sparkle from
+Vireo's release server. Public copies of the DMGs and release notes are on
+[GitHub Releases](https://github.com/mcblum/Vireo/releases).
 
 **Vireo is beta software.** Expect rough edges. Start with a non-critical account
 if you're evaluating it, and [tell us where it gets in your way](https://github.com/mcblum/Vireo/issues).
@@ -164,5 +170,5 @@ for build and distribution details.
 
 **Give your inbox a better nest.** [Download Vireo](https://dearvireo.com/download) ·
 [Visit the website](https://dearvireo.com) ·
-[Browse releases](https://starfish.nationalmachine.io/vireo/releases/-/releases)
+[Browse releases](https://github.com/mcblum/Vireo/releases)
 
