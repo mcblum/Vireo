@@ -8,6 +8,7 @@ struct ReleaseNote: Identifiable {
     let date: String          // human label, e.g. "June 2026"
     let headline: String
     let changes: [String]
+    var repositoryURL: URL? = nil
     var id: String { version }
 }
 
@@ -19,6 +20,12 @@ struct ReleaseNote: Identifiable {
 /// version on launch (see RootView's What's New gate).
 enum ReleaseNotes {
     static let all: [ReleaseNote] = [
+        ReleaseNote(
+            version: "0.0.91",
+            date: "December 2026",
+            headline: "Vireo is now open source!",
+            changes: [],
+            repositoryURL: URL(string: "https://github.com/mcblum/Vireo")),
         ReleaseNote(
             version: "0.0.90",
             date: "December 2026",

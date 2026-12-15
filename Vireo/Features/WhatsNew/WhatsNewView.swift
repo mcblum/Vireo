@@ -66,6 +66,10 @@ struct WhatsNewView: View {
                 Text("\(note.version) — \(note.headline)")
                     .font(.callout.weight(.semibold)).foregroundStyle(.secondary)
             }
+            if let repositoryURL = note.repositoryURL {
+                Link("View Vireo on GitHub", destination: repositoryURL)
+                    .font(featured ? .body : .callout)
+            }
             VStack(alignment: .leading, spacing: featured ? 12 : 8) {
                 ForEach(note.changes, id: \.self) { change in
                     HStack(alignment: .firstTextBaseline, spacing: 10) {
