@@ -14,12 +14,24 @@ actor SMTPClient {
         case connectionClosed
         case unexpectedReply(expected: String, got: String)
         case connectTimeout(String)
+        /// Connected, then the server went silent mid-dialogue (see `ioTimeout`).
+        case responseTimeout(String)
+        /// The whole message was handed over, but the server's final verdict
+        /// never arrived (silence, a hang-up, a socket error) — it may or may
+        /// not have been accepted.
+        case deliveryUnconfirmed(String)
         case starttlsUnavailable(String)
         var errorDescription: String? {
             switch self {
             case .connectionClosed: return "The server closed the connection."
             case .unexpectedReply(let e, let g): return "Expected \(e), got: \(g.trimmingCharacters(in: .whitespacesAndNewlines))"
             case .connectTimeout(let host): return "Couldn't reach \(host) — the connection timed out."
+            case .responseTimeout(let host): return "\(host) stopped responding — the connection timed out."
+            // No "check your Sent folder": for most servers Vireo files the
+            // Sent copy itself, and only after a CONFIRMED send — so an empty
+            // Sent folder says nothing here, and saying otherwise invites the
+            // duplicate this error exists to prevent.
+            case .deliveryUnconfirmed(let host): return "\(host) took the message but never confirmed it, so it may already have been sent. Vireo didn't file a Sent copy, so an empty Sent folder doesn't mean it failed. Sending it again could deliver it twice."
             case .starttlsUnavailable(let host): return "\(host) didn't complete the STARTTLS upgrade, so no credentials were sent. Check the server's TLS mode and port."
             }
         }
@@ -32,12 +44,46 @@ actor SMTPClient {
     private var buffer = Data()
 
     /// `connectTimeout` is injectable for tests (mirrors IMAPClient — the
-    /// scripted-socket suite must not wait out the production deadline).
+    /// scripted-socket suite must not wait out the production deadline), and
+    /// so are the two reply deadlines below.
     private let timeout: TimeInterval
+    private let ioTimeout: TimeInterval
+    private let finalReplyTimeout: TimeInterval
+    /// TEST SEAM — see `isLoopbackHost`. Never set by app code.
+    private let plaintextLoopbackForTesting: Bool
     init(host: String, port: UInt16, tlsMode: TLSMode = .implicitTLS,
-         connectTimeout: TimeInterval = IMAPClient.connectTimeout) {
+         connectTimeout: TimeInterval = IMAPClient.connectTimeout,
+         ioTimeout: TimeInterval = SMTPClient.ioTimeout,
+         finalReplyTimeout: TimeInterval = SMTPClient.finalReplyTimeout,
+         plaintextLoopbackForTesting: Bool = false) {
         self.host = host; self.port = port; self.tlsMode = tlsMode; self.timeout = connectTimeout
+        self.ioTimeout = ioTimeout; self.finalReplyTimeout = finalReplyTimeout
+        self.plaintextLoopbackForTesting = plaintextLoopbackForTesting
     }
+
+    /// The send dialogue (what counts as sent, failed, or unconfirmed) is the
+    /// part of this client where a mistake delivers a message twice, and the
+    /// scripted loopback test server cannot speak TLS. So tests may ask for a
+    /// plaintext transport — and ONLY toward the local machine: `open()`
+    /// refuses the seam for any other host, so it cannot carry credentials
+    /// off this Mac. No app code path sets it; real servers are TLS-only.
+    nonisolated static func isLoopbackHost(_ host: String) -> Bool {
+        ["127.0.0.1", "::1", "localhost"].contains(host.lowercased())
+    }
+
+    /// Read/write deadline for every exchange AFTER the connection is up —
+    /// the same defect (and fix) as `IMAPClient.ioTimeout`: a server that goes
+    /// silent mid-dialogue never completes an NWConnection read, so a send
+    /// sat on "Sending…" until the app was quit. Two minutes per reply is
+    /// well inside what RFC 5321 §4.5.3.2 asks a client to tolerate for
+    /// ordinary commands while still failing in a time a person will wait.
+    static let ioTimeout: TimeInterval = 120
+
+    /// The reply to the END of the message data gets the RFC's full ten
+    /// minutes: this is when the server scans and queues the message, and
+    /// giving up early is the expensive mistake — the message may already be
+    /// accepted, and a retry then sends it twice.
+    static let finalReplyTimeout: TimeInterval = 600
 
     /// The client every app call site should build: TLS mode derived from the
     /// server definition (mirrors `IMAPClient.init(server:)`).
@@ -56,7 +102,7 @@ actor SMTPClient {
         let connection = try await open()
         defer { connection.cancel() }
         try await authenticate(username: username, auth: auth)
-        try await send("QUIT")
+        try? await send("QUIT")   // courtesy only — the credentials are already verified
     }
 
     private func authenticate(username: String, auth: Auth) async throws {
@@ -83,8 +129,30 @@ actor SMTPClient {
             try await send("RCPT TO:<\(rcpt)>"); try await expect("250")
         }
         try await send("DATA");                 try await expect("354")
-        try await sendRaw(dataPayload(message)); try await expect("250")
-        try await send("QUIT")
+        try await sendRaw(dataPayload(message))
+        do {
+            try await expect("250", within: finalReplyTimeout)
+        } catch {
+            throw Self.endOfDataFailure(error, host: host)
+        }
+        // The 250 above IS the send. QUIT is a courtesy on a session we are
+        // about to drop anyway: a server that hangs up first, or a goodbye
+        // that times out, must never turn an accepted message into "Send
+        // failed" — the retry that follows delivers it twice, and the Sent
+        // copy is only filed when this returns.
+        try? await send("QUIT")
+    }
+
+    /// What a failure to read the reply to the END of the message data means.
+    /// Only the server SAYING no is a failed send (`unexpectedReply`: it
+    /// answered, and the answer wasn't 250). Anything else — silence, a
+    /// hang-up, a socket error — leaves the outcome unknown: the server holds
+    /// the whole message and we never learned what it did with it. Reporting
+    /// that as unconfirmed makes a retry a decision instead of a reflex that
+    /// sends twice. Nonisolated + pure so tests can pin it.
+    nonisolated static func endOfDataFailure(_ error: Error, host: String) -> Error {
+        if case SMTPError.unexpectedReply = error { return error }
+        return SMTPError.deliveryUnconfirmed(host)
     }
 
     // MARK: - Session establishment
@@ -96,9 +164,17 @@ actor SMTPClient {
     /// channel; it EHLOs again on the encrypted channel (RFC 3207 §4.2 voids
     /// the pre-TLS EHLO state) and only then can AUTH follow.
     private func open() async throws -> NWConnection {
+        let parameters: NWParameters
+        if plaintextLoopbackForTesting {
+            // Fail closed: the seam must never reach a real server.
+            guard Self.isLoopbackHost(host) else { throw SMTPError.connectionClosed }
+            parameters = .tcp
+        } else {
+            parameters = tlsMode == .starttls ? StartTLS.smtpParameters() : .tls
+        }
         let connection = NWConnection(host: NWEndpoint.Host(host),
                                       port: NWEndpoint.Port(rawValue: port)!,
-                                      using: tlsMode == .starttls ? StartTLS.smtpParameters() : .tls)
+                                      using: parameters)
         conn = connection
         do {
             try await establish(connection)
@@ -121,18 +197,17 @@ actor SMTPClient {
 
     private func sendRaw(_ s: String) async throws {
         guard let conn else { throw SMTPError.connectionClosed }
-        try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
-            conn.send(content: s.data(using: .utf8), completion: .contentProcessed { error in
-                if let error { cont.resume(throwing: error) } else { cont.resume() }
-            })
-        }
+        let data = Data(s.utf8)
+        // Grows with the payload: the message body is handed over in one piece.
+        try await conn.send(data, within: IODeadline.sendDeadline(byteCount: data.count, base: ioTimeout),
+                            timeoutError: SMTPError.responseTimeout(host))
     }
 
     /// Read one (possibly multi-line) reply, assert its code prefix, and
-    /// return it.
+    /// return it. `within` overrides the per-chunk deadline (`ioTimeout`).
     @discardableResult
-    private func expect(_ code: String) async throws -> String {
-        let reply = try await readReply()
+    private func expect(_ code: String, within deadline: TimeInterval? = nil) async throws -> String {
+        let reply = try await readReply(within: deadline ?? ioTimeout)
         let finalLine = reply.split(separator: "\r\n").last.map(String.init) ?? reply
         guard finalLine.hasPrefix(code) else {
             throw SMTPError.unexpectedReply(expected: code, got: reply)
@@ -140,13 +215,13 @@ actor SMTPClient {
         return reply
     }
 
-    private func readReply() async throws -> String {
+    private func readReply(within deadline: TimeInterval) async throws -> String {
         while true {
             if let s = String(data: buffer, encoding: .utf8), Self.isComplete(s) {
                 buffer.removeAll()
                 return s
             }
-            buffer.append(try await receiveChunk())
+            buffer.append(try await receiveChunk(within: deadline))
         }
     }
 
@@ -159,16 +234,11 @@ actor SMTPClient {
         return last[last.index(last.startIndex, offsetBy: 3)] == " "
     }
 
-    private func receiveChunk() async throws -> Data {
+    private func receiveChunk(within deadline: TimeInterval) async throws -> Data {
         guard let conn else { throw SMTPError.connectionClosed }
-        return try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Data, Error>) in
-            conn.receive(minimumIncompleteLength: 1, maximumLength: 65536) { data, _, isComplete, error in
-                if let error { cont.resume(throwing: error); return }
-                if let data, !data.isEmpty { cont.resume(returning: data); return }
-                if isComplete { cont.resume(throwing: SMTPError.connectionClosed); return }
-                cont.resume(returning: Data())
-            }
-        }
+        return try await conn.receive(within: deadline,
+                                      timeoutError: SMTPError.responseTimeout(host),
+                                      closedError: SMTPError.connectionClosed)
     }
 
     /// Run `start` inside the STARTTLS establishment slot when applicable —

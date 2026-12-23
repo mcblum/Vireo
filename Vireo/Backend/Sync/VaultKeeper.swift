@@ -61,6 +61,7 @@ actor VaultKeeper {
         let root = "\(MbsyncConfig.maildirRoot)/\(account.maildir)"
         var newRows: [VaultStore.Row] = []
         for path in Self.candidateFiles(underAccountRoot: root) {
+            SyncLiveness.pulse()   // a first vault of a big mailbox is long, not stuck
             guard let ino = Self.inode(ofFileAt: path), !knownInodes.contains(ino) else { continue }
             guard let (acctDir, folder) = MaildirMessage.folderLocation(path) else { continue }
             guard !Self.isDraftsFolder(folder, account: account) else { continue }

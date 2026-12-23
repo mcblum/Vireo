@@ -257,7 +257,9 @@ final class AppState: ObservableObject {
     // Status/progress/timer/chain live on the engine; views observe it directly
     // (`.environmentObject(state.syncEngine)`). AppState keeps thin forwarders
     // for its own internal logic (which doesn't need observation).
-    private(set) lazy var syncEngine = SyncEngine(runner: sync, hooks: .init(
+    // The type is spelled out because `afterSync` below refers back to
+    // `syncEngine`: inferring it would be a circular reference.
+    private(set) lazy var syncEngine: SyncEngine = SyncEngine(runner: sync, hooks: .init(
         configuration: { [weak self] in
             guard let self else { return ([], []) }
             return (self.resolvedServers, self.accounts)
@@ -292,11 +294,18 @@ final class AppState: ObservableObject {
         indexNewMail: { [weak self] in await self?.indexNewMail() },
         afterSync: { [weak self] scopedPass, syncedOK in
             guard let self else { return }
+            // Each finished step tells the stall watchdog the cascade is
+            // alive (SyncEngine.noteCascadeProgress): it measures the gap
+            // since the last one, so a cascade that is long because it has a
+            // lot to do is never reported as stuck. A NEW awaited step here
+            // must be followed by `step()` too.
+            let step = { self.syncEngine.noteCascadeProgress() }
             // Second Vault pass ("catch files that arrived in the same tick",
             // BACKUPS.md §2.1) — runs on EVERY pass (not gated by scopedPass,
             // same cadence as the routing reconciles below), right after the
             // final indexNewMail() call inside runOnce has already run.
             await self.vaultKeeper.vault(accounts: self.accounts)
+            step()
             // Periodic maintenance rides only the FULL pass (the timer's
             // cadence): the contacts top-up is date-gated anyway, and the
             // subscription reconcile opens an LSUB connection per account —
@@ -334,18 +343,25 @@ final class AppState: ObservableObject {
             let reconciles = Signposts.begin("after-sync reconciles")   // #13 attribution
             defer { Signposts.end(reconciles) }
             await self.reconcileSpamRouting()    // retry spam moves that never reached the server
+            step()
             await self.reconcileNotSpamRouting() // …and stranded not-spam rescues, the other direction
+            step()
             await self.reconcileRestoreRouting() // …and undone deletes still stuck in Trash
+            step()
             await self.reconcileTrashRouting()   // …and deletes the server never heard about
+            step()
             await self.retryStrandedMoves(syncedOK: syncedOK) // …and parked folder moves, once their account answers again
+            step()
             // Age out any label overlay entry that outlived its op, so a
             // crashed or abandoned change can't leave a chip on screen forever.
             self.membershipOverlay.settleAfterSync()
             await self.outbox.reconcileDiscardedDrafts() // …and discarded drafts the server kept
+            step()
             // Runs LAST (BACKUPS.md §2.2): a message mid-transit between
             // Trash/Spam/Inbox this same sync must resolve via the four
             // reconciles above FIRST, so it isn't falsely flagged vault-only.
             await self.fallenEngine.reconcile()
+            step()
             // Retention sweep (BACKUPS.md §2.5): AFTER the Fallen reconcile —
             // this tick's vault-only arrivals must be settled (tagged or
             // condemned-skipped) before the sweep looks at anything. Full
@@ -3874,7 +3890,8 @@ final class AppState: ObservableObject {
             },
             rebuildSpamFilter: { [weak self] in self?.rebuildSpamFilter() },
             pushUndo: { [weak self] in self?.undoModel.push($0) },
-            notifyOpFailed: { [weak self] in self?.undoModel.showNotice($0) }))
+            notifyOpFailed: { [weak self] in self?.undoModel.showNotice($0) },
+            noteReconcileProgress: { [weak self] in self?.syncEngine.noteCascadeProgress() }))
 
     /// The op queue, owned by the triage engine (forwarded — the E2E harness
     /// quiesces it, and diagnostics read its pending count).

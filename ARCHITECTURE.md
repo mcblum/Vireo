@@ -225,6 +225,25 @@ no sync, no MCP listener, no telemetry. Launch-phase log lines carry the pid
      table update (a FULL one outside a folder switch or re-sort is a bug)
    - `ops: executing … / cancelled out …` — queue behavior
    - `reconcile: N thread(s) in Nms` / `splice: …` — should stay ~tens of ms
+   - `sync: STALLED — no progress for Nm in <stage>; N full pass(es) queued
+     behind it` — a sync pass has shown no sign of life for
+     `SyncStallMonitor.threshold` of awake time. Passes are serial, so this
+     one line means NO mail is arriving; `<stage>` (pre-sync preparation /
+     mbsync / final index / post-sync cascade) names the await that never
+     returned, and the footer shows the stuck warning until `sync: moving
+     again — <why>`. The threshold measures the gap since the pass last
+     showed life, not its run time. Three things count: mbsync's download
+     ticks, each finished post-sync step (`SyncEngine.noteCascadeProgress`),
+     and `SyncLiveness.pulse()` from the I/O the pass is waiting on — every
+     line an IMAP server sends, every notmuch call that returns, every file
+     the vault examines. The pulse is what keeps one long batch (a server
+     search per message) from reading as stuck; it rides a task-local bound
+     around the pass (a fresh heartbeat per pass, so work an earlier pass
+     left running cannot vouch for a later one), so new awaited work that goes through those leaves is
+     covered already, and a new kind of long-running leaf must call
+     `pulse()` itself. Anything awaited on the sync chain must be bounded: the
+     2026-12-22 outage was an un-deadlined IMAP read in the post-sync
+     cascade (now `IMAPClient.ioTimeout`).
    - `main thread: STALLED ~Nms` — the MainThreadWatchdog heartbeat caught the
      main thread blocked. This is the catch-all: lanes and rules prevent the
      KNOWN sources, the watchdog catches whatever nobody thought to lane.

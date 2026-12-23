@@ -5,8 +5,9 @@ import SwiftUI
 /// decomposition ruling: touch a subsystem → move it out). Owns the sync
 /// STATE (status, last-sync date, the shared `SyncActivity` progress object),
 /// the auto-sync timer, the serialized sync chain, the transient-network
-/// retry, and — new with the 0.0.39 resync forensics — the pre-sync tag
-/// backup and the sync-state journal watchdog.
+/// retry, the stuck-pass detection (`SyncStallMonitor`), and — new with the
+/// 0.0.39 resync forensics — the pre-sync tag backup and the sync-state
+/// journal watchdog.
 ///
 /// The engine knows nothing about AppState: everything app-shaped (config,
 /// credentials, the post-sync index/reconcile cascade) is injected as `Hooks`,
@@ -23,6 +24,11 @@ final class SyncEngine: ObservableObject {
     /// PROMPTED restore flow keys off this (Settings ▸ Diagnostics); ruled:
     /// never auto-restore. Cleared by a restore or by dismissing there.
     @Published var tagWipeSuspectedAt: Date?
+    /// The in-flight pass has shown no sign of life for
+    /// `SyncStallMonitor.threshold` — mail has stopped arriving and nothing
+    /// queued behind it can run. The footer says so instead of keeping its
+    /// healthy "Last synced…" look. Cleared the moment the pass moves or ends.
+    @Published private(set) var isStalled = false
     /// High-frequency progress, its own object so ~100 ticks per big pull only
     /// re-render the footer views that declare it (see SyncActivity).
     let activity = SyncActivity()
@@ -55,10 +61,35 @@ final class SyncEngine: ObservableObject {
     private let hooks: Hooks
     private var chain: Task<Void, Never>?
     private var timer: Timer?
+    private var stallMonitor = SyncStallMonitor()
+    /// Pulses from the I/O the CURRENT pass is waiting on (see
+    /// `SyncLiveness`): bound as a task-local around the pass, read by
+    /// `checkForStall`. Replaced at the start of every pass (`runOnce`), so
+    /// work an earlier pass started and never waited for keeps pulsing a
+    /// heartbeat nobody reads any more — it cannot make a later, stuck pass
+    /// look alive. Readable so tests can stand in for a server that keeps
+    /// answering.
+    private(set) var heartbeat = SyncHeartbeat()
+    private var beatsSeen = 0
+    /// Re-checks for a stall while a pass is in flight; nil between passes.
+    private var stallWatch: Task<Void, Never>?
+    /// Awake-time clock for stall detection. Production reads the system
+    /// uptime (which stops during sleep); tests inject one they advance by hand.
+    private let uptime: @MainActor () -> TimeInterval
+    /// How the stall watchdog waits between checks. Production sleeps; tests
+    /// inject a wait they release by hand, so "the watchdog ticked" never
+    /// depends on how loaded the host is (same seam as IdleEngine.coalesceWait).
+    private let stallCheckWait: @MainActor (TimeInterval) async -> Void
 
-    init(runner: MbsyncRunner, hooks: Hooks) {
+    init(runner: MbsyncRunner, hooks: Hooks,
+         uptime: @escaping @MainActor () -> TimeInterval = { ProcessInfo.processInfo.systemUptime },
+         stallCheckWait: @escaping @MainActor (TimeInterval) async -> Void = {
+             try? await Task.sleep(for: .seconds($0))
+         }) {
         self.runner = runner
         self.hooks = hooks
+        self.uptime = uptime
+        self.stallCheckWait = stallCheckWait
     }
 
     // MARK: - Driving
@@ -72,6 +103,7 @@ final class SyncEngine: ObservableObject {
     /// waiting for the local maildir to relocate — can `await` it.
     @discardableResult
     func sync() -> Task<Void, Never> {
+        checkForStall()
         fullPassesPending += 1
         let prior = chain
         let task = Task { @MainActor in
@@ -123,6 +155,7 @@ final class SyncEngine: ObservableObject {
     /// tick's overlap handling.
     @discardableResult
     func syncScoped(account: Account) -> Task<Void, Never> {
+        checkForStall()
         let outcome = Self.scopedOutcome(
             fullPassesPending: fullPassesPending,
             nextFullSyncIn: timer?.fireDate.timeIntervalSinceNow,
@@ -171,6 +204,98 @@ final class SyncEngine: ObservableObject {
         startTimer()
     }
 
+    // MARK: - Stall detection
+
+    /// Has the in-flight pass stopped moving? Asked by the pass's own
+    /// watchdog (`beginPass`) every `SyncStallMonitor.checkInterval`, and
+    /// again by every sync request (timer fire, doorbell, ↻, queue drain)
+    /// that lands behind it. The watchdog is what bounds the delay: requests
+    /// alone can be up to two hours apart at the longest sync interval.
+    /// Logs once per stall, naming the stage, so the next "sync died" report
+    /// is one grep instead of a reconstruction.
+    /// Internal (with the lifecycle calls below) so tests can drive a pass
+    /// without running mbsync.
+    func checkForStall() {
+        absorbHeartbeat()
+        guard !isStalled, let silent = stallMonitor.stalledFor(now: uptime()) else { return }
+        isStalled = true
+        let stage = stallMonitor.stage?.rawValue ?? "?"
+        DebugLog.error("sync: STALLED — no progress for \(Int(silent / 60))m in \(stage); "
+                       + "\(fullPassesPending) full pass(es) queued behind it")
+    }
+
+    /// A pass has started: note it, and watch it until `endPass`.
+    func beginPass() {
+        enterStage(.preparing)
+        stallWatch?.cancel()
+        stallWatch = Task { @MainActor [weak self] in
+            while !Task.isCancelled {
+                guard let wait = self?.stallCheckWait else { return }
+                await wait(SyncStallMonitor.checkInterval)
+                guard !Task.isCancelled else { return }
+                self?.checkForStall()
+            }
+        }
+    }
+
+    func enterStage(_ stage: SyncStallMonitor.Stage) {
+        stallMonitor = stallMonitor.entering(stage, at: uptime())
+        beatsSeen = heartbeat.beats   // pulses from the stage just left say nothing about this one
+        clearStall(reason: "reached \(stage.rawValue)")
+    }
+
+    /// Credit the running stage with any pulses since the last look (see
+    /// `SyncLiveness`). This is what keeps one long batch alive — a server
+    /// search per message for a thousand messages finishes no step, but the
+    /// server answers every one. Read here, at check time, because checks are
+    /// the only place a stall is declared: a pulse since the previous check
+    /// means the pass is not stuck at this one. A stalled pass that starts
+    /// pulsing again is cleared at the watchdog's next check.
+    private func absorbHeartbeat() {
+        let beats = heartbeat.beats
+        guard beats != beatsSeen else { return }
+        beatsSeen = beats
+        guard let stage = stallMonitor.stage else { return }
+        noteProgress(in: stage, reason: "\(stage.rawValue) is working again")
+    }
+
+    /// mbsync reported a downloaded message.
+    func noteSyncProgress() {
+        noteProgress(in: .pulling, reason: "mbsync is downloading again")
+    }
+
+    /// The post-sync cascade finished a step (one reconciler, or one
+    /// account's batch inside a reconciler). The cascade is a sequence of
+    /// independent pieces of work, some of them one IMAP session per account:
+    /// its total run time says nothing about whether it is stuck, only the
+    /// gap since the last finished piece does. Callers: AppState's
+    /// `afterSync` between reconcilers, TriageEngine's per-account routing.
+    /// Work INSIDE one piece (a server search per message) is covered by
+    /// the heartbeat instead — see `absorbHeartbeat`.
+    func noteCascadeProgress() {
+        noteProgress(in: .cascade, reason: "the post-sync cascade is working again")
+    }
+
+    private func noteProgress(in stage: SyncStallMonitor.Stage, reason: String) {
+        let updated = stallMonitor.progressing(in: stage, at: uptime())
+        guard updated != stallMonitor else { return }
+        stallMonitor = updated
+        clearStall(reason: reason)
+    }
+
+    func endPass() {
+        stallWatch?.cancel()
+        stallWatch = nil
+        stallMonitor = stallMonitor.finished()
+        clearStall(reason: "the pass ended")
+    }
+
+    private func clearStall(reason: String) {
+        guard isStalled else { return }
+        isStalled = false
+        DebugLog.log("sync: moving again — \(reason)")
+    }
+
     // MARK: - One pass
 
     /// What one pass covers: everything (the timer / ↻ / drain sync), or a
@@ -181,6 +306,16 @@ final class SyncEngine: ObservableObject {
     private enum Scope { case all, inbox(Account) }
 
     private func runOnce(scope: Scope) async {
+        // Everything the pass awaits can report signs of life (SyncLiveness)
+        // — to a heartbeat of this pass's own, so nothing left running by an
+        // earlier pass can vouch for this one.
+        let passHeartbeat = SyncHeartbeat()
+        heartbeat = passHeartbeat
+        beatsSeen = 0
+        await SyncLiveness.$heartbeat.withValue(passHeartbeat) { await self.runPass(scope: scope) }
+    }
+
+    private func runPass(scope: Scope) async {
         let (servers, accounts) = hooks.configuration()
         guard !accounts.isEmpty else { return }
         // Scoped: re-resolve the ringing account from CURRENT config — it may
@@ -196,6 +331,8 @@ final class SyncEngine: ObservableObject {
         }
         status = .syncing
         activity.progress = nil
+        beginPass()
+        defer { endPass() }
         // Resync forensics (the 2026-07-10 tag wipe): snapshot the sync-state
         // journals and back up the notmuch tags BEFORE mbsync runs, so a
         // full re-download is (a) attributable and (b) recoverable. Scoped
@@ -223,8 +360,10 @@ final class SyncEngine: ObservableObject {
             }
         }
         do {
+            enterStage(.pulling)
             let report = try await attempt(servers: servers, accounts: accounts,
                                            pulling: pulling, box: box)
+            enterStage(.indexing)
             indexer.cancel()
             _ = await indexer.value      // ensure no periodic reindex is mid-flight
             let signpost = Signposts.begin("post-sync cascade")   // final index → afterSync
@@ -258,6 +397,7 @@ final class SyncEngine: ObservableObject {
             }
             activity.progress = nil
             await Task.yield()           // same, before afterSync's cascade starts
+            enterStage(.cascade)
             await hooks.afterSync(box != nil, Set(report.succeeded))
         } catch {
             indexer.cancel()
@@ -287,7 +427,10 @@ final class SyncEngine: ObservableObject {
             do {
                 try await hooks.prepareCredentials(servers, pulling)
                 let onProgress: @Sendable (Int, Int) -> Void = { done, total in
-                    Task { @MainActor in self.activity.progress = .init(done: done, total: total) }
+                    Task { @MainActor in
+                        self.activity.progress = .init(done: done, total: total)
+                        self.noteSyncProgress()
+                    }
                 }
                 if let box {
                     return try await runner.syncScoped(servers: servers, accounts: accounts,

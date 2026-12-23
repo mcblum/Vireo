@@ -21,6 +21,16 @@ struct ReleaseNote: Identifiable {
 enum ReleaseNotes {
     static let all: [ReleaseNote] = [
         ReleaseNote(
+            version: "0.0.92",
+            date: "December 2026",
+            headline: "Mail keeps arriving after your Mac sleeps",
+            changes: [
+                "Vireo could stop checking for mail after your Mac had been asleep, and not start again until you quit and reopened it. It now gives up on a mail server that has gone quiet and carries on.",
+                "If checking for mail ever does get stuck, the bar at the bottom of the list now says so instead of looking fine.",
+                "\u{201C}Last synced\u{201D} at the bottom of the list is up to date the moment you come back to Vireo. It could still show the time from when you last looked.",
+                "Sending no longer waits forever on a mail server that stops answering. If the server takes your message but never confirms it, Vireo tells you it may already have been sent, so you don\u{2019}t send it twice by mistake.",
+            ]),
+        ReleaseNote(
             version: "0.0.91",
             date: "December 2026",
             headline: "Vireo is now open source!",

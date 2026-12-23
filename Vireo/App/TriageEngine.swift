@@ -44,6 +44,11 @@ final class TriageEngine {
         /// user-sourced op whose capture resolves nothing must say so, never
         /// end in silence.
         var notifyOpFailed: @MainActor (String) -> Void
+        /// One account's batch of a post-sync reconcile finished (or was
+        /// skipped). Feeds SyncEngine's stall watchdog, so a reconcile working
+        /// through many accounts is never mistaken for a stuck one. Defaulted
+        /// to a no-op for callers that don't run inside a sync pass.
+        var noteReconcileProgress: @MainActor () -> Void = {}
     }
 
     private let notmuch: NotmuchClient
@@ -738,6 +743,7 @@ final class TriageEngine {
         var movedAny = false
         var orphans: [String] = []
         for (maildir, locs) in byAccount {
+            defer { hooks.noteReconcileProgress() }   // one account done, moved or not
             guard let account = hooks.accounts().first(where: { $0.maildir == maildir }),
                   let server = hooks.mailServer(account) else {
                 DebugLog.log("spam route skipped (\(maildir)): no matching account/server in config")
@@ -818,6 +824,7 @@ final class TriageEngine {
         var movedAny = false
         var orphans: [String] = []
         for (maildir, locs) in byAccount {
+            defer { hooks.noteReconcileProgress() }   // one account done, moved or not
             guard let account = hooks.accounts().first(where: { $0.maildir == maildir }),
                   let server = hooks.mailServer(account) else {
                 DebugLog.log("trash route skipped (\(maildir)): no matching account/server in config")

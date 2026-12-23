@@ -8,12 +8,15 @@ actor IMAPClient {
         case connectionClosed
         case auth(String)
         case connectTimeout(String)
+        /// Connected, then the server went silent mid-dialogue (see `ioTimeout`).
+        case responseTimeout(String)
         case starttlsUnavailable(String)
         var errorDescription: String? {
             switch self {
             case .connectionClosed: return "The IMAP server closed the connection."
             case .auth(let s): return s.isEmpty ? "IMAP authentication failed." : "IMAP: \(s.trimmingCharacters(in: .whitespacesAndNewlines))"
             case .connectTimeout(let host): return "Couldn't reach \(host) — the connection timed out."
+            case .responseTimeout(let host): return "\(host) stopped responding — the connection timed out."
             case .starttlsUnavailable(let host): return "\(host) didn't complete the STARTTLS upgrade, so no credentials were sent. Check the server's TLS mode and port."
             }
         }
@@ -33,18 +36,23 @@ actor IMAPClient {
     private var buffer = Data()
 
     /// `connectTimeout` is injectable for tests (unroutable-host tests would
-    /// otherwise take the full production deadline).
+    /// otherwise take the full production deadline); `ioTimeout` likewise, so
+    /// the silent-server tests don't wait out a production minute.
     private let timeout: TimeInterval
+    private let ioTimeout: TimeInterval
     init(host: String, port: UInt16, security: Security,
-         connectTimeout: TimeInterval = IMAPClient.connectTimeout) {
-        self.host = host; self.port = port; self.security = security; self.timeout = connectTimeout
+         connectTimeout: TimeInterval = IMAPClient.connectTimeout,
+         ioTimeout: TimeInterval = IMAPClient.ioTimeout) {
+        self.host = host; self.port = port; self.security = security
+        self.timeout = connectTimeout; self.ioTimeout = ioTimeout
     }
 
     /// Boolean convenience kept for the fixture + timeout tests.
     init(host: String, port: UInt16, useTLS: Bool = true,
-         connectTimeout: TimeInterval = IMAPClient.connectTimeout) {
+         connectTimeout: TimeInterval = IMAPClient.connectTimeout,
+         ioTimeout: TimeInterval = IMAPClient.ioTimeout) {
         self.init(host: host, port: port, security: useTLS ? .implicitTLS : .plaintext,
-                  connectTimeout: connectTimeout)
+                  connectTimeout: connectTimeout, ioTimeout: ioTimeout)
     }
 
     /// The client every app call site should build: security derived from the
@@ -76,6 +84,7 @@ actor IMAPClient {
         guard let nwPort = NWEndpoint.Port(rawValue: port) else { throw IMAPError.connectionClosed }
         let connection = NWConnection(host: NWEndpoint.Host(host), port: nwPort, using: connectionParameters)
         conn = connection
+        sessionTimedOut = false
         defer { connection.cancel() }
 
         try await establish(connection)
@@ -652,6 +661,7 @@ actor IMAPClient {
         guard let nwPort = NWEndpoint.Port(rawValue: port) else { throw IMAPError.connectionClosed }
         let connection = NWConnection(host: NWEndpoint.Host(host), port: nwPort, using: connectionParameters)
         conn = connection
+        sessionTimedOut = false
         try await establish(connection)
         if security != .starttls {
             _ = try await readLine()                          // greeting
@@ -732,12 +742,10 @@ actor IMAPClient {
     }
 
     private func sendData(_ data: Data) async throws {
-        guard let conn else { throw IMAPError.connectionClosed }
-        try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
-            conn.send(content: data, completion: .contentProcessed { error in
-                if let error { cont.resume(throwing: error) } else { cont.resume() }
-            })
-        }
+        // Grows with the payload: an APPEND literal is handed over in one piece.
+        let deadline = IODeadline.sendDeadline(byteCount: data.count, base: ioTimeout)
+        let timeout = IMAPError.responseTimeout(host)
+        try await bounded { try await $0.send(data, within: deadline, timeoutError: timeout) }
     }
 
     /// Read one CRLF-terminated line (proper buffer management, multi-line safe).
@@ -746,6 +754,7 @@ actor IMAPClient {
             if let r = buffer.firstRange(of: Data("\r\n".utf8)) {
                 let line = String(decoding: buffer[buffer.startIndex..<r.lowerBound], as: UTF8.self)
                 buffer.removeSubrange(buffer.startIndex..<r.upperBound)
+                SyncLiveness.pulse()   // the server spoke: a sync pass waiting on this is alive
                 return line
             }
             buffer.append(try await receiveChunk())
@@ -764,12 +773,7 @@ actor IMAPClient {
     }
 
     private func send(_ line: String) async throws {
-        guard let conn else { throw IMAPError.connectionClosed }
-        try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
-            conn.send(content: (line + "\r\n").data(using: .utf8), completion: .contentProcessed { error in
-                if let error { cont.resume(throwing: error) } else { cont.resume() }
-            })
-        }
+        try await sendData(Data((line + "\r\n").utf8))
     }
 
     /// Read until a complete line tagged `tag` (or, for greeting, the first
@@ -792,16 +796,45 @@ actor IMAPClient {
     }
 
     private func receiveChunk() async throws -> Data {
-        guard let conn else { throw IMAPError.connectionClosed }
-        return try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Data, Error>) in
-            conn.receive(minimumIncompleteLength: 1, maximumLength: 65536) { data, _, isComplete, error in
-                if let error { cont.resume(throwing: error); return }
-                if let data, !data.isEmpty { cont.resume(returning: data); return }
-                if isComplete { cont.resume(throwing: IMAPError.connectionClosed); return }
-                cont.resume(returning: Data())
-            }
+        let deadline = ioTimeout
+        let timeout = IMAPError.responseTimeout(host)
+        return try await bounded {
+            try await $0.receive(within: deadline, timeoutError: timeout,
+                                 closedError: IMAPError.connectionClosed)
         }
     }
+
+    /// Set once an exchange on the current connection has timed out. The
+    /// deadline cancels the connection, so every later read/write would fail
+    /// anyway — but with a bare "operation canceled". Several probes swallow
+    /// their error (`try? await run(…)`) and carry on to the next command;
+    /// this keeps the error that finally surfaces the true one. Cleared when
+    /// a new connection is opened.
+    private var sessionTimedOut = false
+
+    /// Run one deadline-bounded exchange on the current connection.
+    private func bounded<T>(_ exchange: (NWConnection) async throws -> T) async throws -> T {
+        guard let conn else { throw IMAPError.connectionClosed }
+        guard !sessionTimedOut else { throw IMAPError.responseTimeout(host) }
+        do {
+            return try await exchange(conn)
+        } catch let error as IMAPError {
+            if case .responseTimeout = error { sessionTimedOut = true }
+            throw error
+        }
+    }
+
+    /// Read/write deadline for every exchange AFTER the connection is up. A
+    /// peer that vanishes without a FIN/RST (the Mac slept mid-dialogue, a
+    /// NAT entry aged out) never completes an NWConnection read, so without
+    /// this a server op hangs forever — and because the post-sync reconciles
+    /// await these ops on the serial sync chain, one dead socket stopped ALL
+    /// mail until relaunch (field case 2026-12-22: 26 hours without a sync).
+    /// It bounds the gap between chunks, not the whole command, so a long
+    /// reply that keeps arriving is never cut off. Generous next to mbsync's
+    /// 20s and IDLE's 30s because a `UID SEARCH HEADER` over a large mailbox
+    /// can legitimately take a while to produce its first byte.
+    static let ioTimeout: TimeInterval = 60
 
     /// Connect timeout. An unreachable host parks NWConnection in `.waiting`
     /// (NOT `.failed`) and it retries forever — with only ready/failed handled,

@@ -2,7 +2,23 @@ import Foundation
 
 /// Run a child process to completion, reading stdout/stderr concurrently so a
 /// full pipe buffer can't deadlock the child.
+///
+/// A launch that FAILS (missing binary, bad path) must still release its pipe
+/// readers: they block until every write end closes, and on a failed launch
+/// the only write ends are the parent's own. Left open, each failed launch
+/// parked two threads forever, and a few dozen of them used up the process's
+/// shared background-thread pool — after which timers, network callbacks and
+/// every later subprocess stopped running (found 2026-12-23 on a Mac without
+/// notmuch: the unit suite hung rather than failed). `closeWriteEnds` is that
+/// release.
 enum Subprocess {
+    /// Close the parent's write ends so readers blocked on these pipes see EOF.
+    /// For the launch-failure path only — after a successful launch the child
+    /// owns the write ends.
+    static func closeWriteEnds(_ pipes: Pipe?...) {
+        for pipe in pipes { try? pipe?.fileHandleForWriting.close() }
+    }
+
     struct Result { let status: Int32; let stdout: Data; let stderr: Data }
 
     private final class Box: @unchecked Sendable {
@@ -58,8 +74,15 @@ enum Subprocess {
                 try proc.run()
                 close(slave)   // parent drops its copy; the child keeps its dup
             } catch {
-                close(master); close(slave)
-                cont.resume(throwing: error)
+                // Slave first: closing it is what ends the reader's `read(master)`.
+                // Closing the master while that read is in flight blocks until
+                // the read returns, so master-first deadlocked right here.
+                close(slave)
+                closeWriteEnds(err)
+                group.notify(queue: q) { [master] in
+                    close(master)
+                    cont.resume(throwing: error)
+                }
             }
         }
     }
@@ -98,7 +121,10 @@ enum Subprocess {
                         try? inPipe.fileHandleForWriting.close()
                     }
                 }
-            } catch { cont.resume(throwing: error) }
+            } catch {
+                closeWriteEnds(out, err, inPipe)
+                cont.resume(throwing: error)
+            }
         }
     }
 }

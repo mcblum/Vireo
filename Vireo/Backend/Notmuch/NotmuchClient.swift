@@ -1044,6 +1044,7 @@ actor NotmuchClient {
     /// up notmuch processes behind the user. Writes must never opt in.
     private static func exec(_ launchPath: String, _ args: [String],
                              env: [String: String], cancellable: Bool = false) async throws -> Data {
+        defer { SyncLiveness.pulse() }   // a notmuch call came back: a sync pass waiting on it is alive
         if cancellable {
             try Task.checkCancellation()
             let box = ProcBox()
@@ -1096,6 +1097,8 @@ actor NotmuchClient {
                     try proc.run()
                     procBox?.set(proc)   // now terminable by a Task cancellation
                 } catch {
+                    // Release the two readers above — see `Subprocess`.
+                    Subprocess.closeWriteEnds(outPipe, errPipe)
                     cont.resume(throwing: error)
                 }
             }

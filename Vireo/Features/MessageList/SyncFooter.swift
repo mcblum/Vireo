@@ -59,17 +59,20 @@ struct SyncFooter: View {
     /// Precedence: a bulk restore is the longest, user-initiated job and always
     /// wins. An active sync outranks a background pass — the pass is the
     /// quieter, longer-running one and reads fine as "later". Otherwise a
-    /// background pass REPLACES the sync line rather than crowding in beside it.
+    /// background pass REPLACES the sync line rather than crowding in beside it
+    /// — unless sync is STUCK (`SyncEngine.isStalled`): "no mail is arriving"
+    /// is the one thing a routine "Screening senders…" must never cover.
     /// Pure, so FooterStatusLeadTests can pin it.
     enum StatusLead: Equatable { case restore, loadingAll, backgroundWork, sync }
 
     nonisolated static func statusLead(restoring: Bool, loadingAll: Bool,
-                                       syncing: Bool, backgroundWork: Bool) -> StatusLead {
+                                       syncing: Bool, backgroundWork: Bool,
+                                       stalled: Bool = false) -> StatusLead {
         if restoring { return .restore }
         // User-initiated and immediate: they just clicked "Load all" and need
         // to see the click land.
         if loadingAll { return .loadingAll }
-        if backgroundWork && !syncing { return .backgroundWork }
+        if backgroundWork && !syncing && !stalled { return .backgroundWork }
         return .sync
     }
 
@@ -104,7 +107,8 @@ struct SyncFooter: View {
                 switch Self.statusLead(restoring: activeRestore != nil,
                                        loadingAll: isLoadingAll,
                                        syncing: syncEngine.status == .syncing,
-                                       backgroundWork: syncActivity.backgroundWork != nil) {
+                                       backgroundWork: syncActivity.backgroundWork != nil,
+                                       stalled: syncEngine.isStalled) {
                 case .restore:
                     if let r = activeRestore { restoreStatusLine(r) }
                 case .loadingAll:
@@ -145,7 +149,32 @@ struct SyncFooter: View {
         }
     }
 
+    /// What the stuck-sync line says. Deliberately names the only thing that
+    /// helps: a stuck pass can't be retried from here (a new sync would queue
+    /// behind it), so there is no Retry pill to offer.
+    /// Nonisolated (computed) so FooterStatusLeadTests can pin the wording.
+    nonisolated static var stalledMessage: String {
+        "Sync is stuck. Quit and reopen Vireo to get mail moving again."
+    }
+    nonisolated static var stalledHelp: String {
+        "A sync has made no progress for \(Int(SyncStallMonitor.threshold / 60)) minutes, "
+            + "so new mail isn't arriving and nothing queued behind it can run. "
+            + "Quitting and reopening Vireo restarts it. The log (Settings ▸ Logs) names where it stopped."
+    }
+
     @ViewBuilder private var syncStatusLine: some View {
+        if syncEngine.isStalled {
+            HStack(spacing: 6) {
+                Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.orange)
+                Text(Self.stalledMessage).lineLimit(1)
+            }
+            .help(Self.stalledHelp)
+        } else {
+            liveSyncStatusLine
+        }
+    }
+
+    @ViewBuilder private var liveSyncStatusLine: some View {
         switch syncEngine.status {
         case .syncing:
             // Numeric count only for substantial pulls; routine background syncs stay a
@@ -166,23 +195,50 @@ struct SyncFooter: View {
             .help("Sync failed: \(message)")
         case .idle:
             if let last = syncEngine.lastSyncDate {
-                // Re-render each minute so the relative time stays current.
-                TimelineView(.periodic(from: .now, by: 60)) { _ in
-                    HStack(spacing: 5) {
-                        Image(systemName: "checkmark.circle.fill").foregroundStyle(.green.opacity(0.7))
-                        Text(Self.syncedLabel(last))
-                    }
-                }
+                LastSyncedLabel(date: last)
             }
         }
     }
 
     /// "Synchronized just now" right after a sync, then "Last synced 2 minutes ago".
-    private static func syncedLabel(_ date: Date) -> String {
-        let elapsed = Date().timeIntervalSince(date)
+    /// `now` is a parameter so tests can pin the wording.
+    nonisolated static func syncedLabel(_ date: Date, now: Date = Date()) -> String {
+        let elapsed = now.timeIntervalSince(date)
         guard elapsed >= 12 else { return "Synchronized just now" }
         let f = RelativeDateTimeFormatter()
         f.unitsStyle = .full
-        return "Last synced " + f.localizedString(for: date, relativeTo: Date())
+        return "Last synced " + f.localizedString(for: date, relativeTo: now)
+    }
+}
+
+/// The idle footer line: a green check and "Last synced 2 minutes ago".
+///
+/// The relative time is only as true as its last render. A `TimelineView`
+/// re-renders it each minute, but that schedule is not guaranteed to run
+/// while the window is covered or the app is in the background — so on
+/// coming back to Vireo the line could still read what it read when you left
+/// ("16 minutes ago", hours later). Normally the next sync repaints it within
+/// the minute; when sync was stuck, nothing did. So it also re-renders the
+/// moment the app comes forward or a window is uncovered.
+private struct LastSyncedLabel: View {
+    let date: Date
+    /// Bumped to rebuild the timeline (and so recompute the text) on demand.
+    @State private var refreshTick = 0
+
+    var body: some View {
+        // Re-render each minute so the relative time stays current.
+        TimelineView(.periodic(from: .now, by: 60)) { _ in
+            HStack(spacing: 5) {
+                Image(systemName: "checkmark.circle.fill").foregroundStyle(.green.opacity(0.7))
+                Text(SyncFooter.syncedLabel(date))
+            }
+        }
+        .id(refreshTick)
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+            refreshTick &+= 1
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSWindow.didChangeOcclusionStateNotification)) { _ in
+            refreshTick &+= 1
+        }
     }
 }

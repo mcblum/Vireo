@@ -39,7 +39,12 @@ exhaustively below.**
   doesn't offer or refuses the upgrade — including a MITM stripping the
   capability — fails the connection. There is no plaintext-auth fallback,
   ever, and plaintext IMAP/SMTP is not supported
-  (`VireoTests/StartTLSProtocolTests.swift` pins the wire sequence).
+  (`VireoTests/StartTLSProtocolTests.swift` pins the wire sequence). The one
+  plaintext transport in `SMTPClient` is a test seam
+  (`plaintextLoopbackForTesting`) that no app code sets and that refuses
+  any host other than this Mac's loopback address, so it cannot carry
+  credentials off the machine (`VireoTests/SMTPDialogueTests.swift` pins the
+  refusal).
 - **Tracking via HTML mail.** The message renderer (`Features/Reader/MailWebView.swift`)
   loads mail with a WebKit content rule list that **blocks every network
   request** (`[{"trigger":{"url-filter":".*"},"action":{"type":"block"}},

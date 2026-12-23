@@ -293,7 +293,10 @@ wording from `SyncControlCopy` (pure + tested). Below
 plus the filter count (`compactTitle`); in the two-row header (below
 `ListColumnLayout.twoRowWidth`, 410) it moves to the titlebar strip with sync
 and compose and keeps its words. Sync progress and failure live in the
-footer (`SyncFooter`: spinner / "Sync failed" + Retry), unchanged. Behaviour is
+footer (`SyncFooter`: spinner / "Sync failed" + Retry; a pass that has stopped
+moving shows the same warning triangle with "Sync is stuck. Quit and reopen
+Vireo…" and NO Retry pill — a retry would only queue behind it — and that line
+outranks a background-pass spinner), otherwise unchanged. Behaviour is
 unchanged: the toggles write `state.listFilters` (Unread/Flagged/Attachments
 narrow the query via `QueryBuilder.listFilterTerms`; Multiple-message threads
 is client-side, `ThreadSummary.total > 1` — a filter that hides
